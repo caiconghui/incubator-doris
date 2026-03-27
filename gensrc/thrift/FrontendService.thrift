@@ -880,6 +880,8 @@ enum TSchemaTableName {
   PARTITIONS = 10,
   VIEW_DEPENDENCY = 11,
   SQL_BLOCK_RULE_STATUS = 12,
+  TABLE_STREAMS = 15,
+  TABLE_STREAM_CONSUMPTION = 16,
 }
 
 struct TMetadataTableRequestParams {

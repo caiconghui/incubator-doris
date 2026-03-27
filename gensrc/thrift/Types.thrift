@@ -753,6 +753,7 @@ enum TMetadataType {
   PARTITION_VALUES = 10,
   HUDI = 11,
   PAIMON = 12,
+  STREAMS = 14,
 }
 
 // deprecated

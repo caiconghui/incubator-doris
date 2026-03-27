@@ -209,6 +209,8 @@ enum TSchemaTableType {
     SCH_COLUMN_DATA_SIZES = 63;
     SCH_LOAD_JOBS = 64;
     SCH_BE_COMPACTION_TASKS = 65;
+    SCH_TABLE_STREAMS = 71;
+    SCH_TABLE_STREAM_CONSUMPTION = 72;
 }
 
 enum THdfsCompression {
