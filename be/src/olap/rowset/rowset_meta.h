@@ -476,6 +476,17 @@ public:
                 [algorithm]() -> Result<EncryptionAlgorithmPB> { return algorithm; });
     }
 
+    TsoRange commit_tso() const {
+        const auto& commit_tso_pb = _rowset_meta_pb.commit_tso();
+        return {commit_tso_pb.start_tso(), commit_tso_pb.end_tso()};
+    }
+
+    void set_commit_tso(int64_t commit_tso) {
+        auto* commit_tso_pb = _rowset_meta_pb.mutable_commit_tso();
+        commit_tso_pb->set_start_tso(commit_tso);
+        commit_tso_pb->set_end_tso(commit_tso);
+    }
+
 private:
     bool _deserialize_from_pb(std::string_view value);
 
