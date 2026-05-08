@@ -547,6 +547,7 @@ public interface TableIf {
                     return "SYSTEM VIEW";
                 case INLINE_VIEW:
                 case VIEW:
+                case STREAM:
                     return "VIEW";
                 case OLAP:
                 case MYSQL:
