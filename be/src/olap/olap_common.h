@@ -264,6 +264,8 @@ struct TsoRange : public Version {
 
     int64_t start_tso() const { return first; }
     int64_t end_tso() const { return second; }
+
+    bool contains(const TsoRange& other) const { return Version::contains(other); }
 };
 
 using Versions = std::vector<Version>;

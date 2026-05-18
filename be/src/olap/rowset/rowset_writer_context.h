@@ -38,6 +38,8 @@
 #include "olap/tablet.h"
 #include "olap/tablet_schema.h"
 #include "runtime/exec_env.h"
+#include "olap/binlog.h"
+#include "olap/rowset/segment_v2/historical_row_retriever.h"
 
 namespace doris {
 
@@ -51,6 +53,10 @@ namespace vectorized::schema_util {
 class LocalSchemaChangeRecorder;
 }
 
+namespace segment_v2 {
+struct HistoricalRowRetrieverContext;
+}
+
 struct RowsetWriterContext {
     RowsetWriterContext() : schema_lock(new std::mutex) {
         load_id.set_hi(0);
@@ -58,6 +64,8 @@ struct RowsetWriterContext {
     }
 
     RowsetId rowset_id;
+    int64_t db_id {0};
+    int64_t table_id {0};
     int64_t tablet_id {0};
     int32_t tablet_schema_hash {0};
     int64_t index_id {0};
@@ -122,6 +130,8 @@ struct RowsetWriterContext {
     std::shared_ptr<PartialUpdateInfo> partial_update_info;
 
     bool is_transient_rowset_writer = false;
+
+    segment_v2::HistoricalRowRetrieverContext make_historical_row_retriever_context();
 
     // Intent flag: caller can actively turn merge-file feature on/off for this rowset.
     // This describes whether we *want* to try small-file merging.
@@ -268,34 +278,40 @@ struct RowsetWriterContext {
 
     struct BinlogOptions {
     public:
-        void mark_primary_writer() { binlog_write_type = BinlogWriteType::PrimaryWriter; }
+        bool enable = false;
 
-        void mark_binlog_writer() { binlog_write_type = BinlogWriteType::BinlogWriter; }
-
-        bool is_primary_writer() const {
-            return binlog_write_type == BinlogWriteType::PrimaryWriter;
+        void set_need_before(bool need_before) {
+            this->_need_before = need_before;
+            _segment_write_binlog_opt.write_before = need_before;
         }
 
-        bool is_binlog_writer() const { return binlog_write_type == BinlogWriteType::BinlogWriter; }
+        segment_v2::SegmentWriteBinlogOptions& write_binlog_config() {
+            return _segment_write_binlog_opt;
+        }
 
-        bool need_build_binlog() const { return binlog_write_type != BinlogWriteType::Unknown; }
-
-        void set_need_before(bool need_before) { this->_need_before = need_before; }
+        const segment_v2::SegmentWriteBinlogOptions& write_binlog_config() const {
+            return _segment_write_binlog_opt;
+        }
 
     private:
-        // if you don't need to build row_binlog, `PrimaryWriter` and `BinlogWriter` are both false
-        // if you need to build row_binlog, the `is_primary_writer` of normal rowset writer is true
-        enum BinlogWriteType {
-            PrimaryWriter,
-            BinlogWriter,
-            Unknown
-        } binlog_write_type = BinlogWriteType::Unknown;
         bool _need_before = false;
+        segment_v2::SegmentWriteBinlogOptions _segment_write_binlog_opt;
     } _write_binlog_opt;
 
     BinlogOptions& write_binlog_opt() { return _write_binlog_opt; }
 
     const BinlogOptions& write_binlog_opt() const { return _write_binlog_opt; }
 };
+
+inline segment_v2::HistoricalRowRetrieverContext
+RowsetWriterContext::make_historical_row_retriever_context() {
+    return segment_v2::HistoricalRowRetrieverContext {
+            .tablet = tablet,
+            .tablet_schema = tablet_schema,
+            .rowset_writer_ctx = this,
+            .partial_update_info = partial_update_info,
+            .is_transient_rowset_writer = is_transient_rowset_writer,
+            .write_type = write_type};
+}
 
 } // namespace doris

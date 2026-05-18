@@ -55,7 +55,15 @@ void Schema::_copy_from(const Schema& other) {
     _col_ids = other._col_ids;
     _col_offsets = other._col_offsets;
 
+    _unique_ids = other._unique_ids;
     _num_key_columns = other._num_key_columns;
+    _delete_sign_idx = other._delete_sign_idx;
+    _has_sequence_col = other._has_sequence_col;
+    _rowid_col_idx = other._rowid_col_idx;
+    _version_col_idx = other._version_col_idx;
+    _lsn_col_idx = other._lsn_col_idx;
+    _tso_col_idx = other._tso_col_idx;
+    _mem_size = other._mem_size;
     _schema_size = other._schema_size;
 
     // Deep copy _cols

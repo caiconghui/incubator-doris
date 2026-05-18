@@ -855,6 +855,8 @@ struct TOlapScanNode {
   21: optional TSortInfo ann_sort_info
   22: optional i64 ann_sort_limit
   23: optional TScoreRangeInfo score_range_info
+  // Read row binlog index instead of base index
+  26: optional bool read_row_binlog
 }
 
 struct TEqJoinCondition {

@@ -96,6 +96,14 @@ public:
 
     void set_tablet_id(int64_t tablet_id) { _rowset_meta_pb.set_tablet_id(tablet_id); }
 
+    int64_t db_id() const { return _rowset_meta_pb.db_id(); }
+
+    void set_db_id(int64_t db_id) { _rowset_meta_pb.set_db_id(db_id); }
+
+    int64_t table_id() const { return _rowset_meta_pb.table_id(); }
+
+    void set_table_id(int64_t table_id) { _rowset_meta_pb.set_table_id(table_id); }
+
     int64_t index_id() const { return _rowset_meta_pb.index_id(); }
 
     void set_index_id(int64_t index_id) { _rowset_meta_pb.set_index_id(index_id); }
@@ -487,10 +495,14 @@ public:
         return {commit_tso_pb.start_tso(), commit_tso_pb.end_tso()};
     }
 
-    void set_commit_tso(int64_t commit_tso) {
+    void set_commit_tso(const TsoRange& commit_tso) {
         auto* commit_tso_pb = _rowset_meta_pb.mutable_commit_tso();
-        commit_tso_pb->set_start_tso(commit_tso);
-        commit_tso_pb->set_end_tso(commit_tso);
+        commit_tso_pb->set_start_tso(commit_tso.start_tso());
+        commit_tso_pb->set_end_tso(commit_tso.end_tso());
+    }
+
+    void set_commit_tso(int64_t commit_tso) {
+        set_commit_tso(TsoRange(commit_tso, commit_tso));
     }
 
 private:
