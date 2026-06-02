@@ -36,6 +36,7 @@
 #include "http/http_request.h"
 #include "http/http_status.h"
 #include "olap/base_compaction.h"
+#include "olap/binlog_compaction.h"
 #include "olap/compaction_task_tracker.h"
 #include "olap/cumulative_compaction.h"
 #include "olap/cumulative_compaction_policy.h"
@@ -133,11 +134,11 @@ Status CompactionAction::_handle_run_compaction(HttpRequest* req, std::string* j
     uint64_t table_id = 0;
     RETURN_NOT_OK_STATUS_WITH_WARN(_check_param(req, &tablet_id, &table_id), "check param failed");
 
-    // check compaction_type equals 'base' or 'cumulative'
+    // check compaction_type
     std::string compaction_type = req->param(PARAM_COMPACTION_TYPE);
     if (compaction_type != PARAM_COMPACTION_BASE &&
         compaction_type != PARAM_COMPACTION_CUMULATIVE &&
-        compaction_type != PARAM_COMPACTION_FULL) {
+        compaction_type != PARAM_COMPACTION_FULL && compaction_type != PARAM_COMPACTION_BINLOG) {
         return Status::NotSupported("The compaction type '{}' is not supported", compaction_type);
     }
 
@@ -273,6 +274,20 @@ Status CompactionAction::_handle_run_status_compaction(HttpRequest* req, std::st
         }
 
         {
+            // use try lock to check this tablet is running binlog compaction
+            std::unique_lock<std::mutex> lock_binlog(tablet->get_binlog_compaction_lock(),
+                                                     std::try_to_lock);
+            if (!lock_binlog.owns_lock()) {
+                msg = "compaction task for this tablet is running";
+                compaction_type = "binlog";
+                run_status = true;
+                *json_result = absl::Substitute(json_template, run_status, msg, tablet_id,
+                                                compaction_type);
+                return Status::OK();
+            }
+        }
+
+        {
             // use try lock to check this tablet is running base compaction
             std::unique_lock<std::mutex> lock_base(tablet->get_base_compaction_lock(),
                                                    std::try_to_lock);
@@ -293,7 +308,8 @@ Status CompactionAction::_handle_run_status_compaction(HttpRequest* req, std::st
 
 Status CompactionAction::_execute_compaction_callback(TabletSharedPtr tablet,
                                                       const std::string& compaction_type,
-                                                      bool fetch_from_remote) {
+                                                      bool fetch_from_remote,
+                                                      int8_t prefer_compaction_level) {
     MonotonicStopWatch timer;
     timer.start();
 
@@ -386,6 +402,29 @@ Status CompactionAction::_execute_compaction_callback(TabletSharedPtr tablet,
             } else {
                 LOG(WARNING) << "failed to do full compaction. res=" << res
                              << ", table=" << tablet->tablet_id();
+            }
+        }
+    } else if (compaction_type == PARAM_COMPACTION_BINLOG) {
+        if (prefer_compaction_level < 0) {
+            tablet->calc_compaction_score(CompactionType::BINLOG_COMPACTION,
+                                          &prefer_compaction_level);
+        }
+        if (prefer_compaction_level < 0) {
+            res = Status::Error<BINLOG_COMPACTION_NO_SUITABLE_VERSION>(
+                    "failed to init binlog compaction due to no suitable version");
+        } else {
+            BinlogCompaction binlog_compaction(_engine, tablet, prefer_compaction_level);
+            res = do_compact(binlog_compaction, CompactionProfileType::BINLOG);
+            if (!res) {
+                if (res.is<BINLOG_COMPACTION_NO_SUITABLE_VERSION>()) {
+                    VLOG_NOTICE << "failed to init binlog compaction due to no suitable version,"
+                                << "tablet=" << tablet->tablet_id() << ", compaction_level="
+                                << static_cast<int>(prefer_compaction_level);
+                } else {
+                    LOG(WARNING) << "failed to do binlog compaction. res=" << res
+                                 << ", table=" << tablet->tablet_id() << ", compaction_level="
+                                 << static_cast<int>(prefer_compaction_level);
+                }
             }
         }
     }

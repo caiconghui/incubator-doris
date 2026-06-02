@@ -1601,6 +1601,8 @@ void submit_table_compaction_callback(StorageEngine& engine, const TAgentTaskReq
     CompactionType compaction_type;
     if (compaction_req.type == "base") {
         compaction_type = CompactionType::BASE_COMPACTION;
+    } else if (compaction_req.type == "binlog") {
+        compaction_type = CompactionType::BINLOG_COMPACTION;
     } else {
         compaction_type = CompactionType::CUMULATIVE_COMPACTION;
     }
@@ -1614,7 +1616,11 @@ void submit_table_compaction_callback(StorageEngine& engine, const TAgentTaskReq
             return;
         }
 
-        Status status = engine.submit_compaction_task(tablet_ptr, compaction_type, false);
+        Status status = compaction_type == CompactionType::BINLOG_COMPACTION
+                                ? engine.submit_compaction_task(tablet_ptr, compaction_type,
+                                                                /*force=*/false, /*eager=*/true,
+                                                                /*trigger_method=*/1)
+                                : engine.submit_compaction_task(tablet_ptr, compaction_type, false);
         if (!status.ok()) {
             LOG(WARNING) << "failed to submit table compaction task. error=" << status;
         }

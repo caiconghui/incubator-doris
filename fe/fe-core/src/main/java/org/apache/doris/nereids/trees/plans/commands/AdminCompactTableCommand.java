@@ -51,7 +51,8 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
      */
     public enum CompactionType {
         CUMULATIVE,
-        BASE
+        BASE,
+        BINLOG
     }
 
     private CompactionType typeFilter;
@@ -92,12 +93,12 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
         // analyze where clause if not null
         if (where == null) {
             throw new AnalysisException("Compaction type must be specified in"
-                + " Where clause like: type = 'BASE/CUMULATIVE'");
+                + " Where clause like: type = 'BASE/CUMULATIVE/BINLOG'");
         }
 
         if (!analyzeWhere()) {
             throw new AnalysisException(
-                "Where clause should looks like: type = 'BASE/CUMULATIVE'");
+                "Where clause should looks like: type = 'BASE/CUMULATIVE/BINLOG'");
         }
     }
 
@@ -108,11 +109,9 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
             return false;
         }
 
-        if (typeFilter == null || (typeFilter != CompactionType.CUMULATIVE && typeFilter != CompactionType.BASE)) {
-            return false;
-        }
-
-        return true;
+        return typeFilter == CompactionType.CUMULATIVE
+                || typeFilter == CompactionType.BASE
+                || typeFilter == CompactionType.BINLOG;
     }
 
     @Override
@@ -121,10 +120,15 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
     }
 
     private String getCompactionType() {
-        if (typeFilter == CompactionType.CUMULATIVE) {
-            return "cumulative";
-        } else {
-            return "base";
+        switch (typeFilter) {
+            case CUMULATIVE:
+                return "cumulative";
+            case BASE:
+                return "base";
+            case BINLOG:
+                return "binlog";
+            default:
+                throw new IllegalStateException("unexpected compaction type: " + typeFilter);
         }
     }
 
