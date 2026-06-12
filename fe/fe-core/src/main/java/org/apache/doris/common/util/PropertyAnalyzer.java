@@ -160,8 +160,6 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_ENABLE_SINGLE_REPLICA_COMPACTION = "enable_single_replica_compaction";
 
-    public static final String PROPERTIES_ENABLE_TSO = "enable_tso";
-
     public static final String PROPERTIES_STORE_ROW_COLUMN = "store_row_column"; // deprecated
 
     public static final String PROPERTIES_ROW_STORE_COLUMNS = "row_store_columns";
@@ -870,27 +868,6 @@ public class PropertyAnalyzer {
         }
         throw new AnalysisException(PROPERTIES_ENABLE_SINGLE_REPLICA_COMPACTION
                 + " must be `true` or `false`");
-    }
-
-    public static Boolean analyzeEnableTso(Map<String, String> properties) throws AnalysisException {
-        if (properties == null || properties.isEmpty()) {
-            return false;
-        }
-        String value = properties.get(PROPERTIES_ENABLE_TSO);
-        if (null == value) {
-            return false;
-        }
-        properties.remove(PROPERTIES_ENABLE_TSO);
-        if (value.equalsIgnoreCase("true")) {
-            if (!Config.enable_tso_feature) {
-                throw new AnalysisException(PROPERTIES_ENABLE_TSO
-                        + " can not be enabled when experimental_enable_tso_feature is disabled");
-            }
-            return true;
-        } else if (value.equalsIgnoreCase("false")) {
-            return false;
-        }
-        throw new AnalysisException(PROPERTIES_ENABLE_TSO + " must be `true` or `false`");
     }
 
     public static Boolean analyzeEnableDuplicateWithoutKeysByDefault(Map<String, String> properties)
@@ -2051,18 +2028,18 @@ public class PropertyAnalyzer {
         throw new AnalysisException("Invalid tde algorithm: " + name + ", only support AES256 and SM4 currently");
     }
 
-    public static BaseTableStream.StreamConsumeType analyzeStreamType(Map<String, String> properties)
+    public static BaseTableStream.StreamScanType analyzeStreamType(Map<String, String> properties)
             throws AnalysisException {
         if (properties != null && properties.containsKey(PROPERTIES_STREAM_TYPE)) {
             String value = properties.get(PROPERTIES_STREAM_TYPE);
-            BaseTableStream.StreamConsumeType type = BaseTableStream.StreamConsumeType.getType(value);
-            if (type.equals(BaseTableStream.StreamConsumeType.UNKNOWN)) {
+            BaseTableStream.StreamScanType type = BaseTableStream.StreamScanType.getType(value);
+            if (type.equals(BaseTableStream.StreamScanType.UNKNOWN)) {
                 throw new AnalysisException("not supported " + PropertyAnalyzer.PROPERTIES_STREAM_TYPE
                         +  ": " + value);
             }
             properties.remove(PROPERTIES_STREAM_TYPE);
             return type;
         }
-        return BaseTableStream.StreamConsumeType.DEFAULT;
+        return BaseTableStream.StreamScanType.MIN_DELTA;
     }
 }

@@ -32,6 +32,7 @@
 #include "common/status.h"
 #include "io/cache/file_cache_expiration.h"
 #include "io/io_common.h"
+#include "olap/binlog.h"
 #include "olap/block_column_predicate.h"
 #include "olap/column_predicate.h"
 #include "olap/delete_handler.h"
@@ -210,6 +211,15 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     _read_options.topn_filter_target_node_id = _read_context->topn_filter_target_node_id;
     _read_options.read_orderby_key_reverse = _read_context->read_orderby_key_reverse;
     _read_options.use_insert_order_when_same = _read_context->use_insert_order_when_same;
+    int32_t lsn_col_id = _read_context->tablet_schema->binlog_lsn_col_idx();
+    if (lsn_col_id >= 0) {
+        for (size_t i = 0; i < _read_context->return_columns->size(); ++i) {
+            if (_read_context->return_columns->at(i) == static_cast<uint32_t>(lsn_col_id)) {
+                _read_options.binlog_lsn_idx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
     _read_options.read_orderby_key_columns = _read_context->read_orderby_key_columns;
     _read_options.io_ctx.reader_type = _read_context->reader_type;
     _read_options.io_ctx.file_cache_stats = &_stats->file_cache_stats;
@@ -317,10 +327,13 @@ Status BetaRowsetReader::_init_iterator() {
                 }
             }
         }
-        _iterator = vectorized::new_merge_iterator(std::move(iterators), sequence_loc,
-                                                   _read_context->is_unique,
-                                                   _read_context->read_orderby_key_reverse,
-                                                   _read_context->merged_rows, _output_schema);
+        if (_read_options.binlog_lsn_idx != -1) {
+            sequence_loc = _read_options.binlog_lsn_idx;
+        }
+        _iterator = vectorized::new_merge_iterator(
+                std::move(iterators), sequence_loc, _read_context->is_unique,
+                _read_context->read_orderby_key_reverse, _read_context->merged_rows, _output_schema,
+                _read_options.binlog_lsn_idx != -1);
     } else {
         if (_read_context->read_orderby_key_reverse) {
             // reverse iterators to read backward for ORDER BY key DESC

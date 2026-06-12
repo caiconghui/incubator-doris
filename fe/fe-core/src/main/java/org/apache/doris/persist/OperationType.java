@@ -417,6 +417,8 @@ public class OperationType {
 
     public static final short OP_OPERATE_KEY = 492;
 
+    public static final short OP_TABLE_STREAM_CLEANUP = 498;
+
     // For cloud.
     public static final short OP_UPDATE_CLOUD_REPLICA = 1000;
     @Deprecated

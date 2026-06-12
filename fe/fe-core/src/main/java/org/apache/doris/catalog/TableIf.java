@@ -24,6 +24,7 @@ import org.apache.doris.catalog.constraint.ForeignKeyConstraint;
 import org.apache.doris.catalog.constraint.PrimaryKeyConstraint;
 import org.apache.doris.catalog.constraint.TableIdentifier;
 import org.apache.doris.catalog.constraint.UniqueConstraint;
+import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
@@ -677,6 +678,11 @@ public interface TableIf {
             }
         }
         return Optional.empty();
+    }
+
+    default void checkAsTableStreamBaseTable(BaseTableStream.StreamScanType streamScanType) throws DdlException {
+        throw new DdlException("Base table type: " + getType()  + ", StreamScanType: " + streamScanType
+                + " is not supported for create table stream");
     }
 }
 

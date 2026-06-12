@@ -70,7 +70,9 @@ public class LogicalOlapScanToPhysicalOlapScan extends OneImplementationRuleFact
                         olapScan.getScoreRangeInfo(),
                         olapScan.getAnnOrderKeys(),
                         olapScan.getAnnLimit(),
-                        olapScan.getPartitionPrunablePredicates())
+                        olapScan.getPartitionPrunablePredicates(),
+                        olapScan.isIncrementalScan(),
+                        olapScan.getScanParams())
         ).toRule(RuleType.LOGICAL_OLAP_SCAN_TO_PHYSICAL_OLAP_SCAN_RULE);
     }
 
