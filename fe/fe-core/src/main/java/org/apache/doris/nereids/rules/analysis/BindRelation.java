@@ -27,7 +27,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.SchemaTable;
@@ -239,7 +238,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                     throw new AnalysisException("Table " + olapTable.getName()
                         + " doesn't have materialized view " + indexName.get());
                 }
-                if (isChangeRead && olapTable.getBaseIndexId() != indexId) {
+                if (changeScanType != null && olapTable.getBaseIndexId() != indexId) {
                     throw new AnalysisException("Change read is not supported on non-base index " + indexName.get());
                 }
                 PreAggStatus preAggStatus = olapTable.isDupKeysOrMergeOnWrite() ? PreAggStatus.unset()
@@ -260,7 +259,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             // This tabletIds is set manually, so need to set specifiedTabletIds
             scan = scan.withManuallySpecifiedTabletIds(tabletIds);
         }
-        if (isChangeRead) {
+        if (changeScanType != null) {
             if (cascadesContext.getStatementContext().isHintForcePreAggOn()) {
                 throw new AnalysisException(
                         "PREAGGOPEN hint is not supported on @incr (change-read) scans.");
@@ -441,10 +440,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
 
     private StreamScanType checkChangeScanCondition(OlapTable olapTable, TableScanParams scanParams)
             throws AnalysisException {
+        if (scanParams == null || !scanParams.incrementalRead()) {
+            return null;
+        }
         if (!olapTable.needRowBinlog()) {
-            throw new AnalysisException("INCR query requires ROW binlog enabled on base table "
-                    + "(PROPERTIES('binlog.enable'='true','binlog.format'='ROW')). "
-                    + "Table " + olapTable.getQualifiedName() + " doesn't enable row binlog.");
+            throw new AnalysisException("INCR query requires ROW binlog enabled on base table.");
         }
         HashSet<String> keys = new HashSet(scanParams.getMapParams().keySet());
         keys.remove(OlapScanNode.OLAP_INCREMENT_TYPE);
