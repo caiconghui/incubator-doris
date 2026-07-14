@@ -64,9 +64,8 @@ Status CloudDeltaWriter::batch_init(std::vector<CloudDeltaWriter*> writers) {
     return cloud::bthread_fork_join(tasks, 10);
 }
 
-Status CloudDeltaWriter::write(const vectorized::Block* block,
-                               const DorisVector<uint32_t>& row_idxs) {
-    if (row_idxs.empty()) [[unlikely]] {
+Status CloudDeltaWriter::write(const vectorized::Block* block, const TabletAddRowsPayload& rows) {
+    if (rows.row_idxs.empty()) [[unlikely]] {
         return Status::OK();
     }
     std::lock_guard lock(_mtx);
@@ -78,7 +77,7 @@ Status CloudDeltaWriter::write(const vectorized::Block* block,
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
-    return _memtable_writer->write(block, row_idxs);
+    return _memtable_writer->write(block, rows);
 }
 
 Status CloudDeltaWriter::close() {

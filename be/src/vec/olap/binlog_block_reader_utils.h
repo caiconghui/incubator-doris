@@ -44,7 +44,7 @@ inline std::string build_before_column_name(std::string_view name) {
 }
 
 // Resolve __BEFORE__ column index for a base column when present.
-inline int resolve_before_column_index(const doris::Block& block, int idx, int binlog_op_pos) {
+inline int resolve_before_column_index(const doris::vectorized::Block& block, int idx, int binlog_op_pos) {
     if (idx == binlog_op_pos) {
         return idx;
     }

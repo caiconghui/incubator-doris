@@ -20,7 +20,9 @@
 #include "olap/rowset/rowset_writer.h"
 
 namespace doris {
+namespace vectorized {
 class Block;
+}
 class GroupRowsetWriter : public RowsetWriter {
 public:
     GroupRowsetWriter() = default;
@@ -44,7 +46,7 @@ public:
         return Status::OK();
     }
 
-    Status add_block(const Block* block) override {
+    Status add_block(const vectorized::Block* block) override {
         return Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR>(
                 "GroupRowsetWriter::add_block is not implemented");
     }
@@ -65,9 +67,11 @@ public:
     // note that `add_row` could also trigger flush when certain conditions are met
     Status flush() override { return flush_rowsets(); }
 
-    Status flush_memtable(Block* block, int32_t segment_id, int64_t* flush_size) override;
+    Status flush_memtable(vectorized::Block* block, int32_t segment_id, int64_t* flush_size) override;
 
-    Status flush_single_block(const Block* block) override;
+    Status flush_single_block(const vectorized::Block* block) override;
+
+    Status flush_single_block(const vectorized::Block* block, int32_t segment_id) override;
 
     // GroupRowsetWriter does not support build a single rowset; its build is
     // delegated to underlying writers.
@@ -106,10 +110,7 @@ public:
         return Status::NotSupported("GroupRowsetWriter::get_segment_num_rows to be implemented");
     }
 
-    int32_t allocate_segment_id() override {
-        LOG(FATAL) << "GroupRowsetWriter::allocate_segment_id is not supported";
-        return -1;
-    }
+    int32_t allocate_segment_id() override;
 
     int32_t get_allocated_segment_id() override {
         DCHECK(_txn_rowset_writer != nullptr);

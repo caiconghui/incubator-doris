@@ -139,9 +139,9 @@ Status DeltaWriterV2::init() {
     return Status::OK();
 }
 
-Status DeltaWriterV2::write(const vectorized::Block* block, const DorisVector<uint32_t>& row_idxs,
+Status DeltaWriterV2::write(const vectorized::Block* block, const TabletAddRowsPayload& rows,
                             const std::function<Status()>& cancel_check) {
-    if (UNLIKELY(row_idxs.empty())) {
+    if (UNLIKELY(rows.row_idxs.empty())) {
         return Status::OK();
     }
     _lock_watch.start();
@@ -162,7 +162,7 @@ Status DeltaWriterV2::write(const vectorized::Block* block, const DorisVector<ui
         }
     }
     SCOPED_RAW_TIMER(&_write_memtable_time);
-    return _memtable_writer->write(block, row_idxs);
+    return _memtable_writer->write(block, rows);
 }
 
 Status DeltaWriterV2::close() {

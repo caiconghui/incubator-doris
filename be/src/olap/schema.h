@@ -33,7 +33,6 @@
 #include "olap/tablet_schema.h"
 #include "olap/utils.h"
 #include "runtime/thread_context.h"
-#include "olap/binlog.h"
 #include "vec/aggregate_functions/aggregate_function.h"
 #include "vec/columns/column.h"
 
@@ -78,11 +77,14 @@ public:
             if (column.name() == VERSION_COL) {
                 _version_col_idx = cid;
             }
-            if (column.name() == std::string(kRowBinlogLsnColName)) {
+            if (column.name() == BINLOG_TSO_COL) {
+                _tso_col_idx = cid;
+            }
+            if (column.name() == BINLOG_LSN_COL) {
                 _lsn_col_idx = cid;
             }
-            if (column.name() == std::string(kRowBinlogTimestampColName)) {
-                _tso_col_idx = cid;
+            if (column.name() == BINLOG_OP_COL) {
+                _op_col_idx = cid;
             }
             columns.push_back(std::make_shared<TabletColumn>(column));
         }
@@ -111,11 +113,14 @@ public:
             if (columns[i]->name() == VERSION_COL) {
                 _version_col_idx = i;
             }
-            if (columns[i]->name() == std::string(kRowBinlogLsnColName)) {
+            if (columns[i]->name() == BINLOG_TSO_COL) {
+                _tso_col_idx = i;
+            }
+            if (columns[i]->name() == BINLOG_LSN_COL) {
                 _lsn_col_idx = i;
             }
-            if (columns[i]->name() == std::string(kRowBinlogTimestampColName)) {
-                _tso_col_idx = i;
+            if (columns[i]->name() == BINLOG_OP_COL) {
+                _op_col_idx = i;
             }
             _unique_ids[i] = columns[i]->unique_id();
         }
@@ -194,8 +199,9 @@ public:
     bool has_sequence_col() const { return _has_sequence_col; }
     int32_t rowid_col_idx() const { return _rowid_col_idx; }
     int32_t version_col_idx() const { return _version_col_idx; }
-    int32_t lsn_col_idx() const { return _lsn_col_idx; }
     int32_t tso_col_idx() const { return _tso_col_idx; }
+    int32_t lsn_col_idx() const { return _lsn_col_idx; }
+    int32_t op_col_idx() const { return _op_col_idx; }
     // Don't use.
     // TODO: memory size of Schema cannot be accurately tracked.
     // In some places, temporarily use num_columns() as Schema size.
@@ -226,8 +232,9 @@ private:
     bool _has_sequence_col = false;
     int32_t _rowid_col_idx = -1;
     int32_t _version_col_idx = -1;
-    int32_t _lsn_col_idx = -1;
     int32_t _tso_col_idx = -1;
+    int32_t _lsn_col_idx = -1;
+    int32_t _op_col_idx = -1;
     int64_t _mem_size = 0;
 };
 

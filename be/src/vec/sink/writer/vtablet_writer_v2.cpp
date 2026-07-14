@@ -398,11 +398,11 @@ void VTabletWriterV2::_generate_rows_for_tablet(std::vector<RowPartTabletIds>& r
                 Rows rows;
                 rows.partition_id = partition_ids[i];
                 rows.index_id = _schema->indexes()[index_idx]->index_id;
-                rows.row_idxes.reserve(row_ids.size());
+                rows.row_payload.row_idxs.reserve(row_ids.size());
                 auto [tmp_it, _] = rows_for_tablet.insert({tablet_id, rows});
                 it = tmp_it;
             }
-            it->second.row_idxes.push_back(row_ids[i]);
+            it->second.row_payload.row_idxs.push_back(row_ids[i]);
             _number_output_rows++;
         }
     }
@@ -601,7 +601,7 @@ Status VTabletWriterV2::_write_memtable(std::shared_ptr<vectorized::Block> block
         }
     }
     SCOPED_TIMER(_write_memtable_timer);
-    st = delta_writer->write(block.get(), rows.row_idxes, [state = _state]() {
+    st = delta_writer->write(block.get(), rows.row_payload, [state = _state]() {
         if (state->is_cancelled()) {
             return state->cancel_reason();
         }

@@ -63,7 +63,7 @@ public:
 
     virtual ~BaseDeltaWriter();
 
-    virtual Status write(const vectorized::Block* block, const DorisVector<uint32_t>& row_idxs) = 0;
+    virtual Status write(const vectorized::Block* block, const TabletAddRowsPayload& rows) = 0;
 
     // flush the last memtable to flush queue, must call it before build_rowset()
     virtual Status close() = 0;
@@ -132,7 +132,7 @@ public:
 
     ~DeltaWriter() override;
 
-    Status write(const vectorized::Block* block, const DorisVector<uint32_t>& row_idxs) override;
+    Status write(const vectorized::Block* block, const TabletAddRowsPayload& rows) override;
 
     Status close() override;
 

@@ -152,8 +152,8 @@ Status BaseDeltaWriter::init() {
     return Status::OK();
 }
 
-Status DeltaWriter::write(const vectorized::Block* block, const DorisVector<uint32_t>& row_idxs) {
-    if (UNLIKELY(row_idxs.empty())) {
+Status DeltaWriter::write(const vectorized::Block* block, const TabletAddRowsPayload& rows) {
+    if (UNLIKELY(rows.row_idxs.empty())) {
         return Status::OK();
     }
     _lock_watch.start();
@@ -169,7 +169,7 @@ Status DeltaWriter::write(const vectorized::Block* block, const DorisVector<uint
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
-    return _memtable_writer->write(block, row_idxs);
+    return _memtable_writer->write(block, rows);
 }
 
 Status BaseDeltaWriter::wait_flush() {

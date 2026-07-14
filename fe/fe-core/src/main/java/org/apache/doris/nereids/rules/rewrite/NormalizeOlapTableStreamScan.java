@@ -165,7 +165,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             Slot opSlot = null;
             Slot seqSlot = null;
             for (Column column : ((OlapTableStreamWrapper) scan.getTable()).getRowBinlogSchema()) {
-                if (column.getName().equals(Column.BINLOG_TIMESTAMP_COL)) {
+                if (column.getName().equals(Column.BINLOG_TSO_COL)) {
                     seqSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
                             column, scan.qualified());
                     scanSlots.add(seqSlot);

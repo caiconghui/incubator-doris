@@ -96,6 +96,12 @@ public class CreateIndexClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Adding secondary index is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public String toSql() {
         return toSql(alter);
     }

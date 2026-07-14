@@ -49,6 +49,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "exec/tablet_info.h"
+#include "olap/delta_writer_context.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/thread_context.h"
@@ -88,7 +89,7 @@ class DeltaWriterV2Map;
 struct Rows {
     int64_t partition_id;
     int64_t index_id;
-    DorisVector<uint32_t> row_idxes;
+    TabletAddRowsPayload row_payload;
 };
 
 using RowsForTablet = std::unordered_map<int64_t, Rows>;

@@ -827,7 +827,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         LogicalPlan plan = scan;
         Slot timestampSlot = null;
         for (Slot slot : scan.getOutput()) {
-            if (slot.getName().equals(Column.BINLOG_TIMESTAMP_COL)) {
+            if (slot.getName().equals(Column.BINLOG_TSO_COL)) {
                 timestampSlot = slot;
                 break;
             }

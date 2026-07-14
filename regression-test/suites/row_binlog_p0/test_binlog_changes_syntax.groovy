@@ -96,7 +96,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${dupTable}@incr('startTimestamp' = '${dupT0}',
                 "endTimestamp" = "${dupT1}",
                 "incrementType" = "APPEND_ONLY")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(3, dupAppendRange.size())
         assertEquals("3", asStr(dupAppendRange[0], 0))
@@ -118,7 +118,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${dupTable}@incr('startTimestamp' = '${dupT0}',
                 "endTimestamp" = "${dupT1}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(dupAppendRange, dupDetailRange)
 
@@ -130,7 +130,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${dupTable}@incr('startTimestamp' = '${dupT0}',
                 "endTimestamp" = "${dupT1}",
                 "incrementType" = "MIN_DELTA")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(dupAppendRange, dupMinDeltaRange)
 
@@ -139,7 +139,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${dupTable}@incr('startTimestamp' = '${dupT0}',
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(4, dupDetailStart.size())
         assertEquals("5", asStr(dupDetailStart[3], 0))
@@ -150,7 +150,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${dupTable}@incr("endTimestamp" = "${dupT1}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(5, dupDetailEnd.size())
         assertEquals("1", asStr(dupDetailEnd[0], 0))
@@ -160,12 +160,12 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
         def dupDetailAll = sql """
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${dupTable}@incr("incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         def dupIncrEmpty = sql """
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${dupTable}@incr()
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(6, dupDetailAll.size())
         assertEquals(dupDetailAll, dupIncrEmpty)
@@ -177,7 +177,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${dupTable}@incr('startTimestamp' = '${dupT1}',
                 "endTimestamp" = "${dupT0}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(0, dupReversed.size())
 
@@ -186,7 +186,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${dupTable}@incr('startTimestamp' = '2999-01-01 00:00:00',
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(0, dupFarFuture.size())
 
@@ -196,7 +196,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${dupTable}@incr('startTimestamp' = '1971-01-01 00:00:00',
                 "endTimestamp" = "2999-01-01 00:00:00",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(dupDetailAll, dupFullCover)
 
@@ -206,7 +206,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
         def dupBinlogTvf = sql """
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM binlog("table" = "${dupTable}")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(dupBinlogTvf.size(), dupDetailAll.size())
         for (int i = 0; i < dupBinlogTvf.size(); i++) {
@@ -374,7 +374,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${mowTable}@incr('startTimestamp' = '${mowT0}',
                 "endTimestamp" = "${mowT1}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(14, mowDetailRange.size())
         // Detail must contain every concrete value we ever wrote on key=1.
@@ -386,7 +386,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${mowTable}@incr('startTimestamp' = '${mowT0}',
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(15, mowDetailStart.size())
         assertEquals("6", asStr(mowDetailStart[14], 0))
@@ -398,7 +398,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${mowTable}@incr("endTimestamp" = "${mowT1}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(16, mowDetailEnd.size())
         assertEquals("1", asStr(mowDetailEnd[0], 0))
@@ -410,7 +410,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
         def mowDetailAll = sql """
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${mowTable}@incr("incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
 
         // 2 seed + 14 in-window + 1 late = 17.
@@ -456,7 +456,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
         def mowIncrEmpty = sql """
             SELECT id, v1, __DORIS_BINLOG_OP__
             FROM ${mowTable}@incr()
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(mowMinDeltaAll, mowIncrEmpty)
 
@@ -475,7 +475,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${mowTable}@incr('startTimestamp' = '1971-01-01 00:00:00',
                 "endTimestamp" = "2999-01-01 00:00:00",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(mowDetailAll, mowFullCover)
 
@@ -536,7 +536,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${mowSeqTable}@incr('startTimestamp' = '${seqT0}',
                 "endTimestamp" = "${seqT1}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         // Only the accepted update produces 1 BEFORE/AFTER pair = 2 rows.
         assertEquals(2, seqDetail.size())
@@ -602,7 +602,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             FROM ${mowPartialTable}@incr('startTimestamp' = '${partT0}',
                 "endTimestamp" = "${partT1}",
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
         assertEquals(6, partDetail.size())
 

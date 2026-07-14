@@ -350,7 +350,7 @@ static void write_rowset(TabletSharedPtr* tablet, PUniqueId load_id, int64_t rep
         int64_t c4_int = c4.to_int64();
         columns[3]->insert_data((const char*)&c4_int, sizeof(c4));
 
-        st = delta_writer->write(&block, {0});
+        st = delta_writer->write(&block, TabletAddRowsPayload {.row_idxs = {0}});
         ASSERT_EQ(Status::OK(), st);
     }
 

@@ -65,10 +65,16 @@ Status RowBinlogSegmentWriter::init() {
         return Status::InternalError("binlog<row> writer missing source_tablet_schema");
     }
 
+    int tso_col_id = _tablet_schema->binlog_tso_col_idx();
     int lsn_col_id = _tablet_schema->binlog_lsn_col_idx();
-    CHECK(lsn_col_id >= 0) << "binlog<row> schema missing __DORIS_BINLOG_LSN__";
-    _binlog_col_start_id = static_cast<uint32_t>(lsn_col_id);
-    _normal_col_start_id = lsn_col_id == 0 ? BINLOG_COLNUM : 0;
+    int op_col_id = _tablet_schema->binlog_op_col_idx();
+    DCHECK(tso_col_id >= 0) << "binlog<row> schema missing " << BINLOG_TSO_COL;
+    DCHECK(lsn_col_id >= 0) << "binlog<row> schema missing " << BINLOG_LSN_COL;
+    DCHECK(op_col_id >= 0) << "binlog<row> schema missing " << BINLOG_OP_COL;
+    _binlog_tso_col_id = static_cast<uint32_t>(tso_col_id);
+    _binlog_lsn_col_id = static_cast<uint32_t>(lsn_col_id);
+    _binlog_op_col_id = static_cast<uint32_t>(op_col_id);
+    _normal_col_start_id = tso_col_id == 0 ? BINLOG_COLNUM : 0;
 
     uint32_t normal_col_num = cast_set<uint32_t>(source_schema->num_visible_columns());
     _before_col_start_id = _normal_col_start_id + normal_col_num;
@@ -95,7 +101,7 @@ Status RowBinlogSegmentWriter::init() {
     return Status::OK();
 }
 
-Status RowBinlogSegmentWriter::append_block(const Block* block, size_t row_pos, size_t num_rows) {
+Status RowBinlogSegmentWriter::append_block(const vectorized::Block* block, size_t row_pos, size_t num_rows) {
     if (config::is_cloud_mode()) {
         // TODO(cjh): cloud mode
         return Status::NotSupported("append binlog");
@@ -154,17 +160,17 @@ Status RowBinlogSegmentWriter::append_block(const Block* block, size_t row_pos, 
         }
     }
     if (delete_sign_column_id != -1) {
-        const ColumnWithTypeAndName& delete_sign_column =
+        const vectorized::ColumnWithTypeAndName& delete_sign_column =
                 block->get_by_position(delete_sign_column_id);
 
-        auto& delete_sign_col = reinterpret_cast<const ColumnInt8&>(*(delete_sign_column.column));
+        auto& delete_sign_col = reinterpret_cast<const vectorized::ColumnInt8&>(*(delete_sign_column.column));
         if (delete_sign_col.size() >= row_pos + num_rows) {
             delete_sign_column_data = delete_sign_col.get_data().data();
         }
     }
 
     // use full_block to save entrie row data
-    Block full_block = source_schema->create_block();
+    vectorized::Block full_block = source_schema->create_block();
 
     RETURN_IF_ERROR(_source_data_writer->prepare_by_source_block(block, row_pos, num_rows,
                                                                  partial_cids, &full_block));
@@ -264,12 +270,12 @@ Status RowBinlogSegmentWriter::append_block(const Block* block, size_t row_pos, 
     return Status::OK();
 }
 
-Status RowBinlogSegmentWriter::_append_direct_block(const Block* block, size_t row_pos,
+Status RowBinlogSegmentWriter::_append_direct_block(const vectorized::Block* block, size_t row_pos,
                                                     size_t num_rows) {
     _olap_data_convertor->set_source_content(block, row_pos, num_rows);
 
     // convert column data from endgine format to storage layer format
-    std::vector<IOlapColumnDataAccessor*> key_columns;
+    std::vector<vectorized::IOlapColumnDataAccessor*> key_columns;
     for (size_t id = 0; id < _column_writers.size(); ++id) {
         // olap data convertor always start from id = 0
         auto converted_result = _olap_data_convertor->convert_column_data(id);
@@ -294,43 +300,40 @@ Status RowBinlogSegmentWriter::_append_direct_block(const Block* block, size_t r
 
 Status RowBinlogSegmentWriter::_fill_binlog_columns(size_t num_rows,
                                                     const std::vector<int64_t>& op_types) {
-    std::vector<uint32_t> binlog_cids = {_binlog_col_start_id, _binlog_col_start_id + 1,
-                                         _binlog_col_start_id + 2};
-    Block binlog_prefix_block = _tablet_schema->create_block_by_cids(binlog_cids);
-    MutableColumns binlog_prefix_columns = binlog_prefix_block.mutate_columns();
-    // we can't get correct lsn number before commit, because we can't get the version before commit,
-    // but we can fill auto-inc lsn to ensure the order first, then fill version when read single rowset.
-    IColumn* lsn_col_ptr = binlog_prefix_columns[0].get();
+    std::vector<uint32_t> binlog_cids = {_binlog_tso_col_id, _binlog_lsn_col_id, _binlog_op_col_id};
+    vectorized::Block binlog_prefix_block = _tablet_schema->create_block_by_cids(binlog_cids);
+    vectorized::MutableColumns binlog_prefix_columns = binlog_prefix_block.mutate_columns();
+    // We can't get the real commit tso here (only known after publish). The tso column
+    // is replaced with the real commit_tso at read time
+    // (SegmentIterator::_update_tso_col_if_needed), so its on-disk value is never used.
+    // Write a NULL placeholder.
+    vectorized::IColumn* ts_col_ptr = binlog_prefix_columns[0].get();
+    auto* ts_nullable_column = assert_cast<vectorized::ColumnNullable*>(ts_col_ptr);
+    ts_nullable_column->insert_many_defaults(num_rows);
+
+    // The LSN is allocated by the sink, so every replica stores the same value.
+    vectorized::IColumn* lsn_col_ptr = binlog_prefix_columns[1].get();
     CHECK(_lsn_ids->size() >= num_rows) << _lsn_ids->size() << " vs " << num_rows;
     for (int i = 0; i < num_rows; i++) {
-        assert_cast<ColumnInt128*>(lsn_col_ptr)
-                ->insert_value(static_cast<int128_t>(_lsn_ids->at(i)));
+        assert_cast<vectorized::ColumnInt64*>(lsn_col_ptr)->insert_value(_lsn_ids->at(i));
     }
 
     // wrong op only happens when partial-update, it will be fixed by delete bitmap when publish
-    const FieldType op_col_type = _tablet_schema->column(binlog_cids[1]).type();
-    IColumn* op_col_ptr = binlog_prefix_columns[1].get();
-    auto* op_nullable_column = typeid_cast<ColumnNullable*>(op_col_ptr);
-    IColumn* op_nested_column =
+    const FieldType op_col_type = _tablet_schema->column(binlog_cids[2]).type();
+    vectorized::IColumn* op_col_ptr = binlog_prefix_columns[2].get();
+    auto* op_nullable_column = typeid_cast<vectorized::ColumnNullable*>(op_col_ptr);
+    vectorized::IColumn* op_nested_column =
             op_nullable_column != nullptr ? &op_nullable_column->get_nested_column() : op_col_ptr;
 
     CHECK(op_types.size() >= num_rows) << op_types.size() << " vs " << num_rows;
     CHECK(op_col_type == FieldType::OLAP_FIELD_TYPE_BIGINT)
             << "row binlog op column type must be BIGINT, actual=" << static_cast<int>(op_col_type);
-    auto* op_int64_column = assert_cast<ColumnInt64*>(op_nested_column);
+    auto* op_int64_column = assert_cast<vectorized::ColumnInt64*>(op_nested_column);
     for (int i = 0; i < num_rows; i++) {
         op_int64_column->insert_value(op_types[i]);
     }
 
-    // We can't get the real commit tso here (only known after publish). The tso column
-    // is replaced with the real commit_tso at read time
-    // (SegmentIterator::_update_tso_col_if_needed), so its on-disk value is never used.
-    // Write a NULL placeholder.
-    IColumn* ts_col_ptr = binlog_prefix_columns[2].get();
-    auto* ts_nullable_column = assert_cast<ColumnNullable*>(ts_col_ptr);
-    ts_nullable_column->insert_many_defaults(num_rows); // NULL placeholder (value + null map)
-
-    // finally update null map for op column (timestamp null map set by insert_many_defaults)
+    // finally update null map for op column (tso null map set by insert_many_defaults)
     for (int i = 0; i < num_rows; i++) {
         if (op_nullable_column != nullptr) {
             op_nullable_column->get_null_map_data().emplace_back(0);
@@ -378,14 +381,14 @@ Status RowBinlogSegmentWriter::_fill_before_columns(size_t num_rows) {
         before_cids.emplace_back(cid);
     }
 
-    Block before_block = _tablet_schema->create_block_by_cids(before_cids);
+    vectorized::Block before_block = _tablet_schema->create_block_by_cids(before_cids);
 
     // Compatibility path: only fill empty BEFORE values.
     if (_fill_empty_before_value) {
-        MutableColumns before_mutable_columns = before_block.mutate_columns();
+        vectorized::MutableColumns before_mutable_columns = before_block.mutate_columns();
         for (auto& before_mutable_column : before_mutable_columns) {
             auto* before_nullable_column =
-                    reinterpret_cast<ColumnNullable*>(before_mutable_column.get());
+                    reinterpret_cast<vectorized::ColumnNullable*>(before_mutable_column.get());
             before_nullable_column->insert_many_defaults(num_rows);
         }
         before_block.set_columns(std::move(before_mutable_columns));
@@ -421,7 +424,7 @@ Status RowBinlogSegmentWriter::_fill_before_columns(size_t num_rows) {
 }
 
 Status RowBinlogSourceDataWriter::init() {
-    _olap_data_convertor = std::make_unique<OlapBlockDataConvertor>();
+    _olap_data_convertor = std::make_unique<vectorized::OlapBlockDataConvertor>();
     // _normal_column_ids: the columns which we need to write into binlog from source block
     if (UNLIKELY(_opt.source.tablet_schema == nullptr)) {
         return Status::InternalError("row binlog writer missing source_tablet_schema");
@@ -437,8 +440,8 @@ Status RowBinlogSourceDataWriter::init() {
 }
 
 Status RowBinlogSourceDataWriter::prepare_by_source_block(
-        const Block* block, size_t row_pos, size_t num_rows,
-        std::vector<uint32_t>& partial_source_cids, Block* full_block) {
+        const vectorized::Block* block, size_t row_pos, size_t num_rows,
+        std::vector<uint32_t>& partial_source_cids, vectorized::Block* full_block) {
     _converted_columns.resize(_normal_column_ids.size());
 
     // LOG(INFO) << block->dump_data(0, num_rows);
@@ -449,7 +452,7 @@ Status RowBinlogSourceDataWriter::prepare_by_source_block(
     const auto& including_cids =
             partial_source_cids.empty() ? _normal_column_ids : partial_source_cids;
     for (auto& cid : including_cids) {
-        const ColumnWithTypeAndName& col = block->get_by_position(col_pos_in_block++);
+        const vectorized::ColumnWithTypeAndName& col = block->get_by_position(col_pos_in_block++);
 
         RETURN_IF_ERROR(_olap_data_convertor->set_source_content_with_specifid_column(
                 col, row_pos, num_rows, cid));
@@ -470,7 +473,7 @@ Status RowBinlogSourceDataWriter::prepare_by_source_block(
     return Status::OK();
 }
 
-Status RowBinlogSourceDataWriter::prepare_seq_column(const ColumnWithTypeAndName& col,
+Status RowBinlogSourceDataWriter::prepare_seq_column(const vectorized::ColumnWithTypeAndName& col,
                                                      int32_t seq_col_id_in_schema, size_t row_pos,
                                                      size_t num_rows) {
     RETURN_IF_ERROR(_olap_data_convertor->set_source_content_with_specifid_column(

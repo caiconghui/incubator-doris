@@ -94,12 +94,12 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_storage_root_path).ok());
     }
 
-    Block create_block(int start_key, int num_rows) const {
-        Block block = _tablet->tablet_schema()->create_block();
+    vectorized::Block create_block(int start_key, int num_rows) const {
+        vectorized::Block block = _tablet->tablet_schema()->create_block();
         auto columns = block.mutate_columns();
         for (int i = 0; i < num_rows; ++i) {
-            columns[0]->insert(Field::create_field<PrimitiveType::TYPE_INT>(start_key + i));
-            columns[1]->insert(Field::create_field<PrimitiveType::TYPE_INT>((start_key + i) * 10));
+            columns[0]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_INT>(start_key + i));
+            columns[1]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_INT>((start_key + i) * 10));
         }
         block.set_columns(std::move(columns));
         return block;
@@ -137,8 +137,8 @@ protected:
         cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
         auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kBinlogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
-        std::shared_ptr<std::vector<int64_t>> lsn_ids;
-        RETURN_IF_ERROR(allocate_binlog_lsn(lsn_buffer, num_rows, &lsn_ids));
+        auto lsn_ids = std::make_shared<std::vector<int64_t>>();
+        RETURN_IF_ERROR(allocate_binlog_lsn(lsn_buffer, num_rows, *lsn_ids));
         cfg.insert_seg_lsn(0, lsn_ids);
         auto row_binlog_writer_res = _tablet->create_rowset_writer(row_binlog_context, false);
         if (!row_binlog_writer_res.has_value()) {

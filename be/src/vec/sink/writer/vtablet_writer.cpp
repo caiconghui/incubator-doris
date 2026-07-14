@@ -62,6 +62,7 @@
 #include "common/signal_handler.h"
 #include "common/status.h"
 #include "exec/tablet_info.h"
+#include "vec/sink/autoinc_buffer.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/memory_reclamation.h"
@@ -69,6 +70,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "service/backend_options.h"
+#include "olap/binlog.h"
 #include "util/brpc_closure.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -753,7 +755,7 @@ Status VNodeChannel::open_wait() {
 
 Status VNodeChannel::add_block(vectorized::Block* block, const Payload* payload) {
     SCOPED_CONSUME_MEM_TRACKER(_node_channel_tracker.get());
-    if (payload->second.empty()) {
+    if (payload->tablet_ids.empty()) {
         return Status::OK();
     }
     // If add_block() when _eos_is_produced==true, there must be sth wrong, we can only mark this channel as failed.
@@ -802,13 +804,16 @@ Status VNodeChannel::add_block(vectorized::Block* block, const Payload* payload)
     }
 
     SCOPED_RAW_TIMER(&_stat.append_node_channel_ns);
-    st = block->append_to_block_by_selector(_cur_mutable_block.get(), *(payload->first));
+    st = block->append_to_block_by_selector(_cur_mutable_block.get(), *(payload->row_ids));
     if (!st.ok()) {
         _cancel_with_msg(fmt::format("{}, err: {}", channel_info(), st.to_string()));
         return st;
     }
-    for (auto tablet_id : payload->second) {
+    for (auto tablet_id : payload->tablet_ids) {
         _cur_add_block_request->add_tablet_ids(tablet_id);
+    }
+    for (auto row_binlog_lsn : payload->row_binlog_lsns) {
+        _cur_add_block_request->add_row_binlog_lsns(row_binlog_lsn);
     }
     _write_bytes.fetch_add(_cur_mutable_block->bytes());
 
@@ -833,6 +838,7 @@ Status VNodeChannel::add_block(vectorized::Block* block, const Payload* payload)
         }
         _cur_mutable_block = vectorized::MutableBlock::create_unique(block->clone_empty());
         _cur_add_block_request->clear_tablet_ids();
+        _cur_add_block_request->clear_row_binlog_lsns();
     }
 
     return Status::OK();
@@ -1537,6 +1543,12 @@ Status VTabletWriter::_init(RuntimeState* state, RuntimeProfile* profile) {
     _write_file_cache = table_sink.write_file_cache;
     _schema.reset(new OlapTableSchemaParam());
     RETURN_IF_ERROR(_schema->init(table_sink.schema));
+    bool has_row_binlog = std::any_of(_schema->indexes().begin(), _schema->indexes().end(),
+                                      [](const auto* index) { return index->row_binlog_id > 0; });
+    if (has_row_binlog) {
+        _row_binlog_lsn_buffer = GlobalAutoIncBuffers::GetInstance()->get_auto_inc_buffer(
+                _schema->db_id(), _schema->table_id(), kBinlogLsnAutoIncId);
+    }
     _schema->set_timestamp_ms(state->timestamp_ms());
     _schema->set_nano_seconds(state->nano_seconds());
     _schema->set_timezone(state->timezone());
@@ -2040,13 +2052,19 @@ Status VTabletWriter::close(Status exec_status) {
     return _close_status;
 }
 
-void VTabletWriter::_generate_one_index_channel_payload(
+Status VTabletWriter::_generate_one_index_channel_payload(
         RowPartTabletIds& row_part_tablet_id, int32_t index_idx,
         ChannelDistributionPayload& channel_payload) {
     auto& row_ids = row_part_tablet_id.row_ids;
     auto& tablet_ids = row_part_tablet_id.tablet_ids;
 
     size_t row_cnt = row_ids.size();
+    bool has_row_binlog = _schema->indexes()[index_idx]->row_binlog_id > 0;
+    std::vector<int64_t> row_binlog_lsns;
+    if (has_row_binlog && row_cnt > 0) {
+        DCHECK(_row_binlog_lsn_buffer != nullptr);
+        RETURN_IF_ERROR(allocate_binlog_lsn(_row_binlog_lsn_buffer, row_cnt, row_binlog_lsns));
+    }
 
     for (size_t i = 0; i < row_ids.size(); i++) {
         // (tablet_id, VNodeChannel) where this tablet locate
@@ -2060,24 +2078,32 @@ void VTabletWriter::_generate_one_index_channel_payload(
             if (payload_it == channel_payload.end()) {
                 auto [tmp_it, _] = channel_payload.emplace(
                         locate_node.get(),
-                        Payload {std::make_unique<vectorized::IColumn::Selector>(),
-                                 std::vector<int64_t>()});
+                        Payload {.row_ids = std::make_unique<vectorized::IColumn::Selector>(),
+                                 .tablet_ids = {},
+                                 .row_binlog_lsns = {}});
                 payload_it = tmp_it;
-                payload_it->second.first->reserve(row_cnt);
-                payload_it->second.second.reserve(row_cnt);
+                payload_it->second.row_ids->reserve(row_cnt);
+                payload_it->second.tablet_ids.reserve(row_cnt);
+                if (has_row_binlog) {
+                    payload_it->second.row_binlog_lsns.reserve(row_cnt);
+                }
             }
-            payload_it->second.first->push_back(row_ids[i]);
-            payload_it->second.second.push_back(tablet_ids[i]);
+            payload_it->second.row_ids->push_back(row_ids[i]);
+            payload_it->second.tablet_ids.push_back(tablet_ids[i]);
+            if (has_row_binlog) {
+                payload_it->second.row_binlog_lsns.push_back(row_binlog_lsns[i]);
+            }
         }
     }
 }
 
-void VTabletWriter::_generate_index_channels_payloads(
+Status VTabletWriter::_generate_index_channels_payloads(
         std::vector<RowPartTabletIds>& row_part_tablet_ids,
         ChannelDistributionPayloadVec& payload) {
     for (int i = 0; i < _schema->indexes().size(); i++) {
-        _generate_one_index_channel_payload(row_part_tablet_ids[i], i, payload[i]);
+        RETURN_IF_ERROR(_generate_one_index_channel_payload(row_part_tablet_ids[i], i, payload[i]));
     }
+    return Status::OK();
 }
 
 Status VTabletWriter::write(RuntimeState* state, doris::vectorized::Block& input_block) {
@@ -2120,7 +2146,7 @@ Status VTabletWriter::write(RuntimeState* state, doris::vectorized::Block& input
     ChannelDistributionPayloadVec channel_to_payload;
 
     channel_to_payload.resize(_channels.size());
-    _generate_index_channels_payloads(_row_part_tablet_ids, channel_to_payload);
+    RETURN_IF_ERROR(_generate_index_channels_payloads(_row_part_tablet_ids, channel_to_payload));
     _row_distribution_watch.stop();
 
     // Add block to node channel

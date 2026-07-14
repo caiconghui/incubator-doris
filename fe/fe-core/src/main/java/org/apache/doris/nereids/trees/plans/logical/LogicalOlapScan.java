@@ -274,7 +274,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
                 specifiedPartitions, hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
                 colToSubPathsMap, specifiedTabletIds, operativeSlots, virtualColumns,
                 scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
-                Optional.empty(), Optional.empty();
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -744,7 +744,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
     @VisibleForTesting
     public Optional<String> getSelectedMaterializedIndexName() {
         return indexSelected ? Optional.ofNullable(((OlapTable) table).getIndexNameById(selectedIndexId))
-                : Optional.empty();
+                : Optional.empty());
     }
 
     @Override

@@ -23,6 +23,8 @@
 
 #include <vector>
 
+#include "vec/common/custom_allocator.h"
+
 namespace doris {
 
 class TupleDescriptor;
@@ -51,6 +53,11 @@ struct WriteRequest {
     bool write_file_cache = false;
     WriteRequestType write_req_type = WriteRequestType::DATA;
     std::string storage_vault_id;
+};
+
+struct TabletAddRowsPayload {
+    DorisVector<uint32_t> row_idxs;
+    DorisVector<int64_t> row_binlog_lsns = {};
 };
 
 } // namespace doris

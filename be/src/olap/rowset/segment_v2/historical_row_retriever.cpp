@@ -54,8 +54,8 @@ using namespace ErrorCode;
 
 namespace {
 
-void insert_value_to_nullable_column(IColumn* dst_column, const IColumn& src_column, size_t pos) {
-    auto* nullable_column = assert_cast<ColumnNullable*>(dst_column);
+void insert_value_to_nullable_column(vectorized::IColumn* dst_column, const vectorized::IColumn& src_column, size_t pos) {
+    auto* nullable_column = assert_cast<vectorized::ColumnNullable*>(dst_column);
     if (src_column.is_nullable()) {
         nullable_column->insert_from(src_column, pos);
         return;
@@ -160,7 +160,7 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const Int8* delete_s
     return Status::OK();
 }
 
-Status PrimaryKeyModelRowRetriever::build_after_block(Block* block, size_t row_pos,
+Status PrimaryKeyModelRowRetriever::build_after_block(vectorized::Block* block, size_t row_pos,
                                                       size_t num_rows) {
     DCHECK_EQ(_use_default_or_null_flag.size(), num_rows);
     if (config::is_cloud_mode()) {
@@ -174,7 +174,7 @@ Status PrimaryKeyModelRowRetriever::build_after_block(Block* block, size_t row_p
             _has_default_or_nullable, cast_set<uint32_t>(row_pos), block);
 }
 
-Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
+Status PrimaryKeyModelRowRetriever::build_before_block(vectorized::Block* before_block,
                                                        const std::vector<uint32_t>& value_cids,
                                                        size_t /*row_pos*/, size_t num_rows) {
     if (config::is_cloud_mode()) {
@@ -189,7 +189,7 @@ Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
     }
 
     // Create block to hold historical values for value columns.
-    Block old_value_block = tablet_schema->create_block_by_cids(value_cids);
+    vectorized::Block old_value_block = tablet_schema->create_block_by_cids(value_cids);
     CHECK_EQ(value_cids.size(), old_value_block.columns());
 
     // key: logical row index in current batch; value: index in old_value_block
@@ -206,7 +206,7 @@ Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
             // No historical row, fill BEFORE with NULL.
             for (size_t i = 0; i < value_cids.size(); ++i) {
                 auto* nullable_column =
-                        assert_cast<ColumnNullable*>(mutable_before_columns[i].get());
+                        assert_cast<vectorized::ColumnNullable*>(mutable_before_columns[i].get());
                 nullable_column->insert_many_defaults(1);
             }
             continue;
@@ -225,13 +225,13 @@ Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
 }
 
 std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
-        const std::vector<IOlapColumnDataAccessor*>& key_columns, size_t pos, bool null_first) {
+        const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos, bool null_first) {
     return _full_encode_keys(_key_coders, key_columns, pos, null_first);
 }
 
 std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
         const std::vector<const KeyCoder*>& key_coders,
-        const std::vector<IOlapColumnDataAccessor*>& key_columns, size_t pos, bool null_first) {
+        const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos, bool null_first) {
     assert(key_columns.size() == key_coders.size());
 
     std::string encoded_keys;
@@ -255,7 +255,7 @@ std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
     return encoded_keys;
 }
 
-void PrimaryKeyModelRowRetriever::_encode_seq_column(const IOlapColumnDataAccessor* seq_column,
+void PrimaryKeyModelRowRetriever::_encode_seq_column(const vectorized::IOlapColumnDataAccessor* seq_column,
                                                      size_t pos, std::string* encoded_keys) {
     auto field = seq_column->get_data_at(pos);
     // To facilitate the use of the primary key index, encode the seq column

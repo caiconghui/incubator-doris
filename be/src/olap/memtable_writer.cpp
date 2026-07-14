@@ -73,6 +73,27 @@ Status MemTableWriter::init(std::shared_ptr<RowsetWriter> rowset_writer,
     _unique_key_mow = unique_key_mow;
     _partial_update_info = partial_update_info;
     _resource_ctx = thread_context()->resource_ctx();
+    _need_row_binlog_lsn = false;
+    if (_req.table_schema_param != nullptr) {
+        for (const auto* index_schema : _req.table_schema_param->indexes()) {
+            if (index_schema->index_id == _req.index_id) {
+                _need_row_binlog_lsn = index_schema->row_binlog_id > 0;
+                break;
+            }
+        }
+    }
+    if (_need_row_binlog_lsn) {
+        const auto keys_type = _tablet_schema->keys_type();
+        if (keys_type == KeysType::AGG_KEYS ||
+            (keys_type == KeysType::UNIQUE_KEYS && !_unique_key_mow)) {
+            // Row-binlog LSN sidecar does not support MemTable aggregation now. For AGG tables
+            // and unique key merge-on-read tables, multiple input rows can be merged into one
+            // output row in MemTable, so their output LSN semantics should be implemented
+            // explicitly before enabling row-binlog LSNs on these table types.
+            return Status::NotSupported(
+                    "row binlog lsn does not support AGG table or unique key merge-on-read table");
+        }
+    }
 
     _reset_mem_table();
 
@@ -88,9 +109,9 @@ Status MemTableWriter::init(std::shared_ptr<RowsetWriter> rowset_writer,
     return Status::OK();
 }
 
-Status MemTableWriter::write(const vectorized::Block* block,
-                             const DorisVector<uint32_t>& row_idxs) {
-    if (UNLIKELY(row_idxs.empty())) {
+Status MemTableWriter::write(const vectorized::Block* block, const TabletAddRowsPayload& rows) {
+    if (UNLIKELY(rows.row_idxs.empty())) {
+        DCHECK(rows.row_binlog_lsns.empty());
         return Status::OK();
     }
     _lock_watch.start();
@@ -107,16 +128,25 @@ Status MemTableWriter::write(const vectorized::Block* block,
                                              _req.tablet_id, _req.load_id.hi(), _req.load_id.lo());
     }
 
+    if (_need_row_binlog_lsn) {
+        if (rows.row_binlog_lsns.empty()) {
+            return Status::InternalError(
+                    "row binlog lsn is missing for tablet_id={}, index_id={}, load_id={}-{}",
+                    _req.tablet_id, _req.index_id, _req.load_id.hi(), _req.load_id.lo());
+        }
+        DCHECK(rows.row_binlog_lsns.size() == rows.row_idxs.size());
+    }
+
     // Flush and reset memtable if it is raw rows great than int32_t.
     int64_t raw_rows = _mem_table->raw_rows();
     DBUG_EXECUTE_IF("MemTableWriter.too_many_raws",
                     { raw_rows = std::numeric_limits<int32_t>::max(); });
-    if (raw_rows + row_idxs.size() > std::numeric_limits<int32_t>::max()) {
+    if (raw_rows + rows.row_idxs.size() > std::numeric_limits<int32_t>::max()) {
         RETURN_IF_ERROR(_flush_memtable());
     }
 
-    _total_received_rows += row_idxs.size();
-    auto st = _mem_table->insert(block, row_idxs);
+    _total_received_rows += rows.row_idxs.size();
+    auto st = _mem_table->insert(block, rows);
 
     // Reset memtable immediately after insert failure to prevent potential flush operations.
     // This is a defensive measure because:
@@ -218,7 +248,8 @@ void MemTableWriter::_reset_mem_table() {
     {
         std::lock_guard<std::mutex> l(_mem_table_ptr_lock);
         _mem_table.reset(new MemTable(_req.tablet_id, _tablet_schema, _req.slots, _req.tuple_desc,
-                                      _unique_key_mow, _partial_update_info.get(), _resource_ctx));
+                                      _unique_key_mow, _partial_update_info.get(), _resource_ctx,
+                                      _need_row_binlog_lsn));
     }
 
     _segment_num++;

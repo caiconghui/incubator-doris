@@ -79,6 +79,12 @@ public class DropIndexClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Dropping secondary index is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public String toSql() {
         return toSql(alter);
     }

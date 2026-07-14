@@ -61,8 +61,9 @@ void Schema::_copy_from(const Schema& other) {
     _has_sequence_col = other._has_sequence_col;
     _rowid_col_idx = other._rowid_col_idx;
     _version_col_idx = other._version_col_idx;
-    _lsn_col_idx = other._lsn_col_idx;
     _tso_col_idx = other._tso_col_idx;
+    _lsn_col_idx = other._lsn_col_idx;
+    _op_col_idx = other._op_col_idx;
     _mem_size = other._mem_size;
     _schema_size = other._schema_size;
 

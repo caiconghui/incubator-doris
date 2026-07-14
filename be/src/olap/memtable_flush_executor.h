@@ -35,10 +35,11 @@ namespace doris {
 class DataDir;
 class MemTable;
 class MemTableMemoryLimiter;
+namespace vectorized {
 class Block;
+} // namespace vectorized
 class GroupRowsetWriter;
 class OlapTableSchemaParam;
-class AutoIncIDBuffer;
 class RowsetWriter;
 class WorkloadGroup;
 
@@ -62,7 +63,7 @@ struct SharedMemtable {
 
     std::once_flag block_once;
     Status block_status;
-    std::shared_ptr<Block> block;
+    std::shared_ptr<vectorized::Block> block;
 
     std::atomic<int> finished_sub_task_count {0};
     // data + binlog
@@ -113,13 +114,6 @@ public:
         _table_schema_param = std::move(table_schema_param);
     }
 
-#ifdef BE_TEST
-    void set_row_binlog_lsn_buffer_for_test(
-            std::shared_ptr<AutoIncIDBuffer> row_binlog_lsn_buffer) {
-        _row_binlog_lsn_buffer = std::move(row_binlog_lsn_buffer);
-    }
-#endif
-
     const MemTableStat& memtable_stat() { return _memtable_stat; }
 
 private:
@@ -144,7 +138,7 @@ private:
                                WriteRequestType write_req_type, int64_t submit_task_time);
 
     Status _memtable2block(MemTable* memtable, SharedMemtable* shared_memtable,
-                           std::shared_ptr<Block>& flush_block);
+                           std::shared_ptr<vectorized::Block>& flush_block);
 
     Status _try_reserve_memory(const std::shared_ptr<ResourceContext>& resource_context,
                                int64_t size);
@@ -159,7 +153,6 @@ private:
     std::shared_ptr<RowsetWriter> _rowset_writer = nullptr;
 
     std::shared_ptr<OlapTableSchemaParam> _table_schema_param = nullptr;
-    std::shared_ptr<AutoIncIDBuffer> _row_binlog_lsn_buffer = nullptr;
 
     MemTableStat _memtable_stat;
 

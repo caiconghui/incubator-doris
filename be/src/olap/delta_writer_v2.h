@@ -72,7 +72,7 @@ public:
 
     Status init();
 
-    Status write(const vectorized::Block* block, const DorisVector<uint32_t>& row_idxs,
+    Status write(const vectorized::Block* block, const TabletAddRowsPayload& rows,
                  const std::function<Status()>& cancel_check);
 
     // flush the last memtable to flush queue, must call it before close_wait()
