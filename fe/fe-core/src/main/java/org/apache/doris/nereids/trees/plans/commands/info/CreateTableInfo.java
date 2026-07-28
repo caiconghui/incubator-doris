@@ -27,6 +27,7 @@ import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
@@ -284,6 +285,14 @@ public class CreateTableInfo {
 
     public void setClusterKeysColumnNames(List<String> clusterKeysColumnNames) {
         this.clusterKeysColumnNames = clusterKeysColumnNames;
+    }
+
+    private boolean isEffectiveRowBinlogEnabled() {
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
+        BinlogConfig binlogConfig = db == null
+                ? BinlogConfig.fromProperties(properties)
+                : db.getBinlogConfigsForCreateTable(properties).second;
+        return binlogConfig.isEnableForStreaming();
     }
 
     public void setRollups(List<RollupDefinition> rollups) {
@@ -592,6 +601,7 @@ public class CreateTableInfo {
 
             try {
                 if (Config.random_add_cluster_keys_for_mow && isEnableMergeOnWrite && clusterKeysColumnNames.isEmpty()
+                        && !isEffectiveRowBinlogEnabled()
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be cluster key, see {@link ColumnDefinition#validate}
                     List<ColumnDefinition> clusterKeysCandidates = columns.stream().filter(c -> {
