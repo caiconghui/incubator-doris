@@ -405,6 +405,13 @@ bool OlapScanLocalState::_is_key_column(const std::string& key_name) {
     return res != p._olap_scan_node.key_column_name.end();
 }
 
+bool OlapScanLocalState::can_push_down_column_predicate(const SlotDescriptor* slot) {
+    // The Operator-level method handles static column capabilities. The LocalState-level
+    // condition additionally handles the current scan range's binlog merge mode.
+    return Base::can_push_down_column_predicate(slot) &&
+           (!_is_binlog_merge_scan() || _is_key_column(slot->col_name()));
+}
+
 Status OlapScanLocalState::_should_push_down_function_filter(vectorized::VectorizedFnCall* fn_call,
                                                              vectorized::VExprContext* expr_ctx,
                                                              StringRef* constant_str,
@@ -454,10 +461,28 @@ bool OlapScanLocalState::_should_push_down_common_expr() {
 
 bool OlapScanLocalState::_storage_no_merge() {
     auto& p = _parent->cast<OlapScanOperatorX>();
+    // MIN_DELTA / DETAIL binlog scans read through BlockReader, which aggregates and splits one
+    // stored UPDATE into BEFORE/AFTER rows, synthesizing the op column and the before-image
+    // values above the storage layer. That is a merge, so predicates must not be pushed to the
+    // SegmentIterator (they would see meaningless pre-merge values); they are kept as residual
+    // conjuncts evaluated above the reader. APPEND_ONLY / NONE do not split rows and keep pushdown.
+    if (_is_binlog_merge_scan()) {
+        return false;
+    }
     return (p._olap_scan_node.keyType == TKeysType::DUP_KEYS ||
             (p._olap_scan_node.keyType == TKeysType::UNIQUE_KEYS &&
              p._olap_scan_node.__isset.enable_unique_key_merge_on_write &&
              p._olap_scan_node.enable_unique_key_merge_on_write));
+}
+
+bool OlapScanLocalState::_is_binlog_merge_scan() const {
+    // All ranges of one scan node share the same binlog scan type. Only MIN_DELTA / DETAIL go
+    // through BlockReader's merge (op synthesis + BEFORE/AFTER split).
+    if (_scan_ranges.empty() || !_scan_ranges[0]->__isset.binlog_scan_type) {
+        return false;
+    }
+    auto scan_type = _scan_ranges[0]->binlog_scan_type;
+    return scan_type == TBinlogScanType::MIN_DELTA || scan_type == TBinlogScanType::DETAIL;
 }
 
 Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* scanners) {

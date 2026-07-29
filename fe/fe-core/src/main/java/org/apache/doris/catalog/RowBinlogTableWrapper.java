@@ -18,9 +18,12 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.common.Pair;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
 
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -30,13 +33,20 @@ public class RowBinlogTableWrapper extends OlapTableWrapper {
 
     private final MaterializedIndexMeta rowBinlogMeta;
     private final Optional<OlapTableStreamWrapper> parent;
+    // Partition id -> TSO range (start, end] of an @incr query. A null end means no upper bound.
+    private final Map<Long, Pair<Long, Long>> partitionTsoRanges;
 
     public RowBinlogTableWrapper(OlapTable originTable) {
+        this(originTable, ImmutableMap.of());
+    }
+
+    public RowBinlogTableWrapper(OlapTable originTable, Map<Long, Pair<Long, Long>> partitionTsoRanges) {
         super(originTable, originTable.getName(), originTable.getRowBinlogMeta().getSchema(), KeysType.DUP_KEYS);
         this.rowBinlogMeta = originTable.getRowBinlogMeta();
         Preconditions.checkNotNull(rowBinlogMeta, "row binlog meta is null, table=%s", originTable.getName());
         this.setBaseIndexId(rowBinlogMeta.getIndexId());
         this.parent = Optional.empty();
+        this.partitionTsoRanges = partitionTsoRanges;
     }
 
     public RowBinlogTableWrapper(OlapTable originTable, OlapTableStreamWrapper parent) {
@@ -45,6 +55,7 @@ public class RowBinlogTableWrapper extends OlapTableWrapper {
         Preconditions.checkNotNull(rowBinlogMeta, "row binlog meta is null, table=%s", originTable.getName());
         this.setBaseIndexId(rowBinlogMeta.getIndexId());
         this.parent = Optional.of(parent);
+        this.partitionTsoRanges = ImmutableMap.of();
     }
 
     @Override
@@ -73,6 +84,10 @@ public class RowBinlogTableWrapper extends OlapTableWrapper {
 
     public Optional<OlapTableStreamWrapper> getParent() {
         return parent;
+    }
+
+    public Map<Long, Pair<Long, Long>> getPartitionTsoRanges() {
+        return partitionTsoRanges;
     }
 
     @Override

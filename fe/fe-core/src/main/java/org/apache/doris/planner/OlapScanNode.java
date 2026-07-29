@@ -577,6 +577,15 @@ public class OlapScanNode extends ScanNode {
                     } else {
                         paloRange.setEndTso(partition.getTso());
                     }
+                } else {
+                    Pair<Long, Long> tsoRange = ((RowBinlogTableWrapper) olapTable).getPartitionTsoRanges()
+                            .get(partition.getId());
+                    if (tsoRange != null) {
+                        paloRange.setStartTso(tsoRange.first);
+                        if (tsoRange.second != null) {
+                            paloRange.setEndTso(tsoRange.second);
+                        }
+                    }
                 }
                 if (binlogScanType != TBinlogScanType.NONE) {
                     paloRange.setBinlogScanType(binlogScanType);

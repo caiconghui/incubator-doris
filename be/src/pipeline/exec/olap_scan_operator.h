@@ -72,6 +72,8 @@ private:
     Status _process_conjuncts(RuntimeState* state) override;
     bool _is_key_column(const std::string& col_name) override;
 
+    bool can_push_down_column_predicate(const SlotDescriptor* slot) override;
+
     Status _should_push_down_function_filter(vectorized::VectorizedFnCall* fn_call,
                                              vectorized::VExprContext* expr_ctx,
                                              StringRef* constant_str,
@@ -81,6 +83,7 @@ private:
     PushDownType _should_push_down_bloom_filter() const override {
         return PushDownType::ACCEPTABLE;
     }
+
     PushDownType _should_push_down_topn_filter() const override { return PushDownType::ACCEPTABLE; }
 
     PushDownType _should_push_down_bitmap_filter() const override {
@@ -94,6 +97,7 @@ private:
                        ? PushDownType::ACCEPTABLE
                        : PushDownType::UNACCEPTABLE;
     }
+
     PushDownType _should_push_down_in_predicate() const override {
         return PushDownType::ACCEPTABLE;
     }
@@ -104,6 +108,8 @@ private:
     bool _should_push_down_common_expr() override;
 
     bool _storage_no_merge() override;
+
+    bool _is_binlog_merge_scan() const;
 
     bool _push_down_topn(const vectorized::RuntimePredicate& predicate) override {
         if (!predicate.target_is_slot(_parent->node_id())) {

@@ -140,7 +140,16 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
                 continue;
             }
             Pair<Long, String> key = Pair.of(selectedIndexId, col.getName());
-            Slot slot = cacheSlotWithSlotName.computeIfAbsent(key, k -> slotFromColumn.get(index));
+            // Non-key value columns of incremental partitions are materialized from the base table
+            // row-binlog whose after/before value columns are always nullable (see
+            // Column.generateAfterValueColumn / generateBeforeValueColumn). Declare these value
+            // columns as nullable here so the stream scan output stays consistent with the plan
+            // expanded in NormalizeOlapTableStreamScan, otherwise AdjustNullable reports a
+            // not-nullable -> nullable conflict.
+            Slot slot = cacheSlotWithSlotName.computeIfAbsent(key, k -> {
+                SlotReference slotRef = slotFromColumn.get(index);
+                return baseSchema.get(index).isKey() ? slotRef : slotRef.withNullable(true);
+            });
             slots.add(slot);
             if (colToSubPathsMap.containsKey(key.getValue())) {
                 for (List<String> subPath : colToSubPathsMap.get(key.getValue())) {

@@ -71,8 +71,6 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.GreaterThan;
-import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -218,8 +216,12 @@ public class BindRelation extends OneAnalysisRuleFactory {
         List<Long> partIds = getPartitionIds(table, unboundRelation, qualifier);
         List<Long> tabletIds = unboundRelation.getTabletIds();
         boolean isChangeRead = isChangeRead(unboundRelation);
+        StreamScanType changeScanType = null;
         if (isChangeRead) {
-            table = new RowBinlogTableWrapper((OlapTable) table);
+            changeScanType = checkChangeScanCondition((OlapTable) table, unboundRelation.getScanParams());
+            table = new RowBinlogTableWrapper((OlapTable) table, makeUniformedTimestampRangeMap(
+                    CollectionUtils.isEmpty(partIds) ? ((OlapTable) table).getPartitionIds() : partIds,
+                    parseTimestampRange(unboundRelation.getScanParams())));
         }
         if (!CollectionUtils.isEmpty(partIds) && !unboundRelation.getIndexName().isPresent()) {
             scan = new LogicalOlapScan(unboundRelation.getRelationId(),
@@ -263,10 +265,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 throw new AnalysisException(
                         "PREAGGOPEN hint is not supported on @incr (change-read) scans.");
             }
-            StreamScanType scanType = checkChangeScanCondition(((OlapTableWrapper) table).getOriginTable(),
-                    unboundRelation.getScanParams());
             scan = scan.withTableScanParams(unboundRelation.getScanParams());
-            return checkAndAddChangeScanFilter(scan, scanType, parseTimestampRange(unboundRelation.getScanParams()));
+            return checkAndAddChangeScanFilter(scan, changeScanType);
         }
         if (cascadesContext.getStatementContext().isHintForcePreAggOn()) {
             return scan.withPreAggStatus(PreAggStatus.on());
@@ -822,21 +822,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
      * Add append only filter on olap scan with changes if need.
      */
     public static LogicalPlan checkAndAddChangeScanFilter(LogicalOlapScan scan,
-                                                          StreamScanType scanType,
-                                                          Pair<Long, Long> timestampRange) {
+                                                          StreamScanType scanType) {
         LogicalPlan plan = scan;
-        Slot timestampSlot = null;
-        for (Slot slot : scan.getOutput()) {
-            if (slot.getName().equals(Column.BINLOG_TSO_COL)) {
-                timestampSlot = slot;
-                break;
-            }
-        }
-        List<Expression> conjuncts = Lists.newArrayList();
-        conjuncts.add(new GreaterThan(timestampSlot, new BigIntLiteral(timestampRange.first)));
-        if (timestampRange.second != null) {
-            conjuncts.add(new LessThanEqual(timestampSlot, new BigIntLiteral(timestampRange.second)));
-        }
         if (scanType.equals(StreamScanType.APPEND_ONLY)) {
             Slot opSlot = null;
             for (Slot slot : scan.getOutput()) {
@@ -845,9 +832,16 @@ public class BindRelation extends OneAnalysisRuleFactory {
                     break;
                 }
             }
-            Preconditions.checkArgument(opSlot != null);
-            conjuncts.add(new EqualTo(opSlot, new BigIntLiteral(ROW_BINLOG_APPEND_OP)));
+            Preconditions.checkArgument(opSlot != null, "opSlot is null");
+            return new LogicalFilter<>(ImmutableSet.of(new EqualTo(opSlot,
+                    new BigIntLiteral(ROW_BINLOG_APPEND_OP))), plan);
         }
-        return new LogicalFilter<>(ImmutableSet.copyOf(conjuncts), plan);
+        return plan;
+    }
+
+    private Map<Long, Pair<Long, Long>> makeUniformedTimestampRangeMap(List<Long> partIds,
+                                                                       Pair<Long, Long> timestampRange) {
+        return partIds.stream().collect(Collectors.toMap(partId -> partId, partId -> timestampRange,
+                (first, second) -> first));
     }
 }
