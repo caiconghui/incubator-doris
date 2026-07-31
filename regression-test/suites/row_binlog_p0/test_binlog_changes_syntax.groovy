@@ -287,10 +287,12 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
         sql "INSERT INTO ${mowTable} VALUES (6, 60, 'f')"
         sql "sync"
 
-        // 2.1 APPEND_ONLY [mowT0, mowT1]: only brand-new keys with their first
-        //     INSERT. Updates / deletes / resurrections are filtered out.
+        // 2.1 APPEND_ONLY [mowT0, mowT1]: APPEND rows in the window.
+        //     Updates / deletes are filtered out. key=2 delete-then-reinsert
+        //     is kept because the previous version is a tombstone, not a live row.
         //     Expected:
-        //       key=2 first INSERT(20) is APPEND (key did not exist before).
+        //       key=2 first INSERT(20) is APPEND (key did not exist before), and so is
+        //             INSERT(21) after the DELETE.
         //       key=4 INSERT(40) is APPEND.
         //       key=5 INSERT(50) is APPEND (the later DELETE does not undo
         //                                   APPEND in APPEND_ONLY semantics).
@@ -301,7 +303,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
                 "incrementType" = "APPEND_ONLY")
             ORDER BY id, __DORIS_BINLOG_LSN__
         """
-        assertEquals(3, mowAppendRange.size())
+        assertEquals(4, mowAppendRange.size())
         // Sort by id is enough to locate them.
         def appendIds = mowAppendRange.collect { asStr(it, 0) }.toSet()
         assertEquals(["2", "4", "5"] as Set, appendIds)
@@ -359,16 +361,15 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
         // 2.3 DETAIL [mowT0, mowT1]: every raw binlog row in the window.
         //     Each "INSERT into UNIQUE KEY MoW that hits an existing key" emits
         //     a UPDATE_BEFORE/UPDATE_AFTER pair instead of a plain INSERT. After
-        //     a DELETE the key version still exists in row binlog, so a later
-        //     INSERT on the same key is also recorded as an UPDATE (BEFORE is
-        //     populated from the deleted snapshot, hence NULL value columns).
+        //     a DELETE, a later INSERT on the same key is recorded as APPEND
+        //     because the previous version is a tombstone, not a live row.
         //     Count breakdown:
         //       key=1: 3 updates -> 3 * 2 = 6 rows
-        //       key=2: INSERT(20) + DELETE(20) + UPDATE(NULL -> 21) = 4 rows
+        //       key=2: INSERT(20) + DELETE(20) + INSERT(21) = 3 rows
         //       key=3: DELETE(30) = 1 row
         //       key=4: INSERT(40) = 1 row
         //       key=5: INSERT(50) + DELETE(50) = 2 rows
-        //     Total = 6 + 4 + 1 + 1 + 2 = 14.
+        //     Total = 6 + 3 + 1 + 1 + 2 = 13.
         def mowDetailRange = sql """
             SELECT id, v1, v2, __DORIS_BINLOG_OP__
             FROM ${mowTable}@incr('startTimestamp' = '${mowT0}',
@@ -376,7 +377,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
                 "incrementType" = "DETAIL")
             ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
-        assertEquals(14, mowDetailRange.size())
+        assertEquals(13, mowDetailRange.size())
         // Detail must contain every concrete value we ever wrote on key=1.
         def k1Vals = mowDetailRange.findAll { asStr(it, 0) == "1" }.collect { asStr(it, 1) }.toSet()
         assertTrue(k1Vals.containsAll(["10", "11", "12", "13"] as Set))
@@ -388,10 +389,10 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
                 "incrementType" = "DETAIL")
             ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
-        assertEquals(15, mowDetailStart.size())
-        assertEquals("6", asStr(mowDetailStart[14], 0))
-        assertEquals("60", asStr(mowDetailStart[14], 1))
-        assertEquals("0", asStr(mowDetailStart[14], 2))
+        assertEquals(14, mowDetailStart.size())
+        assertEquals("6", asStr(mowDetailStart[13], 0))
+        assertEquals("60", asStr(mowDetailStart[13], 1))
+        assertEquals("0", asStr(mowDetailStart[13], 2))
 
         // 2.5 endTimestamp only: includes the seed (1,10) and (3,30).
         def mowDetailEnd = sql """
@@ -400,7 +401,7 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
                 "incrementType" = "DETAIL")
             ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
-        assertEquals(16, mowDetailEnd.size())
+        assertEquals(15, mowDetailEnd.size())
         assertEquals("1", asStr(mowDetailEnd[0], 0))
         assertEquals("10", asStr(mowDetailEnd[0], 1))
         assertEquals("0", asStr(mowDetailEnd[0], 2))
@@ -413,8 +414,8 @@ suite("test_binlog_changes_syntax", "nonConcurrent") {
             ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
         """
 
-        // 2 seed + 14 in-window + 1 late = 17.
-        assertEquals(17, mowDetailAll.size())
+        // 2 seed + 13 in-window + 1 late = 16.
+        assertEquals(16, mowDetailAll.size())
 
         // 2.6 MIN_DELTA across full binlog: per-key folding from binlog start
         //     (every key starts non-existent) to the final visible state.
