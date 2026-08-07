@@ -882,6 +882,7 @@ enum TSchemaTableName {
   SQL_BLOCK_RULE_STATUS = 12,
   TABLE_STREAMS = 15,
   TABLE_STREAM_CONSUMPTION = 16,
+  TSO_STATUS = 19,
 }
 
 struct TMetadataTableRequestParams {

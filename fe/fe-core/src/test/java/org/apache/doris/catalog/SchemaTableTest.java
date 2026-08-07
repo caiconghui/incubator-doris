@@ -93,5 +93,14 @@ public class SchemaTableTest {
         SchemaTable viewDependency = (SchemaTable) SchemaTable.TABLE_MAP.get("view_dependency");
         Assertions.assertFalse(viewDependency.shouldFetchAllFe());
         Assertions.assertFalse(viewDependency.shouldAddAgg());
+
+        SchemaTable tsoStatus = (SchemaTable) SchemaTable.TABLE_MAP.get("tso_status");
+        Assertions.assertFalse(tsoStatus.shouldFetchAllFe());
+        Assertions.assertFalse(tsoStatus.shouldAddAgg());
+        Assertions.assertEquals(4, tsoStatus.getFullSchema().size());
+        Assertions.assertEquals("WINDOW_END_PHYSICAL_TIME", tsoStatus.getFullSchema().get(0).getName());
+        Assertions.assertEquals("CURRENT_TSO", tsoStatus.getFullSchema().get(1).getName());
+        Assertions.assertEquals("CURRENT_TSO_PHYSICAL_TIME", tsoStatus.getFullSchema().get(2).getName());
+        Assertions.assertEquals("CURRENT_TSO_LOGICAL_COUNTER", tsoStatus.getFullSchema().get(3).getName());
     }
 }
