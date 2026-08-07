@@ -301,11 +301,6 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                             long shadowReplicaId = shadowReplica.getId();
                             countDownLatch.addMark(backendId, shadowTabletId);
 
-                            MaterializedIndexMeta rowBinlogIndexMeta = null;
-                            if (tbl.needRowBinlog() && originIndexId == tbl.getBaseIndexId()) {
-                                rowBinlogIndexMeta = tbl.getRowBinlogMeta();
-                            }
-
                             CreateReplicaTask createReplicaTask = new CreateReplicaTask(
                                     backendId, dbId, tableId, partitionId, shadowIdxId, shadowTabletId,
                                     shadowReplicaId, shadowShortKeyColumnCount, shadowSchemaHash,
@@ -333,7 +328,7 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                                     tbl.rowStorePageSize(),
                                     tbl.variantEnableFlattenNested(),
                                     tbl.storagePageSize(), tbl.getTDEAlgorithm(),
-                                    tbl.storageDictPageSize(), rowBinlogIndexMeta);
+                                    tbl.storageDictPageSize());
 
                             createReplicaTask.setBaseTablet(partitionIndexTabletMap.get(partitionId, shadowIdxId)
                                     .get(shadowTabletId), originSchemaHash);

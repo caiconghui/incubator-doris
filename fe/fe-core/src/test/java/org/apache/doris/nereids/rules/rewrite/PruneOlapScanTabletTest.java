@@ -117,6 +117,8 @@ class PruneOlapScanTabletTest extends SqlTestBase implements MemoPatternMatchSup
                 result = partition;
                 partition.getIndex(anyLong);
                 result = index;
+                olapTable.getPartitionIndex(partition, anyLong);
+                result = index;
                 partition.getDistributionInfo();
                 result = distributionInfo;
                 index.getTabletIdsInOrder();

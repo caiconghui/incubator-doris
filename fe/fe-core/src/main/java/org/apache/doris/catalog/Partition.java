@@ -251,6 +251,10 @@ public class Partition extends MetaObject {
     }
 
     public List<MaterializedIndex> getMaterializedIndices(IndexExtState extState) {
+        return getMaterializedIndices(extState, false);
+    }
+
+    public List<MaterializedIndex> getMaterializedIndices(IndexExtState extState, boolean includeRowBinlog) {
         List<MaterializedIndex> indices = Lists.newArrayList();
         switch (extState) {
             case ALL:
@@ -268,6 +272,9 @@ public class Partition extends MetaObject {
             default:
                 break;
         }
+        if (!includeRowBinlog) {
+            indices.removeIf(MaterializedIndex::isRowBinlog);
+        }
         return indices;
     }
 
@@ -278,7 +285,7 @@ public class Partition extends MetaObject {
     // this is local data size
     public long getDataSize(boolean singleReplica) {
         long dataSize = 0;
-        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE)) {
+        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE, true)) {
             dataSize += mIndex.getDataSize(singleReplica, false);
         }
         return dataSize;
@@ -286,7 +293,7 @@ public class Partition extends MetaObject {
 
     public long getRemoteDataSize() {
         long remoteDataSize = 0;
-        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE)) {
+        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE, true)) {
             remoteDataSize += mIndex.getRemoteDataSize();
         }
         return remoteDataSize;
@@ -294,7 +301,7 @@ public class Partition extends MetaObject {
 
     public long getBinlogDataSize() {
         long binlogDataSize = 0;
-        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE)) {
+        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE, true)) {
             binlogDataSize += mIndex.getBinlogSize();
         }
         return binlogDataSize;
@@ -302,7 +309,7 @@ public class Partition extends MetaObject {
 
     public long getReplicaCount() {
         long replicaCount = 0;
-        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE)) {
+        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE, true)) {
             replicaCount += mIndex.getReplicaCount();
         }
         return replicaCount;
@@ -310,7 +317,7 @@ public class Partition extends MetaObject {
 
     public long getAllReplicaCount() {
         long replicaCount = 0;
-        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.ALL)) {
+        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.ALL, true)) {
             replicaCount += mIndex.getReplicaCount();
         }
         return replicaCount;
@@ -422,7 +429,7 @@ public class Partition extends MetaObject {
 
     public long getDataSizeExcludeEmptyReplica(boolean singleReplica) {
         long dataSize = 0;
-        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE)) {
+        for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE, true)) {
             dataSize += mIndex.getDataSize(singleReplica, true);
         }
         return dataSize + getRemoteDataSize();

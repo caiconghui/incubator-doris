@@ -560,7 +560,7 @@ public class DatabaseTransactionMgr {
                 List<MaterializedIndex> allIndices;
                 if (transactionState.getLoadedTblIndexes().isEmpty()
                         || transactionState.getLoadedTblIndexes().get(tableId) == null) {
-                    allIndices = partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL);
+                    allIndices = partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true);
                 } else {
                     allIndices = Lists.newArrayList();
                     for (long indexId : transactionState.getLoadedTblIndexes().get(tableId)) {
@@ -1398,7 +1398,7 @@ public class DatabaseTransactionMgr {
             int loadRequiredReplicaNum = table.getLoadRequiredReplicaNum(partitionId);
             List<MaterializedIndex> allIndices;
             if (transactionState.getLoadedTblIndexes().isEmpty()) {
-                allIndices = partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL);
+                allIndices = partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true);
             } else {
                 allIndices = Lists.newArrayList();
                 for (long indexId : transactionState.getLoadedTblIndexes().get(tableId)) {
@@ -1564,7 +1564,8 @@ public class DatabaseTransactionMgr {
         // update transaction state version
         long commitTime = System.currentTimeMillis();
         transactionState.setCommitTime(commitTime);
-        long commitTSO = getCommitTSO(transactionState, db, tableToPartition.keySet());
+        long commitTSO = TransactionUtil.getCommitTSO(transactionState.getTransactionId(), db,
+                tableToPartition.keySet());
         transactionState.setCommitTSO(commitTSO);
 
         if (MetricRepo.isInit) {
@@ -1611,7 +1612,7 @@ public class DatabaseTransactionMgr {
             long tableId = subTransactionState.getTable().getId();
             tableIds.add(tableId);
         }
-        long commitTSO = getCommitTSO(transactionState, db, tableIds);
+        long commitTSO = TransactionUtil.getCommitTSO(transactionState.getTransactionId(), db, tableIds);
         transactionState.setCommitTSO(commitTSO);
 
         if (MetricRepo.isInit) {
@@ -1684,7 +1685,8 @@ public class DatabaseTransactionMgr {
         }
         // update transaction state version
         transactionState.setCommitTime(System.currentTimeMillis());
-        long commitTSO = getCommitTSO(transactionState, db, transactionState.getIdToTableCommitInfos().keySet());
+        long commitTSO = TransactionUtil.getCommitTSO(transactionState.getTransactionId(), db,
+                transactionState.getIdToTableCommitInfos().keySet());
         transactionState.setCommitTSO(commitTSO);
 
         transactionState.setTransactionStatus(TransactionStatus.COMMITTED);
@@ -2220,7 +2222,7 @@ public class DatabaseTransactionMgr {
                     continue;
                 }
                 List<MaterializedIndex> allIndices = partition.getMaterializedIndices(
-                        MaterializedIndex.IndexExtState.ALL);
+                        MaterializedIndex.IndexExtState.ALL, true);
                 for (MaterializedIndex index : allIndices) {
                     List<Tablet> tablets = index.getTablets();
                     for (Tablet tablet : tablets) {
@@ -2314,7 +2316,7 @@ public class DatabaseTransactionMgr {
                     continue;
                 }
                 List<MaterializedIndex> allIndices = partition
-                        .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL);
+                        .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true);
                 for (MaterializedIndex index : allIndices) {
                     for (Tablet tablet : index.getTablets()) {
                         for (Replica replica : tablet.getReplicas()) {
@@ -2787,7 +2789,7 @@ public class DatabaseTransactionMgr {
             List<MaterializedIndex> allIndices;
             if (transactionState.getLoadedTblIndexes().isEmpty()
                     || transactionState.getLoadedTblIndexes().get(tableId) == null) {
-                allIndices = partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL);
+                allIndices = partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true);
             } else {
                 allIndices = Lists.newArrayList();
                 for (long indexId : transactionState.getLoadedTblIndexes().get(tableId)) {
@@ -2977,45 +2979,6 @@ public class DatabaseTransactionMgr {
             if (entry.getValue() == transactionId) {
                 iterator.remove();
             }
-        }
-    }
-
-    private long getCommitTSO(TransactionState transactionState, Database db, Set<Long> tableIds)
-            throws TransactionCommitFailedException {
-        long tso = -1L;
-        if (!Config.enable_feature_binlog) {
-            return tso;
-        }
-        if (tableIds == null || tableIds.isEmpty()) {
-            return tso;
-        }
-        boolean anyEnableTso = false;
-        for (long tableId : tableIds) {
-            Table table = db.getTableNullable(tableId);
-            if (table instanceof OlapTable && ((OlapTable) table).enableTso()) {
-                anyEnableTso = true;
-                break;
-            }
-        }
-        if (!anyEnableTso) {
-            return tso;
-        }
-        try {
-            Env env = Env.getCurrentEnv();
-            if (env == null || env.getTSOService() == null) {
-                throw new TransactionCommitFailedException("failed to get TSO for txn "
-                        + transactionState.getTransactionId() + ": TSO service is unavailable");
-            }
-            long fetched = env.getTSOService().getTSO();
-            if (fetched <= 0) {
-                throw new TransactionCommitFailedException("failed to get TSO for txn "
-                        + transactionState.getTransactionId() + ", fetched=" + fetched);
-            }
-            return fetched;
-        } catch (RuntimeException e) {
-            LOG.warn("failed to get TSO for txn {}, abort commit", transactionState.getTransactionId(), e);
-            throw new TransactionCommitFailedException("failed to get TSO for txn "
-                    + transactionState.getTransactionId(), e);
         }
     }
 

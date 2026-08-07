@@ -89,6 +89,8 @@
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/snapshot_loader.h"
 #include "service/backend_options.h"
+#include "olap/cumulative_compaction_binlog_policy.h"
+#include "olap/cumulative_compaction_policy.h"
 #include "util/brpc_client_cache.h"
 #include "util/debug_points.h"
 #include "util/doris_metrics.h"
@@ -906,10 +908,11 @@ void update_tablet_meta_callback(StorageEngine& engine, const TAgentTaskRequest&
         }
         if (tablet_meta_info.__isset.compaction_policy) {
             if (tablet_meta_info.compaction_policy != CUMULATIVE_SIZE_BASED_POLICY &&
-                tablet_meta_info.compaction_policy != CUMULATIVE_TIME_SERIES_POLICY) {
+                tablet_meta_info.compaction_policy != CUMULATIVE_TIME_SERIES_POLICY &&
+                tablet_meta_info.compaction_policy != CUMULATIVE_BINLOG_POLICY) {
                 status = Status::InvalidArgument(
                         "invalid compaction policy, only support for size_based or "
-                        "time_series");
+                        "time_series or binlog");
                 continue;
             }
             tablet->tablet_meta()->set_compaction_policy(tablet_meta_info.compaction_policy);
@@ -1601,8 +1604,6 @@ void submit_table_compaction_callback(StorageEngine& engine, const TAgentTaskReq
     CompactionType compaction_type;
     if (compaction_req.type == "base") {
         compaction_type = CompactionType::BASE_COMPACTION;
-    } else if (compaction_req.type == "binlog") {
-        compaction_type = CompactionType::BINLOG_COMPACTION;
     } else {
         compaction_type = CompactionType::CUMULATIVE_COMPACTION;
     }
@@ -1616,11 +1617,7 @@ void submit_table_compaction_callback(StorageEngine& engine, const TAgentTaskReq
             return;
         }
 
-        Status status = compaction_type == CompactionType::BINLOG_COMPACTION
-                                ? engine.submit_compaction_task(tablet_ptr, compaction_type,
-                                                                /*force=*/false, /*eager=*/true,
-                                                                /*trigger_method=*/1)
-                                : engine.submit_compaction_task(tablet_ptr, compaction_type, false);
+        Status status = engine.submit_compaction_task(tablet_ptr, compaction_type, false);
         if (!status.ok()) {
             LOG(WARNING) << "failed to submit table compaction task. error=" << status;
         }

@@ -26,11 +26,13 @@
 
 #include "common/config.h"
 #include "olap/rowset/rowset.h"
+#include "olap/rowset/rowset_fwd.h"
 #include "olap/rowset/rowset_meta.h"
 
 namespace doris {
 
 class Tablet;
+class BaseTablet;
 struct Version;
 
 inline constexpr std::string_view CUMULATIVE_SIZE_BASED_POLICY = "size_based";

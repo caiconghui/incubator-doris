@@ -186,6 +186,7 @@ protected:
 
     std::unique_ptr<ThreadPool> _base_compaction_thread_pool;
     std::unique_ptr<ThreadPool> _cumu_compaction_thread_pool;
+    std::unique_ptr<ThreadPool> _binlog_compaction_thread_pool;
     int _cumu_compaction_thread_pool_used_threads {0};
     int _cumu_compaction_thread_pool_small_tasks_running {0};
 };
@@ -429,8 +430,7 @@ private:
                                                CompactionType compaction_type);
 
     Status _submit_compaction_task(TabletSharedPtr tablet, CompactionType compaction_type,
-                                   bool force, int trigger_method = 0,
-                                   int8_t prefer_compaction_level = -1);
+                                   bool force, int trigger_method = 0);
 
     void _handle_compaction(TabletSharedPtr tablet, std::shared_ptr<CompactionMixin> compaction,
                             CompactionType compaction_type, int64_t permits, bool force,
@@ -524,8 +524,6 @@ private:
     RowsetTypePB _default_rowset_type;
 
     std::unique_ptr<ThreadPool> _single_replica_compaction_thread_pool;
-    std::unique_ptr<ThreadPool> _binlog_compaction_thread_pool;
-
     std::unique_ptr<ThreadPool> _seg_compaction_thread_pool;
     std::unique_ptr<ThreadPool> _cold_data_compaction_thread_pool;
 
