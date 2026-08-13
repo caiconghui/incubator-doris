@@ -3980,7 +3980,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             int quorum = olapTable.getPartitionInfo().getReplicaAllocation(partition.getId()).getTotalReplicaNum() / 2
                     + 1;
-            for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+            for (MaterializedIndex index : partition.getMaterializedIndices(
+                    MaterializedIndex.IndexExtState.ALL, true)) {
                 for (Tablet tablet : index.getTablets()) {
                     // we should ensure the replica backend is alive
                     // otherwise, there will be a 'unknown node id, id=xxx' error for stream load
@@ -3999,7 +4000,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                 bePathsMap = cloudTablet.getNormalReplicaBackendPathMapByClusterId(cachedClusterId);
                             }
                         } else {
-                            bePathsMap = tablet.getNormalReplicaBackendPathMap();
+                            bePathsMap = getLocalReplicaBackendPathMap(partition, index, tablet);
                         }
                     } catch (UserException ex) {
                         errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
@@ -4016,12 +4017,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         Long masterNode = nodes[random.nextInt(nodes.length)];
                         Multimap<Long, Long> slaveBePathsMap = bePathsMap;
                         slaveBePathsMap.removeAll(masterNode);
-                        partitionTablets.add(new TTabletLocation(tablet.getId(),
+                        partitionTablets.add(createTabletLocation(index, tablet,
                                 Lists.newArrayList(Sets.newHashSet(masterNode))));
-                        partitionSlaveTablets.add(new TTabletLocation(tablet.getId(),
+                        partitionSlaveTablets.add(createTabletLocation(index, tablet,
                                 Lists.newArrayList(slaveBePathsMap.keySet())));
                     } else {
-                        partitionTablets.add(new TTabletLocation(tablet.getId(),
+                        partitionTablets.add(createTabletLocation(index, tablet,
                                 Lists.newArrayList(bePathsMap.keySet())));
                     }
                 }
@@ -4334,7 +4335,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             int quorum = olapTable.getPartitionInfo().getReplicaAllocation(partition.getId()).getTotalReplicaNum() / 2
                     + 1;
-            for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+            for (MaterializedIndex index : partition.getMaterializedIndices(
+                    MaterializedIndex.IndexExtState.ALL, true)) {
                 for (Tablet tablet : index.getTablets()) {
                     // we should ensure the replica backend is alive
                     // otherwise, there will be a 'unknown node id, id=xxx' error for stream load
@@ -4354,7 +4356,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                         .getNormalReplicaBackendPathMapByClusterId(replaceCachedClusterId);
                             }
                         } else {
-                            bePathsMap = tablet.getNormalReplicaBackendPathMap();
+                            bePathsMap = getLocalReplicaBackendPathMap(partition, index, tablet);
                         }
                     } catch (UserException ex) {
                         errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
@@ -4371,12 +4373,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         Long masterNode = nodes[random.nextInt(nodes.length)];
                         Multimap<Long, Long> slaveBePathsMap = bePathsMap;
                         slaveBePathsMap.removeAll(masterNode);
-                        partitionTablets.add(new TTabletLocation(tablet.getId(),
+                        partitionTablets.add(createTabletLocation(index, tablet,
                                 Lists.newArrayList(Sets.newHashSet(masterNode))));
-                        partitionSlaveTablets.add(new TTabletLocation(tablet.getId(),
+                        partitionSlaveTablets.add(createTabletLocation(index, tablet,
                                 Lists.newArrayList(slaveBePathsMap.keySet())));
                     } else {
-                        partitionTablets.add(new TTabletLocation(tablet.getId(),
+                        partitionTablets.add(createTabletLocation(index, tablet,
                                 Lists.newArrayList(bePathsMap.keySet())));
                     }
                 }
@@ -4445,6 +4447,26 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             LOG.debug("send replace partition result: {}", result);
         }
         return result;
+    }
+
+    private static TTabletLocation createTabletLocation(MaterializedIndex index, Tablet tablet, List<Long> nodeIds) {
+        TTabletLocation location = new TTabletLocation(tablet.getId(), nodeIds);
+        if (index.isRowBinlog()) {
+            location.setBaseTabletId(tablet.getRowBinlogBaseTabletId());
+        }
+        return location;
+    }
+
+    private static Multimap<Long, Long> getLocalReplicaBackendPathMap(Partition partition, MaterializedIndex index,
+            Tablet tablet) throws UserException {
+        if (!index.isRowBinlog()) {
+            return tablet.getNormalReplicaBackendPathMap();
+        }
+        Tablet baseTablet = partition.getBaseIndex().getTablet(tablet.getRowBinlogBaseTabletId());
+        Preconditions.checkNotNull(baseTablet,
+                "row binlog tablet %s's base tablet %s can not be found in partition %s",
+                tablet.getId(), tablet.getRowBinlogBaseTabletId(), partition.getId());
+        return OlapTableSink.getBinlogColocatedReplicaBackendPathMap(baseTablet, tablet);
     }
 
     public TGetMetaResult getMeta(TGetMetaRequest request) throws TException {
