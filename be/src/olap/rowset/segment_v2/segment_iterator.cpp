@@ -1253,6 +1253,15 @@ bool SegmentIterator::_need_read_data(ColumnId cid) {
         // occurring, return true here that column data needs to be read
         return true;
     }
+    // Row-binlog incremental reads force-push the TSO range predicate (see
+    // OlapScanner::_init_tso_predicate), and the merge iterator uses the TSO column as its
+    // sequence sort key (BetaRowsetReader sets binlog_tso_idx). On a cross-version rowset
+    // (e.g. produced by binlog LMax quick-merge) the TSO zonemap can be always-true, so the
+    // pruning below would skip reading it and fill placeholder zeros, breaking the merge
+    // ordering. The TSO column carries real values on disk, so force it to be read.
+    if (_opts.read_row_binlog && static_cast<int32_t>(cid) == _opts.tablet_schema->binlog_tso_col_idx()) {
+        return true;
+    }
     // Check the following conditions:
     // 1. If the column represented by the unique ID is an inverted index column (indicated by '_need_read_data_indices.count(unique_id) > 0 && !_need_read_data_indices[unique_id]')
     //    and it's not marked for projection in '_output_columns'.

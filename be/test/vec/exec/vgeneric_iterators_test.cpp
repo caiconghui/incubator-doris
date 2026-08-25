@@ -400,6 +400,62 @@ TEST(VGenericIteratorsTest, MergeWithSeqColumnSmallSeqFirst) {
     EXPECT_EQ(0, actual_value);
 }
 
+// Models the row-binlog quick-merge read path: the merge output rowset holds the
+// same user key across multiple segments, each carrying a distinct binlog event
+// (distinct TSO). A row-binlog scan reads it with is_unique=false and the TSO as
+// the sequence column with small_seq_first=true. Unlike the is_unique=true cases
+// above (which collapse same-key rows to one), the merge iterator must keep EVERY
+// event and emit them ordered by ascending TSO, so a table-stream query over a
+// quick-merge rowset returns the complete, ordered change chain without dropping
+// any event.
+TEST(VGenericIteratorsTest, MergeKeepsAllBinlogEventsOrderedByTso) {
+    auto schema = create_schema();
+    std::vector<RowwiseIteratorUPtr> inputs;
+
+    int seq_column_id = 2; // BIGINT column stands in for __DORIS_BINLOG_TSO__.
+    int num_rows = 1;
+    int rows_begin = 0;
+    // Same key in every segment, each carrying a distinct TSO. The children are fed in a
+    // deterministic SHUFFLED TSO order (not ascending), so the test only passes if the
+    // merge actually orders by the TSO sequence column; a comparator that ignored the
+    // sequence and fell back to child/data-id arrival order would emit this shuffled
+    // sequence unchanged and fail the ascending-order assertion below.
+    const std::vector<int> tso_feed_order = {7, 1, 9, 0, 5, 8, 2, 6, 4, 3};
+    int seg_iter_num = static_cast<int>(tso_feed_order.size());
+    for (int tso : tso_feed_order) {
+        inputs.push_back(std::make_unique<SeqColumnUtIterator>(schema, num_rows, rows_begin,
+                                                               seq_column_id, tso));
+    }
+
+    // is_unique=false keeps every same-key event; small_seq_first=true orders by
+    // ascending TSO. This mirrors beta_rowset_reader's row-binlog merge setup.
+    auto iter = new_merge_iterator(std::move(inputs), seq_column_id, /*is_unique=*/false,
+                                   /*is_reverse=*/false, /*merged_rows=*/nullptr, output_schema,
+                                   /*small_seq_first=*/true);
+    StorageReadOptions opts;
+    auto st = iter->init(opts);
+    EXPECT_TRUE(st.ok());
+
+    Block block;
+    std::vector<bool> row_is_same;
+    BlockWithSameBit block_with_same_bit {.block = &block, .same_bit = row_is_same};
+    create_block(schema, block);
+
+    do {
+        st = iter->next_batch(&block_with_same_bit);
+    } while (st.ok());
+
+    EXPECT_TRUE(st.is<END_OF_FILE>());
+    // Every event survives: no per-key dedup.
+    EXPECT_EQ(block.rows(), seg_iter_num);
+
+    // Despite the shuffled input order, events are emitted in ascending TSO order.
+    auto seq_col = block.get_by_position(seq_column_id).column;
+    for (int i = 0; i < seg_iter_num; ++i) {
+        EXPECT_EQ(i, (*seq_col)[i].get<TYPE_BIGINT>());
+    }
+}
+
 } // namespace vectorized
 
 } // namespace doris
