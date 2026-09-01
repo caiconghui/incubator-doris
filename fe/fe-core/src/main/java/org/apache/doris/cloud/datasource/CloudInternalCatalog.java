@@ -147,7 +147,7 @@ public class CloudInternalCatalog extends InternalCatalog {
             // create tablets
             int schemaHash = indexMeta.getSchemaHash();
             TabletMeta tabletMeta = new TabletMeta(dbId, tbl.getId(), partitionId,
-                    indexId, schemaHash, dataProperty.getStorageMedium());
+                    indexId, schemaHash, dataProperty.getStorageMedium(), false /* isRowBinlog */);
             createCloudTablets(index, ReplicaState.NORMAL, distributionInfo, version, replicaAlloc,
                     tabletMeta, tabletIdSet);
 

@@ -167,6 +167,13 @@ public class Replica {
     private long furtherRepairSetTime = -1;
     private int leftFurtherRepairCount = 0;
 
+    /*
+     * A base replica is marked binlog missing when its paired row-binlog replica is removed first.
+     * Row-binlog locality health skips this base replica temporarily to avoid clone/delete loops.
+     */
+    private long binlogMissingSetTime = -1;
+    private int remainingBinlogMissingRetries = 0;
+
     // During full clone, the replica's state is CLONE, it will not load the data.
     // After full clone finished, even if the replica's version = partition's visible version,
     //
@@ -419,6 +426,26 @@ public class Replica {
 
     public int getLeftFurtherRepairCount() {
         return leftFurtherRepairCount;
+    }
+
+    public boolean isBinlogMissing() {
+        return remainingBinlogMissingRetries > 0
+                && System.currentTimeMillis() < binlogMissingSetTime
+                + Config.tablet_binlog_missing_timeout_second * 1000;
+    }
+
+    public void setBinlogMissing(boolean binlogMissing) {
+        if (binlogMissing) {
+            binlogMissingSetTime = System.currentTimeMillis();
+            remainingBinlogMissingRetries = Config.tablet_binlog_missing_max_times;
+        } else {
+            remainingBinlogMissingRetries = 0;
+            binlogMissingSetTime = -1;
+        }
+    }
+
+    public void consumeBinlogMissingRetry() {
+        remainingBinlogMissingRetries--;
     }
 
     public long getFurtherRepairWatermarkTxnTd() {

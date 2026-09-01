@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.Replica.ReplicaState;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.Text;
@@ -27,6 +28,8 @@ import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.Sets;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.Assert;
@@ -81,7 +84,7 @@ public class TabletTest {
         };
 
         tablet = new Tablet(1);
-        TabletMeta tabletMeta = new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD);
+        TabletMeta tabletMeta = new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD, false);
         invertedIndex.addTablet(1, tabletMeta);
         replica1 = new Replica(1L, 1L, 100L, 0, 200000L, 0, 3000L, ReplicaState.NORMAL, 0, 0);
         replica2 = new Replica(2L, 2L, 100L, 0, 200000L, 0, 3000L, ReplicaState.NORMAL, 0, 0);
@@ -111,7 +114,7 @@ public class TabletTest {
     @Test
     public void testGetReplicaStatsOnlyUsesNormalReplicas() {
         Tablet statsTablet = new Tablet(2);
-        invertedIndex.addTablet(2, new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD));
+        invertedIndex.addTablet(2, new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD, false));
         statsTablet.addReplica(new Replica(11L, 1L, 100L, 0, 10L, 0L, 100L, ReplicaState.NORMAL, 0L, 100L));
         statsTablet.addReplica(new Replica(12L, 2L, 100L, 0, 20L, 0L, 200L, ReplicaState.NORMAL, 0L, 100L));
         statsTablet.addReplica(new Replica(13L, 3L, 100L, 0, 0L, 0L, 300L, ReplicaState.NORMAL, 0L, 100L));
@@ -181,6 +184,30 @@ public class TabletTest {
 
         dis.close();
         Files.delete(path);
+    }
+
+    @Test
+    public void testRowBinlogTabletIdsGsonUpgradeCompatibility() {
+        Tablet baseTablet = new Tablet(10L);
+        baseTablet.setRowBinlogTabletId(20L);
+        JsonObject baseTabletJson = JsonParser.parseString(GsonUtils.GSON.toJson(baseTablet)).getAsJsonObject();
+        Tablet deserializedBaseTablet = GsonUtils.GSON.fromJson(baseTabletJson, Tablet.class);
+        Assert.assertEquals(20L, deserializedBaseTablet.getRowBinlogTabletId());
+        Assert.assertNull(deserializedBaseTablet.rowBinlogBaseTabletId);
+
+        Tablet rowBinlogTablet = new Tablet(20L);
+        rowBinlogTablet.setRowBinlogBaseTabletId(10L);
+        JsonObject rowBinlogTabletJson = JsonParser.parseString(GsonUtils.GSON.toJson(rowBinlogTablet))
+                .getAsJsonObject();
+        Tablet deserializedRowBinlogTablet = GsonUtils.GSON.fromJson(rowBinlogTabletJson, Tablet.class);
+        Assert.assertEquals(10L, deserializedRowBinlogTablet.getRowBinlogBaseTabletId());
+        Assert.assertNull(deserializedRowBinlogTablet.rowBinlogTabletId);
+
+        baseTabletJson.remove("rbti");
+        baseTabletJson.remove("rbbti");
+        Tablet deserializedLegacyTablet = GsonUtils.GSON.fromJson(baseTabletJson, Tablet.class);
+        Assert.assertNull(deserializedLegacyTablet.rowBinlogTabletId);
+        Assert.assertNull(deserializedLegacyTablet.rowBinlogBaseTabletId);
     }
 
     /**

@@ -100,7 +100,7 @@ public class RebalancerTestUtil {
         int schemaHash = olapTable.getSchemaHashByIndexId(baseIndex.getId());
 
         TabletMeta tabletMeta = new TabletMeta(db.getId(), olapTable.getId(),
-                partition.getId(), baseIndex.getId(), schemaHash, medium);
+                partition.getId(), baseIndex.getId(), schemaHash, medium, false);
         Tablet tablet = new Tablet(tabletId);
 
         // add tablet to olapTable

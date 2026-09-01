@@ -168,12 +168,20 @@ public class Tablet extends MetaObject {
         return rowBinlogBaseTabletId;
     }
 
+    public boolean hasRowBinlogBaseTabletId() {
+        return rowBinlogBaseTabletId != null;
+    }
+
     public void setRowBinlogBaseTabletId(long rowBinlogBaseTabletId) {
         this.rowBinlogBaseTabletId = rowBinlogBaseTabletId;
     }
 
     public long getRowBinlogTabletId() {
         return rowBinlogTabletId;
+    }
+
+    public boolean hasRowBinlogTabletId() {
+        return rowBinlogTabletId != null;
     }
 
     public void setRowBinlogTabletId(long rowBinlogTabletId) {
@@ -282,6 +290,10 @@ public class Tablet extends MetaObject {
             }
 
             if (replica.isBad()) {
+                continue;
+            }
+
+            if (replica.isBinlogMissing()) {
                 continue;
             }
 
