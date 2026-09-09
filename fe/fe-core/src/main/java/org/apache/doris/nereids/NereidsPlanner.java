@@ -83,6 +83,7 @@ import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TQueryCacheParam;
@@ -258,7 +259,8 @@ public class NereidsPlanner extends Planner {
 
             initCascadesContext(plan, requireProperties);
             // collect table and lock them in the order of table id
-            collectAndLockTable(showAnalyzeProcess(explainLevel, showPlanProcess));
+            collectAndLockTable(showAnalyzeProcess(explainLevel, showPlanProcess),
+                    explainLevel == ExplainLevel.NONE);
             // after table collector, we should use a new context.
             Plan resultPlan = planWithoutLock(plan, requireProperties, explainLevel, showPlanProcess);
             lockCallback.accept(resultPlan);
@@ -391,10 +393,17 @@ public class NereidsPlanner extends Planner {
     }
 
     protected void collectAndLockTable(boolean showPlanProcess) {
+        collectAndLockTable(showPlanProcess, false);
+    }
+
+    protected void collectAndLockTable(boolean showPlanProcess, boolean waitForChangeVisible) {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Start collect and lock table");
         }
         keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector(true).collect());
+        if (waitForChangeVisible) {
+            waitForTimeBasedChangeVisibleBeforeLock();
+        }
         statementContext.lock();
         cascadesContext.setCteContext(new CTEContext());
         NereidsTracer.logImportantTime("EndCollectAndLockTables");
@@ -404,6 +413,17 @@ public class NereidsPlanner extends Planner {
         if (statementContext.getConnectContext().getExecutor() != null) {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsLockTableFinishTime(TimeUtils.getStartTimeMs());
+        }
+    }
+
+    private void waitForTimeBasedChangeVisibleBeforeLock() {
+        try {
+            TimeBasedChangeVisibleWaiter.waitForVisible(
+                    statementContext.getConnectContext(),
+                    cascadesContext.getRewritePlan(),
+                    statementContext.getTables());
+        } catch (UserException e) {
+            throw new NereidsException(e.getMessage(), e);
         }
     }
 
