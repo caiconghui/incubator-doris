@@ -216,7 +216,7 @@ public:
         CollectionStatisticsPtr collection_statistics;
         std::shared_ptr<segment_v2::AnnTopNRuntime> ann_topn_runtime;
         TBinlogScanType::type binlog_scan_type = TBinlogScanType::NONE;
-        // Binlog/snapshot incremental read TSO range (start_tso, end_tso]. Forced down to
+        // Binlog/snapshot incremental read TSO range [start_tso, end_tso). Forced down to
         // BetaRowsetReader, which builds the tso predicates directly on read options,
         // bypassing the value/key predicate split in _init_conditions_param.
         std::optional<int64_t> start_tso;

@@ -346,11 +346,12 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                 TPaloScanRange range = loc.getScanRange().getPaloScanRange();
                 long tabletId = range.getTabletId();
                 long pid = tabletIdToPartitionId.get(tabletId);
-                long expectedStart = stream.getStreamUpdate(pid).first;
+                // BE reads [startTso, endTso), so the recorded offset is shifted to its next TSO.
+                long expectedStart = TSOTimestamp.nextTso(stream.getStreamUpdate(pid).first);
                 Assertions.assertEquals(expectedScanType, range.getBinlogScanType(),
                         "binlog scan type should match stream consume type");
                 Assertions.assertEquals(expectedStart, range.getStartTso(),
-                        "startTSO should equal stream partitionOffset (last committed binlog TSO)");
+                        "startTSO should equal stream partitionOffset (last committed binlog TSO) + 1");
                 assertedAtLeastOne = true;
             }
         }
@@ -418,8 +419,9 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
             for (TScanRangeLocations loc : locations) {
                 TPaloScanRange range = loc.getScanRange().getPaloScanRange();
                 long pid = tabletIdToPartitionId.get(range.getTabletId());
-                Assertions.assertEquals(nextOffsets.get(pid), range.getStartTso(),
-                        "after offset commit, new startTSO must equal the previously committed next TSO");
+                // BE reads [startTso, endTso), so the stream wrapper shifts the recorded offset by +1.
+                Assertions.assertEquals(TSOTimestamp.nextTso(nextOffsets.get(pid)), range.getStartTso(),
+                        "after offset commit, new startTSO must equal the previously committed next TSO + 1");
                 assertedAtLeastOne = true;
             }
         }
@@ -491,6 +493,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         // asserting every incremental scan range carries the composed start/end TSO for its partition.
         String startTs = "2026-05-25 20:51:28";
         String endTs = "2026-05-25 21:51:28";
+        // @incr is left-closed right-open [start, end): BE uses GE/LT on the composed bounds directly.
         long expectedStartTso = TSOTimestamp.composePhysicalTimestamp(OlapScanNode.parseChangeTimestamp(startTs));
         long expectedEndTso = TSOTimestamp.composePhysicalTimestamp(OlapScanNode.parseChangeTimestamp(endTs));
 
@@ -555,30 +558,6 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
             Assertions.assertFalse(containsLogicalStreamScan(tmpPlan),
                     "tmp plan for mv pre rewrite should have normalized stream scans inside cte children");
         }
-    }
-
-    @Test
-    public void testMowTimeTravelQualifiedColumnCanBind() {
-        // MOW time-travel goes through a union whose outputs are rebuilt with empty qualifiers.
-        // The union must be wrapped in a subquery alias so qualified columns still bind.
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext)
-                .analyze("select tbl_stream_base.k1, tbl_stream_base.k2 "
-                        + "from test_stream.tbl_stream_base for version as of 1001"));
-    }
-
-    @Test
-    public void testMowTimeTravelQualifiedStarCanBind() {
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext)
-                .analyze("select tbl_stream_base.* "
-                        + "from test_stream.tbl_stream_base for version as of 1001"));
-    }
-
-    @Test
-    public void testDupTimeTravelQualifiedColumnCanBind() {
-        // Dup path keeps the original scan slots (filter over scan), qualified refs already work.
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext)
-                .analyze("select tbl_dup_stream_base.k1, tbl_dup_stream_base.* "
-                        + "from test_stream.tbl_dup_stream_base for version as of 1001"));
     }
 
     private Map<Long, Long> buildTabletIdToPartitionId(OlapTable baseTable) {

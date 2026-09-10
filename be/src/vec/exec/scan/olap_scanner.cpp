@@ -306,7 +306,7 @@ Status OlapScanner::_open_impl(RuntimeState* state) {
     return Status::OK();
 }
 
-// For binlog/snapshot incremental read. Forwards the (start_tso, end_tso] range and the TSO
+// For binlog/snapshot incremental read. Forwards the [start_tso, end_tso) range and the TSO
 // column id down to BetaRowsetReader, which builds the comparison predicates directly on read
 // options. This bypasses the value/key predicate split in TabletReader::_init_conditions_param,
 // guaranteeing the range filter always reaches storage (a correctness requirement for MIN_DELTA).

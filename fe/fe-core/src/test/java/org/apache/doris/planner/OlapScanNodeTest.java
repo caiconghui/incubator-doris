@@ -31,7 +31,9 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.collect.Lists;
@@ -40,12 +42,36 @@ import org.apache.commons.collections4.map.CaseInsensitiveMap;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
 public class OlapScanNodeTest {
+    @Test
+    public void testParseChangeTimestampRange() {
+        DateTimeFormatter format = TimeUtils.getDatetimeFormatWithTimeZone();
+        Assert.assertEquals(0L, OlapScanNode.parseChangeTimestamp("0"));
+        Assert.assertEquals(1700000000000L,
+                OlapScanNode.parseChangeTimestamp(format.format(Instant.ofEpochMilli(1700000000000L))));
+        // The parser accepts whole seconds; these straddle the physical limit 35184372088831 ms.
+        Assert.assertEquals(35184372088000L,
+                OlapScanNode.parseChangeTimestamp(format.format(Instant.ofEpochMilli(35184372088000L))));
+        ParseException error = Assert.assertThrows(ParseException.class,
+                () -> OlapScanNode.parseChangeTimestamp(format.format(Instant.ofEpochMilli(35184372089000L))));
+        Assert.assertTrue(error.getMessage().contains("Timestamp exceeds supported TSO range"));
+        Assert.assertThrows(ParseException.class,
+                () -> OlapScanNode.parseChangeTimestamp("4000-01-01 00:00:00"));
+        Assert.assertThrows(ParseException.class,
+                () -> OlapScanNode.parseChangeTimestamp("9999-01-01 00:00:00"));
+        Assert.assertThrows(ParseException.class,
+                () -> OlapScanNode.parseChangeTimestamp(format.format(Instant.ofEpochMilli(-1000L))));
+        Assert.assertThrows(ParseException.class, () -> OlapScanNode.parseChangeTimestamp("invalid"));
+        Assert.assertThrows(ParseException.class, () -> OlapScanNode.parseChangeTimestamp(null));
+    }
+
     // columnA in (1) hashmode=3
     @Test
     public void testHashDistributionOneUser() throws AnalysisException {

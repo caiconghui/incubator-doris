@@ -174,8 +174,8 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
         }
     }
 
-    // Forced TSO range pushdown for binlog/snapshot incremental read. Build the (start_tso,
-    // end_tso] comparison predicates here and inject them directly, so they always reach the
+    // Forced TSO range pushdown for binlog/snapshot incremental read. Build the [start_tso,
+    // end_tso) comparison predicates here and inject them directly, so they always reach the
     // SegmentIterator for row-level filtering instead of going through the value/key predicate
     // split in TabletReader::_init_conditions_param (where they may be dropped). This is a
     // correctness requirement for MIN_DELTA, which groups consecutive same-key rows and would
@@ -195,12 +195,12 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
             _read_options.column_predicates.push_back(std::move(pred));
         };
         if (_read_context->start_tso.has_value()) {
-            add_tso_predicate(create_comparison_predicate<PredicateType::GT>(
+            add_tso_predicate(create_comparison_predicate<PredicateType::GE>(
                     tso_cid, tso_col_name, tso_data_type,
                     vectorized::Field::create_field<TYPE_BIGINT>(*_read_context->start_tso), false));
         }
         if (_read_context->end_tso.has_value()) {
-            add_tso_predicate(create_comparison_predicate<PredicateType::LE>(
+            add_tso_predicate(create_comparison_predicate<PredicateType::LT>(
                     tso_cid, tso_col_name, tso_data_type,
                     vectorized::Field::create_field<TYPE_BIGINT>(*_read_context->end_tso), false));
         }

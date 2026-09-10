@@ -89,6 +89,7 @@ import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TSortInfo;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
@@ -569,13 +570,19 @@ public class OlapScanNode extends ScanNode {
                         parseBinlogScanType(scanParams, ((RowBinlogTableWrapper) olapTable).getOriginTable());
                 if (((RowBinlogTableWrapper) olapTable).getParent().isPresent()) {
                     Pair<Long, Long> update = getStreamUpdate(partition.getId());
-                    if (update.first != null) {
-                        paloRange.setStartTso(update.first);
+                    // Offsets are stored as committed (inclusive) TSOs; the scan range is the
+                    // half-open [startTso, endTso), so convert only here.
+                    Long startTso = TSOTimestamp.toExclusiveBound(update.first);
+                    if (startTso != null) {
+                        paloRange.setStartTso(startTso);
                     }
-                    if (update.second != null) {
-                        paloRange.setEndTso(update.second);
-                    } else {
-                        paloRange.setEndTso(partition.getTso());
+                    // No end recorded: fall back to the current committed TSO. toExclusiveBound
+                    // returns null for a partition that never got a real TSO (getTso() == -1), in
+                    // which case we leave endTso unset (no upper bound) instead of using -1.
+                    Long endTso = TSOTimestamp.toExclusiveBound(
+                            update.second != null ? update.second : partition.getTso());
+                    if (endTso != null) {
+                        paloRange.setEndTso(endTso);
                     }
                 } else {
                     Pair<Long, Long> tsoRange = ((RowBinlogTableWrapper) olapTable).getPartitionTsoRanges()
@@ -1582,14 +1589,6 @@ public class OlapScanNode extends ScanNode {
         this.scanParams = scanParams;
     }
 
-    public long getIncrementalScanEndTime() {
-        if (scanParams != null && scanParams.incrementalRead()
-                && scanParams.getMapParams().containsKey(OLAP_END_TIMESTAMP)) {
-            return parseChangeTimestamp(scanParams.getMapParams().get(OLAP_END_TIMESTAMP));
-        }
-        return 0;
-    }
-
     public static long parseChangeTimestamp(String ts) {
         if (ts != null) {
             long changeTimestamp;
@@ -1600,6 +1599,9 @@ public class OlapScanNode extends ScanNode {
             }
             if (changeTimestamp < 0) {
                 throw new ParseException("Invalid TIMESTAMP format in incr clause: " + ts);
+            }
+            if (changeTimestamp > TSOTimestamp.MAX_PHYSICAL_TIMESTAMP) {
+                throw new ParseException("Timestamp exceeds supported TSO range: " + ts);
             }
             return changeTimestamp;
         }

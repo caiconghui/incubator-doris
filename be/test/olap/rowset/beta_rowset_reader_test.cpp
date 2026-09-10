@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "olap/column_predicate.h"
@@ -32,7 +33,7 @@
 namespace doris {
 
 // Verifies the forced TSO range pushdown in BetaRowsetReader::get_segment_iterators (introduced
-// for binlog/snapshot incremental read). The (start_tso, end_tso] comparison predicates and the
+// for binlog/snapshot incremental read). The [start_tso, end_tso) comparison predicates and the
 // tso predicate column must be injected directly onto read options, and the tso column must be
 // appended to read_columns only when it is not already in return_columns.
 //
@@ -122,8 +123,15 @@ TEST_F(BetaRowsetReaderTsoInjectionTest, InjectBothStartAndEndTso) {
     std::vector<RowwiseIteratorUPtr> iters;
     ASSERT_TRUE(_reader->get_segment_iterators(&ctx, &iters).ok());
 
-    // Both GT(start) and LE(end) predicates are injected on the tso column.
+    // GE(start) and LT(end) predicates are injected on the tso column: [start_tso, end_tso).
     EXPECT_EQ(count_tso_predicates(*_reader), 2);
+    std::set<PredicateType> types;
+    for (const auto& pred : _reader->_read_options.column_predicates) {
+        if (pred->column_id() == kTsoColumnId) {
+            types.insert(pred->type());
+        }
+    }
+    EXPECT_EQ(types, (std::set<PredicateType> {PredicateType::GE, PredicateType::LT}));
     EXPECT_EQ(_reader->_read_options.col_id_to_predicates.count(kTsoColumnId), 1);
 }
 
