@@ -526,7 +526,7 @@ public class TSOService extends MasterDaemon {
      * This method updates TSO service state.
      * It is safe to call during checkpoint replay when TSOService may not be initialized.
      *
-     * @param windowEnd New window end physical time
+     * @param state New TSO window
      */
     public void replayWindowEndTSO(TSOServiceState state) {
         windowEndTSO.set(state.getWindowEndPhysicalTimeMs());
