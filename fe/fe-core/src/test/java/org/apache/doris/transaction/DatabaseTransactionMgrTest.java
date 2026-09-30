@@ -19,6 +19,7 @@ package org.apache.doris.transaction;
 
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.CatalogTestUtil;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FakeEditLog;
 import org.apache.doris.catalog.FakeEnv;
@@ -716,6 +717,108 @@ public class DatabaseTransactionMgrTest {
         } finally {
             Config.enable_feature_binlog = originalEnableFeatureBinlog;
         }
+    }
+
+    private interface CommitAction {
+        void run() throws Exception;
+    }
+
+    @Test
+    public void testRowBinlogCommitBoundaries() throws Exception {
+        boolean originalEnableFeatureBinlog = Config.enable_feature_binlog;
+        try {
+            for (String mode : new String[] {"normal", "2pc", "subtxn"}) {
+                for (boolean abortDuringTso : new boolean[] {false, true}) {
+                    setUp();
+                    checkRowBinlogCommitBoundary(mode, abortDuringTso);
+                }
+            }
+        } finally {
+            Config.enable_feature_binlog = originalEnableFeatureBinlog;
+        }
+    }
+
+    private void checkRowBinlogCommitBoundary(String mode, boolean abortDuringTso) throws Exception {
+        final boolean twoPhase = mode.equals("2pc");
+        final boolean multiTable = mode.equals("subtxn");
+        Config.enable_feature_binlog = false;
+        FakeEnv.setEnv(masterEnv);
+        Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+        OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+        setTableBinlogFormat(table, BinlogConfig.BinlogFormat.ROW);
+        setEnvTSOService(masterEnv, new TSOService());
+
+        long txnId = masterTransMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                "disabled_row_binlog", transactionSource, TransactionState.LoadJobSourceType.FRONTEND,
+                Config.stream_load_default_timeout_second);
+        TransactionState transactionState = masterTransMgr.getTransactionState(db.getId(), txnId);
+        List<Table> tables = Lists.newArrayList(table);
+        List<TabletCommitInfo> tabletCommitInfos = GlobalTransactionMgrTest.generateTabletCommitInfos(
+                CatalogTestUtil.testTabletId1, allBackends);
+        List<SubTransactionState> subTransactions = Lists.newArrayList();
+        if (twoPhase) {
+            masterTransMgr.preCommitTransaction2PC(db, tables, txnId, tabletCommitInfos, 1000, null);
+        }
+        if (multiTable) {
+            OlapTable ccrTable = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setTableBinlogFormat(ccrTable, BinlogConfig.BinlogFormat.STATEMENT_AND_SNAPSHOT);
+            tables.add(ccrTable);
+            subTransactions.addAll(GlobalTransactionMgrTest.generateSubTransactionStates(
+                    masterTransMgr, transactionState, Lists.newArrayList(
+                            new SubTransactionInfo(table, CatalogTestUtil.testTabletId1, allBackends),
+                            new SubTransactionInfo(ccrTable, CatalogTestUtil.testTabletId2, allBackends))));
+        }
+        TxnStateChangeCallback callback = Mockito.mock(TxnStateChangeCallback.class);
+        Mockito.when(callback.getId()).thenReturn(txnId);
+        masterTransMgr.getCallbackFactory().addCallback(callback);
+        transactionState.setCallbackId(txnId);
+        long nextVersion = table.getPartition(CatalogTestUtil.testPartitionId1).getNextVersion();
+
+        CommitAction commit = () -> {
+            if (twoPhase) {
+                masterTransMgr.commitTransaction2PC(db, tables, txnId, 1000);
+            } else if (multiTable) {
+                masterTransMgr.commitTransactionWithoutLock(db.getId(), tables, txnId, subTransactions, 1000);
+            } else {
+                masterTransMgr.commitTransactionWithoutLock(db.getId(), tables, txnId, tabletCommitInfos, null);
+            }
+        };
+
+        // The feature is off, so an existing ROW table must not commit without a TSO.
+        TransactionCommitFailedException failure = Assert.assertThrows(
+                TransactionCommitFailedException.class, commit::run);
+        Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("enable_feature_binlog"));
+        Mockito.verify(callback, Mockito.never()).beforeCommitted(Mockito.any());
+        Assert.assertEquals(twoPhase ? TransactionStatus.PRECOMMITTED : TransactionStatus.PREPARE,
+                transactionState.getTransactionStatus());
+        Assert.assertEquals(-1L, transactionState.getCommitTSO());
+        Assert.assertEquals(nextVersion, table.getPartition(CatalogTestUtil.testPartitionId1).getNextVersion());
+
+        Config.enable_feature_binlog = true;
+        TSOService tsoService = Mockito.mock(TSOService.class);
+        setEnvTSOService(masterEnv, tsoService);
+        if (abortDuringTso) {
+            // The timeout cleaner aborts without the table locks, so it can win while the TSO is fetched.
+            Mockito.when(tsoService.getTSO()).thenAnswer(invocation -> {
+                masterTransMgr.getDatabaseTransactionMgr(db.getId())
+                        .abortTransaction(txnId, "abort while allocating TSO", null);
+                return 12345L;
+            });
+            failure = Assert.assertThrows(TransactionCommitFailedException.class, commit::run);
+            Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("abort while allocating TSO"));
+            Assert.assertEquals(TransactionStatus.ABORTED, transactionState.getTransactionStatus());
+            Assert.assertEquals(-1L, transactionState.getCommitTSO());
+            Assert.assertEquals(nextVersion, table.getPartition(CatalogTestUtil.testPartitionId1).getNextVersion());
+            Mockito.verify(callback).beforeCommitted(transactionState);
+            Mockito.verify(callback).afterCommitted(transactionState, false);
+            return;
+        }
+        Mockito.when(tsoService.getTSO()).thenReturn(12345L);
+        commit.run();
+        Mockito.verify(callback).beforeCommitted(transactionState);
+        Mockito.verify(callback).afterCommitted(transactionState, true);
+        Assert.assertEquals(TransactionStatus.COMMITTED, transactionState.getTransactionStatus());
+        Assert.assertEquals(12345L, transactionState.getCommitTSO());
     }
 
     private static void setEnvTSOService(Env env, TSOService service) throws Exception {
