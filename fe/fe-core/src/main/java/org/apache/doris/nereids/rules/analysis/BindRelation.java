@@ -808,6 +808,13 @@ public class BindRelation extends OneAnalysisRuleFactory {
     private LogicalPlan makeTableStreamScan(TableIf table, UnboundRelation unboundRelation, List<String> qualifier)
             throws AnalysisException {
         if (table instanceof OlapTableStream) {
+            if (unboundRelation.getScanParams() != null) {
+                throw new AnalysisException("Invalid param type for olap table stream : "
+                        + unboundRelation.getScanParams().getParamType());
+            }
+            if (unboundRelation.getTableSnapshot().isPresent()) {
+                throw new AnalysisException("Table stream " + table.getName() + " does not support time travel");
+            }
             // create OlapTableStreamWrapper
             OlapTableStream olapTableStream = (OlapTableStream) table;
             OlapTableStreamWrapper olapTableStreamWrapper = new OlapTableStreamWrapper(olapTableStream,
