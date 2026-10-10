@@ -122,6 +122,8 @@ public class StatementContext implements Closeable {
 
     @GuardedBy("this")
     private final Map<String, Supplier<Object>> contextCacheMap = Maps.newLinkedHashMap();
+    private boolean rowBinlogReferenceTsoRequired;
+    private Long rowBinlogReferenceTso;
 
     private OriginStatement originStatement;
     // NOTICE: we set the plan parsed by DorisParser to parsedStatement and if the
@@ -562,6 +564,37 @@ public class StatementContext implements Closeable {
             supplier = cacheSupplier;
         }
         return supplier.get();
+    }
+
+    public synchronized void requireRowBinlogReferenceTso() {
+        rowBinlogReferenceTsoRequired = true;
+        getSqlCacheContext().ifPresent(cache -> cache.setHasUnsupportedTables(true));
+    }
+
+    public synchronized boolean isRowBinlogReferenceTsoRequired() {
+        return rowBinlogReferenceTsoRequired;
+    }
+
+    public synchronized long getOrRegisterRowBinlogReferenceTso(Supplier<Long> tsoSupplier) {
+        if (rowBinlogReferenceTso == null) {
+            rowBinlogReferenceTso = tsoSupplier.get();
+        }
+        return rowBinlogReferenceTso;
+    }
+
+    /**
+     * Drop the reference TSO, so the next execution that reuses this context gets a fresh one.
+     */
+    public synchronized void resetRowBinlogReferenceTso() {
+        rowBinlogReferenceTsoRequired = false;
+        rowBinlogReferenceTso = null;
+    }
+
+    public synchronized long getRowBinlogReferenceTso() {
+        if (rowBinlogReferenceTso == null) {
+            throw new AnalysisException("Row binlog reference TSO was not initialized");
+        }
+        return rowBinlogReferenceTso;
     }
 
     public synchronized BitSet getOrCacheDisableRules(SessionVariable sessionVariable) {

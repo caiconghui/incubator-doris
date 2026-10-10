@@ -81,6 +81,24 @@ TEST(TabletMetaTest, SaveAsBufferAndParse) {
     }
 }
 
+TEST(TabletMetaTest, RowBinlogTtlMetadataRoundTrip) {
+    TabletMeta tablet_meta(1, 2, 3, 3, 4, 5, TTabletSchema(), 6, {{7, 8}}, UniqueId(9, 10),
+                           TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F);
+    tablet_meta.set_tablet_role(TabletRolePB::TABLET_ROLE_ROW_BINLOG);
+    BinlogConfig binlog_config(true, 60, 1024, 10, BinlogFormatPB::ROW, false);
+    tablet_meta.set_binlog_config(binlog_config);
+
+    TabletMetaPB tablet_meta_pb;
+    tablet_meta.to_meta_pb(&tablet_meta_pb, false);
+    ASSERT_TRUE(tablet_meta_pb.has_binlog_config());
+    EXPECT_EQ(60, tablet_meta_pb.binlog_config().ttl_seconds());
+
+    TabletMeta restored;
+    restored.init_from_pb(tablet_meta_pb);
+    EXPECT_TRUE(restored.binlog_config().has_row_ttl());
+    EXPECT_EQ(60, restored.binlog_config().ttl_seconds());
+}
+
 TEST(TabletMetaTest, SerializeToMemoryWithSmallBuffer) {
     TabletMeta src_tablet_meta(1, 2, 3, 3, 4, 5, TTabletSchema(), 6, {{7, 8}}, UniqueId(9, 10),
                                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F);

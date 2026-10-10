@@ -160,6 +160,8 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
 
         // incremental plan
         if (!incrementalPartitionIds.isEmpty()) {
+            // reject expired offsets while planning
+            incrementalPartitionIds.forEach(((OlapTableStreamWrapper) scan.getTable())::getIncrementalStartTso);
             List<Slot> scanSlots = new ArrayList<>(newSlots);
             // add slot from binlog
             Slot opSlot = null;

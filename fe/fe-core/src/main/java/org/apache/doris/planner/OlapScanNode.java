@@ -572,7 +572,8 @@ public class OlapScanNode extends ScanNode {
                     Pair<Long, Long> update = getStreamUpdate(partition.getId());
                     // Offsets are stored as committed (inclusive) TSOs; the scan range is the
                     // half-open [startTso, endTso), so convert only here.
-                    Long startTso = TSOTimestamp.toExclusiveBound(update.first);
+                    Long startTso = ((RowBinlogTableWrapper) olapTable).getParent().get()
+                            .getIncrementalStartTso(partition.getId());
                     if (startTso != null) {
                         paloRange.setStartTso(startTso);
                     }

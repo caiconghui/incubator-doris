@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.binlog.BinlogUtils;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
@@ -26,6 +27,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -41,6 +43,8 @@ public class OlapTableStreamWrapper extends OlapTable {
     private OlapTable baseTable;
     protected Map<Long, Pair<Long, Long>> outputUpdateMap = Maps.newHashMap();
     private final KeysType keysType;
+    // Changes at or before this TSO have expired. Null if the row binlog of the base table never expires.
+    private Long rowBinlogCutoffTso;
 
     public OlapTableStreamWrapper(OlapTableStream stream, OlapTable baseTable) {
         super(stream.getId(), stream.getName(), stream.getFullSchema(), baseTable.getKeysType(),
@@ -133,6 +137,25 @@ public class OlapTableStreamWrapper extends OlapTable {
             outputUpdateMap.put(partitionId, stream.getStreamUpdate(partitionId));
         }
         return stream.getStreamUpdate(partitionId);
+    }
+
+    public void setRowBinlogCutoffTso(long rowBinlogCutoffTso) {
+        this.rowBinlogCutoffTso = rowBinlogCutoffTso;
+    }
+
+    /**
+     * The inclusive start TSO of an incremental read of this partition, or null to read from the beginning.
+     * A min_delta stream needs every change since its offset to fold a key correctly, so it fails once
+     * the offset has expired. Other streams continue from the oldest change that is still retained.
+     */
+    public Long getIncrementalStartTso(Long partitionId) {
+        // The offset is the last consumed TSO, so the next read starts right after it.
+        Long startTso = TSOTimestamp.toExclusiveBound(getStreamUpdate(partitionId).first);
+        if (rowBinlogCutoffTso == null) {
+            return startTso;
+        }
+        return BinlogUtils.effectiveStartTso(startTso, rowBinlogCutoffTso,
+                startTso != null && getStreamScanType() == BaseTableStream.StreamScanType.MIN_DELTA);
     }
 
     public Long getStreamDbId() {

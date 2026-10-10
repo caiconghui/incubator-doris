@@ -280,6 +280,7 @@ Status StorageEngine::start_bg_threads(std::shared_ptr<WorkloadGroup> wg_sptr) {
     RETURN_IF_ERROR(ThreadPoolBuilder("BinlogCompactionTaskThreadPool")
                             .set_min_threads(binlog_compaction_threads)
                             .set_max_threads(binlog_compaction_threads)
+                            .set_max_queue_size(binlog_compaction_threads)
                             .build(&_binlog_compaction_thread_pool));
 
     if (config::enable_segcompaction) {
@@ -307,6 +308,7 @@ Status StorageEngine::start_bg_threads(std::shared_ptr<WorkloadGroup> wg_sptr) {
             [this]() { this->_binlog_compaction_tasks_producer_callback(); },
             &_binlog_compaction_tasks_producer_thread));
     LOG(INFO) << "binlog compaction tasks producer thread started";
+    RETURN_IF_ERROR(_start_row_binlog_ttl_scanner());
 
     RETURN_IF_ERROR(Thread::create(
             "StorageEngine", "_update_replica_infos_thread",
@@ -1175,7 +1177,9 @@ void StorageEngine::_pop_tablet_from_submitted_compaction(TabletSharedPtr tablet
 Status StorageEngine::_submit_compaction_task(TabletSharedPtr tablet,
                                               CompactionType compaction_type, bool force,
                                               int trigger_method) {
-    if (tablet->tablet_meta()->tablet_schema()->enable_single_replica_compaction() &&
+    // Row binlog tablets follow the level-based binlog policy and drop expired rows locally.
+    if (!tablet->is_row_binlog_tablet() &&
+        tablet->tablet_meta()->tablet_schema()->enable_single_replica_compaction() &&
         should_fetch_from_peer(tablet->tablet_id())) {
         VLOG_CRITICAL << "start to submit single replica compaction task for tablet: "
                       << tablet->tablet_id();
@@ -1204,7 +1208,7 @@ Status StorageEngine::_submit_compaction_task(TabletSharedPtr tablet,
                 if (!_permit_limiter.try_request(permits)) {
                     _pop_tablet_from_submitted_compaction(tablet, compaction_type);
                     tablet->compaction_stage = CompactionStage::NOT_SCHEDULED;
-                    return Status::OK();
+                    return Status::TooManyTasks("Insufficient binlog compaction permits");
                 }
             } else {
                 _permit_limiter.request(permits);

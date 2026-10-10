@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndexMeta;
@@ -195,8 +196,11 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (cascadesContext.getRewritePlan() instanceof UnboundDictionarySink) {
             table = ((UnboundDictionarySink) cascadesContext.getRewritePlan()).getDictionary();
         } else {
-            StatementContext statementContext = cascadesContext.getConnectContext().getStatementContext();
+            StatementContext statementContext = cascadesContext.getStatementContext();
             table = statementContext.getAndCacheTable(tableQualifier, tableFrom, unboundRelation);
+            if (tableFrom == TableFrom.QUERY && unboundRelation.isPresent()) {
+                registerRowBinlogTtl(table, unboundRelation.get(), statementContext);
+            }
             if (firstLevel) {
                 statementContext.getOneLevelTables().put(tableQualifier, table);
             }
@@ -298,8 +302,24 @@ public class CollectRelation implements AnalysisRuleFactory {
 
     private void collectFromTableStream(BaseTableStream tableStream, CascadesContext cascadesContext,
                                         TableFrom tableFrom, Optional<UnboundRelation> unboundRelation) {
-        StatementContext statementContext = cascadesContext.getConnectContext().getStatementContext();
+        StatementContext statementContext = cascadesContext.getStatementContext();
         List<String> tableQualifier = tableStream.getBaseTableFullQualifiers();
         statementContext.getAndCacheTable(tableQualifier, tableFrom, unboundRelation);
+    }
+
+    private void registerRowBinlogTtl(TableIf table, UnboundRelation relation,
+            StatementContext statementContext) {
+        boolean needReference = false;
+        if (table instanceof OlapTable) {
+            TableScanParams scanParams = relation.getScanParams();
+            needReference = scanParams != null && scanParams.incrementalRead()
+                    && ((OlapTable) table).hasRowBinlogTtl();
+        } else if (table instanceof BaseTableStream) {
+            TableIf baseTable = ((BaseTableStream) table).getBaseTableNullable();
+            needReference = baseTable instanceof OlapTable && ((OlapTable) baseTable).hasRowBinlogTtl();
+        }
+        if (needReference) {
+            statementContext.requireRowBinlogReferenceTso();
+        }
     }
 }

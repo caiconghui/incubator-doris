@@ -2353,6 +2353,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getBinlogConfig().isEnableForStreaming();
     }
 
+    public boolean hasRowBinlogTtl() {
+        return getBinlogConfig().isRowTtlEnabled();
+    }
+
     public void createNewRowBinlogMeta(IdGeneratorBuffer idGeneratorBuffer, long dbId)
             throws DdlException {
         writeLock();

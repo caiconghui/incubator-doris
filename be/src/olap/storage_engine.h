@@ -116,6 +116,9 @@ public:
                                               SyncRowsetStats* sync_stats = nullptr,
                                               bool force_use_only_cached = false) = 0;
 
+    void register_row_binlog_tablet(const BaseTabletSPtr& tablet);
+    Status submit_row_binlog_ttl(int64_t tablet_id);
+
     void register_report_listener(ReportWorker* listener);
     void deregister_report_listener(ReportWorker* listener);
     void notify_listeners();
@@ -174,6 +177,14 @@ protected:
     std::mutex _quering_rowsets_mutex;
     std::unordered_map<RowsetId, RowsetSharedPtr> _querying_rowsets;
     std::shared_ptr<Thread> _evict_quering_rowset_thread;
+
+    Status _start_row_binlog_ttl_scanner();
+    void _stop_row_binlog_ttl_scanner();
+    std::mutex _row_binlog_ttl_mutex;
+    std::map<int64_t, std::weak_ptr<BaseTablet>> _row_binlog_ttl_tablets;
+    std::unordered_set<int64_t> _row_binlog_ttl_pending;
+    std::unique_ptr<ThreadPool> _row_binlog_ttl_prepare_pool;
+    std::shared_ptr<Thread> _row_binlog_ttl_scan_thread;
 
     int64_t _memory_limitation_bytes_for_schema_change;
 

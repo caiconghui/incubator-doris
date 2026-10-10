@@ -1734,6 +1734,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                 boolean metaChanged = false;
                 if (olapTable.getIndexIdToMeta(true).size() != indexIdToMeta.size()) {
                     metaChanged = true;
+                } else if (olapTable.needRowBinlog() && !olapTable.getBinlogConfig().equals(binlogConfig)) {
+                    // Do not install tablets created with an older retention policy after ALTER.
+                    metaChanged = true;
                 } else {
                     // compare schemaHash
                     for (Map.Entry<Long, MaterializedIndexMeta> entry
@@ -2410,7 +2413,8 @@ public class InternalCatalog implements CatalogIf<Database> {
             throw new DdlException("Cannot create table " + tableShowName
                     + " with ROW binlog when enable_feature_binlog=false");
         }
-        if (dbBinlogConfig.getEnable() && !createTableBinlogConfig.isEnableForCCR() && !createTableInfo.isTemp()) {
+        if (dbBinlogConfig.isEnableForCCR() && !createTableBinlogConfig.isEnableForCCR()
+                && !createTableInfo.isTemp()) {
             throw new DdlException("Cannot create table with binlog disabled when database binlog enable");
         }
         if (createTableInfo.isTemp() && createTableBinlogConfig.isEnableForCCR()) {
@@ -3804,6 +3808,8 @@ public class InternalCatalog implements CatalogIf<Database> {
             // rollup index may be added or dropped, and schema may be changed during creating partition operation.
             boolean metaChanged = false;
             if (olapTable.getIndexNameToId().size() != copiedTbl.getIndexNameToId().size()) {
+                metaChanged = true;
+            } else if (olapTable.needRowBinlog() && !olapTable.getBinlogConfig().equals(binlogConfig)) {
                 metaChanged = true;
             } else {
                 // compare schemaHash

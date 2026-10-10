@@ -28,6 +28,7 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import mockit.Expectations;
 import mockit.Mocked;
@@ -39,8 +40,10 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 public class DatabaseTest {
@@ -79,6 +82,52 @@ public class DatabaseTest {
                 result = FeConstants.meta_version;
             }
         };
+    }
+
+    @Test
+    public void enablingRowBinlogValidatesTheMergedRetention() throws Exception {
+        for (String ttl : new String[] {"-1", "0"}) {
+            db.updateDbProperties(ImmutableMap.of("binlog.enable", "false", "binlog.format", "ROW",
+                    "binlog.ttl_seconds", ttl));
+            Assert.assertThrows(DdlException.class,
+                    () -> db.updateDbProperties(ImmutableMap.of("binlog.enable", "true")));
+            Assert.assertFalse(db.getBinlogConfig().getEnable());
+        }
+        db.updateDbProperties(ImmutableMap.of("binlog.enable", "true", "binlog.ttl_seconds", "60"));
+        Assert.assertEquals(60, db.getBinlogConfigsForCreateTable(ImmutableMap.of()).second.getTtlSeconds());
+    }
+
+    @Test
+    public void rowBinlogTtlDefaultsAndInheritance() throws Exception {
+        Map<String, String> tableProperties = new HashMap<>();
+        tableProperties.put("binlog.enable", "true");
+        tableProperties.put("binlog.format", "ROW");
+        BinlogConfig withoutTtl = db.getBinlogConfigsForCreateTable(tableProperties).second;
+        Assert.assertEquals(86400L, withoutTtl.getTtlSeconds());
+        Assert.assertTrue(withoutTtl.isRowTtlEnabled());
+
+        tableProperties.put("binlog.ttl_seconds", "0");
+        Assert.assertThrows(org.apache.doris.common.AnalysisException.class,
+                () -> db.getBinlogConfigsForCreateTable(tableProperties));
+        tableProperties.put("binlog.ttl_seconds", "11");
+        BinlogConfig explicitTtl = db.getBinlogConfigsForCreateTable(tableProperties).second;
+        Assert.assertEquals(11L, explicitTtl.getTtlSeconds());
+        Assert.assertTrue(explicitTtl.isRowTtlEnabled());
+
+        db.replayUpdateDbProperties(ImmutableMap.of(
+                "binlog.enable", "true",
+                "binlog.ttl_seconds", "7"));
+        tableProperties.remove("binlog.ttl_seconds");
+        BinlogConfig inheritedTtl = db.getBinlogConfigsForCreateTable(tableProperties).second;
+        Assert.assertEquals(7L, inheritedTtl.getTtlSeconds());
+        Assert.assertTrue(inheritedTtl.isRowTtlEnabled());
+
+        db.replayUpdateDbProperties(ImmutableMap.of("binlog.ttl_seconds", "-1"));
+        Assert.assertThrows(org.apache.doris.common.AnalysisException.class,
+                () -> db.getBinlogConfigsForCreateTable(tableProperties));
+        tableProperties.put("binlog.ttl_seconds", "9");
+        Assert.assertEquals(9L, db.getBinlogConfigsForCreateTable(tableProperties).second.getTtlSeconds());
+
     }
 
     @Test

@@ -288,7 +288,7 @@ public class CreateTableInfo {
         this.clusterKeysColumnNames = clusterKeysColumnNames;
     }
 
-    private boolean isEffectiveRowBinlogEnabled() {
+    private boolean isEffectiveRowBinlogEnabled() throws org.apache.doris.common.AnalysisException {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
         BinlogConfig binlogConfig = db == null
                 ? BinlogConfig.fromProperties(properties)

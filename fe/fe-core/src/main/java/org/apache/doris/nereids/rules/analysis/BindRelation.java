@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
+import org.apache.doris.binlog.BinlogUtils;
 import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
@@ -215,13 +216,15 @@ public class BindRelation extends OneAnalysisRuleFactory {
         LogicalOlapScan scan;
         List<Long> partIds = getPartitionIds(table, unboundRelation, qualifier);
         List<Long> tabletIds = unboundRelation.getTabletIds();
-        boolean isChangeRead = isChangeRead(unboundRelation);
-        StreamScanType changeScanType = null;
-        if (isChangeRead) {
-            changeScanType = checkChangeScanCondition((OlapTable) table, unboundRelation.getScanParams());
-            table = new RowBinlogTableWrapper((OlapTable) table, makeUniformedTimestampRangeMap(
-                    CollectionUtils.isEmpty(partIds) ? ((OlapTable) table).getPartitionIds() : partIds,
-                    parseTimestampRange(unboundRelation.getScanParams())));
+        StreamScanType changeScanType = checkChangeScanCondition((OlapTable) table, unboundRelation.getScanParams());
+        if (changeScanType != null) {
+            OlapTable originTable = (OlapTable) table;
+            Pair<Long, Long> timestampRange = applyRowBinlogTtl(
+                    parseTimestampRange(unboundRelation.getScanParams()), originTable, changeScanType,
+                    unboundRelation.getScanParams().getMapParams().containsKey(OlapScanNode.OLAP_START_TIMESTAMP),
+                    cascadesContext.getStatementContext());
+            table = new RowBinlogTableWrapper(originTable, makeUniformedTimestampRangeMap(
+                    CollectionUtils.isEmpty(partIds) ? originTable.getPartitionIds() : partIds, timestampRange));
         }
         if (!CollectionUtils.isEmpty(partIds) && !unboundRelation.getIndexName().isPresent()) {
             scan = new LogicalOlapScan(unboundRelation.getRelationId(),
@@ -482,9 +485,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
         // @incr reads a left-closed right-open range [startTso, endTso): BE applies GE/LT directly.
         // composePhysicalTimestamp maps a millisecond to its start (logical counter 0), so GE includes
         // the whole startMs and LT excludes the whole endMs. No +1 shift is needed here.
-        Long startTimestamp = OlapScanNode.parseChangeTimestamp(
-                params.getOrDefault(OlapScanNode.OLAP_START_TIMESTAMP, "0"));
-        startTimestamp = TSOTimestamp.composePhysicalTimestamp(startTimestamp);
+        // Keep an omitted start distinct from an explicit one until the TTL window is applied.
+        Long startTimestamp = params.containsKey(OlapScanNode.OLAP_START_TIMESTAMP)
+                ? TSOTimestamp.composePhysicalTimestamp(OlapScanNode.parseChangeTimestamp(
+                        params.get(OlapScanNode.OLAP_START_TIMESTAMP)))
+                : null;
         Long endTimestamp = null;
         if (params.containsKey((OlapScanNode.OLAP_END_TIMESTAMP))) {
             endTimestamp = OlapScanNode.parseChangeTimestamp(params.get(OlapScanNode.OLAP_END_TIMESTAMP));
@@ -493,8 +498,15 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return Pair.of(startTimestamp, endTimestamp);
     }
 
-    private boolean isChangeRead(UnboundRelation unboundRelation) {
-        return unboundRelation.getScanParams() != null && unboundRelation.getScanParams().incrementalRead();
+    private Pair<Long, Long> applyRowBinlogTtl(Pair<Long, Long> range, OlapTable table,
+            StreamScanType scanType, boolean explicitStart, StatementContext statementContext) {
+        if (!table.hasRowBinlogTtl()) {
+            return Pair.of(range.first == null ? TSOTimestamp.composePhysicalTimestamp(0) : range.first, range.second);
+        }
+        long cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getRowBinlogReferenceTso(),
+                table.getBinlogConfig().getTtlSeconds());
+        return Pair.of(BinlogUtils.effectiveStartTso(range.first, cutoffTso,
+                explicitStart && scanType == StreamScanType.MIN_DELTA), range.second);
     }
 
     /**
@@ -679,7 +691,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 case TEST_EXTERNAL_TABLE:
                     return new LogicalTestScan(unboundRelation.getRelationId(), table, qualifierWithoutTableName);
                 case STREAM:
-                    return makeTableStreamScan(table, unboundRelation, qualifierWithoutTableName);
+                    return makeTableStreamScan(table, unboundRelation, qualifierWithoutTableName,
+                            cascadesContext);
                 default:
                     throw new AnalysisException("Unsupported tableType " + table.getType());
             }
@@ -805,8 +818,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }).collect(ImmutableList.toImmutableList());
     }
 
-    private LogicalPlan makeTableStreamScan(TableIf table, UnboundRelation unboundRelation, List<String> qualifier)
-            throws AnalysisException {
+    private LogicalPlan makeTableStreamScan(TableIf table, UnboundRelation unboundRelation, List<String> qualifier,
+            CascadesContext cascadesContext) throws AnalysisException {
         if (table instanceof OlapTableStream) {
             if (unboundRelation.getScanParams() != null) {
                 throw new AnalysisException("Invalid param type for olap table stream : "
@@ -819,6 +832,12 @@ public class BindRelation extends OneAnalysisRuleFactory {
             OlapTableStream olapTableStream = (OlapTableStream) table;
             OlapTableStreamWrapper olapTableStreamWrapper = new OlapTableStreamWrapper(olapTableStream,
                     (OlapTable) olapTableStream.getBaseTableOrNereidsAnalysisException());
+            OlapTable baseTable = olapTableStreamWrapper.getBaseTable();
+            if (baseTable.hasRowBinlogTtl()) {
+                olapTableStreamWrapper.setRowBinlogCutoffTso(TSOTimestamp.calculateCutoff(
+                        cascadesContext.getStatementContext().getRowBinlogReferenceTso(),
+                        baseTable.getBinlogConfig().getTtlSeconds()));
+            }
             LogicalOlapScan scan = makeOlapTableStreamScan(olapTableStreamWrapper, unboundRelation, qualifier);
             if (isScanAppendOnlyTableStream(olapTableStreamWrapper)) {
                 LOG.debug("Add append only filter on olap scan if need.");

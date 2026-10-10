@@ -18,10 +18,12 @@
 package org.apache.doris.binlog;
 
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TBinlogType;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.tso.TSOTimestamp;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -31,8 +33,26 @@ import java.util.stream.Collectors;
 public class BinlogUtils {
     private static final String ROW_BINLOG_NAME = "binlog<Row>";
 
+    public static final String ROW_BINLOG_OFFSET_EXPIRED =
+            "Row binlog offset has expired according to binlog.ttl_seconds";
+
     public static String wrapBinlogName(String originTableName) {
         return ROW_BINLOG_NAME + "(" + originTableName + ")";
+    }
+
+    /**
+     * Apply an inclusive row-binlog expiration cutoff to a scan's inclusive start TSO.
+     */
+    public static long effectiveStartTso(Long startTso, long cutoffTso, boolean rejectExpiredStart) {
+        long firstRetainedTso = TSOTimestamp.nextTso(cutoffTso);
+        if (startTso == null) {
+            return firstRetainedTso;
+        }
+        if (rejectExpiredStart && startTso < firstRetainedTso) {
+            throw new AnalysisException(ROW_BINLOG_OFFSET_EXPIRED
+                    + ": start_tso=" + startTso + ", cutoff_tso=" + cutoffTso);
+        }
+        return Math.max(startTso, firstRetainedTso);
     }
 
     public static Pair<TStatus, List<TBinlog>> getBinlog(
