@@ -267,7 +267,7 @@ bool BaseTablet::scan_expired_changelog_rowsets() {
     std::unique_lock lock(_meta_lock);
     const auto reference = ExecEnv::GetInstance()->cluster_info()->changelog_ttl_reference_tso();
     const auto cutoff = _tablet_meta->binlog_config().changelog_ttl_cutoff_tso(reference);
-    if (cutoff < 0 || _tablet_meta->tablet_schema()->disable_auto_compaction()) {
+    if (cutoff < 0 || _tablet_meta->disable_auto_compaction()) {
         return false;
     }
     const auto& metas = _tablet_meta->all_rs_metas();

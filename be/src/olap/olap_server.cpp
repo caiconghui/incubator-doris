@@ -863,7 +863,7 @@ void StorageEngine::_update_replica_infos_callback() {
     do {
         auto all_tablets = _tablet_manager->get_all_tablet([](Tablet* t) {
             return t->is_used() && t->tablet_state() == TABLET_RUNNING &&
-                   !t->tablet_meta()->tablet_schema()->disable_auto_compaction() &&
+                   !t->tablet_meta()->disable_auto_compaction() &&
                    t->tablet_meta()->tablet_schema()->enable_single_replica_compaction();
         });
         ClusterInfo* cluster_info = ExecEnv::GetInstance()->cluster_info();
@@ -1755,7 +1755,7 @@ void StorageEngine::_cold_data_compaction_producer_callback() {
             return t->tablet_meta()->cooldown_meta_id().initialized() && t->is_used() &&
                    t->tablet_state() == TABLET_RUNNING &&
                    !copied_tablet_submitted.contains(t->tablet_id()) &&
-                   !t->tablet_meta()->tablet_schema()->disable_auto_compaction();
+                   !t->tablet_meta()->disable_auto_compaction();
         });
         std::vector<std::pair<TabletSharedPtr, int64_t>> tablet_to_compact;
         tablet_to_compact.reserve(n + 1);

@@ -99,6 +99,48 @@ TEST(TabletMetaTest, ChangelogTtlMetadataRoundTrip) {
     EXPECT_EQ(60, restored.binlog_config().ttl_seconds());
 }
 
+TEST(TabletMetaTest, DisableAutoCompactionDoesNotMutateSharedSchema) {
+    TabletMetaPB pb;
+    pb.set_tablet_id(101);
+    pb.set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    pb.mutable_schema()->set_schema_version(8123);
+    pb.mutable_schema()->set_disable_auto_compaction(true);
+
+    TabletMeta changed;
+    changed.init_from_pb(pb);
+    pb.set_tablet_id(102);
+    TabletMeta unchanged;
+    unchanged.init_from_pb(pb);
+    ASSERT_EQ(changed.tablet_schema(), unchanged.tablet_schema());
+    auto shared_schema = unchanged.tablet_schema();
+
+    changed.set_disable_auto_compaction(false);
+    EXPECT_FALSE(changed.disable_auto_compaction());
+    EXPECT_TRUE(unchanged.disable_auto_compaction());
+    EXPECT_EQ(shared_schema, changed.tablet_schema());
+    EXPECT_FALSE(shared_schema->disable_auto_compaction());
+
+    // A later cache lookup must still agree with the original persisted configuration.
+    TabletMeta loaded_later;
+    loaded_later.init_from_pb(pb);
+    EXPECT_TRUE(loaded_later.disable_auto_compaction());
+
+    TabletMetaPB serialized;
+    changed.to_meta_pb(&serialized, false);
+    TabletMeta restored;
+    restored.init_from_pb(serialized);
+    EXPECT_FALSE(restored.disable_auto_compaction());
+    EXPECT_EQ(changed, restored);
+    TabletMeta copied(changed);
+    EXPECT_FALSE(copied.disable_auto_compaction());
+
+    changed.set_disable_auto_compaction(true);
+    EXPECT_TRUE(changed.disable_auto_compaction());
+    EXPECT_FALSE(copied.disable_auto_compaction());
+    EXPECT_NE(changed, copied);
+    EXPECT_EQ(changed.tablet_schema(), unchanged.tablet_schema());
+}
+
 TEST(TabletMetaTest, SerializeToMemoryWithSmallBuffer) {
     TabletMeta src_tablet_meta(1, 2, 3, 3, 4, 5, TTabletSchema(), 6, {{7, 8}}, UniqueId(9, 10),
                                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F);
