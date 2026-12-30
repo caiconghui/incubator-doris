@@ -78,6 +78,10 @@ public class FunctionCallExpr extends Expr {
             .add("round").add("round_bankers").add("ceil").add("floor")
             .add("truncate").add("dround").add("dceil").add("dfloor").build();
 
+    public static final ImmutableSet<String> STRING_SEARCH_FUNCTION_SET = new ImmutableSortedSet.Builder(
+            String.CASE_INSENSITIVE_ORDER)
+            .add("multi_search_all_positions").add("multi_match_any").build();
+
     static {
         java.util.function.BiFunction<ArrayList<Expr>, Type, Type> sumRule = (children, returnType) -> {
             Preconditions.checkArgument(children != null && children.size() > 0);
@@ -544,12 +548,7 @@ public class FunctionCallExpr extends Expr {
                 || fnName.getFunction().equalsIgnoreCase("json_object")) {
             len = len - 1;
         }
-        if (fnName.getFunction().equalsIgnoreCase("aes_decrypt")
-                || fnName.getFunction().equalsIgnoreCase("aes_encrypt")
-                || fnName.getFunction().equalsIgnoreCase("sm4_decrypt")
-                || fnName.getFunction().equalsIgnoreCase("sm4_encrypt")) {
-            len = len - 1;
-        }
+
         for (int i = 0; i < len; ++i) {
             if (i != 0) {
                 if (fnName.getFunction().equalsIgnoreCase("group_concat")
@@ -559,11 +558,13 @@ public class FunctionCallExpr extends Expr {
                     sb.append(", ");
                 }
             }
-            if (i == 1 && (fnName.getFunction().equalsIgnoreCase("aes_decrypt")
+            if (ConnectContext.get() != null && ConnectContext.get().getState().isQuery() && i == 1
+                    && (fnName.getFunction().equalsIgnoreCase("aes_decrypt")
                 || fnName.getFunction().equalsIgnoreCase("aes_encrypt")
                 || fnName.getFunction().equalsIgnoreCase("sm4_decrypt")
                 || fnName.getFunction().equalsIgnoreCase("sm4_encrypt"))) {
                 sb.append("\'***\'");
+                continue;
             } else if (orderByElements.size() > 0 && i == len - orderByElements.size()) {
                 sb.append("ORDER BY");
             }
@@ -1529,6 +1530,9 @@ public class FunctionCallExpr extends Expr {
                             && !(argTypes[i].isDecimalV3OrContainsDecimalV3()
                             && args[ix].isDecimalV3OrContainsDecimalV3())) {
                         // Do not do this cast if types are both decimalv3 with different precision/scale.
+                        uncheckedCastChild(args[ix], i);
+                    } else if (fnName.getFunction().equalsIgnoreCase("if")
+                            && argTypes[i].isArrayType() && ((ArrayType) argTypes[i]).getItemType().isNull()) {
                         uncheckedCastChild(args[ix], i);
                     }
                 }
