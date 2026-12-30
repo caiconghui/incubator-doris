@@ -15,25 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <algorithm>
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <ostream>
-#include <string>
-#include <vector>
-#include <limits>
+#include "util/bit_stream_utils.h"
 
-// Must come before gtest.h.
-#include <boost/utility/binary.hpp>
-#include <glog/logging.h>
 #include <gtest/gtest.h>
 
-#include "util/bit_stream_utils.h"
+#include <algorithm>
+#include <boost/utility/binary.hpp>
+#include <cstdint>
+#include <string>
+#include <vector>
+
 #include "util/bit_stream_utils.inline.h"
 #include "util/bit_util.h"
 #include "util/faststring.h"
-#include "util/debug_util.h"
 
 using std::string;
 using std::vector;
@@ -42,6 +36,37 @@ namespace doris {
 
 const int kMaxWidth = 64;
 class TestBitStreamUtil : public testing::Test {};
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Compare each layout with the same bit reader.
+TEST(TestBitStreamUtil, UnpackMisalignedUint32Batches) {
+    for (int width = 1; width <= 32; ++width) {
+        for (int count : {31, 32, 33, 64, 255, 1027}) {
+            const int bytes = (count * width + 7) / 8;
+            vector<uint8_t> input(bytes + 1);
+            auto* data = input.data() + 1;
+            for (int i = 0; i < bytes; ++i) {
+                data[i] = static_cast<uint8_t>(i * 137 + width);
+            }
+            for (int length : {bytes, bytes - 1}) {
+                vector<uint32_t> buffer(count + 2, 0xdeadbeef);
+                uint32_t* output = buffer.data() + 1;
+                const auto [next, n] = BitPacking::UnpackValues(width, data, length, count, output);
+                ASSERT_EQ(n, std::min(count, length * 8 / width));
+                EXPECT_EQ(next, data + (n * width + 7) / 8);
+                EXPECT_EQ(buffer.front(), 0xdeadbeef);
+                EXPECT_EQ(output[n], 0xdeadbeef);
+                for (int i = 0; i < n; ++i) {
+                    uint32_t value = 0;
+                    for (int j = 0; j < width; ++j) {
+                        const int bit = i * width + j;
+                        value |= static_cast<uint32_t>((data[bit / 8] >> (bit % 8)) & 1) << j;
+                    }
+                    ASSERT_EQ(output[i], value) << width << " bits at index " << i;
+                }
+            }
+        }
+    }
+}
 
 TEST(TestBitStreamUtil, TestBool) {
     const int len_bytes = 2;
@@ -59,15 +84,15 @@ TEST(TestBitStreamUtil, TestBool) {
     // Write 00110011
     for (int i = 0; i < 8; ++i) {
         switch (i) {
-            case 0:
-            case 1:
-            case 4:
-            case 5:
-                writer.PutValue(0, 1);
-                break;
-            default:
-                writer.PutValue(1, 1);
-                break;
+        case 0:
+        case 1:
+        case 4:
+        case 5:
+            writer.PutValue(0, 1);
+            break;
+        default:
+            writer.PutValue(1, 1);
+            break;
         }
     }
     writer.Flush();
@@ -90,15 +115,15 @@ TEST(TestBitStreamUtil, TestBool) {
         bool result = reader.GetValue(1, &val);
         EXPECT_TRUE(result);
         switch (i) {
-            case 0:
-            case 1:
-            case 4:
-            case 5:
-                EXPECT_EQ(val, false);
-                break;
-            default:
-                EXPECT_EQ(val, true);
-                break;
+        case 0:
+        case 1:
+        case 4:
+        case 5:
+            EXPECT_EQ(val, false);
+            break;
+        default:
+            EXPECT_EQ(val, true);
+            break;
         }
     }
 }
@@ -106,7 +131,7 @@ TEST(TestBitStreamUtil, TestBool) {
 // Writes 'num_vals' values with width 'bit_width' and reads them back.
 void TestBitArrayValues(int bit_width, int num_vals) {
     const int kTestLen = BitUtil::Ceil(bit_width * num_vals, 8);
-    const uint64_t mod = bit_width == 64? 1 : 1LL << bit_width;
+    const uint64_t mod = bit_width == 64 ? 1 : 1LL << bit_width;
 
     faststring buffer(kTestLen);
     BitWriter writer(&buffer);
@@ -175,25 +200,25 @@ TEST(TestBitStreamUtil, TestSeekToBit) {
     faststring buffer(1);
 
     BitWriter writer(&buffer);
-    writer.PutValue(2019,32);
-    writer.PutValue(2020,32);
-    writer.PutValue(2021,32);
+    writer.PutValue(2019, 32);
+    writer.PutValue(2020, 32);
+    writer.PutValue(2021, 32);
     writer.Flush();
 
     BitReader reader(buffer.data(), buffer.size());
     reader.SeekToBit(buffer.size() * 8 - 8 * 8);
     uint32_t second_value;
     reader.GetValue(32, &second_value);
-    ASSERT_EQ(second_value,2020);
+    EXPECT_EQ(second_value, 2020);
 
     uint32_t third_value;
     reader.GetValue(32, &third_value);
-    ASSERT_EQ(third_value, 2021);
+    EXPECT_EQ(third_value, 2021);
 
     reader.SeekToBit(0);
     uint32_t first_value;
     reader.GetValue(32, &first_value);
-    ASSERT_EQ(first_value, 2019);
+    EXPECT_EQ(first_value, 2019);
 }
 
 TEST(TestBitStreamUtil, TestUint64) {
@@ -209,23 +234,43 @@ TEST(TestBitStreamUtil, TestUint64) {
 
     uint64_t v1;
     reader.GetValue(64, &v1);
-    ASSERT_EQ(v1, 18446744073709551614U);
+    EXPECT_EQ(v1, 18446744073709551614U);
 
     uint64_t v2;
     reader.GetValue(64, &v2);
-    ASSERT_EQ(v2, 18446744073709551613U);
+    EXPECT_EQ(v2, 18446744073709551613U);
 
     uint64_t v3;
     reader.GetValue(32, &v3);
-    ASSERT_EQ(v3, 128);
+    EXPECT_EQ(v3, 128);
 
     uint64_t v4;
     reader.GetValue(16, &v4);
-    ASSERT_EQ(v4, 126);
+    EXPECT_EQ(v4, 126);
 }
-} // namespace doris
+// PutVlqInt() must terminate for every uint32_t. It used to take an int32_t and
+// shift it right arithmetically, so any value with the sign bit set (>= 2^31)
+// made the loop spin forever appending 0xFF.
+TEST(TestBitStreamUtil, TestPutVlqIntRoundTrip) {
+    const int max_vlq_byte_len = BitReader::MAX_VLQ_BYTE_LEN;
+    const std::vector<uint32_t> values = {
+            0,          1,          0x7F,       0x80,       0x3FFF,     0x4000,
+            0x1FFFFF,   0x200000,   0xFFFFFFF,  0x10000000, 0x7FFFFFFE, 0x7FFFFFFF,
+            0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF,
+    };
 
-int main(int argc, char** argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    for (uint32_t value : values) {
+        faststring buffer;
+        BitWriter writer(&buffer);
+        writer.PutVlqInt(value);
+        writer.Flush();
+        EXPECT_LE(writer.bytes_written(), max_vlq_byte_len) << "value=" << value;
+
+        BitReader reader(buffer.data(), buffer.size());
+        uint32_t decoded = 0;
+        ASSERT_TRUE(reader.GetVlqInt(&decoded)) << "value=" << value;
+        EXPECT_EQ(value, decoded) << "value=" << value;
+    }
 }
+
+} // namespace doris

@@ -17,14 +17,17 @@
 
 package org.apache.doris.planner;
 
-import java.util.ArrayList;
-
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 
 import com.google.common.base.Preconditions;
+
+import java.util.ArrayList;
 
 /**
  * Node that returns an empty result set. Used for planning query blocks with a constant
@@ -33,28 +36,11 @@ import com.google.common.base.Preconditions;
  * construct a valid row empty batch.
  */
 public class EmptySetNode extends PlanNode {
+
     public EmptySetNode(PlanNodeId id, ArrayList<TupleId> tupleIds) {
         super(id, tupleIds, "EMPTYSET");
+        cardinality = 0L;
         Preconditions.checkArgument(tupleIds.size() > 0);
-    }
-
-    @Override
-    public void computeStats(Analyzer analyzer) {
-        avgRowSize = 0;
-        cardinality = 0;
-        numNodes = 1;
-    }
-
-    @Override
-    public void init(Analyzer analyzer) {
-        Preconditions.checkState(conjuncts.isEmpty());
-        // If the physical output tuple produced by an AnalyticEvalNode wasn't created
-        // the logical output tuple is returned by getMaterializedTupleIds(). It needs
-        // to be set as materialized (even though it isn't) to avoid failing precondition
-        // checks generating the thrift for slot refs that may reference this tuple.
-        for (TupleId id: tupleIds) analyzer.getTupleDesc(id).setIsMaterialized(true);
-        computeMemLayout(analyzer);
-        computeStats(analyzer);
     }
 
     @Override
@@ -62,4 +48,14 @@ public class EmptySetNode extends PlanNode {
         msg.node_type = TPlanNodeType.EMPTY_SET_NODE;
     }
 
+    @Override
+    public int getNumInstances() {
+        return 1;
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        return Pair.of(this, LocalExchangeType.NOOP);
+    }
 }

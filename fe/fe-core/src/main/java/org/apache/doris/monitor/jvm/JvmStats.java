@@ -17,8 +17,12 @@
 
 package org.apache.doris.monitor.jvm;
 
+import org.apache.doris.common.util.JdkUtils;
 import org.apache.doris.monitor.unit.ByteSizeValue;
 import org.apache.doris.monitor.unit.TimeValue;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ClassLoadingMXBean;
@@ -28,7 +32,9 @@ import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryUsage;
 import java.lang.management.RuntimeMXBean;
+import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -37,17 +43,35 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public class JvmStats {
-
+    private static final Logger LOG = LogManager.getLogger(JvmStats.class);
     private static final RuntimeMXBean runtimeMXBean;
     private static final MemoryMXBean memoryMXBean;
     private static final ThreadMXBean threadMXBean;
     private static final ClassLoadingMXBean classLoadingMXBean;
+
+    private static final Method dumpThreadInfos;
 
     static {
         runtimeMXBean = ManagementFactory.getRuntimeMXBean();
         memoryMXBean = ManagementFactory.getMemoryMXBean();
         threadMXBean = ManagementFactory.getThreadMXBean();
         classLoadingMXBean = ManagementFactory.getClassLoadingMXBean();
+        dumpThreadInfos = getDumpThreadInfosMethod();
+    }
+
+    private static Method getDumpThreadInfosMethod() {
+        try {
+            String javaRuntimeVersionStr = System.getProperty("java.version");
+            int javaVersionAsInteger = JdkUtils.getJavaVersionAsInteger(javaRuntimeVersionStr);
+            if (javaVersionAsInteger >= 10) {
+                return ThreadMXBean.class.getDeclaredMethod(
+                        "dumpAllThreads", boolean.class, boolean.class, int.class
+                );
+            }
+        } catch (Throwable t) {
+            LOG.warn("failed to get jdk version, ignore it", t);
+        }
+        return null;
     }
 
     public static JvmStats jvmStats() {
@@ -70,7 +94,7 @@ public class JvmStats {
                 }
                 pools.add(new MemoryPool(name,
                         usage.getUsed() < 0 ? 0 : usage.getUsed(),
-                        usage.getMax() < 0 ? 0 : usage.getMax(),
+                        usage.getMax() < 0 ? heapMax : usage.getMax(),
                         peakUsage.getUsed() < 0 ? 0 : peakUsage.getUsed(),
                         peakUsage.getMax() < 0 ? 0 : peakUsage.getMax()
                 ));
@@ -82,13 +106,49 @@ public class JvmStats {
         }
         Mem mem = new Mem(heapCommitted, heapUsed, heapMax, nonHeapCommitted, nonHeapUsed,
                 Collections.unmodifiableList(pools));
-        Threads threads = new Threads(threadMXBean.getThreadCount(), threadMXBean.getPeakThreadCount());
+
+        int threadsNew = 0;
+        int threadsRunnable = 0;
+        int threadsBlocked = 0;
+        int threadsWaiting = 0;
+        int threadsTimedWaiting = 0;
+        int threadsTerminated = 0;
+
+        for (ThreadInfo threadInfo : getThreadInfos()) {
+            if (threadInfo == null) {
+                continue; // race protection
+            }
+            switch (threadInfo.getThreadState()) {
+                case NEW:
+                    threadsNew++;
+                    break;
+                case RUNNABLE:
+                    threadsRunnable++;
+                    break;
+                case BLOCKED:
+                    threadsBlocked++;
+                    break;
+                case WAITING:
+                    threadsWaiting++;
+                    break;
+                case TIMED_WAITING:
+                    threadsTimedWaiting++;
+                    break;
+                case TERMINATED:
+                    threadsTerminated++;
+                    break;
+                default:
+                    break;
+            }
+        }
+        Threads threads = new Threads(threadMXBean.getThreadCount(), threadMXBean.getPeakThreadCount(), threadsNew,
+                threadsRunnable, threadsBlocked, threadsWaiting, threadsTimedWaiting, threadsTerminated);
 
         List<GarbageCollectorMXBean> gcMxBeans = ManagementFactory.getGarbageCollectorMXBeans();
         GarbageCollector[] collectors = new GarbageCollector[gcMxBeans.size()];
         for (int i = 0; i < collectors.length; i++) {
             GarbageCollectorMXBean gcMxBean = gcMxBeans.get(i);
-            collectors[i] = new GarbageCollector(GcNames.getByGcName(gcMxBean.getName(), gcMxBean.getName()),
+            collectors[i] = new GarbageCollector(gcMxBean.getName(),
                     gcMxBean.getCollectionCount(), gcMxBean.getCollectionTime());
         }
         GarbageCollectors garbageCollectors = new GarbageCollectors(collectors);
@@ -192,6 +252,12 @@ public class JvmStats {
         static final String THREADS = "threads";
         static final String COUNT = "count";
         static final String PEAK_COUNT = "peak_count";
+        static final String NEW_COUNT = "new_count";
+        static final String RUNNING_COUNT = "runnable_count";
+        static final String BLOCKED_COUNT = "blocked_count";
+        static final String WAITING_COUNT = "waiting_count";
+        static final String TIMED_WAITING_COUNT = "timed_waiting_count";
+        static final String TERMINATED_COUNT = "terminated_count";
 
         static final String GC = "gc";
         static final String COLLECTORS = "collectors";
@@ -207,6 +273,19 @@ public class JvmStats {
         static final String CURRENT_LOADED_COUNT = "current_loaded_count";
         static final String TOTAL_LOADED_COUNT = "total_loaded_count";
         static final String TOTAL_UNLOADED_COUNT = "total_unloaded_count";
+    }
+
+
+    private static ThreadInfo[] getThreadInfos() {
+        if (dumpThreadInfos != null) {
+            try {
+                return (ThreadInfo[]) dumpThreadInfos.invoke(threadMXBean, false, false, 0);
+            } catch (Throwable t) {
+                return threadMXBean.dumpAllThreads(false, false);
+            }
+        } else {
+            return threadMXBean.dumpAllThreads(false, false);
+        }
     }
 
     public static class GarbageCollectors implements Iterable<GarbageCollector> {
@@ -264,10 +343,23 @@ public class JvmStats {
 
         private final int count;
         private final int peakCount;
+        private final int threadsNewCount;
+        private final int threadsRunnableCount;
+        private final int threadsBlockedCount;
+        private final int threadsWaitingCount;
+        private final int threadsTimedWaitingCount;
+        private final int threadsTerminatedCount;
 
-        public Threads(int count, int peakCount) {
+        public Threads(int count, int peakCount, int threadsNewCount, int threadsRunnableCount, int threadsBlockedCount,
+                       int threadsWaitingCount, int threadsTimedWaitingCount, int threadsTerminatedCount) {
             this.count = count;
             this.peakCount = peakCount;
+            this.threadsNewCount = threadsNewCount;
+            this.threadsRunnableCount = threadsRunnableCount;
+            this.threadsBlockedCount = threadsBlockedCount;
+            this.threadsWaitingCount = threadsWaitingCount;
+            this.threadsTimedWaitingCount = threadsTimedWaitingCount;
+            this.threadsTerminatedCount = threadsTerminatedCount;
         }
 
         public int getCount() {
@@ -276,6 +368,30 @@ public class JvmStats {
 
         public int getPeakCount() {
             return peakCount;
+        }
+
+        public int getThreadsNewCount() {
+            return threadsNewCount;
+        }
+
+        public int getThreadsRunnableCount() {
+            return threadsRunnableCount;
+        }
+
+        public int getThreadsBlockedCount() {
+            return threadsBlockedCount;
+        }
+
+        public int getThreadsWaitingCount() {
+            return threadsWaitingCount;
+        }
+
+        public int getThreadsTimedWaitingCount() {
+            return threadsTimedWaitingCount;
+        }
+
+        public int getThreadsTerminatedCount() {
+            return threadsTerminatedCount;
         }
 
         @Override

@@ -18,12 +18,18 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.ColocateTableIndex.GroupId;
+import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.meta.MetaContext;
 
 import com.google.common.collect.Maps;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
-import org.junit.Assert;
-import org.junit.Test;
-
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -35,15 +41,42 @@ public class ColocateTableIndexTest {
         GroupId groupId1 = new GroupId(1000, 2000);
         GroupId groupId2 = new GroupId(1000, 2000);
         Map<GroupId, Long> map = Maps.newHashMap();
-        Assert.assertTrue(groupId1.equals(groupId2));
-        Assert.assertTrue(groupId1.hashCode() == groupId2.hashCode());
+        Assertions.assertEquals(groupId1, groupId2);
+        Assertions.assertTrue(groupId1.hashCode() == groupId2.hashCode());
         map.put(groupId1, 1000L);
-        Assert.assertTrue(map.containsKey(groupId2));
+        Assertions.assertTrue(map.containsKey(groupId2));
 
         Set<GroupId> balancingGroups = new CopyOnWriteArraySet<GroupId>();
         balancingGroups.add(groupId1);
-        Assert.assertTrue(balancingGroups.size() == 1);
+        Assertions.assertTrue(balancingGroups.size() == 1);
         balancingGroups.remove(groupId2);
-        Assert.assertTrue(balancingGroups.isEmpty());
+        Assertions.assertTrue(balancingGroups.isEmpty());
+    }
+
+    @Test
+    public void testSerialization() throws Exception {
+        MetaContext metaContext = new MetaContext();
+        metaContext.setMetaVersion(FeMetaVersion.VERSION_CURRENT);
+        metaContext.setThreadLocalInfo();
+
+        // 1. Write objects to file
+        Path path = Paths.get("./GroupIdTest");
+        Files.createFile(path);
+        DataOutputStream dos = new DataOutputStream(Files.newOutputStream(path));
+
+        ColocateTableIndex.GroupId groupId = new ColocateTableIndex.GroupId(1, 2);
+        groupId.write(dos);
+        dos.flush();
+        dos.close();
+
+        // 2. Read objects from file
+        DataInputStream dis = new DataInputStream(Files.newInputStream(path));
+
+        ColocateTableIndex.GroupId rGroupId = ColocateTableIndex.GroupId.read(dis);
+        Assertions.assertEquals(groupId, rGroupId);
+
+        // 3. delete files
+        dis.close();
+        Files.deleteIfExists(path);
     }
 }

@@ -19,12 +19,14 @@ package org.apache.doris.http;
 
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.alter.SchemaChangeHandler;
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
-import org.apache.doris.catalog.EsTable;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
@@ -32,6 +34,7 @@ import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
@@ -39,9 +42,14 @@ import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker.ThrowingRunnable;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.load.Load;
-import org.apache.doris.mysql.privilege.PaloAuth;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.httpv2.HttpServer;
+import org.apache.doris.httpv2.IllegalArgException;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Backend;
@@ -49,30 +57,28 @@ import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
-
-import org.junit.After;
-import org.junit.AfterClass;
-import org.junit.Before;
-import org.junit.BeforeClass;
-
-import java.net.ServerSocket;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
-
-import junit.framework.AssertionFailedError;
-import mockit.Expectations;
-import mockit.Mock;
-import mockit.MockUp;
-import mockit.Mocked;
 import okhttp3.Credentials;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.mockito.Mockito;
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
 
-abstract public class DorisHttpTestCase {
+import java.io.File;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+public abstract class DorisHttpTestCase {
 
     public OkHttpClient networkClient = new OkHttpClient.Builder()
             .readTimeout(100, TimeUnit.SECONDS)
@@ -82,7 +88,6 @@ abstract public class DorisHttpTestCase {
 
     private static HttpServer httpServer;
 
-    public static final String CLUSTER_NAME = "default_cluster";
     public static final String DB_NAME = "testDb";
     public static final String TABLE_NAME = "testTbl";
 
@@ -101,41 +106,55 @@ abstract public class DorisHttpTestCase {
     private static long tabletId = 400L;
 
     public static long testStartVersion = 12;
-    public static long testStartVersionHash = 12312;
     public static int testSchemaHash = 93423942;
-    public static long testPartitionCurrentVersionHash = 12312;
-    public static long testPartitionNextVersionHash = 123123123;
 
     public static int HTTP_PORT;
 
     protected static String URI;
+    protected static String CloudURI;
 
     protected String rootAuth = Credentials.basic("root", "");
 
-    @Mocked
-    private static EditLog editLog;
+    private static final String DORIS_HOME;
+
+    static {
+        String dorisHome = System.getenv("DORIS_HOME");
+        if (Strings.isNullOrEmpty(dorisHome)) {
+            try {
+                dorisHome = Files.createTempDirectory("DORIS_HOME").toAbsolutePath().toString();
+            } catch (IOException e) {
+                e.printStackTrace();
+            }
+        }
+        DORIS_HOME = dorisHome;
+    }
+
+    private static EditLog editLog = Mockito.mock(EditLog.class);
+
+    private Env originalEnvInstance;
 
     public static OlapTable newTable(String name) {
-        Catalog.getCurrentInvertedIndex().clear();
+        Env.getCurrentInvertedIndex().clear();
         Column k1 = new Column("k1", PrimitiveType.BIGINT);
         Column k2 = new Column("k2", PrimitiveType.DOUBLE);
         List<Column> columns = new ArrayList<>();
         columns.add(k1);
         columns.add(k2);
 
-        Replica replica1 = new Replica(testReplicaId1, testBackendId1, testStartVersion, testStartVersionHash, testSchemaHash, 1024000L, 2000L,
-                Replica.ReplicaState.NORMAL, -1, 0, 0, 0);
-        Replica replica2 = new Replica(testReplicaId2, testBackendId2, testStartVersion, testStartVersionHash, testSchemaHash, 1024000L, 2000L,
-                Replica.ReplicaState.NORMAL, -1, 0, 0, 0);
-        Replica replica3 = new Replica(testReplicaId3, testBackendId3, testStartVersion, testStartVersionHash, testSchemaHash, 1024000L, 2000L,
-                Replica.ReplicaState.NORMAL, -1, 0, 0, 0);
+        Replica replica1 = new LocalReplica(testReplicaId1, testBackendId1, testStartVersion, testSchemaHash, 1024000L,
+                0, 2000L, Replica.ReplicaState.NORMAL, -1, 0);
+        Replica replica2 = new LocalReplica(testReplicaId2, testBackendId2, testStartVersion, testSchemaHash, 1024000L,
+                0, 2000L, Replica.ReplicaState.NORMAL, -1, 0);
+        Replica replica3 = new LocalReplica(testReplicaId3, testBackendId3, testStartVersion, testSchemaHash, 1024000L,
+                0, 2000L, Replica.ReplicaState.NORMAL, -1, 0);
 
         // tablet
-        Tablet tablet = new Tablet(tabletId);
+        Tablet tablet = new LocalTablet(tabletId);
 
         // index
         MaterializedIndex baseIndex = new MaterializedIndex(testIndexId, MaterializedIndex.IndexState.NORMAL);
-        TabletMeta tabletMeta = new TabletMeta(testDbId, testTableId, testPartitionId, testIndexId, testSchemaHash, TStorageMedium.HDD);
+        TabletMeta tabletMeta = new TabletMeta(testDbId, testTableId, testPartitionId, testIndexId, testSchemaHash,
+                TStorageMedium.HDD, false /* isChangelog */);
         baseIndex.addTablet(tablet, tabletMeta);
 
         tablet.addReplica(replica1);
@@ -145,14 +164,13 @@ abstract public class DorisHttpTestCase {
         // partition
         RandomDistributionInfo distributionInfo = new RandomDistributionInfo(2);
         Partition partition = new Partition(testPartitionId, "testPartition", baseIndex, distributionInfo);
-        partition.updateVisibleVersionAndVersionHash(testStartVersion, testStartVersionHash);
+        partition.updateVisibleVersion(testStartVersion);
         partition.setNextVersion(testStartVersion + 1);
-        partition.setNextVersionHash(testPartitionNextVersionHash, testPartitionCurrentVersionHash);
 
         // table
         PartitionInfo partitionInfo = new SinglePartitionInfo();
-        partitionInfo.setDataProperty(testPartitionId, DataProperty.DEFAULT_DATA_PROPERTY);
-        partitionInfo.setReplicationNum(testPartitionId, (short) 3);
+        partitionInfo.setDataProperty(testPartitionId, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM));
+        partitionInfo.setReplicaAllocation(testPartitionId, new ReplicaAllocation((short) 3));
         OlapTable table = new OlapTable(testTableId, name, columns, KeysType.AGG_KEYS, partitionInfo,
                 distributionInfo);
         table.addPartition(partition);
@@ -162,97 +180,39 @@ abstract public class DorisHttpTestCase {
         return table;
     }
 
-    private static EsTable newEsTable(String name) {
-        Column k1 = new Column("k1", PrimitiveType.BIGINT);
-        Column k2 = new Column("k2", PrimitiveType.DOUBLE);
-        List<Column> columns = new ArrayList<>();
-        columns.add(k1);
-        columns.add(k2);
-        PartitionInfo partitionInfo = new SinglePartitionInfo();
-        partitionInfo.setDataProperty(testPartitionId + 100, DataProperty.DEFAULT_DATA_PROPERTY);
-        partitionInfo.setReplicationNum(testPartitionId + 100, (short) 3);
-        EsTable table = null;
-        Map<String, String> props = new HashMap<>();
-        props.put(EsTable.HOSTS, "http://node-1:8080");
-        props.put(EsTable.USER, "root");
-        props.put(EsTable.PASSWORD, "root");
-        props.put(EsTable.INDEX, "test");
-        props.put(EsTable.TYPE, "doc");
+    private static Env newDelegateCatalog() {
         try {
-            table = new EsTable(testTableId + 1, name, columns, props, partitionInfo);
-        } catch (DdlException e) {
-            e.printStackTrace();
-        }
-        return table;
-    }
-
-    private static Catalog newDelegateCatalog() {
-        try {
-            Catalog catalog = Deencapsulation.newInstance(Catalog.class);
-            PaloAuth paloAuth = new PaloAuth();
-            //EasyMock.expect(catalog.getAuth()).andReturn(paloAuth).anyTimes();
-            Database db = new Database(testDbId, "default_cluster:testDb");
+            Env env = Mockito.spy(Deencapsulation.newInstance(Env.class));
+            Auth auth = new Auth();
+            AccessControllerManager accessManager = new AccessControllerManager(auth);
+            Database db = new Database(testDbId, "testDb");
             OlapTable table = newTable(TABLE_NAME);
-            db.createTable(table);
+            db.registerTable(table);
             OlapTable table1 = newTable(TABLE_NAME + 1);
-            db.createTable(table1);
-            EsTable esTable = newEsTable("es_table");
-            db.createTable(esTable);
-            new Expectations(catalog) {
-                {
-                    catalog.getAuth();
-                    minTimes = 0;
-                    result = paloAuth;
+            db.registerTable(table1);
 
-                    catalog.getDb(db.getId());
-                    minTimes = 0;
-                    result = db;
+            InternalCatalog internalCatalog = Mockito.spy(Deencapsulation.newInstance(InternalCatalog.class));
+            // anyString catch-all first, then specific overrides
+            Mockito.doReturn(new Database()).when(internalCatalog).getDbNullable(Mockito.anyString());
+            Mockito.doReturn(db).when(internalCatalog).getDbNullable("" + DB_NAME);
+            Mockito.doReturn(null).when(internalCatalog).getDbNullable("emptyDb");
+            Mockito.doReturn(db).when(internalCatalog).getDbNullable(db.getId());
+            Mockito.doReturn(Lists.newArrayList("testDb")).when(internalCatalog).getDbNames();
 
-                    catalog.getDb("default_cluster:" + DB_NAME);
-                    minTimes = 0;
-                    result = db;
+            CatalogMgr dsMgr = Mockito.spy(new CatalogMgr());
+            Mockito.doReturn(internalCatalog).when(dsMgr).getCatalog(Mockito.anyString());
+            Mockito.doReturn(internalCatalog).when(dsMgr).getCatalogOrException(Mockito.anyString(), Mockito.any());
+            Mockito.doReturn(internalCatalog).when(dsMgr).getCatalogOrAnalysisException(Mockito.anyString());
 
-                    catalog.isMaster();
-                    minTimes = 0;
-                    result = true;
+            Mockito.doReturn(accessManager).when(env).getAccessManager();
+            Mockito.doReturn(true).when(env).isMaster();
+            Mockito.doReturn(editLog).when(env).getEditLog();
+            Mockito.doReturn(internalCatalog).when(env).getInternalCatalog();
+            Mockito.doReturn(internalCatalog).when(env).getCurrentCatalog();
+            Mockito.doNothing().when(env).changeDb(Mockito.nullable(ConnectContext.class), Mockito.anyString());
+            Mockito.doReturn(dsMgr).when(env).getCatalogMgr();
 
-                    catalog.getDb("default_cluster:emptyDb");
-                    minTimes = 0;
-                    result = null;
-
-                    catalog.getDb(anyString);
-                    minTimes = 0;
-                    result = new Database();
-
-                    catalog.getDbNames();
-                    minTimes = 0;
-                    result = Lists.newArrayList("default_cluster:testDb");
-
-                    catalog.getLoadInstance();
-                    minTimes = 0;
-                    result = new Load();
-
-                    catalog.getEditLog();
-                    minTimes = 0;
-                    result = editLog;
-
-                    catalog.getClusterDbNames("default_cluster");
-                    minTimes = 0;
-                    result = Lists.newArrayList("default_cluster:testDb");
-
-                    catalog.changeDb((ConnectContext) any, "blockDb");
-                    minTimes = 0;
-
-                    catalog.changeDb((ConnectContext) any, anyString);
-                    minTimes = 0;
-
-                    catalog.initDefaultCluster();
-                    minTimes = 0;
-                }
-            };
-
-
-            return catalog;
+            return env;
         } catch (DdlException e) {
             return null;
         } catch (AnalysisException e) {
@@ -263,83 +223,99 @@ abstract public class DorisHttpTestCase {
     private static void assignBackends() {
         Backend backend1 = new Backend(testBackendId1, "node-1", 9308);
         backend1.setBePort(9300);
+        backend1.setAlive(true);
         Backend backend2 = new Backend(testBackendId2, "node-2", 9308);
         backend2.setBePort(9300);
+        backend2.setAlive(true);
         Backend backend3 = new Backend(testBackendId3, "node-3", 9308);
         backend3.setBePort(9300);
-        Catalog.getCurrentSystemInfo().addBackend(backend1);
-        Catalog.getCurrentSystemInfo().addBackend(backend2);
-        Catalog.getCurrentSystemInfo().addBackend(backend3);
+        backend3.setAlive(true);
+        Env.getCurrentSystemInfo().addBackend(backend1);
+        Env.getCurrentSystemInfo().addBackend(backend2);
+        Env.getCurrentSystemInfo().addBackend(backend3);
     }
 
-    @BeforeClass
+    @BeforeAll
     public static void initHttpServer() throws IllegalArgException, InterruptedException {
-        ServerSocket socket = null;
-        try {
-            socket = new ServerSocket(0);
-            socket.setReuseAddress(true);
-            HTTP_PORT = socket.getLocalPort();
-            URI = "http://localhost:" + HTTP_PORT + "/api/" + DB_NAME + "/" + TABLE_NAME;
-        } catch (Exception e) {
-            throw new IllegalStateException("Could not find a free TCP/IP port to start HTTP Server on");
-        } finally {
-            if (socket != null) {
-                try {
-                    socket.close();
-                } catch (Exception e) {
-                }
-            }
-        }
-
-        httpServer = new HttpServer(HTTP_PORT);
-        httpServer.setup();
+        FeConstants.runningUnitTest = true;
+        httpServer = new HttpServer();
+        // Let the actual server reserve its ephemeral port instead of closing a temporary reservation.
+        httpServer.setPort(0);
+        httpServer.setMaxHttpPostSize(100 * 1024 * 1024);
+        httpServer.setAcceptors(2);
+        httpServer.setSelectors(4);
+        httpServer.setWorkers(0);
         httpServer.start();
-        // must ensure the http server started before any unit test
-        while (!httpServer.isStarted()) {
-            Thread.sleep(500);
-        }
+        ServletWebServerApplicationContext applicationContext =
+                Deencapsulation.getField(httpServer, "applicationContext");
+        HTTP_PORT = applicationContext.getWebServer().getPort();
+        URI = "http://localhost:" + HTTP_PORT + "/api/" + DB_NAME + "/" + TABLE_NAME;
+        CloudURI = "http://localhost:" + HTTP_PORT;
     }
 
+    @AfterAll
+    public static void afterClass() {
+        httpServer.shutdown();
+        File file = new File(DORIS_HOME);
+        file.delete();
+    }
 
-
-    @Before
+    @BeforeEach
     public void setUp() {
-        Catalog catalog = newDelegateCatalog();
+        Env env = newDelegateCatalog();
         SystemInfoService systemInfoService = new SystemInfoService();
-        TabletInvertedIndex tabletInvertedIndex = new TabletInvertedIndex();
-        new MockUp<Catalog>() {
-            @Mock
-            SchemaChangeHandler getSchemaChangeHandler() {
-                return new SchemaChangeHandler();
-            }
-            @Mock
-            MaterializedViewHandler getRollupHandler() {
-                return new MaterializedViewHandler();
-            }
-            @Mock
-            Catalog getCurrentCatalog() {
-                return catalog;
-            }
-            @Mock
-            SystemInfoService getCurrentSystemInfo() {
-                return systemInfoService;
-            }
-            @Mock
-            TabletInvertedIndex getCurrentInvertedIndex() {
-                return tabletInvertedIndex;
-            }
-        };
+        TabletInvertedIndex tabletInvertedIndex = new LocalTabletInvertedIndex();
+
+        Mockito.doReturn(new SchemaChangeHandler()).when(env).getSchemaChangeHandler();
+        Mockito.doReturn(new MaterializedViewHandler()).when(env).getMaterializedViewHandler();
+        Mockito.doReturn(systemInfoService).when(env).getClusterInfo();
+        Mockito.doReturn(tabletInvertedIndex).when(env).getTabletInvertedIndex();
+
+        // Replace SingletonHolder.INSTANCE with our spy for cross-thread visibility.
+        // Mockito.mockStatic is thread-local and invisible to HTTP handler threads.
+        try {
+            originalEnvInstance = replaceEnvSingleton(env);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to set SingletonHolder.INSTANCE", e);
+        }
+
         assignBackends();
         doSetUp();
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
+        if (originalEnvInstance != null) {
+            try {
+                replaceEnvSingleton(originalEnvInstance);
+                originalEnvInstance = null;
+            } catch (Exception e) {
+                throw new RuntimeException("Failed to restore SingletonHolder.INSTANCE", e);
+            }
+        }
     }
 
-    @AfterClass
-    public static void closeHttpServer() {
-        httpServer.shutDown();
+    /**
+     * Replace Env.SingletonHolder.INSTANCE using sun.misc.Unsafe via reflection.
+     * Returns the previous INSTANCE value. This is needed because mockStatic is
+     * thread-local and HTTP handler threads cannot see it.
+     */
+    private static Env replaceEnvSingleton(Env newInstance) throws Exception {
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field unsafeField = unsafeClass.getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        Object unsafe = unsafeField.get(null);
+        Class<?> singletonHolder = Class.forName("org.apache.doris.catalog.Env$SingletonHolder");
+        Field instanceField = singletonHolder.getDeclaredField("INSTANCE");
+        Method staticFieldOffset = unsafeClass.getMethod("staticFieldOffset", Field.class);
+        Method staticFieldBase = unsafeClass.getMethod("staticFieldBase", Field.class);
+        Method getObject = unsafeClass.getMethod("getObject", Object.class, long.class);
+        Method putObject = unsafeClass.getMethod("putObject", Object.class, long.class, Object.class);
+        long offset = (long) staticFieldOffset.invoke(unsafe, instanceField);
+        Object base = staticFieldBase.invoke(unsafe, instanceField);
+        Env old = (Env) getObject.invoke(unsafe, base, offset);
+        putObject.invoke(unsafe, base, offset, newInstance);
+        return old;
     }
 
     public void doSetUp() {
@@ -350,7 +326,7 @@ abstract public class DorisHttpTestCase {
         try {
             runnable.run();
         } catch (Throwable e) {
-            throw new AssertionFailedError(e.getMessage());
+            throw new AssertionError(e.getMessage());
         }
     }
 
@@ -371,10 +347,10 @@ abstract public class DorisHttpTestCase {
             if (expectedType.isInstance(e)) {
                 return expectedType.cast(e);
             }
-            AssertionFailedError assertion = new AssertionFailedError("Unexpected exception type, expected " + expectedType.getSimpleName() + " but got " + e);
+            AssertionError assertion = new AssertionError("Unexpected exception type, expected " + expectedType.getSimpleName() + " but got " + e);
             assertion.initCause(e);
             throw assertion;
         }
-        throw new AssertionFailedError(noExceptionMessage);
+        throw new AssertionError(noExceptionMessage);
     }
 }

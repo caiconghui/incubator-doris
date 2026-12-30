@@ -20,14 +20,15 @@ package org.apache.doris.common.proc;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import org.apache.commons.lang3.StringUtils;
 
-import org.apache.commons.lang.StringUtils;
-
-import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -40,6 +41,7 @@ public class IndexSchemaProcNode implements ProcNodeInterface {
             .add("Field").add("Type").add("Null").add("Key")
             .add("Default").add("Extra")
             .build();
+    public static final String COMMENT_COLUMN_TITLE = "Comment";
 
     private final List<Column> schema;
     private final Set<String> bfColumns;
@@ -49,34 +51,73 @@ public class IndexSchemaProcNode implements ProcNodeInterface {
         this.bfColumns = bfColumns;
     }
 
-    @Override
-    public ProcResult fetchResult() throws AnalysisException {
+    public static ProcResult createResult(List<Column> schema, Set<String> bfColumns, List<String> additionalColNames) {
         Preconditions.checkNotNull(schema);
-
         BaseProcResult result = new BaseProcResult();
-        result.setNames(TITLE_NAMES);
+        List<String> names = Lists.newArrayList(TITLE_NAMES);
+        for (String additionalColName : additionalColNames) {
+            switch (additionalColName.toLowerCase()) {
+                case "comment":
+                    names.add(COMMENT_COLUMN_TITLE);
+                    break;
+                default:
+                    Preconditions.checkState(false, "Unknown additional column name: " + additionalColName);
+                    break;
+            }
+        }
+        result.setNames(names);
+        boolean showNestedComment = additionalColNames.stream()
+                .anyMatch(name -> "comment".equalsIgnoreCase(name));
 
         for (Column column : schema) {
             // Extra string (aggregation and bloom filter)
             List<String> extras = Lists.newArrayList();
             if (column.getAggregationType() != null) {
-                extras.add(column.getAggregationType().name());
+                extras.add(column.getAggregationString());
             }
             if (bfColumns != null && bfColumns.contains(column.getName())) {
                 extras.add("BLOOM_FILTER");
             }
+            if (column.isAutoInc()) {
+                extras.add("AUTO_INCREMENT");
+            }
+            if (column.getGeneratedColumnInfo() != null) {
+                extras.add("STORED GENERATED");
+            }
+            if (!Strings.isNullOrEmpty(column.getExtraInfo())) {
+                extras.add(column.getExtraInfo());
+            }
             String extraStr = StringUtils.join(extras, ",");
 
-            List<String> rowList = Arrays.asList(column.getName(),
-                                                 column.getOriginType().toString(),
-                                                 column.isAllowNull() ? "Yes" : "No",
-                                                 ((Boolean) column.isKey()).toString(),
-                                                 column.getDefaultValue() == null
-                                                         ? FeConstants.null_string : column.getDefaultValue(),
-                                                 extraStr);
+            List<String> rowList = Lists.newArrayList(column.getDisplayName(),
+                    column.getOriginType().hideVersionForVersionColumn(
+                            true, showNestedComment, SqlModeHelper.hasNoBackSlashEscapes()),
+                    column.isAllowNull() ? "Yes" : "No",
+                    ((Boolean) column.isKey()).toString(),
+                    column.getDefaultValue() == null
+                            ? FeConstants.null_string : column.getDefaultValue(),
+                    extraStr);
+
+            for (String additionalColName : additionalColNames) {
+                switch (additionalColName.toLowerCase()) {
+                    case "comment":
+                        rowList.add(column.getComment());
+                        break;
+                    default:
+                        Preconditions.checkState(false, "Unknown additional column name: " + additionalColName);
+                        break;
+                }
+            }
             result.addRow(rowList);
         }
         return result;
     }
 
+    @Override
+    public ProcResult fetchResult() throws AnalysisException {
+        boolean showCommentInDescribe = ConnectContext.get() == null ? false
+                : ConnectContext.get().getSessionVariable().showColumnCommentInDescribe;
+        return createResult(this.schema, this.bfColumns,
+                showCommentInDescribe ? Lists.newArrayList(COMMENT_COLUMN_TITLE) : Lists.newArrayList());
+    }
 }

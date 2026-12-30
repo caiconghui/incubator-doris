@@ -19,42 +19,59 @@ package org.apache.doris.journal;
 
 import org.apache.doris.common.io.Writable;
 
+import java.io.IOException;
 import java.util.List;
 
 public interface Journal {
-    
+
     // Open the journal environment
     public void open();
-    
+
     // Roll Edit file or database
     public void rollJournal();
-    
-    // Get the newest journal id 
+
+    // Get the newest journal id
     public long getMaxJournalId();
-    
+
     // Get the oldest journal id
     public long getMinJournalId();
-    
+
     // Close the environment
     public void close();
-    
+
     // Get the journal which id = journalId
     public JournalEntity read(long journalId);
-    
+
     // Get all the journals whose id: fromKey <= id <= toKey
     // toKey = -1 means toKey = Long.Max_Value
     public JournalCursor read(long fromKey, long toKey);
-    
+
+    /**
+     * Same as read(fromKey, toKey)
+     * @param exitIfNotFound true: FE process will exit if journal not found; false: return null if journal not found
+     */
+    public JournalCursor read(long fromKey, long toKey, boolean exitIfNotFound);
+
     // Write a journal and sync to disk
-    public void write(short op, Writable writable);
-    
+    public long write(short op, Writable writable) throws IOException;
+
+    // Write a set of journal to disk in batch.
+    //
+    // Return the first id of the batched journals.
+    public long write(JournalBatch batch) throws IOException;
+
+    // Get current journal number
+    public long getJournalNum();
+
     // Delete journals whose max id is less than deleteToJournalId
     public void deleteJournals(long deleteJournalToId);
-    
+
     // Current db's min journal id - 1
     public long getFinalizedJournalId();
-    
+
     // Get all the dbs' name
     public List<Long> getDatabaseNames();
-    
+
+    public boolean exceedMaxJournalSize(short op, Writable writable) throws IOException;
+
 }

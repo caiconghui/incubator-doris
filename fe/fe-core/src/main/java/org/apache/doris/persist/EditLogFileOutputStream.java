@@ -61,8 +61,13 @@ public class EditLogFileOutputStream extends EditLogOutputStream {
     }
 
     public void write(short op, Writable writable) throws IOException {
-        write(op);
+        bufCurrent.writeShort(op);
         writable.write(bufCurrent);
+    }
+
+    public void write(short op, byte[] data) throws IOException {
+        bufCurrent.writeShort(op);
+        bufCurrent.write(data);
     }
 
     // Create empty edits logs file.
@@ -99,7 +104,7 @@ public class EditLogFileOutputStream extends EditLogOutputStream {
      */
     public void setReadyToFlush() throws IOException {
         assert bufReady.size() == 0 : "previous data is not flushed yet";
-        write(OperationType.OP_INVALID); // insert end-of-file marker
+        write(OperationType.OP_LOCAL_EOF); // insert end-of-file marker
         DataOutputBuffer tmp = bufReady;
         bufReady = bufCurrent;
         bufCurrent = tmp;
@@ -127,15 +132,15 @@ public class EditLogFileOutputStream extends EditLogOutputStream {
         long position = fc.position();
         if (position + 4096 >= fc.size()) {
             // use pre allocate , then file size will not be changed very time,
-            // so fsync need't upate file size every time. This is an optimization.
+            // so fsync needn't update file size every time. This is an optimization.
             long newSize = position + 1024 * 1024; // 1MB
             fill.position(0);
             fc.write(fill, newSize);
         }
     }
-    
+
     File getFile() {
         return file;
     }
-    
+
 }

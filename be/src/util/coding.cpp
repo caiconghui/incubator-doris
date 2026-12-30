@@ -2,7 +2,6 @@
 //  This source code is licensed under both the GPLv2 (found in the
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
-//
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
@@ -15,31 +14,31 @@ uint8_t* encode_varint32(uint8_t* dst, uint32_t v) {
     // Operate on characters as unsigneds
     static const int B = 128;
     if (v < (1 << 7)) {
-        *(dst++) = v;
+        *(dst++) = uint8_t(v);
     } else if (v < (1 << 14)) {
-        *(dst++) = v | B;
-        *(dst++) = v >> 7;
+        *(dst++) = uint8_t(v | B);
+        *(dst++) = uint8_t(v >> 7);
     } else if (v < (1 << 21)) {
-        *(dst++) = v | B;
-        *(dst++) = (v >> 7) | B;
-        *(dst++) = v >> 14;
+        *(dst++) = uint8_t(v | B);
+        *(dst++) = uint8_t((v >> 7) | B);
+        *(dst++) = uint8_t(v >> 14);
     } else if (v < (1 << 28)) {
-        *(dst++) = v | B;
-        *(dst++) = (v >> 7) | B;
-        *(dst++) = (v >> 14) | B;
-        *(dst++) = v >> 21;
+        *(dst++) = uint8_t(v | B);
+        *(dst++) = uint8_t((v >> 7) | B);
+        *(dst++) = uint8_t((v >> 14) | B);
+        *(dst++) = uint8_t(v >> 21);
     } else {
-        *(dst++) = v | B;
-        *(dst++) = (v >> 7) | B;
-        *(dst++) = (v >> 14) | B;
-        *(dst++) = (v >> 21) | B;
-        *(dst++) = v >> 28;
+        *(dst++) = uint8_t(v | B);
+        *(dst++) = uint8_t((v >> 7) | B);
+        *(dst++) = uint8_t((v >> 14) | B);
+        *(dst++) = uint8_t((v >> 21) | B);
+        *(dst++) = uint8_t(v >> 28);
     }
     return dst;
 }
 
 const uint8_t* decode_varint32_ptr_fallback(const uint8_t* p, const uint8_t* limit,
-                                         uint32_t* value) {
+                                            uint32_t* value) {
     uint32_t result = 0;
     for (uint32_t shift = 0; shift <= 28 && p < limit; shift += 7) {
         uint32_t byte = *p;
@@ -72,5 +71,4 @@ const uint8_t* decode_varint64_ptr(const uint8_t* p, const uint8_t* limit, uint6
     }
     return nullptr;
 }
-
-}
+} // namespace doris

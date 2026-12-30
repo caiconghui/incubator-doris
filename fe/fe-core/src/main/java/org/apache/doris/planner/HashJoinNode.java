@@ -14,100 +14,101 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/fe/src/main/java/org/apache/impala/HashJoinNode.java
+// and modified by Doris
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprSubstitutionMap;
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.JoinOperator;
-import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
-import org.apache.doris.analysis.SlotRef;
-import org.apache.doris.analysis.TableRef;
-import org.apache.doris.catalog.ColumnStats;
-import org.apache.doris.common.UserException;
+import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TEqJoinCondition;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.THashJoinNode;
+import org.apache.doris.thrift.TJoinDistributionType;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 
-import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
-
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Hash join between left child and right child.
  * The right child must be a leaf node, ie, can only materialize
  * a single input tuple.
  */
-public class HashJoinNode extends PlanNode {
-    private final static Logger LOG = LogManager.getLogger(HashJoinNode.class);
+public class HashJoinNode extends JoinNodeBase {
 
-    private final TableRef     innerRef;
-    private final JoinOperator joinOp;
     // predicates of the form 'a=b' or 'a<=>b'
-    private List<BinaryPredicate> eqJoinConjuncts = Lists.newArrayList();
+    private final List<BinaryPredicate> eqJoinConjuncts = Lists.newArrayList();
     // join conjuncts from the JOIN clause that aren't equi-join predicates
-    private  List<Expr> otherJoinConjuncts;
-    private boolean isPushDown;
+    private List<Expr> otherJoinConjuncts;
+
+    private List<Expr> markJoinConjuncts;
+
     private DistributionMode distrMode;
     private boolean isColocate = false; //the flag for colocate join
     private String colocateReason = ""; // if can not do colocate join, set reason here
 
-    public HashJoinNode(PlanNodeId id, PlanNode outer, PlanNode inner, TableRef innerRef,
-                        List<Expr> eqJoinConjuncts, List<Expr> otherJoinConjuncts) {
-        super(id, "HASH JOIN");
-        Preconditions.checkArgument(eqJoinConjuncts != null && !eqJoinConjuncts.isEmpty());
+    private final Set<SlotId> hashOutputSlotIds = Sets.newHashSet(); //init for nereids
+
+    // TODO: need review
+    private final Map<ExprId, SlotId> hashOutputExprSlotIdMap = Maps.newHashMap();
+
+    private final Expr matchCondition;
+
+    public HashJoinNode(PlanNodeId id, PlanNode outer, PlanNode inner, JoinOperator joinOp,
+            List<Expr> eqJoinConjuncts, List<Expr> otherJoinConjuncts, Expr matchCondition,
+            List<Expr> markJoinConjuncts, boolean isMarkJoin) {
+        super(id, "HASH JOIN", joinOp, isMarkJoin);
+        Preconditions.checkArgument((eqJoinConjuncts != null && !eqJoinConjuncts.isEmpty())
+                || (markJoinConjuncts != null && !markJoinConjuncts.isEmpty()));
         Preconditions.checkArgument(otherJoinConjuncts != null);
-        tupleIds.addAll(outer.getTupleIds());
-        tupleIds.addAll(inner.getTupleIds());
-        tblRefIds.addAll(outer.getTblRefIds());
-        tblRefIds.addAll(inner.getTblRefIds());
-        this.innerRef = innerRef;
-        this.joinOp = innerRef.getJoinOp();
+
+        if (joinOp.equals(JoinOperator.LEFT_ANTI_JOIN) || joinOp.equals(JoinOperator.LEFT_SEMI_JOIN)
+                || joinOp.equals(JoinOperator.NULL_AWARE_LEFT_ANTI_JOIN)) {
+            tupleIds.addAll(outer.getOutputTupleIds());
+        } else if (joinOp.equals(JoinOperator.RIGHT_ANTI_JOIN) || joinOp.equals(JoinOperator.RIGHT_SEMI_JOIN)) {
+            tupleIds.addAll(inner.getOutputTupleIds());
+        } else {
+            tupleIds.addAll(outer.getOutputTupleIds());
+            tupleIds.addAll(inner.getOutputTupleIds());
+        }
+
         for (Expr eqJoinPredicate : eqJoinConjuncts) {
             Preconditions.checkArgument(eqJoinPredicate instanceof BinaryPredicate);
-            this.eqJoinConjuncts.add((BinaryPredicate) eqJoinPredicate);
+            BinaryPredicate eqJoin = (BinaryPredicate) eqJoinPredicate;
+            this.eqJoinConjuncts.add(eqJoin);
         }
         this.distrMode = DistributionMode.NONE;
         this.otherJoinConjuncts = otherJoinConjuncts;
+        this.matchCondition = matchCondition;
+        this.markJoinConjuncts = markJoinConjuncts;
         children.add(outer);
         children.add(inner);
-        this.isPushDown = false;
-
-        // Inherits all the nullable tuple from the children
-        // Mark tuples that form the "nullable" side of the outer join as nullable.
-        nullableTupleIds.addAll(inner.getNullableTupleIds());
-        nullableTupleIds.addAll(outer.getNullableTupleIds());
-        if (joinOp.equals(JoinOperator.FULL_OUTER_JOIN)) {
-            nullableTupleIds.addAll(outer.getTupleIds());
-            nullableTupleIds.addAll(inner.getTupleIds());
-        } else if (joinOp.equals(JoinOperator.LEFT_OUTER_JOIN)) {
-            nullableTupleIds.addAll(inner.getTupleIds());
-        } else if (joinOp.equals(JoinOperator.RIGHT_OUTER_JOIN)) {
-            nullableTupleIds.addAll(outer.getTupleIds());
-        }
+        this.vIntermediateTupleDescList = Lists.newArrayList();
+        this.outputTupleDesc = null;
     }
 
     public List<BinaryPredicate> getEqJoinConjuncts() {
         return eqJoinConjuncts;
-    }
-
-    public JoinOperator getJoinOp() {
-        return joinOp;
-    }
-
-    public TableRef getInnerRef() {
-        return innerRef;
     }
 
     public DistributionMode getDistributionMode() {
@@ -118,8 +119,8 @@ public class HashJoinNode extends PlanNode {
         this.distrMode = distrMode;
     }
 
-    public boolean isColocate() {
-        return isColocate;
+    public boolean isBucketShuffle() {
+        return distrMode.equals(DistributionMode.BUCKET_SHUFFLE);
     }
 
     public void setColocate(boolean colocate, String reason) {
@@ -127,126 +128,30 @@ public class HashJoinNode extends PlanNode {
         colocateReason = reason;
     }
 
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        assignConjuncts(analyzer);
-
-        // Set smap to the combined children's smaps and apply that to all conjuncts_.
-        createDefaultSmap(analyzer);
-
-        computeStats(analyzer);
-        //assignedConjuncts = analyzr.getAssignedConjuncts();
-
-        ExprSubstitutionMap combinedChildSmap = getCombinedChildWithoutTupleIsNullSmap();
-        List<Expr> newEqJoinConjuncts =
-                Expr.substituteList(eqJoinConjuncts, combinedChildSmap, analyzer, false);
-        eqJoinConjuncts = newEqJoinConjuncts.stream()
-                .map(entity -> (BinaryPredicate) entity).collect(Collectors.toList());
-        otherJoinConjuncts =
-                Expr.substituteList(otherJoinConjuncts, combinedChildSmap, analyzer, false);
+    public boolean isColocate() {
+        return isColocate;
     }
 
     @Override
-    public void computeStats(Analyzer analyzer) {
-        super.computeStats(analyzer);
-
-        // For a join between child(0) and child(1), we look for join conditions "L.c = R.d"
-        // (with L being from child(0) and R from child(1)) and use as the cardinality
-        // estimate the maximum of
-        //   child(0).cardinality * R.cardinality / # distinct values for R.d
-        //     * child(1).cardinality / R.cardinality
-        // across all suitable join conditions, which simplifies to
-        //   child(0).cardinality * child(1).cardinality / # distinct values for R.d
-        // The reasoning is that
-        // - each row in child(0) joins with R.cardinality/#DV_R.d rows in R
-        // - each row in R is 'present' in child(1).cardinality / R.cardinality rows in
-        //   child(1)
-        //
-        // This handles the very frequent case of a fact table/dimension table join
-        // (aka foreign key/primary key join) if the primary key is a single column, with
-        // possible additional predicates against the dimension table. An example:
-        // FROM FactTbl F JOIN Customers C D ON (F.cust_id = C.id) ... WHERE C.region = 'US'
-        // - if there are 5 regions, the selectivity of "C.region = 'US'" would be 0.2
-        //   and the output cardinality of the Customers scan would be 0.2 * # rows in
-        //   Customers
-        // - # rows in Customers == # of distinct values for Customers.id
-        // - the output cardinality of the join would be F.cardinality * 0.2
-
-        long maxNumDistinct = 0;
-        for (BinaryPredicate eqJoinPredicate : eqJoinConjuncts) {
-            Expr lhsJoinExpr = eqJoinPredicate.getChild(0);
-            Expr rhsJoinExpr = eqJoinPredicate.getChild(1);
-            if (lhsJoinExpr.unwrapSlotRef() == null) {
-                continue;
-            }
-            SlotRef rhsSlotRef = rhsJoinExpr.unwrapSlotRef();
-            if (rhsSlotRef == null) {
-                continue;
-            }
-            SlotDescriptor slotDesc = rhsSlotRef.getDesc();
-            if (slotDesc == null) {
-                continue;
-            }
-            ColumnStats stats = slotDesc.getStats();
-            if (!stats.hasNumDistinctValues()) {
-                continue;
-            }
-            long numDistinct = stats.getNumDistinctValues();
-            // TODO rownum
-            //Table rhsTbl = slotDesc.getParent().getTableFamilyGroup().getBaseTable();
-            // if (rhsTbl != null && rhsTbl.getNumRows() != -1) {
-                // we can't have more distinct values than rows in the table, even though
-                // the metastore stats may think so
-                // LOG.info(
-                //   "#distinct=" + numDistinct + " #rows=" + Long.toString(rhsTbl.getNumRows()));
-                // numDistinct = Math.min(numDistinct, rhsTbl.getNumRows());
-            // }
-            maxNumDistinct = Math.max(maxNumDistinct, numDistinct);
-            LOG.debug("min slotref: {}, #distinct: {}", rhsSlotRef.toSql(), numDistinct);
-        }
-
-        if (maxNumDistinct == 0) {
-            // if we didn't find any suitable join predicates or don't have stats
-            // on the relevant columns, we very optimistically assume we're doing an
-            // FK/PK join (which doesn't alter the cardinality of the left-hand side)
-            cardinality = getChild(0).cardinality;
-        } else {
-            cardinality = Math.round((double) getChild(0).cardinality * (double) getChild(
-                1).cardinality / (double) maxNumDistinct);
-            LOG.debug("lhs card: {}, rhs card: {}", getChild(0).cardinality, getChild(1).cardinality);
-        }
-        LOG.debug("stats HashJoin: cardinality {}", cardinality);
+    public boolean requiresShuffleForCorrectness() {
+        // BE: HashJoinBuild/Probe.is_shuffled_operator() = PARTITIONED || BUCKET_SHUFFLE || COLOCATE.
+        // (BROADCAST and NONE are not shuffled — they don't depend on hash distribution.)
+        return distrMode == DistributionMode.PARTITIONED
+                || distrMode == DistributionMode.BUCKET_SHUFFLE
+                || isColocate;
     }
 
-    @Override
-    protected String debugString() {
-        return MoreObjects.toStringHelper(this).add("eqJoinConjuncts",
-          eqJoinConjunctsDebugString()).addValue(super.debugString()).toString();
+    public Map<ExprId, SlotId> getHashOutputExprSlotIdMap() {
+        return hashOutputExprSlotIdMap;
     }
 
-    private String eqJoinConjunctsDebugString() {
-        MoreObjects.ToStringHelper helper = MoreObjects.toStringHelper(this);
-        for (BinaryPredicate expr : eqJoinConjuncts) {
-            helper.add("lhs", expr.getChild(0)).add("rhs", expr.getChild(1));
-        }
-        return helper.toString();
+    public Set<SlotId> getHashOutputSlotIds() {
+        return hashOutputSlotIds;
     }
 
-    @Override
-    public void getMaterializedIds(Analyzer analyzer, List<SlotId> ids) {
-        super.getMaterializedIds(analyzer, ids);
-        // we also need to materialize everything referenced by eqJoinConjuncts
-        // and otherJoinConjuncts
-        for (Expr eqJoinPredicate : eqJoinConjuncts) {
-            eqJoinPredicate.getIds(null, ids);
-        }
-        for (Expr e : otherJoinConjuncts) {
-            e.getIds(null, ids);
-        }
-    }
-
-    public void setIsPushDown(boolean isPushDown) {
-        this.isPushDown = isPushDown;
+    //nereids only
+    public void addSlotIdToHashOutputSlotIds(SlotId slotId) {
+        hashOutputSlotIds.add(slotId);
     }
 
     @Override
@@ -254,65 +159,305 @@ public class HashJoinNode extends PlanNode {
         msg.node_type = TPlanNodeType.HASH_JOIN_NODE;
         msg.hash_join_node = new THashJoinNode();
         msg.hash_join_node.join_op = joinOp.toThrift();
+        msg.hash_join_node.setIsBroadcastJoin(distrMode == DistributionMode.BROADCAST);
+        msg.hash_join_node.setIsMark(isMarkJoin());
         for (BinaryPredicate eqJoinPredicate : eqJoinConjuncts) {
-            TEqJoinCondition eqJoinCondition = new TEqJoinCondition(eqJoinPredicate.getChild(0).treeToThrift(),
-                    eqJoinPredicate.getChild(1).treeToThrift());
-            eqJoinCondition.setOpcode(eqJoinPredicate.getOp().getOpcode());
-            msg.hash_join_node.addToEq_join_conjuncts(eqJoinCondition);
+            TEqJoinCondition eqJoinCondition = new TEqJoinCondition(
+                    ExprToThriftVisitor.treeToThrift(eqJoinPredicate.getChild(0)),
+                    ExprToThriftVisitor.treeToThrift(eqJoinPredicate.getChild(1)));
+            eqJoinCondition.setOpcode(ExprToThriftVisitor.toThriftOpcode(eqJoinPredicate.getOp()));
+            msg.hash_join_node.addToEqJoinConjuncts(eqJoinCondition);
         }
         for (Expr e : otherJoinConjuncts) {
-            msg.hash_join_node.addToOther_join_conjuncts(e.treeToThrift());
+            msg.hash_join_node.addToOtherJoinConjuncts(ExprToThriftVisitor.treeToThrift(e));
         }
-        msg.hash_join_node.setIs_push_down(isPushDown);
+        if (matchCondition != null) {
+            Preconditions.checkState(joinOp == JoinOperator.ASOF_LEFT_OUTER_JOIN
+                    || joinOp == JoinOperator.ASOF_LEFT_INNER_JOIN, "match condition is not allowed in " + joinOp);
+            msg.hash_join_node.setMatchCondition(ExprToThriftVisitor.treeToThrift(matchCondition));
+        }
+
+        if (markJoinConjuncts != null) {
+            if (eqJoinConjuncts.isEmpty()) {
+                Preconditions.checkState(joinOp == JoinOperator.NULL_AWARE_LEFT_SEMI_JOIN
+                        || joinOp == JoinOperator.NULL_AWARE_LEFT_ANTI_JOIN);
+                // because eqJoinConjuncts mustn't be empty in thrift
+                // we have to use markJoinConjuncts instead
+                for (Expr e : markJoinConjuncts) {
+                    Preconditions.checkState(e instanceof BinaryPredicate,
+                            "mark join conjunct must be BinaryPredicate");
+                    TEqJoinCondition eqJoinCondition = new TEqJoinCondition(
+                            ExprToThriftVisitor.treeToThrift(e.getChild(0)),
+                            ExprToThriftVisitor.treeToThrift(e.getChild(1)));
+                    eqJoinCondition.setOpcode(ExprToThriftVisitor.toThriftOpcode(((BinaryPredicate) e).getOp()));
+                    msg.hash_join_node.addToEqJoinConjuncts(eqJoinCondition);
+                }
+            } else {
+                for (Expr e : markJoinConjuncts) {
+                    msg.hash_join_node.addToMarkJoinConjuncts(ExprToThriftVisitor.treeToThrift(e));
+                }
+            }
+        }
+
+        if (hashOutputSlotIds != null) {
+            for (SlotId slotId : hashOutputSlotIds) {
+                msg.hash_join_node.addToHashOutputSlotIds(slotId.asInt());
+            }
+        }
+
+        if (vIntermediateTupleDescList != null) {
+            for (TupleDescriptor tupleDescriptor : vIntermediateTupleDescList) {
+                msg.hash_join_node.addToVintermediateTupleIdList(tupleDescriptor.getId().asInt());
+            }
+        }
+        msg.hash_join_node.setDistType(isColocate ? TJoinDistributionType.COLOCATE : distrMode.toThrift());
     }
 
     @Override
-    protected String getNodeExplainString(String detailPrefix, TExplainLevel detailLevel) {
-        String distrModeStr =
-          (distrMode != DistributionMode.NONE) ? (" (" + distrMode.toString() + ")") : "";
-        StringBuilder output = new StringBuilder().append(
-          detailPrefix + "join op: " + joinOp.toString() + distrModeStr + "\n").append(
-          detailPrefix + "hash predicates:\n");
-
-        output.append(detailPrefix + "colocate: " + isColocate + (isColocate? "" : ", reason: " + colocateReason) + "\n");
+    public String getNodeExplainString(String detailPrefix, TExplainLevel detailLevel) {
+        String distrModeStr = "";
+        if (isColocate) {
+            distrModeStr = "COLOCATE[" + colocateReason + "]";
+        } else {
+            distrModeStr = distrMode.toString();
+        }
+        StringBuilder output =
+                new StringBuilder().append(detailPrefix).append("join op: ").append(joinOp.toString()).append("(")
+                        .append(distrModeStr).append(")").append("[").append(colocateReason).append("]\n");
+        if (detailLevel == TExplainLevel.BRIEF) {
+            output.append(detailPrefix).append(
+                    String.format("cardinality=%,d", cardinality)).append("\n");
+            return output.toString();
+        }
 
         for (BinaryPredicate eqJoinPredicate : eqJoinConjuncts) {
-            output.append(detailPrefix).append("equal join conjunct: ").append(eqJoinPredicate.toSql() +  "\n");
+            output.append(detailPrefix).append("equal join conjunct: ")
+                    .append(eqJoinPredicate.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append("\n");
         }
         if (!otherJoinConjuncts.isEmpty()) {
-            output.append(detailPrefix + "other join predicates: ").append(
-              getExplainString(otherJoinConjuncts) + "\n");
+            output.append(detailPrefix).append("other join predicates: ")
+                    .append(getExplainString(otherJoinConjuncts)).append("\n");
+        }
+        if (matchCondition != null) {
+            output.append(detailPrefix).append("match condition: ")
+                    .append(matchCondition.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append("\n");
+        }
+        if (markJoinConjuncts != null && !markJoinConjuncts.isEmpty()) {
+            output.append(detailPrefix).append("mark join predicates: ")
+                    .append(getExplainString(markJoinConjuncts)).append("\n");
         }
         if (!conjuncts.isEmpty()) {
-            output.append(detailPrefix + "other predicates: ").append(
-              getExplainString(conjuncts) + "\n");
+            output.append(detailPrefix).append("other predicates: ").append(getExplainString(conjuncts)).append("\n");
+        }
+
+        output.append(detailPrefix).append(String.format("cardinality=%,d", cardinality)).append("\n");
+        if (outputTupleDesc != null) {
+            output.append(detailPrefix).append("vec output tuple id: ").append(outputTupleDesc.getId()).append("\n");
+        }
+        if (outputTupleDesc != null) {
+            output.append(detailPrefix).append("output tuple id: ").append(outputTupleDesc.getId()).append("\n");
+        }
+        if (vIntermediateTupleDescList != null) {
+            output.append(detailPrefix).append("vIntermediate tuple ids: ");
+            for (TupleDescriptor tupleDescriptor : vIntermediateTupleDescList) {
+                output.append(tupleDescriptor.getId()).append(" ");
+            }
+            output.append("\n");
+        }
+        if (outputSlotIds != null) {
+            output.append(detailPrefix).append("output slot ids: ");
+            for (SlotId slotId : outputSlotIds) {
+                output.append(slotId).append(" ");
+            }
+            output.append("\n");
+        }
+        if (hashOutputSlotIds != null) {
+            output.append(detailPrefix).append("hash output slot ids: ");
+            for (SlotId slotId : hashOutputSlotIds) {
+                output.append(slotId).append(" ");
+            }
+            output.append("\n");
+        }
+        if (detailLevel == TExplainLevel.VERBOSE) {
+            output.append(detailPrefix).append("isMarkJoin: ").append(isMarkJoin()).append("\n");
         }
         return output.toString();
     }
 
+    /**
+     * Used by nereids.
+     */
+    public void setOtherJoinConjuncts(List<Expr> otherJoinConjuncts) {
+        this.otherJoinConjuncts = otherJoinConjuncts;
+    }
+
+    public void setMarkJoinConjuncts(List<Expr> markJoinConjuncts) {
+        this.markJoinConjuncts = markJoinConjuncts;
+    }
+
+    public List<Expr> getOtherJoinConjuncts() {
+        return otherJoinConjuncts;
+    }
+
+    public List<Expr> getMarkJoinConjuncts() {
+        return markJoinConjuncts;
+    }
+
     @Override
-    public int getNumInstances() {
-        return Math.max(children.get(0).getNumInstances(), children.get(1).getNumInstances());
-    }
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
 
-    public boolean isShuffleJoin() {
-        return distrMode == DistributionMode.PARTITIONED;
-    }
+        LocalExchangeTypeRequire probeSideRequire;
+        LocalExchangeTypeRequire buildSideRequire;
+        LocalExchangeType outputType = null;
 
-    enum DistributionMode {
-        NONE("NONE"),
-        BROADCAST("BROADCAST"),
-        PARTITIONED("PARTITIONED");
-
-        private final String description;
-
-        private DistributionMode(String descr) {
-            this.description = descr;
+        if (joinOp == JoinOperator.NULL_AWARE_LEFT_ANTI_JOIN) {
+            buildSideRequire = probeSideRequire = LocalExchangeTypeRequire.noRequire();
+            outputType = LocalExchangeType.NOOP;
+        } else if (distrMode == DistributionMode.BROADCAST) {
+            // BE HashJoinProbeOperatorX::required_data_distribution (probe side):
+            //   enable_broadcast_join_force_passthrough ? PASSTHROUGH
+            //     : (_child->is_serial_operator() ? PASSTHROUGH : NOOP)
+            // We mirror the force-passthrough session variable to match BE.  NOTE: for a
+            // *non-serial* probe this is currently a no-op — enforceRequire only inserts a
+            // PASSTHROUGH local exchange to fan a serial (1-task) source out to N tasks; an
+            // already-N-task source satisfies passthrough so no exchange is added (verified on
+            // a 4-BE cluster: identical plan and results vs BE-native, no crash).  Keeping the
+            // check matches BE's intent and is in place should the framework later force the
+            // exchange; a true rebalance of a non-serial probe is a perf-only follow-up.
+            // getConnectContext() can be null (unit-test mocks); treat as no force.
+            boolean forcePassthrough = translatorContext.getConnectContext() != null
+                    && translatorContext.getConnectContext().getSessionVariable()
+                            .enableBroadcastJoinForcePassthrough;
+            boolean probeChildSerial = children.get(0).isSerialOperatorOnBe(
+                    translatorContext.getConnectContext());
+            boolean buildChildSerial = children.get(1).isSerialOperatorOnBe(
+                    translatorContext.getConnectContext());
+            boolean probePassthrough = forcePassthrough || probeChildSerial;
+            probeSideRequire = probePassthrough
+                    ? LocalExchangeTypeRequire.requirePassthrough()
+                    : LocalExchangeTypeRequire.noRequire();
+            buildSideRequire = buildChildSerial
+                    ? (translatorContext.getConnectContext() == null
+                            || translatorContext.getConnectContext().getSessionVariable()
+                                    .enableShareHashTableForBroadcastJoin
+                            ? LocalExchangeTypeRequire.requirePassToOne()
+                            : LocalExchangeTypeRequire.requireBroadcast())
+                    : LocalExchangeTypeRequire.noRequire();
+            // For serial or force-passthrough probe: output is PASSTHROUGH.
+            // For a non-serial probe without the flag: propagate the probe's distribution.
+            outputType = probePassthrough ? LocalExchangeType.PASSTHROUGH : null;
+        } else if (isColocate() || isBucketShuffle()) {
+            if (canUpgradeBucketToLocalHash(translatorContext, parentRequire)) {
+                // Bucket → local-hash parallelism upgrade (bucket-to-hash upgrade): the fragment
+                // has noticeably more instances than buckets-with-data (see
+                // AddLocalExchange.isBucketUpgradeEligible) and nothing above this join needs
+                // bucket alignment — re-distribute both sides by their distribute keys with
+                // LOCAL_EXECUTION_HASH_SHUFFLE so the join runs at full instance parallelism
+                // instead of being capped at bucket count.  The LE keys come from
+                // childrenDistributeExprLists (pairwise-aligned per side, a subset of the
+                // equi-join keys), so both sides keep hashing the same values and the
+                // per-instance build/probe pairing stays correct.
+                //
+                // requireSpecific (not requireHash) on purpose: the children's
+                // BUCKET_HASH_SHUFFLE output must NOT satisfy this require, otherwise no LE
+                // is inserted and the join stays bucket-capped.
+                //
+                // Mark direct children so a stacked bucket join below keeps its BUCKET
+                // requires: if it also upgraded, its LOCAL hash output (keyed by ITS join
+                // keys) would type-satisfy our requireSpecific(LOCAL_EXECUTION_HASH) and
+                // suppress the LE that re-aligns data to OUR keys → wrong results.
+                translatorContext.setHasBucketUpgradedAncestor(children.get(0), true);
+                translatorContext.setHasBucketUpgradedAncestor(children.get(1), true);
+                probeSideRequire = LocalExchangeTypeRequire.requireSpecific(
+                        LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+                buildSideRequire = LocalExchangeTypeRequire.requireSpecific(
+                        LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+                // Whole-chain upgrade: a stacked bucket join below an upgraded one also
+                // upgrades (16-way instead of bucket-capped), but must NOT let its LOCAL
+                // hash claim type-satisfy the upper join's requireSpecific(LOCAL) — the
+                // keys may differ (each level hashes its own distribute exprs). Claim NOOP
+                // so the upper join always inserts its own re-align LE; that LE existed in
+                // the bucket world too (bucket claim never satisfied LOCAL require), so
+                // the chain upgrade is pure parallelism gain.
+                outputType = translatorContext.hasBucketUpgradedAncestor(this)
+                        ? LocalExchangeType.NOOP
+                        : null; // null: derived from probeResult.second below
+            } else {
+                probeSideRequire = LocalExchangeTypeRequire.requireBucketHash();
+                // For BUCKET_SHUFFLE with serial build child: use requireBucketHash() (not
+                // requirePassToOne()). Unlike BROADCAST joins, BUCKET_SHUFFLE has no shared
+                // hash table mechanism — PASS_TO_ONE routes all data to task 0 while tasks 1..N-1
+                // build empty hash tables, losing rows. BUCKET_HASH_SHUFFLE correctly distributes
+                // build data by bucket to match the probe side's bucket distribution.
+                // The serial exchange returns NOOP, so enforceRequire() will insert a
+                // BUCKET_HASH_SHUFFLE local exchange (with PASSTHROUGH fan-out for heavy-ops
+                // bottleneck avoidance).
+                buildSideRequire = LocalExchangeTypeRequire.requireBucketHash();
+                outputType = AddLocalExchange.resolveExchangeType(
+                        LocalExchangeTypeRequire.requireBucketHash());
+            }
+        } else {
+            // PARTITIONED (shuffle) join: both sides enter via global hash exchange.
+            // Require GLOBAL specifically so that any inserted exchange uses the same
+            // instance mapping as the cross-fragment exchange. LOCAL hash has a different
+            // modulus (per-BE instance count vs total instance count) and would cause
+            // join mismatches (cross-fragment exchange key mismatch).
+            //
+            // Exception: serial source (use_serial_exchange=true + pooling). The serial
+            // exchange sends to a single BE so shuffle_idx_to_instance_idx has only one
+            // entry — GLOBAL hash would route data to non-existent indices (serial source global hash fallback).
+            // Fall back to generic requireHash() which resolves to LOCAL, matching BE's
+            // _use_serial_source behavior.
+            boolean serialSource = fragment != null
+                    && fragment.useSerialSource(translatorContext.getConnectContext());
+            buildSideRequire = probeSideRequire = serialSource
+                    ? LocalExchangeTypeRequire.requireHash()
+                    : LocalExchangeTypeRequire.requireGlobalExecutionHash();
+            outputType = null; // derived from probeResult.second below
         }
 
-        @Override
-        public String toString() {
-            return description;
+        Pair<PlanNode, LocalExchangeType> probeResult = enforceRequire(
+                translatorContext, children.get(0), 0, probeSideRequire);
+        Pair<PlanNode, LocalExchangeType> buildResult = enforceRequire(
+                translatorContext, children.get(1), 1, buildSideRequire);
+        this.children = Lists.newArrayList(probeResult.first, buildResult.first);
+        if (outputType == null) {
+            outputType = probeResult.second;
         }
+        return Pair.of(this, outputType);
+    }
+
+    @Override
+    protected boolean shouldResetSerialFlagForChild(int childIndex) {
+        return childIndex == 1;
+    }
+
+    /**
+     * Whether this bucket-shuffle / colocate join may upgrade its children requires from
+     * BUCKET_HASH_SHUFFLE to LOCAL_EXECUTION_HASH_SHUFFLE for higher parallelism:
+     * <ul>
+     *   <li>the fragment passed the numeric gate (instances vs buckets-with-data × ratio),
+     *       computed once per fragment in {@code AddLocalExchange};</li>
+     *   <li>stacked bucket joins below an upgraded one also upgrade, but report NOOP
+     *       output so the upper join's re-align LE is always inserted — see the
+     *       whole-chain note in {@code enforceAndDeriveLocalExchange};</li>
+     *   <li>the parent does not require bucket distribution of our output (an upper
+     *       bucket join's probe/build require — upgrading here would break the bucket
+     *       alignment it depends on);</li>
+     *   <li>both sides have non-empty distribute exprs — they become the LOCAL hash LE
+     *       keys, an exprs-less hash exchange would be meaningless.</li>
+     * </ul>
+     */
+    private boolean canUpgradeBucketToLocalHash(PlanTranslatorContext translatorContext,
+            LocalExchangeTypeRequire parentRequire) {
+        if (!translatorContext.isCurrentFragmentBucketUpgradeEligible()
+                || parentRequire.preferType() == LocalExchangeType.BUCKET_HASH_SHUFFLE) {
+            return false;
+        }
+        List<Expr> probeExprs = getChildDistributeExprList(0);
+        List<Expr> buildExprs = getChildDistributeExprList(1);
+        return probeExprs != null && !probeExprs.isEmpty()
+                && buildExprs != null && !buildExprs.isEmpty();
     }
 }

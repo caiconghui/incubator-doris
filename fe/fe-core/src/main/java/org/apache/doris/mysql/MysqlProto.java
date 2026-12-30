@@ -17,101 +17,71 @@
 
 package org.apache.doris.mysql;
 
-import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.catalog.Catalog;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
-import org.apache.doris.mysql.privilege.UserResource;
+import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.qe.ConnectContextUtil;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.tls.server.TlsProtocolSet;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.Lists;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.List;
+import java.util.Optional;
 
 // MySQL protocol util
 public class MysqlProto {
     private static final Logger LOG = LogManager.getLogger(MysqlProto.class);
+    public static final boolean SERVER_USE_SSL =
+            (Config.enable_tls && TlsProtocolSet.isProtocolIncluded(TlsProtocolSet.Protocol.MYSQL))
+                    || Config.enable_ssl;
+    private static final String CLIENT_CLOSED_CONNECTION_DURING_HANDSHAKE =
+            "Client closed connection during handshake";
 
-    // scramble: data receive from server.
-    // randomString: data send by server in plug-in data field
-    // user_name#HIGH@cluster_name
-    private static boolean authenticate(ConnectContext context, byte[] scramble, byte[] randomString, String user) {
+    private static boolean failHandshake(ConnectContext context, String errMsg) {
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("{}: remote={}", errMsg, context.getMysqlChannel().getRemoteHostPortString());
+        }
+        context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, errMsg);
+        return false;
+    }
+
+
+    private static String parseUser(ConnectContext context, byte[] scramble, String user) {
         String usePasswd = scramble.length == 0 ? "NO" : "YES";
-        
+
         String tmpUser = user;
         if (tmpUser == null || tmpUser.isEmpty()) {
-            ErrorReport.report(ErrorCode.ERR_ACCESS_DENIED_ERROR, "", usePasswd);
-            return false;
+            ErrorReport.report(ErrorCode.ERR_ACCESS_DENIED_ERROR, "anonym@" + context.getRemoteIP(), usePasswd);
+            return null;
         }
 
-        // check cluster, user name may contains cluster name or cluster id.
-        // eg:
-        // user_name@cluster_name
-        String clusterName = "";
-        String[] strList = tmpUser.split("@", 2);
-        if (strList.length > 1) {
-            tmpUser = strList[0];
-            clusterName = strList[1];
-            try {
-                // if cluster does not exist and it is not a valid cluster id, authenticate failed
-                if (Catalog.getCurrentCatalog().getCluster(clusterName) == null 
-                        && Integer.valueOf(strList[1]) != context.getCatalog().getClusterId()) {
-                    ErrorReport.report(ErrorCode.ERR_UNKNOWN_CLUSTER_ID, strList[1]);
-                    return false;
-                }
-            } catch (Throwable e) {
-                ErrorReport.report(ErrorCode.ERR_UNKNOWN_CLUSTER_ID, strList[1]);
-                return false;
-            }
-        }
-        if (Strings.isNullOrEmpty(clusterName)) {
-            clusterName = SystemInfoService.DEFAULT_CLUSTER;
-        }
-        context.setCluster(clusterName);
-
-        // check resource group level. user name may contains resource group level.
+        // check workload group level. user name may contains workload group level.
         // eg:
         // ...@user_name#HIGH
-        // set resource group if it is valid, or just ignore it
-        strList = tmpUser.split("#", 2);
+        // set workload group if it is valid, or just ignore it
+        String[] strList = tmpUser.split("#", 2);
         if (strList.length > 1) {
             tmpUser = strList[0];
-            if (UserResource.isValidGroup(strList[1])) {
-                context.getSessionVariable().setResourceGroup(strList[1]);
-            }
         }
-        
-        LOG.debug("parse cluster: {}", clusterName);
-        String qualifiedUser = ClusterNamespace.getFullName(clusterName, tmpUser);
-        String remoteIp = context.getMysqlChannel().getRemoteIp();
 
-        List<UserIdentity> currentUserIdentity = Lists.newArrayList();
-        if (!Catalog.getCurrentCatalog().getAuth().checkPassword(qualifiedUser, remoteIp,
-                scramble, randomString, currentUserIdentity)) {
-            ErrorReport.report(ErrorCode.ERR_ACCESS_DENIED_ERROR, qualifiedUser, usePasswd);
-            return false;
-        }
-       
-        context.setCurrentUserIdentity(currentUserIdentity.get(0));
-        context.setQualifiedUser(qualifiedUser);
-        return true;
+        return tmpUser;
     }
 
     // send response packet(OK/EOF/ERR).
     // before call this function, should set information in state of ConnectContext
     public static void sendResponsePacket(ConnectContext context) throws IOException {
-        MysqlSerializer serializer = context.getSerializer();
         MysqlChannel channel = context.getMysqlChannel();
+        MysqlSerializer serializer = channel.getSerializer();
         MysqlPacket packet = context.getState().toResponsePacket();
 
         // send response packet to client
@@ -129,22 +99,95 @@ public class MysqlProto {
      * IOException:
      */
     public static boolean negotiate(ConnectContext context) throws IOException {
-        MysqlSerializer serializer = context.getSerializer();
         MysqlChannel channel = context.getMysqlChannel();
+        MysqlSerializer serializer = channel.getSerializer();
         context.getState().setOk();
 
         // Server send handshake packet to client.
         serializer.reset();
         MysqlHandshakePacket handshakePacket = new MysqlHandshakePacket(context.getConnectionId());
         handshakePacket.writeTo(serializer);
-        channel.sendAndFlush(serializer.toByteBuffer());
-
-        // Server receive authenticate packet from client.
-        ByteBuffer handshakeResponse = channel.fetchOnePacket();
-        if (handshakeResponse == null) {
-            // receive response failed.
+        context.setMysqlHandshakePacket(handshakePacket);
+        try {
+            channel.sendAndFlush(serializer.toByteBuffer());
+        } catch (IOException e) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Send and flush channel exception, ignore.", e);
+            }
             return false;
         }
+
+        // Server receive request packet from client, we need to determine which request type it is.
+        ByteBuffer clientRequestPacket = channel.fetchOnePacket();
+        if (clientRequestPacket == null) {
+            return failHandshake(context, CLIENT_CLOSED_CONNECTION_DURING_HANDSHAKE);
+        }
+        MysqlCapability capability = new MysqlCapability(MysqlProto.readLowestInt4(clientRequestPacket));
+
+        // Server receive SSL connection request packet from client.
+        ByteBuffer sslConnectionRequest;
+        // Server receive authenticate packet from client.
+        ByteBuffer handshakeResponse;
+
+        if (capability.isClientUseSsl()) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("client is using ssl connection.");
+            }
+            // During development, we set SSL mode to true by default.
+            if (SERVER_USE_SSL) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("server is also using ssl connection. Will use ssl mode for data exchange.");
+                }
+                MysqlSslContext mysqlSslContext = context.getMysqlSslContext();
+                mysqlSslContext.init();
+                channel.initSslBuffer();
+                sslConnectionRequest = clientRequestPacket;
+                MysqlSslPacket sslPacket = new MysqlSslPacket();
+                if (!sslPacket.readFrom(sslConnectionRequest)) {
+                    ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
+                    sendResponsePacket(context);
+                    return false;
+                }
+                // try to establish ssl connection.
+                try {
+                    // set channel to handshake mode to process data packet as ssl packet.
+                    channel.setSslHandshaking(true);
+                    // The ssl handshake phase still uses plaintext.
+                    if (!mysqlSslContext.sslExchange(channel)) {
+                        ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
+                        sendResponsePacket(context);
+                        return false;
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                // if the exchange is successful, the channel will switch to ssl communication mode
+                // which means all data after this moment will be ciphertext.
+
+                // Set channel mode to ssl mode to handle socket packet in ssl format.
+                channel.setSslMode(true);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("switch to ssl mode.");
+                }
+                handshakeResponse = channel.fetchOnePacket();
+            } else {
+                context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR,
+                        "Client requested TLS/SSL, but Doris FE MySQL SSL is disabled");
+                sendResponsePacket(context);
+                return false;
+            }
+        } else {
+            handshakeResponse = clientRequestPacket;
+        }
+
+        if (handshakeResponse == null) {
+            return failHandshake(context, CLIENT_CLOSED_CONNECTION_DURING_HANDSHAKE);
+        }
+        // we do not save client capability to context, so here we save CLIENT_MULTI_STATEMENTS to MysqlChannel
+        if (capability.isClientMultiStatements()) {
+            context.getMysqlChannel().setClientMultiStatements();
+        }
+
         MysqlAuthPacket authPacket = new MysqlAuthPacket();
         if (!authPacket.readFrom(handshakeResponse)) {
             ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
@@ -159,37 +202,85 @@ public class MysqlProto {
             sendResponsePacket(context);
             return false;
         }
+
         // change the capability of serializer
-        context.setCapability(context.getServerCapability());
+        context.setCapability(new MysqlCapability(context.getServerCapability().getFlags()
+                & authPacket.getCapability().getFlags()));
+        if (context.getCapability().isDeprecatedEOF()) {
+            channel.setClientDeprecatedEOF();
+        }
         serializer.setCapability(context.getCapability());
 
-        // NOTE: when we behind proxy, we need random string sent by proxy.
-        byte[] randomString = handshakePacket.getAuthPluginData();
-        if (Config.proxy_auth_enable && authPacket.getRandomString() != null) {
-            randomString = authPacket.getRandomString();
+        String qualifiedUser = parseUser(context, authPacket.getAuthResponse(), authPacket.getUser());
+        if (qualifiedUser == null) {
+            sendResponsePacket(context);
+            return false;
         }
-        // check authenticate
-        if (!authenticate(context, authPacket.getAuthResponse(), randomString, authPacket.getUser())) {
+
+        //  authenticate
+        if (!Env.getCurrentEnv().getAuthenticatorManager()
+                .authenticate(context, qualifiedUser, channel, serializer, authPacket, handshakePacket)) {
+            if (context.getState().getStateType() == QueryState.MysqlStateType.ERR && !channel.isSend()) {
+                sendResponsePacket(context);
+            }
+            return false;
+        }
+        context.setConnectAttributes(authPacket.getConnectAttributes());
+        if (!initializeNamespace(context, authPacket.getDb())) {
+            return false;
+        }
+
+        // set resource tag if has
+        context.setComputeGroup(Env.getCurrentEnv().getAuth().getComputeGroup(qualifiedUser));
+        return true;
+    }
+
+    private static boolean initializeNamespace(ConnectContext context, String db) throws IOException {
+        if (context.isPasswordResetRequired()) {
+            // Keep bootstrap logins in the internal namespace until the password is set.
+            if (Strings.isNullOrEmpty(db)) {
+                return true;
+            }
+            context.getState().setError(ErrorCode.ERR_MUST_CHANGE_PASSWORD,
+                    ErrorCode.ERR_MUST_CHANGE_PASSWORD.formatErrorMsg());
+            sendResponsePacket(context);
+            return false;
+        }
+
+        // try to change catalog, if default_init_catalog inside user property is not 'internal'
+        try {
+            String userInitCatalog = Env.getCurrentEnv().getAuth().getInitCatalog(context.getQualifiedUser());
+            if (userInitCatalog != null && !userInitCatalog.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
+                CatalogIf catalogIf = context.getEnv().getCatalogMgr().getCatalog(userInitCatalog);
+                if (catalogIf != null) {
+                    context.getEnv().changeCatalog(context, userInitCatalog);
+                }
+            }
+        } catch (DdlException e) {
+            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
             sendResponsePacket(context);
             return false;
         }
 
         // set database
-        String db = authPacket.getDb();
         if (!Strings.isNullOrEmpty(db)) {
-            try {
-                String dbFullName = ClusterNamespace.getFullName(context.getClusterName(), db);
-                Catalog.getCurrentCatalog().changeDb(context, dbFullName);
-            } catch (DdlException e) {
+            Optional<Pair<ErrorCode, String>> res = ConnectContextUtil.initCatalogAndDb(context, db);
+            if (res.isPresent()) {
+                context.getState().setError(res.get().first, res.get().second);
                 sendResponsePacket(context);
                 return false;
             }
         }
+
         return true;
     }
 
     public static byte readByte(ByteBuffer buffer) {
         return buffer.get();
+    }
+
+    public static byte readByteAt(ByteBuffer buffer, int index) {
+        return buffer.get(index);
     }
 
     public static int readInt1(ByteBuffer buffer) {
@@ -203,6 +294,11 @@ public class MysqlProto {
     public static int readInt3(ByteBuffer buffer) {
         return (readByte(buffer) & 0xFF) | ((readByte(buffer) & 0xFF) << 8) | ((readByte(
                 buffer) & 0xFF) << 16);
+    }
+
+    public static int readLowestInt4(ByteBuffer buffer) {
+        return (readByteAt(buffer, 0) & 0xFF) | ((readByteAt(buffer, 1) & 0xFF) << 8) | ((readByteAt(
+                buffer, 2) & 0xFF) << 16) | ((readByteAt(buffer, 3) & 0XFF) << 24);
     }
 
     public static int readInt4(ByteBuffer buffer) {
@@ -253,6 +349,14 @@ public class MysqlProto {
 
     public static byte[] readLenEncodedString(ByteBuffer buffer) {
         long length = readVInt(buffer);
+        // The string payload must fit in the bytes actually remaining in the packet.
+        // Without this bound an attacker-controlled length is passed straight to
+        // new byte[(int) length], where the (int) cast can go negative or request
+        // up to ~2 GiB from a few bytes on the wire.
+        if (length < 0 || length > buffer.remaining()) {
+            throw new IllegalArgumentException("invalid length-encoded string length: " + length
+                    + ", remaining: " + buffer.remaining());
+        }
         byte[] buf = new byte[(int) length];
         buffer.get(buf);
         return buf;
@@ -272,5 +376,4 @@ public class MysqlProto {
         buffer.get();
         return buf;
     }
-
 }

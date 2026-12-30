@@ -32,31 +32,47 @@ public enum AlterOpType {
     RENAME,
     // table property
     MODIFY_TABLE_PROPERTY,
-    MODIFY_TABLE_PROPERTY_SYNC, // Some operations are performed synchronously, so we distinguish them by suffix _SYNC
-    // others operation, such as add/drop backend. currently we do not care about them
+    // Some operations are performed synchronously, so we distinguish them by suffix _SYNC
+    MODIFY_TABLE_PROPERTY_SYNC,
+    // others operation, such as add/drop backend. currently, we do not care about them
     ALTER_OTHER,
-
-    INVALID_OP;
+    ENABLE_FEATURE,
+    REPLACE_TABLE,
+    MODIFY_DISTRIBUTION,
+    MODIFY_TABLE_COMMENT,
+    MODIFY_COLUMN_COMMENT,
+    ALTER_BRANCH,
+    ALTER_TAG,
+    // partition evolution of iceberg table
+    ADD_PARTITION_FIELD,
+    DROP_PARTITION_FIELD,
+    REPLACE_PARTITION_FIELD,
+    INVALID_OP; // INVALID_OP must be the last one
 
     // true means 2 operations have no conflict.
-    public static Boolean[][] COMPATIBITLITY_MATRIX;
+    public static Boolean[][] COMPATIBILITY_MATRIX;
+
     static {
-        COMPATIBITLITY_MATRIX = new Boolean[INVALID_OP.ordinal() + 1][INVALID_OP.ordinal() + 1];
+        COMPATIBILITY_MATRIX = new Boolean[INVALID_OP.ordinal() + 1][INVALID_OP.ordinal() + 1];
         for (int i = 0; i < INVALID_OP.ordinal(); i++) {
             for (int j = 0; j < INVALID_OP.ordinal(); j++) {
-                COMPATIBITLITY_MATRIX[i][j] = false;
+                COMPATIBILITY_MATRIX[i][j] = false;
             }
         }
 
         // rollup can be added or dropped in batch
-        COMPATIBITLITY_MATRIX[ADD_ROLLUP.ordinal()][ADD_ROLLUP.ordinal()] = true;
-        COMPATIBITLITY_MATRIX[DROP_ROLLUP.ordinal()][DROP_ROLLUP.ordinal()] = true;
+        COMPATIBILITY_MATRIX[ADD_ROLLUP.ordinal()][ADD_ROLLUP.ordinal()] = true;
+        COMPATIBILITY_MATRIX[DROP_ROLLUP.ordinal()][DROP_ROLLUP.ordinal()] = true;
         // schema change, such as add/modify/drop columns can be processed in batch
-        COMPATIBITLITY_MATRIX[SCHEMA_CHANGE.ordinal()][SCHEMA_CHANGE.ordinal()] = true;
+        COMPATIBILITY_MATRIX[SCHEMA_CHANGE.ordinal()][SCHEMA_CHANGE.ordinal()] = true;
+        // can modify multi column comments at same time
+        COMPATIBILITY_MATRIX[MODIFY_COLUMN_COMMENT.ordinal()][MODIFY_COLUMN_COMMENT.ordinal()] = true;
+        // can drop multi partition at same time
+        COMPATIBILITY_MATRIX[DROP_PARTITION.ordinal()][DROP_PARTITION.ordinal()] = true;
+
     }
 
     public boolean needCheckCapacity() {
-        return this == ADD_ROLLUP || this == SCHEMA_CHANGE || this == ADD_PARTITION;
+        return this == ADD_ROLLUP || this == SCHEMA_CHANGE || this == ADD_PARTITION || this == ENABLE_FEATURE;
     }
-
 }

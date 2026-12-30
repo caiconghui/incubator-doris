@@ -17,18 +17,23 @@
 
 #include "util/stack_util.h"
 
-namespace google {
-namespace glog_internal_namespace_ {
-void DumpStackTraceToString(std::string* stacktrace);
-}
-}
+#include "common/stack_trace.h"
+#include "util/mem_info.h"
+#include "util/pretty_printer.h"
 
 namespace doris {
 
-std::string get_stack_trace() {
-    std::string s;
-    google::glog_internal_namespace_::DumpStackTraceToString(&s);
-    return s;
+std::string get_stack_trace(int start_pointers_index, std::string dwarf_location_info_mode) {
+#ifndef BE_TEST
+    if (!config::enable_stacktrace) {
+        return "no enable stacktrace";
+    }
+#endif
+    if (dwarf_location_info_mode.empty()) {
+        dwarf_location_info_mode = config::dwarf_location_info_mode;
+    }
+
+    return "\n" + StackTrace().toString(start_pointers_index, dwarf_location_info_mode);
 }
 
-}
+} // namespace doris

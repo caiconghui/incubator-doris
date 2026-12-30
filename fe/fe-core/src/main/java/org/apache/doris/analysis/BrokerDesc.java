@@ -17,15 +17,25 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
-import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.foundation.property.StoragePropertiesException;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TFileType;
 
 import com.google.common.collect.Maps;
+import com.google.gson.annotations.SerializedName;
+import org.apache.commons.collections4.MapUtils;
+import org.apache.commons.lang3.StringUtils;
 
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
 
 // Broker descriptor
@@ -36,64 +46,154 @@ import java.util.Map;
 //   "username" = "user0",
 //   "password" = "password0"
 // )
-public class BrokerDesc implements Writable {
-    private String name;
-    private Map<String, String> properties;
+public class BrokerDesc extends StorageDesc implements Writable {
+
+    // just for multi load
+    public static final String MULTI_LOAD_BROKER = "__DORIS_MULTI_LOAD_BROKER__";
+    public static final String MULTI_LOAD_BROKER_BACKEND_KEY = "__DORIS_MULTI_LOAD_BROKER_BACKEND__";
+    private static final String LOCAL_EXPORT_ERROR = "Exporting results to local disk is not supported";
+
+    @Deprecated
+    @SerializedName("cts3")
+    private boolean convertedToS3 = false;
 
     // Only used for recovery
     private BrokerDesc() {
+        this.properties = Maps.newHashMap();
+        this.storageType = StorageBackend.StorageType.BROKER;
+    }
+
+    // for empty broker desc
+    public BrokerDesc(String name) {
+        this.name = name;
+        this.properties = Maps.newHashMap();
+        this.storageType = StorageType.LOCAL;
     }
 
     public BrokerDesc(String name, Map<String, String> properties) {
         this.name = name;
-        this.properties = properties;
-        if (this.properties == null) {
-            this.properties = Maps.newHashMap();
+        this.properties = Maps.newHashMap();
+        if (properties != null) {
+            this.properties.putAll(properties);
+        }
+        // Assume the storage type is BROKER by default
+        // If it's a multi-load broker, override the storage type to LOCAL
+        if (isMultiLoadBroker()) {
+            this.storageType = StorageBackend.StorageType.LOCAL;
+        } else {
+            this.storageType = StorageBackend.StorageType.BROKER;
+        }
+
+        // Try to determine the actual storage type from properties if available
+        if (MapUtils.isNotEmpty(this.properties)) {
+            try {
+                // Bind the primary storage adapter from the given configuration
+                this.storageAdapter = StorageAdapter.of(this.properties);
+                // Override the storage type based on property configuration
+                this.storageType = StorageBackend.StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
+            } catch (StoragePropertiesException e) {
+                // Currently ignored: these properties might be broker-specific.
+                // Just keep the storage type as BROKER, and bind a broker adapter
+                this.storageAdapter = StorageAdapter.ofBroker(name, this.properties);
+                this.storageType = StorageBackend.StorageType.BROKER;
+            }
+        }
+        //only storage type is broker
+        if (StringUtils.isBlank(this.name) && (this.getStorageType() != StorageType.BROKER)) {
+            this.name = this.storageType().name();
         }
     }
 
-    public String getName() {
-        return name;
+    public BrokerDesc(String name, StorageBackend.StorageType storageType, Map<String, String> properties) {
+        this.name = name;
+        this.properties = Maps.newHashMap();
+        this.storageType = storageType;
+        if (properties != null) {
+            this.properties.putAll(properties);
+        }
+        if (StorageType.BROKER.equals(storageType)) {
+            this.storageAdapter = StorageAdapter.ofBroker(name, properties);
+            return;
+        }
+        if (MapUtils.isNotEmpty(this.properties) && StorageType.REFACTOR_STORAGE_TYPES.contains(storageType)) {
+            this.storageAdapter = StorageAdapter.of(properties);
+        }
+
     }
 
-    public Map<String, String> getProperties() {
-        return properties;
+    public String getFileLocation(String location) throws UserException {
+        return (null != storageAdapter) ? storageAdapter.validateAndNormalizeUri(location) : location;
+    }
+
+    /**
+     * Normalize EXPORT and OUTFILE destinations for the BE writer.
+     */
+    public String getFileLocationForExport(String location) throws UserException {
+        StorageType type = getStorageType();
+        if (type == StorageType.LOCAL) {
+            throw new AnalysisException(LOCAL_EXPORT_ERROR);
+        }
+        checkExportDestinationPath(location);
+        // Direct Hadoop writes derive the filesystem from the URI. Hadoop resolves the scheme.
+        if (type == StorageType.HDFS || type == StorageType.JFS) {
+            URI uri = URI.create(location);
+            if (uri.getScheme() == null || uri.isOpaque()) {
+                throw new AnalysisException("HDFS export destinations require a remote Hadoop filesystem URI");
+            }
+        }
+        // BE parses HTTP(S) paths as path-style, while FE defaults to virtual-hosted parsing.
+        // Preserve the path spelling expected by each writer.
+        if (type == StorageType.S3
+                && !StringUtils.startsWithIgnoreCase(location, "http://")
+                && !StringUtils.startsWithIgnoreCase(location, "https://")) {
+            return getFileLocation(location);
+        }
+        return location;
+    }
+
+    static void checkExportDestinationPath(String location) throws AnalysisException {
+        if (StringUtils.startsWithIgnoreCase(location, "file:")) {
+            throw new AnalysisException(LOCAL_EXPORT_ERROR);
+        }
+    }
+
+    public static BrokerDesc createForStreamLoad() {
+        return new BrokerDesc("", StorageType.STREAM, null);
+    }
+
+    public boolean isMultiLoadBroker() {
+        return StringUtils.isNotBlank(this.name) && this.name.equalsIgnoreCase(MULTI_LOAD_BROKER);
+    }
+
+    public TFileType getFileType() {
+        switch (storageType) {
+            case LOCAL:
+                return TFileType.FILE_LOCAL;
+            case S3:
+                return TFileType.FILE_S3;
+            case HDFS:
+            case JFS:
+                return TFileType.FILE_HDFS;
+            case STREAM:
+                return TFileType.FILE_STREAM;
+            case BROKER:
+            case OFS:
+            default:
+                return TFileType.FILE_BROKER;
+        }
+    }
+
+    public StorageBackend.StorageType storageType() {
+        return storageType;
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
-        Text.writeString(out, name);
-        out.writeInt(properties.size());
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            Text.writeString(out, entry.getKey());
-            Text.writeString(out, entry.getValue());
-        }
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        name = Text.readString(in);
-        int size = in.readInt();
-        properties = Maps.newHashMap();
-        for (int i = 0; i < size; ++i) {
-            final String key = Text.readString(in);
-            final String val = Text.readString(in);
-            properties.put(key, val);
-        }
+        String json = GsonUtils.GSON.toJson(this);
+        Text.writeString(out, json);
     }
 
     public static BrokerDesc read(DataInput in) throws IOException {
-        BrokerDesc desc = new BrokerDesc();
-        desc.readFields(in);
-        return desc;
-    }
-
-    public String toSql() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("WITH BROKER ").append(name);
-        if (properties != null && !properties.isEmpty()) {
-            PrintableMap<String, String> printableMap = new PrintableMap<>(properties, " = ", true, false, true);
-            sb.append(" (").append(printableMap.toString()).append(")");
-        }
-        return sb.toString();
+        return GsonUtils.GSON.fromJson(Text.readString(in), BrokerDesc.class);
     }
 }

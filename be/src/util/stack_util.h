@@ -21,9 +21,12 @@
 
 namespace doris {
 
-// Returns the stack trace as a string from the current location.
-// Note: there is a libc bug that causes this not to work on 64 bit machines
-// for recursive calls.
-std::string get_stack_trace();
+/** Returns the stack trace as a string from the current location.
+  */
+// Doris uses only the libunwind-backed StackTrace implementation here. Keeping multiple runtime
+// stack walkers makes reliability depend on paths that are not validated by the BE stack-trace
+// deadlock tests.
+std::string get_stack_trace(int start_pointers_index = 0,
+                            std::string dwarf_location_info_mode = "");
 
-}
+} // namespace doris

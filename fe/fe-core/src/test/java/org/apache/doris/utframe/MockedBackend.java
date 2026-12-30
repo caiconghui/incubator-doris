@@ -18,29 +18,29 @@
 package org.apache.doris.utframe;
 
 import org.apache.doris.common.ThriftServer;
-import org.apache.doris.common.util.JdkUtils;
+import org.apache.doris.proto.PBackendServiceGrpc;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.HeartbeatService;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.utframe.MockedBackendFactory.BeThriftService;
 
-import com.baidu.bjf.remoting.protobuf.utils.JDKCompilerHelper;
-import com.baidu.bjf.remoting.protobuf.utils.compiler.JdkCompiler;
-import com.baidu.jprotobuf.pbrpc.transport.RpcServer;
-
+import com.google.common.io.Closer;
+import io.grpc.Server;
+import io.grpc.ServerBuilder;
 import org.apache.thrift.TProcessor;
 
 import java.io.IOException;
+import java.net.ServerSocket;
 
 /*
  * Mocked Backend
- * A mocked Backend has 3 rpc services. 
+ * A mocked Backend has 3 rpc services.
  *      HeartbeatService.Iface to handle heart beat from Frontend.
  *      BeThriftService to handle agent tasks and other requests from Frontend.
  *      BRpcService to handle the query request from Frontend.
- *      
+ *
  * Users can create a BE by customizing three rpc services.
- * 
+ *
  * Better to create a mocked Backend from MockedBackendFactory.
  * In MockedBackendFactory, there default rpc service for above 3 rpc services.
  */
@@ -48,8 +48,8 @@ public class MockedBackend {
 
     private ThriftServer heartbeatServer;
     private ThriftServer beThriftServer;
-    private RpcServer rpcServer;
-    
+    private Server backendServer;
+
     private String host;
     private int heartbeatPort;
     private int thriftPort;
@@ -59,16 +59,17 @@ public class MockedBackend {
     // This must be set explicitly after creating mocked Backend
     private TNetworkAddress feAddress;
 
-    static {
-        int javaRuntimeVersion = JdkUtils.getJavaVersionAsInteger(System.getProperty("java.version"));
-        JDKCompilerHelper.setCompiler(new JdkCompiler(JdkCompiler.class.getClassLoader(), String.valueOf(javaRuntimeVersion)));
-    }
-
     public MockedBackend(String host, int heartbeatPort, int thriftPort, int brpcPort, int httpPort,
             HeartbeatService.Iface hbService,
-            BeThriftService backendService,
-            Object pBackendService) throws IOException {
+            BeThriftService backendService, PBackendServiceGrpc.PBackendServiceImplBase pBackendService)
+            throws IOException {
+        this(host, heartbeatPort, thriftPort, brpcPort, httpPort, hbService, backendService,
+                createBrpcService(brpcPort, pBackendService));
+        backendService.init();
+    }
 
+    private MockedBackend(String host, int heartbeatPort, int thriftPort, int brpcPort, int httpPort,
+            HeartbeatService.Iface hbService, BeThriftService backendService, Server server) throws IOException {
         this.host = host;
         this.heartbeatPort = heartbeatPort;
         this.thriftPort = thriftPort;
@@ -77,10 +78,44 @@ public class MockedBackend {
 
         createHeartbeatService(heartbeatPort, hbService);
         createBeThriftService(thriftPort, backendService);
-        createBrpcService(brpcPort, pBackendService);
+        backendServer = server;
 
         backendService.setBackend(this);
-        backendService.init();
+    }
+
+    // Keep both listeners bound until Thrift takes ownership. Only the advertised HTTP and Arrow
+    // ports have no listener in a mocked backend.
+    static MockedBackend startOnEphemeralPorts(String host, int httpPort, int arrowFlightSqlPort,
+            TNetworkAddress feAddress, BeThriftService service) throws IOException {
+        // On success the servers own the sockets. Roll back partial startup before the caller retries.
+        Closer rollback = Closer.create();
+        try {
+            Server grpc = createBrpcService(0, new MockedBackendFactory.DefaultPBackendServiceImpl()).start();
+            rollback.register(grpc::shutdownNow);
+            ServerSocket heartbeat = rollback.register(new ServerSocket(0));
+            ServerSocket thrift = rollback.register(new ServerSocket(0));
+            HeartbeatService.Iface handler = new MockedBackendFactory.DefaultHeartbeatServiceImpl(
+                    thrift.getLocalPort(), httpPort, grpc.getPort(), arrowFlightSqlPort);
+            MockedBackend backend = new MockedBackend(host, heartbeat.getLocalPort(), thrift.getLocalPort(),
+                    grpc.getPort(), httpPort, handler, service, grpc);
+            backend.setFeAddress(feAddress);
+            backend.beThriftServer.start(thrift);
+            rollback.register(backend.beThriftServer::stop);
+            backend.heartbeatServer.start(heartbeat);
+            rollback.register(backend.heartbeatServer::stop);
+            service.init();
+            return backend;
+        } catch (IOException | RuntimeException | Error e) {
+            try (Closer ignored = rollback) {
+                throw e;
+            }
+        }
+    }
+
+    void stop() {
+        heartbeatServer.stop();
+        beThriftServer.stop();
+        backendServer.shutdownNow();
     }
 
     public void setFeAddress(TNetworkAddress feAddress) {
@@ -116,7 +151,7 @@ public class MockedBackend {
         System.out.println("Be heartbeat service is started with port: " + heartbeatPort);
         beThriftServer.start();
         System.out.println("Be thrift service is started with port: " + thriftPort);
-        rpcServer.start(brpcPort);
+        backendServer.start();
         System.out.println("Be brpc service is started with port: " + brpcPort);
     }
 
@@ -130,8 +165,9 @@ public class MockedBackend {
         beThriftServer = new ThriftServer(beThriftPort, tprocessor);
     }
 
-    private void createBrpcService(int brpcPort, Object pBackendServiceImpl) {
-        rpcServer = new RpcServer();
-        rpcServer.registerService(pBackendServiceImpl);
+    private static Server createBrpcService(int brpcPort,
+            PBackendServiceGrpc.PBackendServiceImplBase pBackendServiceImpl) {
+        return ServerBuilder.forPort(brpcPort)
+                .addService(pBackendServiceImpl).build();
     }
 }

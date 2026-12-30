@@ -15,12 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <algorithm>
-#include "gtest/gtest.h"
-#include "gmock/gmock.h"
 #include "agent/utils.h"
+
+#include <gmock/gmock-actions.h>
+#include <gmock/gmock-matchers.h>
+#include <gtest/gtest-message.h>
+#include <gtest/gtest-test-part.h>
+
+#include <algorithm>
+
+#include "gtest/gtest_pred_impl.h"
 #include "service/backend_options.h"
-#include "util/logging.h"
 
 using ::testing::_;
 using ::testing::Return;
@@ -31,14 +36,34 @@ namespace doris {
 
 TEST(AgentUtilsTest, Test) {
     std::string host_name = BackendOptions::get_localhost();
-    int cnt = std::count(host_name.begin(), host_name.end(), '.');
-    ASSERT_EQ(3, cnt);
+    if (!BackendOptions::is_bind_ipv6()) {
+        int cnt = std::count(host_name.begin(), host_name.end(), '.');
+        EXPECT_EQ(3, cnt);
+    } else {
+        int cnt = std::count(host_name.begin(), host_name.end(), ':');
+        EXPECT_GT(cnt, 0);
+    }
 }
 
-}  // namespace doris
-
-int main(int argc, char **argv) {
-    doris::BackendOptions::init();
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+// The shell must return each input unchanged. No profiler or table data is required.
+TEST(AgentUtilsTest, ShellQuotePreservesOneArgument) {
+    for (const std::string& value :
+         {"", "a b", "a'b'c", "\"$HOME\"`printf injected`$(printf injected);|&<>*?\\\n#"}) {
+        std::string output;
+        AgentUtils util;
+        ASSERT_TRUE(util.exec_cmd("printf '<%s>' " + AgentUtils::shell_quote(value), &output));
+        EXPECT_EQ("<" + value + ">", output);
+    }
 }
+
+TEST(AgentUtilsTest, RejectNulBeforeRunningCommand) {
+    std::string command = "printf unexpected";
+    command += '\0';
+    command += "printf ignored";
+    std::string output;
+    AgentUtils util;
+    EXPECT_FALSE(util.exec_cmd(command, &output));
+    EXPECT_EQ("The shell command contains a NUL byte.\n", output);
+}
+
+} // namespace doris

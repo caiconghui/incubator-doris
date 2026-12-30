@@ -17,14 +17,9 @@
 
 package org.apache.doris.mysql.privilege;
 
-import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.qe.ConnectContext;
-
 import com.google.common.base.Preconditions;
 
-import java.io.DataOutput;
-import java.io.IOException;
+import java.util.function.UnaryOperator;
 
 /*
  * TablePrivTable saves all table level privs
@@ -32,14 +27,19 @@ import java.io.IOException;
 public class TablePrivTable extends PrivTable {
 
     /*
-     * Return first priv which match the user@host on db.tbl The returned priv will
+     * Return first priv which match the user@host on ctl.db.tbl The returned priv will
      * be saved in 'savedPrivs'.
      */
-    public void getPrivs(UserIdentity currentUser, String db, String tbl, PrivBitSet savedPrivs) {
-        TablePrivEntry matchedEntry = null;
+    public void getPrivs(String ctl, String db, String tbl, PrivBitSet savedPrivs) {
+        getPrivs(ctl, db, tbl, savedPrivs, null);
+    }
+
+    void getPrivs(String ctl, String db, String tbl, PrivBitSet savedPrivs, UnaryOperator<String> tableNameKey) {
+        String lookupKey = tableNameKey == null ? null : tableNameKey.apply(tbl);
         for (PrivEntry entry : entries) {
             TablePrivEntry tblPrivEntry = (TablePrivEntry) entry;
-            if (!tblPrivEntry.match(currentUser, true)) {
+            // check catalog
+            if (!tblPrivEntry.isAnyCtl() && !tblPrivEntry.getCtlPattern().match(ctl)) {
                 continue;
             }
 
@@ -49,48 +49,39 @@ public class TablePrivTable extends PrivTable {
                 continue;
             }
 
-            // check table
-            if (!tblPrivEntry.getTblPattern().match(tbl)) {
-                continue;
+            if (tableNameKey == null) {
+                if (tblPrivEntry.getTblPattern().match(tbl)) {
+                    savedPrivs.or(tblPrivEntry.getPrivSet());
+                    return;
+                }
+            } else if (!tblPrivEntry.isAnyTbl() && lookupKey.equals(tableNameKey.apply(tblPrivEntry.getOrigTbl()))) {
+                // TablePattern routes wildcard table grants through the database privilege table.
+                // Multiple grant spellings can designate the same table. All of their grants apply.
+                savedPrivs.or(tblPrivEntry.getPrivSet());
             }
-
-            matchedEntry = tblPrivEntry;
-            break;
         }
-        if (matchedEntry == null) {
-            return;
-        }
-
-        savedPrivs.or(matchedEntry.getPrivSet());
     }
 
-    /*
-     * Check if user@host has specified privilege on any table
-     */
-    public boolean hasPriv(String host, String user, PrivPredicate wanted) {
+    public boolean hasPrivsOfCatalog(String ctl) {
         for (PrivEntry entry : entries) {
             TablePrivEntry tblPrivEntry = (TablePrivEntry) entry;
-            // check host
-            if (!tblPrivEntry.isAnyHost() && !tblPrivEntry.getHostPattern().match(host)) {
-                continue;
-            }
-            // check user
-            if (!tblPrivEntry.isAnyUser() && !tblPrivEntry.getUserPattern().match(user)) {
-                continue;
-            }
-            // check priv
-            if (tblPrivEntry.privSet.satisfy(wanted)) {
+            // check catalog
+            Preconditions.checkState(!tblPrivEntry.isAnyCtl());
+            if (tblPrivEntry.getCtlPattern().match(ctl)) {
                 return true;
             }
         }
         return false;
     }
 
-    public boolean hasPrivsOfDb(UserIdentity currentUser, String db) {
+    public boolean hasPrivsOfDb(String ctl, String db) {
         for (PrivEntry entry : entries) {
-            TablePrivEntry tblPrivEntry = (TablePrivEntry) entry;
+            TablePrivEntry
+                    tblPrivEntry = (TablePrivEntry) entry;
 
-            if (!tblPrivEntry.match(currentUser, true)) {
+            // check catalog
+            Preconditions.checkState(!tblPrivEntry.isAnyCtl());
+            if (!tblPrivEntry.getCtlPattern().match(ctl)) {
                 continue;
             }
 
@@ -105,18 +96,7 @@ public class TablePrivTable extends PrivTable {
         return false;
     }
 
-    @Override
-    public void write(DataOutput out) throws IOException {
-        if (!isClassNameWrote) {
-            String className = TablePrivTable.class.getCanonicalName();
-            Text.writeString(out, className);
-            isClassNameWrote = true;
-        }
-
-        super.write(out);
-    }
-
-    public boolean hasClusterPriv(ConnectContext ctx, String clusterName) {
+    public boolean hasClusterPriv(String clusterName) {
         for (PrivEntry entry : entries) {
             TablePrivEntry tblPrivEntry = (TablePrivEntry) entry;
             if (tblPrivEntry.getOrigDb().startsWith(clusterName)) {

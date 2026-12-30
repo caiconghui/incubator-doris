@@ -18,18 +18,13 @@
 package org.apache.doris.load;
 
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.io.Writable;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -41,13 +36,13 @@ import java.util.stream.Collectors;
  * When the table name and specified partitions in the two DataDescriptors are same,
  * the BrokerFileGroup information corresponding to the two DataDescriptors will be aggregated together.
  * eg1：
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file1")
  *  INTO TABLE `tbl1`
  *  PARTITION (p1, p2)
- * 
+ *
  *  and
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file2")
  *  INTO TABLE `tbl1`
  *  PARTITION (p1, p2)
@@ -55,75 +50,75 @@ import java.util.stream.Collectors;
  *  will be aggregated together, because they have same table name and specified partitions
  *  =>
  *  FileGroupAggKey(tbl1, [p1, p2]) => List(file1, file2);
- * 
+ *
  * eg2:
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file1")
  *  INTO TABLE `tbl1`
  *  PARTITION (p1)
- * 
+ *
  *  and
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file2")
  *  INTO TABLE `tbl1`
  *  PARTITION (p2)
- * 
+ *
  *  will NOT be aggregated together, because they have same table name but different specified partitions
  *  FileGroupAggKey(tbl1, [p1]) => List(file1);
  *  FileGroupAggKey(tbl1, [p2]) => List(file2);
- * 
+ *
  * eg3:
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file1")
  *  INTO TABLE `tbl1`
  *  PARTITION (p1, p2)
- * 
+ *
  *  and
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file2")
  *  INTO TABLE `tbl1`
  *  PARTITION (p2, p3)
- * 
+ *
  *  will throw an Exception, because there is an overlap partition(p2) between 2 data descriptions. And we
  *  currently not allow this. You can equal the data descriptions like this:
- *  
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file1")
  *  INTO TABLE `tbl1`
  *  PARTITION (p1)
- * 
+ *
  *  and
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file2")
  *  INTO TABLE `tbl1`
- *  PARTITION (p3) 
- *  
+ *  PARTITION (p3)
+ *
  *  and
- * 
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file1")
  *  INTO TABLE `tbl1`
- *  PARTITION (p2) 
- *  
+ *  PARTITION (p2)
+ *
  *  and
- *  
+ *
  *  DATA INFILE("hdfs://hdfs_host:hdfs_port/input/file2")
  *  INTO TABLE `tbl1`
  *  PARTITION (p2)
- *  
+ *
  *  they will be aggregate like:
  *  FileGroupAggKey(tbl1, [p1]) => List(file1);
  *  FileGroupAggKey(tbl1, [p3]) => List(file2);
  *  FileGroupAggKey(tbl1, [p2]) => List(file1, file2);
- *  
+ *
  *  Although this transformation can be done automatically by system, but it change the "max_filter_ratio".
  *  So we have to let user decide what to do.
  */
-public class BrokerFileGroupAggInfo implements Writable {
+public class BrokerFileGroupAggInfo {
     private static final Logger LOG = LogManager.getLogger(BrokerFileGroupAggInfo.class);
 
     private Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToFileGroups = Maps.newHashMap();
     // auxiliary structure, tbl id -> set of partition ids.
     // used to exam the overlapping partitions of same table.
-    private Map<Long, Set<Long>> tableIdToPartitioIds = Maps.newHashMap();
+    private Map<Long, Set<Long>> tableIdToPartitionIds = Maps.newHashMap();
 
     // this inner class This class is used to distinguish different combinations of table and partitions
     public static class FileGroupAggKey {
@@ -176,24 +171,40 @@ public class BrokerFileGroupAggInfo implements Writable {
     public void addFileGroup(BrokerFileGroup fileGroup) throws DdlException {
         FileGroupAggKey fileGroupAggKey = new FileGroupAggKey(fileGroup.getTableId(), fileGroup.getPartitionIds());
         List<BrokerFileGroup> fileGroupList = aggKeyToFileGroups.get(fileGroupAggKey);
+        // check if there are overlapping of table with partitions and table without partitions of same table
+        if (fileGroup.getPartitionIds() == null) {
+            for (FileGroupAggKey groupAggKey : aggKeyToFileGroups.keySet()) {
+                if (groupAggKey.tableId == fileGroup.getTableId() && !groupAggKey.partitionIds.isEmpty()) {
+                    throw new DdlException("There are overlapping partitions of same table"
+                            + " in data description of load job stmt");
+                }
+            }
+        } else {
+            if (aggKeyToFileGroups.containsKey(new FileGroupAggKey(fileGroup.getTableId(), null))) {
+                throw new DdlException("There are overlapping partitions of same table"
+                        + " in data description of load job stmt");
+            }
+        }
         if (fileGroupList == null) {
             // check if there are overlapping partitions of same table
-            if (tableIdToPartitioIds.containsKey(fileGroup.getTableId()) 
-                    && tableIdToPartitioIds.get(fileGroup.getTableId()).stream().anyMatch(id -> fileGroup.getPartitionIds().contains(id))) {
-                throw new DdlException("There are overlapping partitions of same table in data descrition of load job stmt");
+            if (tableIdToPartitionIds.containsKey(fileGroup.getTableId())
+                    && tableIdToPartitionIds.get(fileGroup.getTableId()).stream()
+                    .anyMatch(id -> fileGroup.getPartitionIds().contains(id))) {
+                throw new DdlException("There are overlapping partitions of same table"
+                        + " in data description of load job stmt");
             }
-            
+
             fileGroupList = Lists.newArrayList();
             aggKeyToFileGroups.put(fileGroupAggKey, fileGroupList);
         }
         // exist, aggregate them
         fileGroupList.add(fileGroup);
 
-        // update tableIdToPartitioIds
-        Set<Long> partitionIds = tableIdToPartitioIds.get(fileGroup.getTableId());
+        // update tableIdToPartitionIds
+        Set<Long> partitionIds = tableIdToPartitionIds.get(fileGroup.getTableId());
         if (partitionIds == null) {
             partitionIds = Sets.newHashSet();
-            tableIdToPartitioIds.put(fileGroup.getTableId(), partitionIds);
+            tableIdToPartitionIds.put(fileGroup.getTableId(), partitionIds);
         }
         if (fileGroup.getPartitionIds() != null) {
             partitionIds.addAll(fileGroup.getPartitionIds());
@@ -213,31 +224,5 @@ public class BrokerFileGroupAggInfo implements Writable {
         StringBuilder sb = new StringBuilder();
         sb.append(aggKeyToFileGroups);
         return sb.toString();
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        // The pull load source info doesn't need to be persisted.
-        // It will be recreated by origin stmt in prepare of load job.
-        // write 0 just for compatibility
-        out.writeInt(0);
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        int mapSize = in.readInt();
-        // just for compatibility, the following read objects are useless
-        for (int i = 0; i < mapSize; ++i) {
-            long id = in.readLong();
-            int listSize = in.readInt();
-            for (int j = 0; j < listSize; ++j) {
-                BrokerFileGroup fileGroup = BrokerFileGroup.read(in);
-            }
-        }
-    }
-
-    public static BrokerFileGroupAggInfo read(DataInput in) throws IOException {
-        BrokerFileGroupAggInfo sourceInfo = new BrokerFileGroupAggInfo();
-        sourceInfo.readFields(in);
-        return sourceInfo;
     }
 }

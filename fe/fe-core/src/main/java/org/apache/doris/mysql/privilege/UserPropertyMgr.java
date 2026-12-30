@@ -18,84 +18,60 @@
 package org.apache.doris.mysql.privilege;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
-import org.apache.doris.load.DppConfig;
-import org.apache.doris.thrift.TAgentServiceVersion;
-import org.apache.doris.thrift.TFetchResourceResult;
+import org.apache.doris.mysql.authenticate.AuthenticateType;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.resource.computegroup.ComputeGroup;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
-
+import com.google.common.collect.Sets;
+import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class UserPropertyMgr implements Writable {
     private static final Logger LOG = LogManager.getLogger(UserPropertyMgr.class);
 
+    @SerializedName(value = "propertyMap")
     protected Map<String, UserProperty> propertyMap = Maps.newHashMap();
     public static final String ROOT_USER = "root";
     public static final String SYSTEM_RESOURCE_USER = "system";
+    public static final String DEFAULT_RESOURCE_USER = Config.authentication_type;
+    // When using a non-internal authentication plugin, the user property information uses the default configuration.
+    private static final UserProperty DEFAULT_USER_PROPERTY = new UserProperty(DEFAULT_RESOURCE_USER);
+    @SerializedName(value = "resourceVersion")
     private AtomicLong resourceVersion = new AtomicLong(0);
 
     public UserPropertyMgr() {
     }
 
-    public void addUserResource(String qualifiedUser, boolean isSystemUser) {
+    public void addUserResource(String qualifiedUser) {
         UserProperty property = propertyMap.get(qualifiedUser);
         if (property != null) {
             return;
         }
 
         property = new UserProperty(qualifiedUser);
-
-        // set user properties
-        try {
-            if (isSystemUser) {
-                setSystemUserDefaultResource(property);
-            } else {
-                setNormalUserDefaultResource(property);
-            }
-        } catch (DdlException e) {
-            // this should not happen, because the value is set by us!!
-        }
-
         propertyMap.put(qualifiedUser, property);
-        resourceVersion.incrementAndGet();
-    }
-
-    public void setPasswordForDomain(UserIdentity userIdentity, byte[] password, boolean errOnExist,
-            boolean errOnNonExist) throws DdlException {
-        Preconditions.checkArgument(userIdentity.isDomain());
-        UserProperty property = propertyMap.get(userIdentity.getQualifiedUser());
-        if (property == null) {
-            if (errOnNonExist) {
-                throw new DdlException("user " + userIdentity + " does not exist");
-            }
-            property = new UserProperty(userIdentity.getQualifiedUser());
-        }
-        property.setPasswordForDomain(userIdentity.getHost(), password, errOnExist);
-        // update propertyMap after setPasswordForDomain, cause setPasswordForDomain may throw exception
-        propertyMap.put(userIdentity.getQualifiedUser(), property);
-    }
-
-    public void removeDomainFromUser(UserIdentity userIdentity) {
-        Preconditions.checkArgument(userIdentity.isDomain());
-        UserProperty userProperty = propertyMap.get(userIdentity.getQualifiedUser());
-        if (userProperty == null) {
-            return;
-        }
-        userProperty.removeDomain(userIdentity.getHost());
         resourceVersion.incrementAndGet();
     }
 
@@ -105,141 +81,243 @@ public class UserPropertyMgr implements Writable {
         }
     }
 
-    public void updateUserProperty(String user, List<Pair<String, String>> properties) throws DdlException {
+    public void updateUserProperty(String user, List<Pair<String, String>> properties, boolean isReplay)
+            throws UserException {
         UserProperty property = propertyMap.get(user);
         if (property == null) {
             throw new DdlException("Unknown user(" + user + ")");
         }
 
-        property.update(properties);
+        property.update(properties, isReplay);
+    }
+
+    public int getQueryTimeout(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return 0;
+        }
+        return existProperty.getQueryTimeout();
+    }
+
+    public int getInsertTimeout(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return 0;
+        }
+        return existProperty.getInsertTimeout();
     }
 
     public long getMaxConn(String qualifiedUser) {
         UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
         if (existProperty == null) {
             return 0;
         }
         return existProperty.getMaxConn();
     }
 
-    public int getPropertyMapSize() {
-        return propertyMap.size();
-    }
-
-    private void setSystemUserDefaultResource(UserProperty user) throws DdlException {
-        UserResource userResource = user.getResource();
-        userResource.updateResource("CPU_SHARE", 100);
-        userResource.updateResource("IO_SHARE", 100);
-        userResource.updateResource("SSD_READ_MBPS", 30);
-        userResource.updateResource("SSD_WRITE_MBPS", 30);
-        userResource.updateResource("HDD_READ_MBPS", 30);
-        userResource.updateResource("HDD_WRITE_MBPS", 30);
-    }
-
-    private void setNormalUserDefaultResource(UserProperty user) throws DdlException {
-        UserResource userResource = user.getResource();
-        userResource.updateResource("CPU_SHARE", 1000);
-        userResource.updateResource("IO_SHARE", 1000);
-        userResource.updateResource("SSD_READ_IOPS", 1000);
-        userResource.updateResource("HDD_READ_IOPS", 80);
-        userResource.updateResource("SSD_READ_MBPS", 30);
-        userResource.updateResource("HDD_READ_MBPS", 30);
-    }
-
-    public TFetchResourceResult toResourceThrift() {
-        TFetchResourceResult tResult = new TFetchResourceResult();
-        tResult.setProtocolVersion(TAgentServiceVersion.V1);
-        tResult.setResourceVersion(resourceVersion.get());
-
-        for (Map.Entry<String, UserProperty> entry : propertyMap.entrySet()) {
-            tResult.putToResourceByUser(entry.getKey(), entry.getValue().getResource().toThrift());
+    public Map<String, Long> getMaxConnForAllUsers() {
+        Map<String, Long> maxConnByUser = Maps.newHashMap();
+        for (Entry<String, UserProperty> entry : propertyMap.entrySet()) {
+            maxConnByUser.put(entry.getKey(), entry.getValue().getMaxConn());
         }
-
-        return tResult;
+        return maxConnByUser;
     }
 
-    public Pair<String, DppConfig> getLoadClusterInfo(String qualifiedUser, String cluster) throws DdlException {
-        Pair<String, DppConfig> loadClusterInfo = null;
-
-        if (!propertyMap.containsKey(qualifiedUser)) {
-            throw new DdlException("User " + qualifiedUser + " does not exist");
+    public long getMaxQueryInstances(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return Config.default_max_query_instances;
         }
+        return existProperty.getMaxQueryInstances();
+    }
 
-        UserProperty property = propertyMap.get(qualifiedUser);
-        loadClusterInfo = property.getLoadClusterInfo(cluster);
-        return loadClusterInfo;
+    public String getDefaultCloudCluster(String user) throws DdlException {
+        UserProperty property = propertyMap.get(user);
+        if (property == null) {
+            throw new DdlException("Unknown user(" + user + ")");
+        }
+        return property.getDefaultCloudCluster();
+    }
+
+    public List<String> getCloudClusterUsers(Set<String> users, String clusterName) {
+        List<String> ret = new ArrayList<>();
+        users.forEach(
+                u -> {
+                    UserProperty userProperty = propertyMap.get(u);
+                    if (userProperty == null) {
+                        return;
+                    }
+                    if (clusterName.equals(userProperty.getDefaultCloudCluster())) {
+                        ret.add(u);
+                    }
+                }
+        );
+        return ret;
+    }
+
+    public int getParallelFragmentExecInstanceNum(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return -1;
+        }
+        return existProperty.getParallelFragmentExecInstanceNum();
+    }
+
+    public ComputeGroup getComputeGroup(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return ComputeGroup.INVALID_COMPUTE_GROUP;
+        }
+        Set<Tag> tags = existProperty.getCopiedResourceTags();
+        // only root and admin can return empty tag.
+        // empty tag means user can access all backends.
+        // for normal user, if tag is empty and not set force_olap_table_replication_allocation, use default tag.
+        if (tags.isEmpty() && !(qualifiedUser.equalsIgnoreCase(Auth.ROOT_USER)
+                || qualifiedUser.equalsIgnoreCase(Auth.ADMIN_USER))
+                && Config.force_olap_table_replication_allocation.isEmpty()) {
+            tags = Sets.newHashSet(Tag.DEFAULT_BACKEND_TAG);
+        }
+        if (!tags.isEmpty()) {
+            return Env.getCurrentEnv().getComputeGroupMgr().getComputeGroup(tags);
+        } else {
+            return Env.getCurrentEnv().getComputeGroupMgr().getAllBackendComputeGroup();
+        }
     }
 
     public List<List<String>> fetchUserProperty(String qualifiedUser) throws AnalysisException {
-        if (!propertyMap.containsKey(qualifiedUser)) {
+        UserProperty property = propertyMap.get(qualifiedUser);
+        property = getPropertyIfNull(qualifiedUser, property);
+        if (property == null) {
             throw new AnalysisException("User " + qualifiedUser + " does not exist");
         }
-
-        UserProperty property = propertyMap.get(qualifiedUser);
         return property.fetchProperty();
     }
 
-    // return a map from domain name -> set of user names
-    public void getAllDomains(Set<String> allDomains) {
-        LOG.debug("get property map: {}", propertyMap);
-        for (Map.Entry<String, UserProperty> entry : propertyMap.entrySet()) {
-            Set<String> domains = entry.getValue().getWhiteList().getAllDomains();
-            allDomains.addAll(domains);
+    public String[] getSqlBlockRules(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return new String[]{};
         }
+        return existProperty.getSqlBlockRules();
     }
 
-    // check if specified user identity has password
-    public boolean doesUserHasPassword(UserIdentity userIdent) {
-        Preconditions.checkState(userIdent.isDomain());
-        if (!propertyMap.containsKey(userIdent.getQualifiedUser())) {
+    public int getCpuResourceLimit(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return -1;
+        }
+        return existProperty.getCpuResourceLimit();
+    }
+
+    public long getExecMemLimit(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return -1;
+        }
+        return existProperty.getExecMemLimit();
+    }
+
+    public String getInitCatalog(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return null;
+        }
+        return existProperty.getInitCatalog();
+    }
+
+    public String getWorkloadGroup(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return null;
+        }
+        return existProperty.getWorkloadGroup();
+    }
+
+    public Pair<Boolean, String> isWorkloadGroupInUse(String groupName) {
+        for (Entry<String, UserProperty> entry : propertyMap.entrySet()) {
+            if (entry.getValue().getWorkloadGroup().equals(groupName)) {
+                return Pair.of(true, entry.getKey());
+            }
+        }
+        return Pair.of(false, "");
+    }
+
+    public boolean getEnablePreferCachedRowset(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
             return false;
         }
-        return propertyMap.get(userIdent.getQualifiedUser()).getWhiteList().hasPassword(userIdent.getHost());
+        return existProperty.getEnablePreferCachedRowset();
     }
 
-    public boolean doesUserExist(UserIdentity userIdent) {
-        Preconditions.checkState(userIdent.isDomain());
-        if (!propertyMap.containsKey(userIdent.getQualifiedUser())) {
-            return false;
+    public long getQueryFreshnessToleranceMs(String qualifiedUser) {
+        UserProperty existProperty = propertyMap.get(qualifiedUser);
+        existProperty = getPropertyIfNull(qualifiedUser, existProperty);
+        if (existProperty == null) {
+            return -1;
         }
-        return propertyMap.get(userIdent.getQualifiedUser()).getWhiteList().containsDomain(userIdent.getHost());
+        return existProperty.getQueryFreshnessToleranceMs();
     }
 
-    public void addUserPrivEntriesByResovledIPs(Map<String, Set<String>> resolvedIPsMap) {
-        for (UserProperty userProperty : propertyMap.values()) {
-            userProperty.getWhiteList().addUserPrivEntriesByResovledIPs(userProperty.getQualifiedUser(), resolvedIPsMap);
+    /**
+     * The method determines which user property to return based on the existProperty parameter
+     * and system configuration:
+     * If existProperty is not null, return it directly.
+     * If the current session is a temp external-auth session, return DEFAULT_USER_PROPERTY.
+     * If the authentication type is LDAP and the user exists in LDAP, return DEFAULT_USER_PROPERTY.
+     * If the authentication type is not the default type, return DEFAULT_USER_PROPERTY.
+     * Otherwise, return existProperty.
+     *
+     * Note: Previously this method called LdapManager.doesUserExist() to check LDAP,
+     * but that was redundant: when authentication_type=LDAP (non-default), the fallback
+     * condition already returns DEFAULT_USER_PROPERTY. The LDAP call caused runtime
+     * network queries that could hang under Auth read lock, blocking all new connections.
+     */
+    private UserProperty getPropertyIfNull(String qualifiedUser, UserProperty existProperty) {
+        if (null != existProperty) {
+            return existProperty;
         }
+        if (useDefaultPropertyForExternalTempUser(qualifiedUser)) {
+            return DEFAULT_USER_PROPERTY;
+        }
+        if (AuthenticateType.LDAP.name().equalsIgnoreCase(Config.authentication_type)
+                && Env.getCurrentEnv().getAuth().getLdapManager().doesUserExist(qualifiedUser)) {
+            return DEFAULT_USER_PROPERTY;
+        }
+        if (!Config.authentication_type.equalsIgnoreCase(AuthenticateType.DEFAULT.name())) {
+            return DEFAULT_USER_PROPERTY;
+        }
+        return existProperty;
     }
 
-    public UserProperty getUserProperty(String qualifiedUserName) {
-        return propertyMap.get(qualifiedUserName);
+    private boolean useDefaultPropertyForExternalTempUser(String qualifiedUser) {
+        ConnectContext ctx = ConnectContext.get();
+        return ctx != null
+                && ctx.getIsTempUser()
+                && ctx.getAuthenticatedPrincipal() != null
+                && qualifiedUser != null
+                && qualifiedUser.equals(ctx.getQualifiedUser());
     }
 
     public static UserPropertyMgr read(DataInput in) throws IOException {
-        UserPropertyMgr userPropertyMgr = new UserPropertyMgr();
-        userPropertyMgr.readFields(in);
-        return userPropertyMgr;
+        String json = Text.readString(in);
+        return GsonUtils.GSON.fromJson(json, UserPropertyMgr.class);
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
-        out.writeInt(propertyMap.size());
-        for (Map.Entry<String, UserProperty> entry : propertyMap.entrySet()) {
-            entry.getValue().write(out);
-        }
-        // Write resource version
-        out.writeLong(resourceVersion.get());
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        int size = in.readInt();
-        for (int i = 0; i < size; ++i) {
-            UserProperty userProperty = UserProperty.read(in);
-            propertyMap.put(userProperty.getQualifiedUser(), userProperty);
-            LOG.debug("read user property: {}: {}", userProperty.getQualifiedUser(), userProperty);
-        }
-        // Read resource
-        resourceVersion = new AtomicLong(in.readLong());
+        Text.writeString(out, GsonUtils.GSON.toJson(this));
     }
 }
-

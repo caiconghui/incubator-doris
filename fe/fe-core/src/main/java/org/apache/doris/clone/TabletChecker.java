@@ -17,24 +17,32 @@
 
 package org.apache.doris.clone;
 
-import org.apache.doris.analysis.AdminCancelRepairTableStmt;
-import org.apache.doris.analysis.AdminRepairTableStmt;
-import org.apache.doris.catalog.Catalog;
+import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.MysqlCompatibleDatabase;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Partition.PartitionState;
+import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Table;
-import org.apache.doris.catalog.Table.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.Tablet.TabletHealth;
 import org.apache.doris.catalog.Tablet.TabletStatus;
+import org.apache.doris.changelog.ChangelogTabletLocality;
 import org.apache.doris.clone.TabletScheduler.AddResult;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.metric.GaugeMetric;
+import org.apache.doris.metric.Metric;
+import org.apache.doris.metric.MetricLabel;
+import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.nereids.trees.plans.commands.AdminCancelRepairTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AdminRepairTableCommand;
 import org.apache.doris.system.SystemInfoService;
 
 import com.google.common.base.Preconditions;
@@ -42,14 +50,15 @@ import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Table.Cell;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /*
@@ -59,17 +68,26 @@ import java.util.stream.Collectors;
 public class TabletChecker extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(TabletChecker.class);
 
-    private static final long CHECK_INTERVAL_MS = 20 * 1000L; // 20 second
-
-    private Catalog catalog;
+    private Env env;
     private SystemInfoService infoService;
     private TabletScheduler tabletScheduler;
     private TabletSchedulerStat stat;
 
+    HashMap<String, AtomicLong> tabletCountByStatus = new HashMap<String, AtomicLong>() {
+        {
+            put("total", new AtomicLong(0L));
+            put("unhealthy", new AtomicLong(0L));
+            put("added", new AtomicLong(0L));
+            put("in_sched", new AtomicLong(0L));
+            put("not_ready", new AtomicLong(0L));
+            put("exceed_limit", new AtomicLong(0L));
+        }
+    };
+
     // db id -> (tbl id -> PrioPart)
     // priority of replicas of partitions in this table will be set to VERY_HIGH if not healthy
     private com.google.common.collect.Table<Long, Long, Set<PrioPart>> prios = HashBasedTable.create();
-    
+
     // represent a partition which need to be repaired preferentially
     public static class PrioPart {
         public long partId;
@@ -112,13 +130,29 @@ public class TabletChecker extends MasterDaemon {
         }
     }
 
-    public TabletChecker(Catalog catalog, SystemInfoService infoService, TabletScheduler tabletScheduler,
-            TabletSchedulerStat stat) {
-        super("tablet checker", CHECK_INTERVAL_MS);
-        this.catalog = catalog;
+    public TabletChecker(Env env, SystemInfoService infoService, TabletScheduler tabletScheduler,
+                         TabletSchedulerStat stat) {
+        super("tablet checker", Config.tablet_checker_interval_ms);
+        this.env = env;
         this.infoService = infoService;
         this.tabletScheduler = tabletScheduler;
         this.stat = stat;
+
+        initMetrics();
+    }
+
+    private void initMetrics() {
+        for (String status : tabletCountByStatus.keySet()) {
+            GaugeMetric<Long> gauge = new GaugeMetric<Long>("tablet_status_count",
+                    Metric.MetricUnit.NOUNIT, "tablet count on different status") {
+                @Override
+                public Long getValue() {
+                    return tabletCountByStatus.get(status).get();
+                }
+            };
+            gauge.addLabel(new MetricLabel("type", status));
+            MetricRepo.DORIS_METRIC_REGISTER.addMetrics(gauge);
+        }
     }
 
     private void addPrios(RepairTabletInfo repairTabletInfo, long timeoutMs) {
@@ -138,7 +172,8 @@ public class TabletChecker extends MasterDaemon {
         }
 
         // we also need to change the priority of tablets which are already in
-        tabletScheduler.changeTabletsPriorityToVeryHigh(repairTabletInfo.dbId, repairTabletInfo.tblId, repairTabletInfo.partIds);
+        tabletScheduler.changeTabletsPriorityToVeryHigh(
+                repairTabletInfo.dbId, repairTabletInfo.tblId, repairTabletInfo.partIds);
     }
 
     private void removePrios(RepairTabletInfo repairTabletInfo) {
@@ -159,7 +194,6 @@ public class TabletChecker extends MasterDaemon {
                 tblMap.remove(repairTabletInfo.tblId);
             }
         }
-
     }
 
     /*
@@ -167,7 +201,7 @@ public class TabletChecker extends MasterDaemon {
      * If a tablet is not healthy, a TabletInfo will be created and sent to TabletScheduler for repairing.
      */
     @Override
-    protected void runAfterCatalogReady() {
+    public void runAfterCatalogReady() {
         int pendingNum = tabletScheduler.getPendingNum();
         int runningNum = tabletScheduler.getRunningNum();
         if (pendingNum > Config.max_scheduling_tablets
@@ -176,132 +210,238 @@ public class TabletChecker extends MasterDaemon {
                     pendingNum, runningNum, Config.max_scheduling_tablets);
             return;
         }
-        
+
         checkTablets();
 
         removePriosIfNecessary();
 
         stat.counterTabletCheckRound.incrementAndGet();
-        LOG.info(stat.incrementalBrief());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug(stat.incrementalBrief());
+        }
+    }
+
+    public static class CheckerCounter {
+        public long totalTabletNum = 0;
+        public long unhealthyTabletNum = 0;
+        public long addToSchedulerTabletNum = 0;
+        public long tabletInScheduler = 0;
+        public long tabletNotReady = 0;
+        public long tabletExceedLimit = 0;
+    }
+
+    private enum LoopControlStatus {
+        CONTINUE,
+        BREAK_OUT
     }
 
     private void checkTablets() {
         long start = System.currentTimeMillis();
-        long totalTabletNum = 0;
-        long unhealthyTabletNum = 0;
-        long addToSchedulerTabletNum = 0;
-        long tabletInScheduler = 0;
-        long tabletNotReady = 0;
+        CheckerCounter counter = new CheckerCounter();
 
-        List<Long> dbIds = catalog.getDbIds();
-        OUT: for (Long dbId : dbIds) {
-            Database db = catalog.getDb(dbId);
+        // 1. Traverse partitions in "prios" first,
+        // To prevent the partitions in the "prios" from being unscheduled
+        // because the queue in the tablet scheduler is full
+        com.google.common.collect.Table<Long, Long, Set<PrioPart>> copiedPrios;
+        synchronized (prios) {
+            copiedPrios = HashBasedTable.create(prios);
+        }
+
+        ColocateTableIndex colocateTableIndex = Env.getCurrentColocateIndex();
+
+        OUT:
+        for (long dbId : copiedPrios.rowKeySet()) {
+            Database db = env.getInternalCatalog().getDbNullable(dbId);
+            if (db == null) {
+                continue;
+            }
+            List<Long> aliveBeIds = infoService.getAllBackendIds(true);
+            Map<Long, Set<PrioPart>> tblPartMap = copiedPrios.row(dbId);
+            for (long tblId : tblPartMap.keySet()) {
+                Table tbl = db.getTableNullable(tblId);
+                if (tbl == null || !tbl.isManagedTable()) {
+                    continue;
+                }
+                OlapTable olapTable = (OlapTable) tbl;
+                olapTable.readLock();
+                try {
+                    if (colocateTableIndex.isColocateTable(olapTable.getId())) {
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("table {} is a colocate table, skip tablet checker.", olapTable.getName());
+                        }
+                        continue;
+                    }
+                    for (Partition partition : olapTable.getAllPartitions()) {
+                        LoopControlStatus st = handlePartitionTablet(db, olapTable, partition, true, aliveBeIds, start,
+                                counter);
+                        if (st == LoopControlStatus.BREAK_OUT) {
+                            break OUT;
+                        } else {
+                            continue;
+                        }
+                    }
+                } finally {
+                    olapTable.readUnlock();
+                }
+            }
+        }
+
+        // 2. Traverse other partitions not in "prios"
+        List<Long> dbIds = env.getInternalCatalog().getDbIds();
+        OUT:
+        for (Long dbId : dbIds) {
+            Database db = env.getInternalCatalog().getDbNullable(dbId);
             if (db == null) {
                 continue;
             }
 
-            if (db.isInfoSchemaDb()) {
+            if (db instanceof MysqlCompatibleDatabase) {
                 continue;
             }
 
-            db.readLock();
-            try {
-                List<Long> aliveBeIdsInCluster = infoService.getClusterBackendIds(db.getClusterName(), true);
-                for (Table table : db.getTables()) {
-                    if (!table.needSchedule()) {
+            List<Table> tableList = db.getTables();
+            List<Long> aliveBeIds = infoService.getAllBackendIds(true);
+
+            for (Table table : tableList) {
+                if (!table.isManagedTable()) {
+                    continue;
+                }
+
+                table.readLock();
+                try {
+                    if (colocateTableIndex.isColocateTable(table.getId())) {
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("table {} is a colocate table, skip tablet checker.", table.getName());
+                        }
                         continue;
                     }
 
-                    OlapTable olapTbl = (OlapTable) table;
-                    for (Partition partition : olapTbl.getAllPartitions()) {
-                        if (partition.getState() != PartitionState.NORMAL) {
-                            // when alter job is in FINISHING state, partition state will be set to NORMAL,
-                            // and we can schedule the tablets in it.
+                    OlapTable tbl = (OlapTable) table;
+                    for (Partition partition : tbl.getAllPartitions()) {
+                        // skip partitions in prios, because it has been checked before.
+                        if (isInPrios(db.getId(), tbl.getId(), partition.getId())) {
                             continue;
                         }
-                        boolean isInPrios = isInPrios(dbId, table.getId(), partition.getId());
-                        boolean prioPartIsHealthy = true;
-                        /*
-                         * Tablet in SHADOW index can not be repaired of balanced
-                         */
-                        for (MaterializedIndex idx : partition.getMaterializedIndices(IndexExtState.VISIBLE)) {
-                            for (Tablet tablet : idx.getTablets()) {
-                                totalTabletNum++;
-                                
-                                if (tabletScheduler.containsTablet(tablet.getId())) {
-                                    tabletInScheduler++;
-                                    continue;
-                                }
-                                
-                                Pair<TabletStatus, TabletSchedCtx.Priority> statusWithPrio = tablet.getHealthStatusWithPriority(
-                                        infoService,
-                                        db.getClusterName(),
-                                        partition.getVisibleVersion(),
-                                        partition.getVisibleVersionHash(),
-                                        olapTbl.getPartitionInfo().getReplicationNum(partition.getId()),
-                                        aliveBeIdsInCluster);
 
-                                if (statusWithPrio.first == TabletStatus.HEALTHY) {
-                                    // Only set last status check time when status is healthy.
-                                    tablet.setLastStatusCheckTime(start);
-                                    continue;
-                                } else if (isInPrios) {
-                                    statusWithPrio.second = TabletSchedCtx.Priority.VERY_HIGH;
-                                    prioPartIsHealthy = false;
-                                }
-
-                                unhealthyTabletNum++;
-
-                                if (!tablet.readyToBeRepaired(statusWithPrio.second)) {
-                                    tabletNotReady++;
-                                    continue;
-                                }
-
-                                TabletSchedCtx tabletCtx = new TabletSchedCtx(
-                                        TabletSchedCtx.Type.REPAIR,
-                                        db.getClusterName(),
-                                        db.getId(), olapTbl.getId(),
-                                        partition.getId(), idx.getId(), tablet.getId(),
-                                        System.currentTimeMillis());
-                                // the tablet status will be set again when being scheduled
-                                tabletCtx.setTabletStatus(statusWithPrio.first);
-                                tabletCtx.setOrigPriority(statusWithPrio.second);
-
-                                AddResult res = tabletScheduler.addTablet(tabletCtx, false /* not force */);
-                                if (res == AddResult.LIMIT_EXCEED) {
-                                    LOG.info("number of scheduling tablets in tablet scheduler"
-                                            + " exceed to limit. stop tablet checker");
-                                    break OUT;
-                                } else if (res == AddResult.ADDED) {
-                                    addToSchedulerTabletNum++;
-                                }
-                            }
-                        } // indices
-
-                        if (prioPartIsHealthy && isInPrios) {
-                            // if all replicas in this partition are healthy, remove this partition from
-                            // priorities.
-                            LOG.debug("partition is healthy, remove from prios: {}-{}-{}",
-                                    db.getId(), olapTbl.getId(), partition.getId());
-                            removePrios(new RepairTabletInfo(db.getId(),
-                                    olapTbl.getId(), Lists.newArrayList(partition.getId())));
+                        LoopControlStatus st = handlePartitionTablet(db, tbl, partition, false, aliveBeIds, start,
+                                counter);
+                        if (st == LoopControlStatus.BREAK_OUT) {
+                            break OUT;
+                        } else {
+                            continue;
                         }
                     } // partitions
-                } // tables
-            } finally {
-                db.readUnlock();
-            }
+                } finally {
+                    table.readUnlock();
+                }
+            } // tables
         } // end for dbs
 
         long cost = System.currentTimeMillis() - start;
-
         stat.counterTabletCheckCostMs.addAndGet(cost);
-        stat.counterTabletChecked.addAndGet(totalTabletNum);
-        stat.counterUnhealthyTabletNum.addAndGet(unhealthyTabletNum);
-        stat.counterTabletAddToBeScheduled.addAndGet(addToSchedulerTabletNum);
+        stat.counterTabletChecked.addAndGet(counter.totalTabletNum);
+        stat.counterUnhealthyTabletNum.addAndGet(counter.unhealthyTabletNum);
+        stat.counterTabletAddToBeScheduled.addAndGet(counter.addToSchedulerTabletNum);
 
-        LOG.info("finished to check tablets. unhealth/total/added/in_sched/not_ready: {}/{}/{}/{}/{}, cost: {} ms",
-                unhealthyTabletNum, totalTabletNum, addToSchedulerTabletNum, tabletInScheduler, tabletNotReady, cost);
+        tabletCountByStatus.get("unhealthy").set(counter.unhealthyTabletNum);
+        tabletCountByStatus.get("total").set(counter.totalTabletNum);
+        tabletCountByStatus.get("added").set(counter.addToSchedulerTabletNum);
+        tabletCountByStatus.get("in_sched").set(counter.tabletInScheduler);
+        tabletCountByStatus.get("not_ready").set(counter.tabletNotReady);
+        tabletCountByStatus.get("exceed_limit").set(counter.tabletExceedLimit);
+
+        LOG.info("finished to check tablets. unhealth/total/added/in_sched/not_ready/exceed_limit: {}/{}/{}/{}/{}/{},"
+                + "cost: {} ms",
+                counter.unhealthyTabletNum, counter.totalTabletNum, counter.addToSchedulerTabletNum,
+                counter.tabletInScheduler, counter.tabletNotReady, counter.tabletExceedLimit, cost);
+    }
+
+    private LoopControlStatus handlePartitionTablet(Database db, OlapTable tbl, Partition partition, boolean isInPrios,
+            List<Long> aliveBeIds, long startTime, CheckerCounter counter) {
+        if (partition.getState() != PartitionState.NORMAL) {
+            // when alter job is in FINISHING state, partition state will be set to NORMAL,
+            // and we can schedule the tablets in it.
+            return LoopControlStatus.CONTINUE;
+        }
+        boolean prioPartIsHealthy = true;
+        boolean isUniqKeyMergeOnWrite = tbl.isUniqKeyMergeOnWrite();
+        /*
+         * Tablet in SHADOW index can not be repaired of balanced
+         */
+        for (MaterializedIndex idx : partition.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
+            for (Tablet tablet : idx.getTablets()) {
+                counter.totalTabletNum++;
+
+                if (tabletScheduler.containsTablet(tablet.getId())) {
+                    counter.tabletInScheduler++;
+                    continue;
+                }
+
+                ReplicaAllocation replicaAlloc = tbl.getPartitionInfo().getReplicaAllocation(partition.getId());
+                ChangelogTabletLocality.ChangelogHealthResult changelogHealthResult = null;
+                TabletHealth tabletHealth;
+                if (idx.isChangelog()) {
+                    changelogHealthResult = ChangelogTabletLocality.getChangelogHealth(
+                            partition, tablet, replicaAlloc, partition.getVisibleVersion());
+                    tabletHealth = changelogHealthResult.getTabletHealth();
+                } else {
+                    tabletHealth = tablet.getHealth(infoService, partition.getVisibleVersion(),
+                            replicaAlloc, aliveBeIds);
+                }
+
+                if (tabletHealth.status == TabletStatus.HEALTHY) {
+                    // Only set last status check time when status is healthy.
+                    tablet.setLastStatusCheckTime(startTime);
+                    continue;
+                } else if (tabletHealth.status == TabletStatus.UNRECOVERABLE) {
+                    // This tablet is not recoverable, do not set it into tablet scheduler
+                    // all UNRECOVERABLE tablet can be seen from "show proc '/statistic'"
+                    counter.unhealthyTabletNum++;
+                    continue;
+                } else if (isInPrios) {
+                    tabletHealth.priority = TabletSchedCtx.Priority.VERY_HIGH;
+                    prioPartIsHealthy = false;
+                }
+
+                counter.unhealthyTabletNum++;
+                if (!tablet.readyToBeRepaired(infoService, tabletHealth.priority)) {
+                    continue;
+                }
+
+                TabletSchedCtx tabletCtx = new TabletSchedCtx(
+                        TabletSchedCtx.Type.REPAIR,
+                        db.getId(), tbl.getId(),
+                        partition.getId(), idx.getId(), tablet.getId(),
+                        replicaAlloc,
+                        System.currentTimeMillis());
+                // the tablet status will be set again when being scheduled
+                tabletCtx.setTabletHealth(tabletHealth);
+                if (changelogHealthResult != null) {
+                    changelogHealthResult.applyTo(tabletCtx);
+                }
+                tabletCtx.setIsUniqKeyMergeOnWrite(isUniqKeyMergeOnWrite);
+
+                AddResult res = tabletScheduler.addTablet(tabletCtx, false /* not force */);
+                if (res == AddResult.DISABLED) {
+                    LOG.info("tablet scheduler return: {}. stop tablet checker", res.name());
+                    return LoopControlStatus.BREAK_OUT;
+                } else if (res == AddResult.ADDED) {
+                    counter.addToSchedulerTabletNum++;
+                } else if (res == AddResult.REPLACE_ADDED || res == AddResult.LIMIT_EXCEED) {
+                    counter.tabletExceedLimit++;
+                }
+            }
+        } // indices
+
+        if (prioPartIsHealthy && isInPrios) {
+            // if all replicas in this partition are healthy, remove this partition from
+            // priorities.
+            LOG.info("partition is healthy, remove from prios: {}-{}-{}",
+                    db.getId(), tbl.getId(), partition.getId());
+            removePrios(new RepairTabletInfo(db.getId(),
+                    tbl.getId(), Lists.newArrayList(partition.getId())));
+        }
+        return LoopControlStatus.CONTINUE;
     }
 
     private boolean isInPrios(long dbId, long tblId, long partId) {
@@ -317,71 +457,76 @@ public class TabletChecker extends MasterDaemon {
     // 1. timeout
     // 2. meta not found
     private void removePriosIfNecessary() {
-        com.google.common.collect.Table<Long, Long, Set<PrioPart>> copiedPrio = null;
+        com.google.common.collect.Table<Long, Long, Set<PrioPart>> copiedPrios = null;
         synchronized (prios) {
-            copiedPrio = HashBasedTable.create(prios);
+            copiedPrios = HashBasedTable.create(prios);
         }
-
-        Iterator<Map.Entry<Long, Map<Long, Set<PrioPart>>>> iter = copiedPrio.rowMap().entrySet().iterator();
+        List<Pair<Long, Long>> deletedPrios = Lists.newArrayList();
+        Iterator<Map.Entry<Long, Map<Long, Set<PrioPart>>>> iter = copiedPrios.rowMap().entrySet().iterator();
         while (iter.hasNext()) {
             Map.Entry<Long, Map<Long, Set<PrioPart>>> dbEntry = iter.next();
             long dbId = dbEntry.getKey();
-            Database db = Catalog.getCurrentCatalog().getDb(dbId);
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
             if (db == null) {
                 iter.remove();
                 continue;
             }
 
-            db.readLock();
-            try {
-                Iterator<Map.Entry<Long, Set<PrioPart>>> jter = dbEntry.getValue().entrySet().iterator();
-                while (jter.hasNext()) {
-                    Map.Entry<Long, Set<PrioPart>> tblEntry = jter.next();
-                    long tblId = tblEntry.getKey();
-                    OlapTable tbl = (OlapTable) db.getTable(tblId);
-                    if (tbl == null) {
-                        jter.remove();
-                        continue;
-                    }
-
+            Iterator<Map.Entry<Long, Set<PrioPart>>> jter = dbEntry.getValue().entrySet().iterator();
+            while (jter.hasNext()) {
+                Map.Entry<Long, Set<PrioPart>> tblEntry = jter.next();
+                long tblId = tblEntry.getKey();
+                OlapTable tbl = (OlapTable) db.getTableNullable(tblId);
+                if (tbl == null) {
+                    deletedPrios.add(Pair.of(dbId, tblId));
+                    continue;
+                }
+                tbl.readLock();
+                try {
                     Set<PrioPart> parts = tblEntry.getValue();
                     parts = parts.stream().filter(p -> (tbl.getPartition(p.partId) != null && !p.isTimeout())).collect(
                             Collectors.toSet());
                     if (parts.isEmpty()) {
-                        jter.remove();
+                        deletedPrios.add(Pair.of(dbId, tblId));
                     }
+                } finally {
+                    tbl.readUnlock();
                 }
+            }
 
-                if (dbEntry.getValue().isEmpty()) {
-                    iter.remove();
-                }
-            } finally {
-                db.readUnlock();
+            if (dbEntry.getValue().isEmpty()) {
+                iter.remove();
             }
         }
-
-        prios = copiedPrio;
+        for (Pair<Long, Long> prio : deletedPrios) {
+            copiedPrios.remove(prio.first, prio.second);
+        }
+        prios = copiedPrios;
     }
 
     /*
-     * handle ADMIN REPAIR TABLE stmt send by user.
+     * handle ADMIN REPAIR TABLE command send by user.
      * This operation will add specified tables into 'prios', and tablets of this table will be set VERY_HIGH
      * when being scheduled.
      */
-    public void repairTable(AdminRepairTableStmt stmt) throws DdlException {
-        RepairTabletInfo repairTabletInfo = getRepairTabletInfo(stmt.getDbName(), stmt.getTblName(), stmt.getPartitions());
-        addPrios(repairTabletInfo, stmt.getTimeoutS());
-        LOG.info("repair database: {}, table: {}, partition: {}", repairTabletInfo.dbId, repairTabletInfo.tblId, repairTabletInfo.partIds);
+    public void repairTable(AdminRepairTableCommand command) throws DdlException {
+        RepairTabletInfo repairTabletInfo = getRepairTabletInfo(
+                command.getDbName(), command.getTblName(), command.getPartitions());
+        addPrios(repairTabletInfo, command.getTimeoutS() * 1000);
+        LOG.info("repair database: {}, table: {}, partition: {}",
+                repairTabletInfo.dbId, repairTabletInfo.tblId, repairTabletInfo.partIds);
     }
 
     /*
-     * handle ADMIN CANCEL REPAIR TABLE stmt send by user.
+     * handle ADMIN CANCEL REPAIR TABLE command send by user.
      * This operation will remove the specified partitions from 'prios'
      */
-    public void cancelRepairTable(AdminCancelRepairTableStmt stmt) throws DdlException {
-        RepairTabletInfo repairTabletInfo = getRepairTabletInfo(stmt.getDbName(), stmt.getTblName(), stmt.getPartitions());
+    public void cancelRepairTable(AdminCancelRepairTableCommand command) throws DdlException {
+        RepairTabletInfo repairTabletInfo
+                = getRepairTabletInfo(command.getDbName(), command.getTblName(), command.getPartitions());
         removePrios(repairTabletInfo);
-        LOG.info("cancel repair database: {}, table: {}, partition: {}", repairTabletInfo.dbId, repairTabletInfo.tblId, repairTabletInfo.partIds);
+        LOG.info("cancel repair database: {}, table: {}, partition: {}",
+                repairTabletInfo.dbId, repairTabletInfo.tblId, repairTabletInfo.partIds);
     }
 
     public int getPrioPartitionNum() {
@@ -411,25 +556,18 @@ public class TabletChecker extends MasterDaemon {
         return infos;
     }
 
-    public static RepairTabletInfo getRepairTabletInfo(String dbName, String tblName, List<String> partitions) throws DdlException {
-        Catalog catalog = Catalog.getCurrentCatalog();
-        Database db = catalog.getDb(dbName);
-        if (db == null) {
-            throw new DdlException("Database " + dbName + " does not exist");
-        }
+    public static RepairTabletInfo getRepairTabletInfo(String dbName, String tblName,
+            List<String> partitions) throws DdlException {
+        Env env = Env.getCurrentEnv();
+        Database db = env.getInternalCatalog().getDbOrDdlException(dbName);
 
         long dbId = db.getId();
         long tblId = -1;
         List<Long> partIds = Lists.newArrayList();
-        db.readLock();
+        OlapTable olapTable = db.getOlapTableOrDdlException(tblName);
+        olapTable.readLock();
         try {
-            Table tbl = db.getTable(tblName);
-            if (tbl == null || tbl.getType() != TableType.OLAP) {
-                throw new DdlException("Table does not exist or is not OLAP table: " + tblName);
-            }
-
-            tblId = tbl.getId();
-            OlapTable olapTable = (OlapTable) tbl;
+            tblId = olapTable.getId();
 
             if (partitions == null || partitions.isEmpty()) {
                 partIds = olapTable.getPartitions().stream().map(Partition::getId).collect(Collectors.toList());
@@ -443,7 +581,7 @@ public class TabletChecker extends MasterDaemon {
                 }
             }
         } finally {
-            db.readUnlock();
+            olapTable.readUnlock();
         }
 
         Preconditions.checkState(tblId != -1);

@@ -17,11 +17,12 @@
 
 package org.apache.doris.load.loadv2;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AuthorizationInfo;
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Table;
-import org.apache.doris.common.Config;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.load.EtlJobType;
 import org.apache.doris.load.FailMsg;
@@ -29,10 +30,10 @@ import org.apache.doris.load.FailMsg.CancelType;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Sets;
+import com.google.gson.annotations.SerializedName;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.Set;
 
 /**
@@ -42,18 +43,45 @@ import java.util.Set;
  */
 public class InsertLoadJob extends LoadJob {
 
+    private static final Logger LOG = LogManager.getLogger(InsertLoadJob.class);
+
+    @SerializedName("tid")
     private long tableId;
+
+    // Snapshot of loadStatistic.toJson() captured when the job finishes.
+    // loadStatistic is not persisted (no @SerializedName), so we save it here
+    // to survive FE restarts.
+    @SerializedName("jdj")
+    private String jobDetailsJson = null;
 
     // only for log replay
     public InsertLoadJob() {
-        super();
-        this.jobType = EtlJobType.INSERT;
+        super(EtlJobType.INSERT);
     }
 
-    public InsertLoadJob(String label, long dbId, long tableId, long createTimestamp, String failMsg,
-            String trackingUrl) throws MetaNotFoundException {
-        super(dbId, label);
+    public InsertLoadJob(long dbId, String label, long jobId) {
+        super(EtlJobType.INSERT, dbId, label, jobId);
+    }
+
+    public InsertLoadJob(String label, long transactionId, long dbId, long tableId,
+            long createTimestamp, String failMsg, String trackingUrl, String firstErrorMsg,
+            UserIdentity userInfo) throws MetaNotFoundException {
+        super(EtlJobType.INSERT, dbId, label);
+        setJobProperties(transactionId, tableId, createTimestamp, failMsg, trackingUrl, firstErrorMsg, userInfo);
+    }
+
+    public InsertLoadJob(String label, long transactionId, long dbId, long tableId,
+                         long createTimestamp, String failMsg, String trackingUrl, String firstErrorMsg,
+                         UserIdentity userInfo, Long jobId) throws MetaNotFoundException {
+        super(EtlJobType.INSERT, dbId, label, jobId);
+        setJobProperties(transactionId, tableId, createTimestamp, failMsg, trackingUrl, firstErrorMsg, userInfo);
+    }
+
+    public void setJobProperties(long transactionId, long tableId, long createTimestamp,
+                                        String failMsg, String trackingUrl, String firstErrorMsg,
+                                        UserIdentity userInfo) throws MetaNotFoundException {
         this.tableId = tableId;
+        this.transactionId = transactionId;
         this.createTimestamp = createTimestamp;
         this.loadStartTimestamp = createTimestamp;
         this.finishTimestamp = System.currentTimeMillis();
@@ -65,56 +93,46 @@ public class InsertLoadJob extends LoadJob {
             this.failMsg = new FailMsg(CancelType.LOAD_RUN_FAIL, failMsg);
             this.progress = 0;
         }
-        this.jobType = EtlJobType.INSERT;
-        this.timeoutSecond = Config.insert_load_default_timeout_second;
         this.authorizationInfo = gatherAuthInfo();
         this.loadingStatus.setTrackingUrl(trackingUrl);
+        this.loadingStatus.setFirstErrorMsg(firstErrorMsg);
+        this.userInfo = userInfo;
+        // Snapshot the current loadStatistic so it survives FE restarts.
+        // loadStatistic itself is not annotated with @SerializedName and won't be persisted.
+        this.jobDetailsJson = this.loadStatistic.toJson();
     }
 
     public AuthorizationInfo gatherAuthInfo() throws MetaNotFoundException {
-        Database database = Catalog.getCurrentCatalog().getDb(dbId);
-        if (database == null) {
-            throw new MetaNotFoundException("Database " + dbId + "has been deleted");
-        }
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
         return new AuthorizationInfo(database.getFullName(), getTableNames());
     }
 
     @Override
     public Set<String> getTableNamesForShow() {
-        Database database = Catalog.getCurrentCatalog().getDb(dbId);
-        if (database == null) {
-            return Sets.newHashSet(String.valueOf(tableId));
-        }
-        // The database will not be locked in here.
-        // The getTable is a thread-safe method called without read lock of database
-        Table table = database.getTable(tableId);
-        if (table == null) {
-            return Sets.newHashSet(String.valueOf(tableId));
-        }
-        return Sets.newHashSet(table.getName());
+        String name = Env.getCurrentInternalCatalog().getDb(dbId).flatMap(db -> db.getTable(tableId))
+                .map(TableIf::getName).orElse(String.valueOf(tableId));
+        return Sets.newHashSet(name);
     }
 
     @Override
     public Set<String> getTableNames() throws MetaNotFoundException {
-        Database database = Catalog.getCurrentCatalog().getDb(dbId);
-        if (database == null) {
-            throw new MetaNotFoundException("Database " + dbId + "has been deleted");
+        try {
+            Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
+            Table table = database.getTableOrMetaException(tableId);
+            return Sets.newHashSet(table.getName());
+        } catch (Exception e) {
+            LOG.warn(e);
+            throw e;
         }
-        Table table = database.getTable(tableId);
-        if (table == null) {
-            throw new MetaNotFoundException("Failed to find table " + tableId + " in db " + dbId);
-        }
-        return Sets.newHashSet(table.getName());
     }
 
     @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-        out.writeLong(tableId);
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        tableId = in.readLong();
+    protected String getJobDetailsJson() {
+        // Use the persisted snapshot when loadStatistic is empty (e.g. after FE restart).
+        // Fall back to the live loadStatistic during execution.
+        if (jobDetailsJson != null) {
+            return jobDetailsJson;
+        }
+        return loadStatistic.toJson();
     }
 }

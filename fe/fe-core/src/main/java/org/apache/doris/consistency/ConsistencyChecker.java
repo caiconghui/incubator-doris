@@ -17,17 +17,20 @@
 
 package org.apache.doris.consistency;
 
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.MetaObject;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Table;
-import org.apache.doris.catalog.Table.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.consistency.CheckConsistencyJob.JobState;
@@ -36,7 +39,6 @@ import org.apache.doris.task.CheckConsistencyTask;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -52,12 +54,14 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class ConsistencyChecker extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(ConsistencyChecker.class);
-    
+
     private static final int MAX_JOB_NUM = 100;
 
     private static final Comparator<MetaObject> COMPARATOR =
             (first, second) -> Long.signum(first.getLastCheckTime() - second.getLastCheckTime());
-    
+    private static final Comparator<Tablet> TABLET_COMPARATOR =
+            (first, second) -> Long.signum(first.getLastCheckTime() - second.getLastCheckTime());
+
     // tabletId -> job
     private Map<Long, CheckConsistencyJob> jobs;
 
@@ -67,7 +71,7 @@ public class ConsistencyChecker extends MasterDaemon {
      *       jobs lock
      *       CheckConsistencyJob's synchronized
      *       db lock
-     * 
+     *
      * if reversal is inevitable. use db.tryLock() instead to avoid dead lock
      */
     private ReentrantReadWriteLock jobsLock;
@@ -88,8 +92,8 @@ public class ConsistencyChecker extends MasterDaemon {
     }
 
     private boolean initWorkTime() {
-        Date startDate = TimeUtils.getTimeAsDate(Config.consistency_check_start_time);
-        Date endDate = TimeUtils.getTimeAsDate(Config.consistency_check_end_time);
+        Date startDate = TimeUtils.getHourAsDate(Config.consistency_check_start_time);
+        Date endDate = TimeUtils.getHourAsDate(Config.consistency_check_end_time);
 
         if (startDate == null || endDate == null) {
             return false;
@@ -106,14 +110,14 @@ public class ConsistencyChecker extends MasterDaemon {
         LOG.info("consistency checker will work from {}:00 to {}:00", startTime, endTime);
         return true;
     }
-    
+
     @Override
     protected void runAfterCatalogReady() {
         // for each round. try chose enough new tablets to check
         // only add new job when it's work time
         if (itsTime() && getJobNum() == 0) {
             List<Long> chosenTabletIds = chooseTablets();
-            for(Long tabletId: chosenTabletIds) {
+            for (Long tabletId : chosenTabletIds) {
                 CheckConsistencyJob job = new CheckConsistencyJob(tabletId);
                 addJob(job);
             }
@@ -181,16 +185,20 @@ public class ConsistencyChecker extends MasterDaemon {
         }
 
         if (!isTime) {
-            LOG.debug("current time is {}:00, waiting to {}:00 to {}:00",
-                      currentTime, startTime, endTime);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("current time is {}:00, waiting to {}:00 to {}:00",
+                          currentTime, startTime, endTime);
+            }
         }
-        
+
         return isTime;
     }
 
     private void clearJob(CheckConsistencyJob job) {
         job.clear();
-        LOG.debug("tablet[{}] consistency checking job is cleared", job.getTabletId());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("tablet[{}] consistency checking job is cleared", job.getTabletId());
+        }
     }
 
     private boolean addJob(CheckConsistencyJob job) {
@@ -232,13 +240,13 @@ public class ConsistencyChecker extends MasterDaemon {
      *  chose a tablet which has the smallest 'lastCheckTime'.
      */
     private List<Long> chooseTablets() {
-        Catalog catalog = Catalog.getCurrentCatalog();
+        Env env = Env.getCurrentEnv();
         MetaObject chosenOne = null;
 
         List<Long> chosenTablets = Lists.newArrayList();
 
         // sort dbs
-        List<Long> dbIds = catalog.getDbIds();
+        List<Long> dbIds = env.getInternalCatalog().getDbIds();
         if (dbIds.isEmpty()) {
             return chosenTablets;
         }
@@ -248,7 +256,7 @@ public class ConsistencyChecker extends MasterDaemon {
                 // skip 'information_schema' database
                 continue;
             }
-            Database db = catalog.getDb(dbId);
+            Database db = env.getInternalCatalog().getDbNullable(dbId);
             if (db == null) {
                 continue;
             }
@@ -260,35 +268,46 @@ public class ConsistencyChecker extends MasterDaemon {
         try {
             while ((chosenOne = dbQueue.poll()) != null) {
                 Database db = (Database) chosenOne;
-                db.readLock();
-                try {
-                    // sort tables
-                    List<Table> tables = db.getTables();
-                    Queue<MetaObject> tableQueue = new PriorityQueue<>(Math.max(tables.size(), 1), COMPARATOR);
-                    for (Table table : tables) {
-                        if (table.getType() != TableType.OLAP) {
+                List<Table> tables = db.getTables();
+                // sort tables
+                Queue<MetaObject> tableQueue = new PriorityQueue<>(Math.max(tables.size(), 1), COMPARATOR);
+                for (Table table : tables) {
+                    if (!table.isManagedTable()) {
+                        continue;
+                    }
+                    tableQueue.add(table);
+                }
+
+                while ((chosenOne = tableQueue.poll()) != null) {
+                    OlapTable table = (OlapTable) chosenOne;
+                    table.readLock();
+                    try {
+                        if (table.hasRowTtl()) {
+                            if (LOG.isDebugEnabled()) {
+                                LOG.debug("table[{}] has row ttl. skip consistency check", table.getId());
+                            }
                             continue;
                         }
-                        tableQueue.add(table);
-                    }
-
-                    while ((chosenOne = tableQueue.poll()) != null) {
-                        OlapTable table = (OlapTable) chosenOne;
 
                         // sort partitions
                         Queue<MetaObject> partitionQueue =
                                 new PriorityQueue<>(Math.max(table.getAllPartitions().size(), 1), COMPARATOR);
                         for (Partition partition : table.getPartitions()) {
                             // check partition's replication num. if 1 replication. skip
-                            if (table.getPartitionInfo().getReplicationNum(partition.getId()) == (short) 1) {
-                                LOG.debug("partition[{}]'s replication num is 1. ignore", partition.getId());
+                            if (table.getPartitionInfo().getReplicaAllocation(
+                                    partition.getId()).getTotalReplicaNum() == (short) 1) {
+                                if (LOG.isDebugEnabled()) {
+                                    LOG.debug("partition[{}]'s replication num is 1. ignore", partition.getId());
+                                }
                                 continue;
                             }
 
                             // check if this partition has no data
                             if (partition.getVisibleVersion() == Partition.PARTITION_INIT_VERSION) {
-                                LOG.debug("partition[{}]'s version is {}. ignore", partition.getId(),
-                                          Partition.PARTITION_INIT_VERSION);
+                                if (LOG.isDebugEnabled()) {
+                                    LOG.debug("partition[{}]'s version is {}. ignore", partition.getId(),
+                                            Partition.PARTITION_INIT_VERSION);
+                                }
                                 continue;
                             }
                             partitionQueue.add(partition);
@@ -298,19 +317,22 @@ public class ConsistencyChecker extends MasterDaemon {
                             Partition partition = (Partition) chosenOne;
 
                             // sort materializedIndices
-                            List<MaterializedIndex> visibleIndexs = partition.getMaterializedIndices(IndexExtState.VISIBLE);
-                            Queue<MetaObject> indexQueue = new PriorityQueue<>(Math.max(visibleIndexs.size(), 1), COMPARATOR);
-                            indexQueue.addAll(visibleIndexs);
+                            List<MaterializedIndex> visibleIndexes
+                                    = partition.getMaterializedIndices(IndexExtState.VISIBLE);
+                            Queue<MetaObject> indexQueue
+                                    = new PriorityQueue<>(Math.max(visibleIndexes.size(), 1), COMPARATOR);
+                            indexQueue.addAll(visibleIndexes);
 
                             while ((chosenOne = indexQueue.poll()) != null) {
                                 MaterializedIndex index = (MaterializedIndex) chosenOne;
 
                                 // sort tablets
-                                Queue<MetaObject> tabletQueue = new PriorityQueue<>(Math.max(index.getTablets().size(), 1), COMPARATOR);
+                                Queue<Tablet> tabletQueue = new PriorityQueue<>(Math.max(index.getTablets().size(), 1),
+                                        TABLET_COMPARATOR);
                                 tabletQueue.addAll(index.getTablets());
+                                Tablet tablet = null;
 
-                                while ((chosenOne = tabletQueue.poll()) != null) {
-                                    Tablet tablet = (Tablet) chosenOne;
+                                while ((tablet = tabletQueue.poll()) != null) {
                                     long chosenTabletId = tablet.getId();
 
                                     if (this.jobs.containsKey(chosenTabletId)) {
@@ -318,16 +340,16 @@ public class ConsistencyChecker extends MasterDaemon {
                                     }
 
                                     // check if version has already been checked
-                                    if (partition.getVisibleVersion() == tablet.getCheckedVersion()
-                                            && partition.getVisibleVersionHash() == tablet.getCheckedVersionHash()) {
+                                    if (partition.getVisibleVersion() == tablet.getCheckedVersion()) {
                                         if (tablet.isConsistent()) {
-                                            LOG.debug("tablet[{}]'s version[{}-{}] has been checked. ignore",
-                                                      chosenTabletId, tablet.getCheckedVersion(),
-                                                      tablet.getCheckedVersionHash());
+                                            if (LOG.isDebugEnabled()) {
+                                                LOG.debug("tablet[{}]'s version[{}] has been checked. ignore",
+                                                        chosenTabletId, tablet.getCheckedVersion());
+                                            }
                                         }
                                     } else {
                                         LOG.info("chose tablet[{}-{}-{}-{}-{}] to check consistency", db.getId(),
-                                                 table.getId(), partition.getId(), index.getId(), chosenTabletId);
+                                                table.getId(), partition.getId(), index.getId(), chosenTabletId);
 
                                         chosenTablets.add(chosenTabletId);
                                     }
@@ -338,10 +360,10 @@ public class ConsistencyChecker extends MasterDaemon {
                                 return chosenTablets;
                             }
                         } // end while partitionQueue
-                    } // end while tableQueue
-                } finally {
-                    db.readUnlock();
-                }
+                    } finally {
+                        table.readUnlock();
+                    }
+                } // end while tableQueue
             } // end while dbQueue
         } finally {
             jobsLock.readLock().unlock();
@@ -363,11 +385,11 @@ public class ConsistencyChecker extends MasterDaemon {
         job.handleFinishedReplica(backendId, checksum);
     }
 
-    public void replayFinishConsistencyCheck(ConsistencyCheckInfo info, Catalog catalog) {
-        Database db = catalog.getDb(info.getDbId());
-        db.writeLock();
+    public void replayFinishConsistencyCheck(ConsistencyCheckInfo info, Env env) throws MetaNotFoundException {
+        Database db = env.getInternalCatalog().getDbOrMetaException(info.getDbId());
+        OlapTable table = (OlapTable) db.getTableOrMetaException(info.getTableId());
+        table.writeLock();
         try {
-            OlapTable table = (OlapTable) db.getTable(info.getTableId());
             Partition partition = table.getPartition(info.getPartitionId());
             MaterializedIndex index = partition.getIndex(info.getIndexId());
             Tablet tablet = index.getTablet(info.getTabletId());
@@ -378,16 +400,45 @@ public class ConsistencyChecker extends MasterDaemon {
             partition.setLastCheckTime(lastCheckTime);
             index.setLastCheckTime(lastCheckTime);
             tablet.setLastCheckTime(lastCheckTime);
-            tablet.setCheckedVersion(info.getCheckedVersion(), info.getCheckedVersionHash());
+            tablet.setCheckedVersion(info.getCheckedVersion());
 
             tablet.setIsConsistent(info.isConsistent());
         } finally {
-            db.writeUnlock();
+            table.writeUnlock();
         }
     }
 
     // manually adding tablets to check
-    public void addTabletsToCheck(List<Long> tabletIds) {
+    public void addTabletsToCheck(List<Long> tabletIds) throws DdlException {
+        TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
+        for (Long tabletId : tabletIds) {
+            TabletMeta tabletMeta = invertedIndex.getTabletMeta(tabletId);
+            if (tabletMeta == null) {
+                continue;
+            }
+
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(tabletMeta.getDbId());
+            if (db == null) {
+                continue;
+            }
+
+            Table table = db.getTableNullable(tabletMeta.getTableId());
+            if (table == null) {
+                continue;
+            }
+
+            table.readLock();
+            try {
+                OlapTable olapTable = (OlapTable) table;
+                if (olapTable.hasRowTtl()) {
+                    throw new DdlException(
+                            "Checksum consistency check is not supported for row ttl tablet " + tabletId);
+                }
+            } finally {
+                table.readUnlock();
+            }
+        }
+
         for (Long tabletId : tabletIds) {
             CheckConsistencyJob job = new CheckConsistencyJob(tabletId);
             addJob(job);

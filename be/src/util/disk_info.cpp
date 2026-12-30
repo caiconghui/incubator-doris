@@ -17,20 +17,27 @@
 
 #include "util/disk_info.h"
 
+// IWYU pragma: no_include <bthread/errno.h>
+#include <absl/strings/str_split.h>
+#include <errno.h> // IWYU pragma: keep
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
-#include <sys/vfs.h>
-#include <unistd.h>
+
+#include <algorithm>
+#include <boost/algorithm/string/trim.hpp>
+#include <filesystem>
 #include <fstream>
-#include <iostream>
+#include <iterator>
+#include <memory>
 #include <sstream>
+#include <utility>
 
-#include <boost/algorithm/string.hpp>
-#include <boost/algorithm/string/join.hpp>
-
-#include "gutil/strings/split.h"
-#include "util/file_utils.h"
+#include "common/cast_set.h"
+#include "io/fs/local_file_system.h"
 
 namespace doris {
 
@@ -40,35 +47,84 @@ std::map<dev_t, int> DiskInfo::_s_device_id_to_disk_id;
 std::map<std::string, int> DiskInfo::_s_disk_name_to_disk_id;
 int DiskInfo::_s_num_datanode_dirs;
 
-// Parses /proc/partitions to get the number of disks.  A bit of looking around
-// seems to indicate this as the best way to do this.
-// TODO: is there not something better than this?
+#ifdef BE_TEST
+// Redirect kernel file reads into a per-test procfs/sysfs fixture.
+thread_local std::filesystem::path disk_info_test_root = "/";
+#endif
+
+static std::filesystem::path disk_info_kernel_path(std::filesystem::path path) {
+#ifdef BE_TEST
+    return disk_info_test_root / path.relative_path();
+#else
+    return path;
+#endif
+}
+
+static std::string infer_disk_name_from_suffix(const std::string& device) {
+    // With masked sysfs, infer the disk from conventional partition suffixes.
+    // Keep whole-device numbers such as the namespace ID in nvme2n1.
+    const auto last_non_digit = device.find_last_not_of("0123456789");
+    if (last_non_digit == std::string::npos || last_non_digit + 1 == device.size()) {
+        return device;
+    }
+    auto prefix = device.substr(0, last_non_digit + 1);
+    if (last_non_digit > 0 && prefix.back() == 'p' && device[last_non_digit - 1] >= '0' &&
+        device[last_non_digit - 1] <= '9') {
+        prefix.pop_back(); // nvme2n1p2 -> nvme2n1, mmcblk0p1 -> mmcblk0
+        return prefix;
+    }
+    if ((prefix.starts_with("sd") || prefix.starts_with("vd") || prefix.starts_with("xvd") ||
+         prefix.starts_with("hd")) &&
+        prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos) {
+        return prefix; // sda1 -> sda, vda1 -> vda
+    }
+    return device;
+}
+
+std::string DiskInfo::resolve_disk_name(const std::string& device) {
+    auto entry = disk_info_kernel_path("/sys/class/block") / device;
+    std::error_code ec;
+    if (std::filesystem::exists(entry / "partition", ec)) {
+        // A partition is a child of its disk in sysfs, e.g. nvme0n1/nvme0n1p2.
+        auto resolved = std::filesystem::canonical(entry, ec);
+        if (!ec) {
+            auto parent_name = resolved.parent_path().filename().string();
+            if (!parent_name.empty() && parent_name != "block") {
+                return parent_name;
+            }
+        }
+    } else if (!ec && std::filesystem::is_directory(entry, ec)) {
+        // A visible device without a partition attribute is itself a whole disk.
+        return device;
+    }
+
+    return infer_disk_name_from_suffix(device);
+}
+
 void DiskInfo::get_device_names() {
     // Format of this file is:
     //    major, minor, #blocks, name
-    // We are only interesting in name which is formatted as device_name<partition #>
     // The same device will show up multiple times for each partition (e.g. sda1, sda2).
-    std::ifstream partitions("/proc/partitions", std::ios::in);
+    std::ifstream partitions(disk_info_kernel_path("/proc/partitions"), std::ios::in);
 
     while (partitions.good() && !partitions.eof()) {
         std::string line;
         getline(partitions, line);
         boost::trim(line);
 
-        std::vector<std::string> fields = strings::Split(line, " ", strings::SkipWhitespace());
+        std::vector<std::string> fields = absl::StrSplit(line, " ", absl::SkipWhitespace());
 
         if (fields.size() != 4) {
             continue;
         }
 
-        std::string name = fields[3];
+        const std::string& device_name = fields[3];
 
-        if (name == "name") {
+        if (device_name == "name") {
             continue;
         }
 
-        // Remove the partition# from the name.  e.g. sda2 --> sda
-        boost::trim_right_if(name, boost::is_any_of("0123456789"));
+        const auto disk_name = resolve_disk_name(device_name);
 
         // Create a mapping of all device ids (one per partition) to the disk id.
         int major_dev_id = atoi(fields[0].c_str());
@@ -77,17 +133,18 @@ void DiskInfo::get_device_names() {
         DCHECK(_s_device_id_to_disk_id.find(dev) == _s_device_id_to_disk_id.end());
 
         int disk_id = -1;
-        std::map<std::string, int>::iterator it = _s_disk_name_to_disk_id.find(name);
+        std::map<std::string, int>::iterator it = _s_disk_name_to_disk_id.find(disk_name);
 
         if (it == _s_disk_name_to_disk_id.end()) {
             // First time seeing this disk
-            disk_id = _s_disks.size();
-            _s_disks.push_back(Disk(name, disk_id));
-            _s_disk_name_to_disk_id[name] = disk_id;
+            disk_id = cast_set<int>(_s_disks.size());
+            _s_disks.push_back(Disk(disk_name, disk_id));
+            _s_disk_name_to_disk_id[disk_name] = disk_id;
         } else {
             disk_id = it->second;
         }
 
+        _s_disk_name_to_disk_id[device_name] = disk_id;
         _s_device_id_to_disk_id[dev] = disk_id;
     }
 
@@ -106,9 +163,8 @@ void DiskInfo::get_device_names() {
         // We can check if it is rotational by reading:
         // /sys/block/<device>/queue/rotational
         // If the file is missing or has unexpected data, default to rotational.
-        std::stringstream ss;
-        ss << "/sys/block/" << _s_disks[i].name << "/queue/rotational";
-        std::ifstream rotational(ss.str().c_str(), std::ios::in);
+        std::ifstream rotational(disk_info_kernel_path("/sys/block") / _s_disks[i].name /
+                                 "queue/rotational");
         if (rotational.good()) {
             std::string line;
             getline(rotational, line);
@@ -162,12 +218,15 @@ Status DiskInfo::get_disk_devices(const std::vector<std::string>& paths,
     std::vector<std::string> real_paths;
     for (auto& path : paths) {
         std::string p;
-        WARN_IF_ERROR(FileUtils::canonicalize(path, &p),
-                      "canonicalize path " + path + " failed, skip disk monitoring of this path");
+        Status st = io::global_local_filesystem()->canonicalize(path, &p);
+        if (!st.ok()) {
+            LOG(WARNING) << "skip disk monitoring of path. " << st;
+            continue;
+        }
         real_paths.emplace_back(std::move(p));
     }
 
-    FILE* fp = fopen("/proc/mounts", "r");
+    FILE* fp = fopen(disk_info_kernel_path("/proc/mounts").c_str(), "r");
     if (fp == nullptr) {
         std::stringstream ss;
         char buf[64];
@@ -196,11 +255,17 @@ Status DiskInfo::get_disk_devices(const std::vector<std::string>& paths,
                 strncmp(path.c_str(), mount_path, mount_size) != 0) {
                 continue;
             }
-            std::string dev(basename(dev_path));
-            boost::trim_right_if(dev, boost::is_any_of("0123456789"));
-            if (_s_disk_name_to_disk_id.find(dev) != std::end(_s_disk_name_to_disk_id)) {
+            const std::string dev_name(basename(dev_path));
+            auto it = _s_disk_name_to_disk_id.find(dev_name);
+            if (it == _s_disk_name_to_disk_id.end()) {
+                const auto disk_name = resolve_disk_name(dev_name);
+                if (disk_name != dev_name) {
+                    it = _s_disk_name_to_disk_id.find(disk_name);
+                }
+            }
+            if (it != _s_disk_name_to_disk_id.end()) {
                 max_mount_size = mount_size;
-                match_dev = dev;
+                match_dev = device_name(it->second);
             }
         }
         if (ferror(fp) != 0) {

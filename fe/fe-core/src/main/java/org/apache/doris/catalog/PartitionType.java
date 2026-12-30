@@ -19,10 +19,14 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.thrift.TPartitionType;
 
+import com.google.gson.annotations.SerializedName;
+
 public enum PartitionType {
     UNPARTITIONED("UNPARTITIONED"),
-    RANGE("RANGE");
+    RANGE("RANGE"),
+    LIST("LIST");
 
+    @SerializedName("ts")
     public String typeString;
 
     private PartitionType(String typeString) {
@@ -35,6 +39,8 @@ public enum PartitionType {
                 return UNPARTITIONED;
             case RANGE_PARTITIONED:
                 return RANGE;
+            case LIST_PARTITIONED:
+                return LIST;
             default:
                 return UNPARTITIONED;
         }
@@ -46,6 +52,8 @@ public enum PartitionType {
                 return TPartitionType.UNPARTITIONED;
             case RANGE:
                 return TPartitionType.RANGE_PARTITIONED;
+            case LIST:
+                return TPartitionType.LIST_PARTITIONED;
             default:
                 return TPartitionType.UNPARTITIONED;
         }

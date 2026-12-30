@@ -18,23 +18,10 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.AccessTestUtil;
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.analysis.DescribeStmt;
-import org.apache.doris.analysis.HelpStmt;
-import org.apache.doris.analysis.SetType;
-import org.apache.doris.analysis.ShowAuthorStmt;
-import org.apache.doris.analysis.ShowColumnStmt;
-import org.apache.doris.analysis.ShowCreateDbStmt;
-import org.apache.doris.analysis.ShowCreateTableStmt;
-import org.apache.doris.analysis.ShowDbStmt;
-import org.apache.doris.analysis.ShowEnginesStmt;
-import org.apache.doris.analysis.ShowProcedureStmt;
-import org.apache.doris.analysis.ShowTableStmt;
-import org.apache.doris.analysis.ShowVariablesStmt;
-import org.apache.doris.analysis.TableName;
-import org.apache.doris.catalog.Catalog;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -42,46 +29,68 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
-import org.apache.doris.catalog.Table;
-import org.apache.doris.catalog.Table.TableType;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.View;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.ConnectorSessionBuilder;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.systable.NativeSysTable;
 import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.mysql.privilege.PaloAuth;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundOneRowRelation;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.commands.DescribeCommand;
+import org.apache.doris.nereids.trees.plans.commands.HelpCommand;
+import org.apache.doris.nereids.trees.plans.commands.ShowDatabasesCommand;
+import org.apache.doris.nereids.trees.plans.commands.ShowStorageEnginesCommand;
+import org.apache.doris.nereids.trees.plans.commands.ShowTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.ShowViewCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.help.HelpModule;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.Lists;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Ignore;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.ExpectedException;
-
-import java.io.IOException;
 import java.net.URL;
 import java.util.List;
-
-import mockit.Expectations;
-import mockit.Mock;
-import mockit.MockUp;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ShowExecutorTest {
+    private static final String internalCtl = InternalCatalog.INTERNAL_CATALOG_NAME;
     private ConnectContext ctx;
-    private Catalog catalog;
+    private Env env;
+    private InternalCatalog catalog;
+    private MockedStatic<Env> mockedEnvStatic;
+    private MockedStatic<ConnectContext> mockedConnectContextStatic;
 
-    @Rule
-    public ExpectedException expectedEx = ExpectedException.none();
-
-    @Before
+    @BeforeEach
     public void setUp() throws Exception {
-        ctx = new ConnectContext(null);
+        ctx = new ConnectContext();
         ctx.setCommand(MysqlCommand.COM_SLEEP);
-
 
         Column column1 = new Column("col1", PrimitiveType.BIGINT);
         Column column2 = new Column("col2", PrimitiveType.DOUBLE);
@@ -90,492 +99,438 @@ public class ShowExecutorTest {
         // mock index 1
         MaterializedIndex index1 = new MaterializedIndex();
 
-        // mock index 2
-        MaterializedIndex index2 = new MaterializedIndex();
-
         // mock partition
-        Partition partition = Deencapsulation.newInstance(Partition.class);
-        new Expectations(partition) {
-            {
-                partition.getBaseIndex();
-                minTimes = 0;
-                result = index1;
-            }
-        };
+        Partition partition = Mockito.spy(Deencapsulation.newInstance(Partition.class));
+        Mockito.doReturn(index1).when(partition).getBaseIndex();
 
         // mock table
-        OlapTable table = new OlapTable();
-        new Expectations(table) {
-            {
-                table.getName();
-                minTimes = 0;
-                result = "testTbl";
-
-                table.getType();
-                minTimes = 0;
-                result = TableType.OLAP;
-
-                table.getBaseSchema();
-                minTimes = 0;
-                result = Lists.newArrayList(column1, column2);
-
-                table.getKeysType();
-                minTimes = 0;
-                result = KeysType.AGG_KEYS;
-
-                table.getPartitionInfo();
-                minTimes = 0;
-                result = new SinglePartitionInfo();
-
-                table.getDefaultDistributionInfo();
-                minTimes = 0;
-                result = new RandomDistributionInfo(10);
-
-                table.getIndexIdByName(anyString);
-                minTimes = 0;
-                result = 0L;
-
-                table.getStorageTypeByIndexId(0L);
-                minTimes = 0;
-                result = TStorageType.COLUMN;
-
-                table.getPartition(anyLong);
-                minTimes = 0;
-                result = partition;
-
-                table.getCopiedBfColumns();
-                minTimes = 0;
-                result = null;
-            }
-        };
+        OlapTable table = Mockito.spy(new OlapTable());
+        Mockito.doReturn("testTbl").when(table).getName();
+        Mockito.doReturn(TableType.OLAP).when(table).getType();
+        Mockito.doReturn(Lists.newArrayList(column1, column2)).when(table).getBaseSchema();
+        Mockito.doReturn(KeysType.AGG_KEYS).when(table).getKeysType();
+        Mockito.doReturn(new SinglePartitionInfo()).when(table).getPartitionInfo();
+        Mockito.doReturn(new RandomDistributionInfo(10)).when(table).getDefaultDistributionInfo();
+        Mockito.doReturn(0L).when(table).getIndexIdByName(Mockito.anyString());
+        Mockito.doReturn(TStorageType.COLUMN).when(table).getStorageTypeByIndexId(0L);
+        Mockito.doReturn(partition).when(table).getPartition(Mockito.anyLong());
+        Mockito.doReturn(null).when(table).getCopiedBfColumns();
 
         // mock database
-        Database db = new Database();
-        new Expectations(db) {
-            {
-                db.readLock();
-                minTimes = 0;
+        Database db = Mockito.spy(new Database());
+        Mockito.doNothing().when(db).readLock();
+        Mockito.doNothing().when(db).readUnlock();
+        Mockito.doReturn(table).when(db).getTableNullable(Mockito.anyString());
 
-                db.readUnlock();
-                minTimes = 0;
-
-                db.getTable(anyString);
-                minTimes = 0;
-                result = table;
-            }
-        };
-        
         // mock auth
-        PaloAuth auth = AccessTestUtil.fetchAdminAccess();
+        AccessControllerManager accessManager = AccessTestUtil.fetchAdminAccess();
+
+        // mock catalog
+        catalog = Mockito.spy(Deencapsulation.newInstance(InternalCatalog.class));
+        Mockito.doReturn(db).when(catalog).getDbNullable("testDb");
+        Mockito.doReturn(null).when(catalog).getDbNullable("emptyDb");
+
+        CatalogMgr dsMgr = Mockito.spy(new CatalogMgr());
+        Mockito.doReturn(catalog).when(dsMgr).getCatalog(Mockito.anyString());
+        Mockito.doReturn(catalog).when(dsMgr).getCatalogOrException(Mockito.anyString(), Mockito.any());
+        Mockito.doReturn(catalog).when(dsMgr).getCatalogOrAnalysisException(Mockito.anyString());
 
         // mock catalog.
-        catalog = Deencapsulation.newInstance(Catalog.class);
-        new Expectations(catalog) {
-            {
-                catalog.getDb("testCluster:testDb");
-                minTimes = 0;
-                result = db;
+        env = Mockito.spy(Deencapsulation.newInstance(Env.class));
+        Mockito.doReturn(catalog).when(env).getInternalCatalog();
+        Mockito.doReturn(catalog).when(env).getCurrentCatalog();
+        Mockito.doReturn(accessManager).when(env).getAccessManager();
+        Mockito.doReturn(dsMgr).when(env).getCatalogMgr();
 
-                catalog.getDb("testCluster:emptyDb");
-                minTimes = 0;
-                result = null;
-
-                catalog.getClusterDbNames("testCluster");
-                minTimes = 0;
-                result = Lists.newArrayList("testCluster:testDb");
-
-                catalog.getClusterDbNames("");
-                minTimes = 0;
-                result = Lists.newArrayList("");
-
-                catalog.getAuth();
-                minTimes = 0;
-                result = auth;
-
-                Catalog.getCurrentCatalog();
-                minTimes = 0;
-                result = catalog;
-
-                Catalog.getCurrentCatalog();
-                minTimes = 0;
-                result = catalog;
-
-                Catalog.getDdlStmt((Table) any, (List) any, (List) any, (List) any, anyBoolean, anyBoolean);
-                minTimes = 0;
-
-                Catalog.getDdlStmt((Table) any, (List) any, null, null, anyBoolean, anyBoolean);
-                minTimes = 0;
-            }
-        };
+        mockedEnvStatic = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS);
+        mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
+        mockedEnvStatic.when(() -> Env.getDdlStmt(
+                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyLong()
+        )).thenAnswer(inv -> null);
 
         // mock scheduler
-        ConnectScheduler scheduler = new ConnectScheduler(10);
-        new Expectations(scheduler) {
-            {
-                scheduler.listConnection("testCluster:testUser");
-                minTimes = 0;
-                result = Lists.newArrayList(ctx.toThreadInfo());
-            }
-        };
+        ConnectScheduler scheduler = Mockito.spy(new ConnectScheduler(10));
+        Mockito.doReturn(Lists.newArrayList(ctx.toThreadInfo(false))).when(scheduler)
+                .listConnection(Mockito.eq("testUser"), Mockito.anyBoolean());
 
+        ctx.changeDefaultCatalog(InternalCatalog.INTERNAL_CATALOG_NAME);
         ctx.setConnectScheduler(scheduler);
-        ctx.setCatalog(AccessTestUtil.fetchAdminCatalog());
-        ctx.setQualifiedUser("testCluster:testUser");
-        ctx.setCluster("testCluster");
+        ctx.setEnv(AccessTestUtil.fetchAdminCatalog());
+        ctx.setCurrentUserIdentity(UserIdentity.ROOT);
 
-        new Expectations(ctx) {
-            {
-                ConnectContext.get();
-                minTimes = 0;
-                result = ctx;
-            }
-        };
+        mockedConnectContextStatic = Mockito.mockStatic(ConnectContext.class, Mockito.CALLS_REAL_METHODS);
+        mockedConnectContextStatic.when(ConnectContext::get).thenReturn(ctx);
+    }
+
+    @AfterEach
+    public void tearDown() {
+        if (mockedEnvStatic != null) {
+            mockedEnvStatic.close();
+        }
+        if (mockedConnectContextStatic != null) {
+            mockedConnectContextStatic.close();
+        }
     }
 
     @Test
     public void testShowDb() throws AnalysisException {
-        ShowDbStmt stmt = new ShowDbStmt(null);
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+        ShowDatabasesCommand command = new ShowDatabasesCommand(null, null, null);
+        ShowResultSet resultSet = null;
+        try {
+            resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("testDb", resultSet.getString(0));
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("testDb", resultSet.getString(0));
     }
 
     @Test
     public void testShowDbPattern() throws AnalysisException {
-        ShowDbStmt stmt = new ShowDbStmt("testCluster:empty%");
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+        ShowDatabasesCommand command = new ShowDatabasesCommand(null, "empty%", null);
+        ShowResultSet resultSet = null;
+        try {
+            resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
 
-        Assert.assertFalse(resultSet.next());
+        Assertions.assertFalse(resultSet.next());
     }
 
     @Test
-    public void testShowDbPriv() throws AnalysisException {
-        ShowDbStmt stmt = new ShowDbStmt(null);
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ctx.setCatalog(AccessTestUtil.fetchBlockCatalog());
-        ShowResultSet resultSet = executor.execute();
+    public void testShowDbFromCatalog() throws AnalysisException {
+        ShowDatabasesCommand command = new ShowDatabasesCommand(InternalCatalog.INTERNAL_CATALOG_NAME, null, null);
+        ShowResultSet resultSet = null;
+        try {
+            resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("testDb", resultSet.getString(0));
     }
 
     @Test
-    public void testShowTable() throws AnalysisException {
-        ShowTableStmt stmt = new ShowTableStmt("testCluster:testDb", false, null);
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("testTbl", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
+    public void testShowDbPriv() throws Exception {
+        ctx.setEnv(AccessTestUtil.fetchBlockCatalog());
+        ShowDatabasesCommand command = new ShowDatabasesCommand(null, null, null);
+        command.doRun(ctx, new StmtExecutor(ctx, ""));
     }
 
     @Test
-    public void testShowTableFromUnknownDatabase() throws AnalysisException {
-        ShowTableStmt stmt = new ShowTableStmt("testCluster:emptyDb", false, null);
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        expectedEx.expect(AnalysisException.class);
-        expectedEx.expectMessage("Unknown database 'testCluster:emptyDb'");
-        executor.execute();
+    public void testShowTable() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("testDb",
+                null, false, PlanType.SHOW_TABLES);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("testTbl", resultSet.getString(0));
+        Assertions.assertFalse(resultSet.next());
     }
 
     @Test
-    public void testShowTablePattern() throws AnalysisException {
-        ShowTableStmt stmt = new ShowTableStmt("testCluster:testDb", false, "empty%");
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+    public void testShowViews() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("testDb",
+                null, false, PlanType.SHOW_VIEWS);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
 
-        Assert.assertFalse(resultSet.next());
+        Assertions.assertFalse(resultSet.next());
     }
 
-    @Ignore
+    @Test
+    public void testShowStream() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("testDb",
+                null, false, PlanType.SHOW_STREAMS);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+
+        Assertions.assertFalse(resultSet.next());
+    }
+
+    @Test
+    public void testShowTableFromCatalog() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("testDb",
+                "internal", false, PlanType.SHOW_TABLES);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("testTbl", resultSet.getString(0));
+        Assertions.assertFalse(resultSet.next());
+    }
+
+    @Test
+    public void testShowTableFromUnknownDatabase() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("emptyDb",
+                null, false, PlanType.SHOW_TABLES);
+
+        Exception e = Assertions.assertThrows(Exception.class, () -> {
+            command.doRun(ctx, new StmtExecutor(ctx, ""));
+        });
+        Assertions.assertTrue(e.getMessage().contains("Unknown database 'emptyDb'"),
+                "unexpected message: " + e.getMessage());
+    }
+
+    @Test
+    public void testShowTablePattern() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("testDb",
+                null, false, "empty%", null, PlanType.SHOW_TABLES);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+
+        Assertions.assertFalse(resultSet.next());
+    }
+
+    @Disabled
     @Test
     public void testDescribe() {
         SystemInfoService clusterInfo = AccessTestUtil.fetchSystemInfoService();
-        Analyzer analyzer = AccessTestUtil.fetchAdminAnalyzer(false);
-        Catalog catalog = AccessTestUtil.fetchAdminCatalog();
+        Env env = AccessTestUtil.fetchAdminCatalog();
 
-        new MockUp<Catalog>() {
-            @Mock
-            Catalog getCurrentCatalog() {
-                return catalog;
-            }
-            @Mock
-            SystemInfoService getCurrentSystemInfo() {
-                return clusterInfo;
-            }
-        };
+        mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
+        mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(clusterInfo);
 
-        DescribeStmt stmt = new DescribeStmt(new TableName("testCluster:testDb", "testTbl"), false);
+        TableNameInfo tableNameInfo = new TableNameInfo(internalCtl, "testDb", "testTbl");
+        DescribeCommand command = new DescribeCommand(tableNameInfo, false, null);
+        ShowResultSet resultSet = null;
         try {
-            stmt.analyze(analyzer);
+            resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+            Assertions.assertFalse(resultSet.next());
         } catch (Exception e) {
             e.printStackTrace();
-            Assert.fail();
-        }
-
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet;
-        try {
-            resultSet = executor.execute();
-            Assert.assertFalse(resultSet.next());
-        } catch (AnalysisException e) {
-            e.printStackTrace();
-            Assert.fail();
+            Assertions.fail();
         }
     }
 
+    /**
+     * DESC of a native (data-shaped) system table lists its BASE schema, the way DESC of the table it is
+     * derived from does. Such a sys table may forward invisible columns of that table -- fluss's
+     * {@code tbl$lake} carries paimon's {@code __paimon_file_path} / {@code __paimon_row_index} -- and those
+     * must stay hidden unless show_hidden_columns is set, exactly as on the table itself. MUTATION: listing
+     * {@code getFullSchema()} instead makes the invisible column appear -> red.
+     */
     @Test
-    public void testShowVariable() throws AnalysisException {
-        // Mock variable
-        VariableMgr variableMgr = new VariableMgr();
-        List<List<String>> rows = Lists.newArrayList();
-        rows.add(Lists.newArrayList("var1", "abc"));
-        rows.add(Lists.newArrayList("var2", "abc"));
-        new Expectations(variableMgr) {
-            {
-                VariableMgr.dump((SetType) any, (SessionVariable) any, (PatternMatcher) any);
-                minTimes = 0;
-                result = rows;
-
-                VariableMgr.dump((SetType) any, (SessionVariable) any, null);
-                minTimes = 0;
-                result = rows;
+    public void testDescribeNativeSysTableListsBaseSchemaOnly() throws Exception {
+        Column visible = new Column("id", PrimitiveType.INT);
+        Column invisible = new Column("__paimon_file_path", PrimitiveType.STRING);
+        invisible.setIsVisible(false);
+        ExternalTable sysTable = Mockito.mock(ExternalTable.class);
+        Mockito.doReturn(Lists.newArrayList(visible, invisible)).when(sysTable).getFullSchema();
+        Mockito.doReturn(Lists.newArrayList(visible)).when(sysTable).getBaseSchema();
+        NativeSysTable lake = new NativeSysTable("lake") {
+            @Override
+            public ExternalTable createSysExternalTable(ExternalTable sourceTable) {
+                return sysTable;
             }
         };
+        ExternalTable baseTable = Mockito.mock(ExternalTable.class);
+        Mockito.doReturn(Optional.of(lake)).when(baseTable).findSysTable("testTbl$lake");
+        ExternalDatabase<?> extDb = Mockito.mock(ExternalDatabase.class);
+        Mockito.doReturn(null).when(extDb).getTableNullable("testTbl$lake");
+        Mockito.doReturn(baseTable).when(extDb).getTableOrDdlException("testTbl");
+        ExternalCatalog extCatalog = Mockito.mock(ExternalCatalog.class);
+        Mockito.doReturn(extDb).when(extCatalog).getDbOrAnalysisException("testDb");
+        CatalogMgr catalogMgr = env.getCatalogMgr();
+        Mockito.doReturn(extCatalog).when(catalogMgr).getCatalogOrAnalysisException("extCtl");
 
-        ShowVariablesStmt stmt = new ShowVariablesStmt(SetType.SESSION, "var%");
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+        DescribeCommand command = new DescribeCommand(new TableNameInfo("extCtl", "testDb", "testTbl$lake"),
+                false, null);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("var1", resultSet.getString(0));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("var2", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
-
-        stmt = new ShowVariablesStmt(SetType.SESSION, null);
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
-
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("var1", resultSet.getString(0));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("var2", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("id", resultSet.getString(0));
+        Assertions.assertFalse(resultSet.next(), "the invisible column leaked into DESC");
     }
 
     @Test
-    public void testShowTableVerbose() throws AnalysisException {
-        ShowTableStmt stmt = new ShowTableStmt("testCluster:testDb", true, null);
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+    public void testShowTableVerbose() throws Exception {
+        ShowTableCommand command = new ShowTableCommand("testDb",
+                null, true, PlanType.SHOW_TABLES);
+        ShowResultSet resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("testTbl", resultSet.getString(0));
-        Assert.assertEquals("BASE TABLE", resultSet.getString(1));
-        Assert.assertFalse(resultSet.next());
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("testTbl", resultSet.getString(0));
+        Assertions.assertEquals("BASE TABLE", resultSet.getString(1));
+        Assertions.assertFalse(resultSet.next());
     }
 
     @Test
-    public void testShowCreateDb() throws AnalysisException {
-        ctx.setCatalog(catalog);
-        ctx.setQualifiedUser("testCluster:testUser");
+    public void testShowView() throws UserException {
+        ctx.setEnv(env);
+        ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("testUser", "%"));
+        TableNameInfo tableNameInfo = new TableNameInfo(internalCtl, "testDb", "testTbl");
+        ShowViewCommand command = new ShowViewCommand("testDb", tableNameInfo);
+        ShowResultSet resultSet = null;
+        try {
+            resultSet = command.doRun(ctx, new StmtExecutor(ctx, ""));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
 
-        ShowCreateDbStmt stmt = new ShowCreateDbStmt("testCluster:testDb");
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("testDb", resultSet.getString(0));
-        Assert.assertEquals("CREATE DATABASE `testDb`", resultSet.getString(1));
-        Assert.assertFalse(resultSet.next());
+        Assertions.assertFalse(resultSet.next());
     }
 
-    @Test(expected = AnalysisException.class)
-    public void testShowCreateNoDb() throws AnalysisException {
-        ctx.setCatalog(catalog);
-        ctx.setQualifiedUser("testCluster:testUser");
+    @ParameterizedTest
+    @CsvSource({
+            "false, false, false", "false, true, false", "false, false, true",
+            "true, false, false", "true, true, false"
+    })
+    void testShowViewScopesStoredViewAnalysis(boolean borrowOuterScope, boolean failAnalysis, boolean failCleanup)
+            throws Exception {
+        ctx.setEnv(env);
+        StmtExecutor executor = new StmtExecutor(ctx, "");
+        ctx.setExecutor(executor);
+        StatementContext previous = borrowOuterScope ? new StatementContext(100) : null;
+        ctx.setStatementContext(previous);
+        ConnectorStatementScope outerScope = previous == null ? null : previous.getOrCreateConnectorStatementScope();
+        Object outerPlanningValue = new Object();
+        if (outerScope != null) {
+            outerScope.computeIfAbsentForPlanning("outer-planning", () -> outerPlanningValue);
+        }
+        String viewSql = "SELECT 1 AS literal_col";
+        View view = Mockito.mock(View.class);
+        Mockito.when(view.getInlineViewDef()).thenReturn(viewSql);
+        View secondView = Mockito.mock(View.class);
+        Mockito.when(secondView.getInlineViewDef()).thenReturn(viewSql);
+        Database database = catalog.getDbNullable("testDb");
+        Mockito.doReturn(Lists.newArrayList(view, secondView)).when(database).getViewsOnIdOrder();
+        CascadesContext cascades = Mockito.mock(CascadesContext.class);
+        Mockito.doReturn(new NereidsParser().parseSingle(viewSql)).when(cascades).getRewritePlan();
+        IllegalStateException failure = new IllegalStateException("Test analysis failure");
+        AssertionError cleanupFailure = new AssertionError("Test cleanup failure");
+        AutoCloseable connectorResource = Mockito.mock(AutoCloseable.class);
+        List<StatementContext> viewStatements = Lists.newArrayList();
+        List<ConnectorStatementScope> viewScopes = Lists.newArrayList();
+        AtomicInteger loads = new AtomicInteger();
+        if (failCleanup) {
+            Mockito.doThrow(cleanupFailure).when(connectorResource).close();
+        }
 
-        ShowCreateDbStmt stmt = new ShowCreateDbStmt("testCluster:emptyDb");
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.fail("No exception throws.");
-    }
-
-    @Test(expected = AnalysisException.class)
-    public void testShowCreateTableEmptyDb() throws AnalysisException {
-        ShowCreateTableStmt stmt = new ShowCreateTableStmt(new TableName("testCluster:emptyDb", "testTable"));
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.fail("No Exception throws.");
-    }
-
-    @Test(expected = AnalysisException.class)
-    public void testShowCreateTableEmptyTbl() throws AnalysisException {
-        ShowCreateTableStmt stmt = new ShowCreateTableStmt(new TableName("testCluster:testDb", "emptyTable"));
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.assertFalse(resultSet.next());
-    }
-
-    @Test
-    public void testShowColumn() throws AnalysisException {
-        ctx.setCatalog(catalog);
-        ctx.setQualifiedUser("testCluster:testUser");
-        ShowColumnStmt stmt = new ShowColumnStmt(new TableName("testCluster:testDb", "testTbl"), null, null, false);
-        stmt.analyze(AccessTestUtil.fetchAdminAnalyzer(false));
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("col1", resultSet.getString(0));
-        Assert.assertEquals("NO", resultSet.getString(2));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("col2", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
-
-        // verbose
-        stmt = new ShowColumnStmt(new TableName("testCluster:testDb", "testTbl"), null, null, true);
-        stmt.analyze(AccessTestUtil.fetchAdminAnalyzer(false));
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
-
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("col1", resultSet.getString(0));
-        Assert.assertEquals("NO", resultSet.getString(3));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("col2", resultSet.getString(0));
-        Assert.assertEquals("NO", resultSet.getString(3));
-        Assert.assertFalse(resultSet.next());
-
-        // pattern
-        stmt = new ShowColumnStmt(new TableName("testCluster:testDb", "testTable"), null, "%1", true);
-        stmt.analyze(AccessTestUtil.fetchAdminAnalyzer(false));
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
-
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("col1", resultSet.getString(0));
-        Assert.assertEquals("NO", resultSet.getString(3));
-        Assert.assertFalse(resultSet.next());
-    }
-
-    @Test
-    public void testShowColumnFromUnknownTable() throws AnalysisException {
-        ShowColumnStmt stmt = new ShowColumnStmt(new TableName("testCluster:emptyDb", "testTable"), null, null, false);
-        stmt.analyze(AccessTestUtil.fetchAdminAnalyzer(false));
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-
-        expectedEx.expect(AnalysisException.class);
-        expectedEx.expectMessage("Unknown table 'testCluster:emptyDb.testTable'");
-        executor.execute();
-
-        // empty table
-        stmt = new ShowColumnStmt(new TableName("testCluster:testDb", "emptyTable"), null, null, true);
-        stmt.analyze(AccessTestUtil.fetchAdminAnalyzer(false));
-        executor = new ShowExecutor(ctx, stmt);
-
-        expectedEx.expect(AnalysisException.class);
-        expectedEx.expectMessage("Unknown table 'testCluster:testDb.emptyTable'");
-        executor.execute();
-    }
-
-    @Test
-    public void testShowAuthors() throws AnalysisException {
-        ShowAuthorStmt stmt = new ShowAuthorStmt();
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.assertEquals(3, resultSet.getMetaData().getColumnCount());
-        Assert.assertEquals("Name", resultSet.getMetaData().getColumn(0).getName());
-        Assert.assertEquals("Location", resultSet.getMetaData().getColumn(1).getName());
-        Assert.assertEquals("Comment", resultSet.getMetaData().getColumn(2).getName());
+        try (MockedConstruction<NereidsPlanner> ignored = Mockito.mockConstruction(NereidsPlanner.class,
+                (planner, construction) -> {
+                    StatementContext statement = (StatementContext) construction.arguments().get(0);
+                    Mockito.when(planner.getCascadesContext()).thenReturn(cascades);
+                    Mockito.when(planner.planWithLock(Mockito.any(), Mockito.any(), Mockito.any()))
+                            .thenAnswer(invocation -> {
+                                Assertions.assertSame(statement, ConnectContext.get().getStatementContext());
+                                Assertions.assertTrue(statement.isInViewPrivilegeBoundary());
+                                LogicalPlan parsed = invocation.getArgument(0);
+                                UnboundOneRowRelation literal = parsed.<UnboundOneRowRelation>collectFirst(
+                                        UnboundOneRowRelation.class::isInstance).orElseThrow();
+                                Assertions.assertTrue(literal.getProjects().get(0).getExprId().asInt()
+                                        < statement.getNextExprId().asInt());
+                                ConnectorStatementScope scope = ConnectorSessionBuilder.from(ctx)
+                                        .withCatalogId(1).build().getStatementScope();
+                                viewStatements.add(statement);
+                                viewScopes.add(scope);
+                                Assertions.assertSame(connectorResource, scope.computeIfAbsent("view-resource", () -> {
+                                    loads.incrementAndGet();
+                                    return connectorResource;
+                                }));
+                                Mockito.verify(connectorResource, Mockito.never()).close();
+                                try {
+                                    if (failAnalysis && viewStatements.size() == 2) {
+                                        throw failure;
+                                    }
+                                    return invocation.getArgument(0);
+                                } finally {
+                                    statement.releasePlannerResources();
+                                }
+                            });
+                })) {
+            ShowViewCommand command = new ShowViewCommand("testDb", new TableNameInfo(internalCtl, "testDb", "testTbl"));
+            if (failAnalysis) {
+                Assertions.assertSame(failure,
+                        Assertions.assertThrows(IllegalStateException.class, () -> command.doRun(ctx, null)));
+            } else if (failCleanup) {
+                Assertions.assertSame(cleanupFailure,
+                        Assertions.assertThrows(AssertionError.class, () -> command.doRun(ctx, null)));
+            } else {
+                Assertions.assertFalse(command.doRun(ctx, null).next());
+            }
+            Assertions.assertSame(previous, ctx.getStatementContext());
+            Assertions.assertEquals(2, viewStatements.size());
+            Assertions.assertNotSame(viewStatements.get(0), viewStatements.get(1));
+            Assertions.assertSame(viewScopes.get(0), viewScopes.get(1));
+            Assertions.assertEquals(1, loads.get());
+            List<Runnable> callbacks = Deencapsulation.getField(executor, "queryCancelCallbacks");
+            Assertions.assertEquals(1, callbacks.size());
+            if (outerScope == null) {
+                Assertions.assertSame(ConnectorStatementScope.NONE,
+                        viewStatements.get(0).getConnectorStatementScopeForNewSession());
+            } else {
+                Assertions.assertSame(outerScope, viewScopes.get(0));
+                Assertions.assertSame(outerScope, previous.getConnectorStatementScopeForNewSession());
+                Assertions.assertSame(outerPlanningValue, outerScope.getIfPresent("outer-planning"));
+                Mockito.verify(connectorResource, Mockito.never()).close();
+                previous.closeConnectorStatementScope();
+            }
+            Mockito.verify(connectorResource).close();
+        }
     }
 
     @Test
-    public void testShowEngine() throws AnalysisException {
-        ShowEnginesStmt stmt = new ShowEnginesStmt();
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+    public void testShowEngine() throws Exception {
+        ShowStorageEnginesCommand command = new ShowStorageEnginesCommand();
+        ShowResultSet resultSet = command.doRun(ctx, null);
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("Olap engine", resultSet.getString(0));
+        Assertions.assertTrue(resultSet.next());
+        Assertions.assertEquals("Olap engine", resultSet.getString(0));
     }
 
     @Test
-    public void testShowEmpty() throws AnalysisException {
-        ShowProcedureStmt stmt = new ShowProcedureStmt();
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
-
-        Assert.assertFalse(resultSet.next());
-    }
-
-    @Test
-    public void testHelp() throws AnalysisException, IOException, UserException {
+    public void testHelp() throws Exception {
         HelpModule module = new HelpModule();
         URL help = getClass().getClassLoader().getResource("test-help-resource-show-help.zip");
         module.setUpByZip(help.getPath());
-        new Expectations(module) {
-            {
-                HelpModule.getInstance();
-                minTimes = 0;
-                result = module;
-            }
-        };
+        try (MockedStatic<HelpModule> mockedHelpModule = Mockito.mockStatic(HelpModule.class)) {
+            mockedHelpModule.when(HelpModule::getInstance).thenReturn(module);
 
-        // topic
-        HelpStmt stmt = new HelpStmt("ADD");
-        ShowExecutor executor = new ShowExecutor(ctx, stmt);
-        ShowResultSet resultSet = executor.execute();
+            // topic
+            HelpCommand command = new HelpCommand("ADD");
+            ShowResultSet resultSet = command.doRun(ctx, null);
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("ADD", resultSet.getString(0));
-        Assert.assertEquals("add function\n", resultSet.getString(1));
-        Assert.assertFalse(resultSet.next());
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("ADD", resultSet.getString(0));
+            Assertions.assertEquals("add function\n", resultSet.getString(1));
+            Assertions.assertFalse(resultSet.next());
 
-        // topic
-        stmt = new HelpStmt("logical");
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
+            // topic
+            command = new HelpCommand("logical");
+            resultSet = command.doRun(ctx, null);
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("OR", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("OR", resultSet.getString(0));
+            Assertions.assertFalse(resultSet.next());
 
-        // keywords
-        stmt = new HelpStmt("MATH");
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
+            // keywords
+            command = new HelpCommand("MATH");
+            resultSet = command.doRun(ctx, null);
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("ADD", resultSet.getString(0));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("MINUS", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("ADD", resultSet.getString(0));
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("MINUS", resultSet.getString(0));
+            Assertions.assertFalse(resultSet.next());
 
-        // category
-        stmt = new HelpStmt("functions");
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
+            // category
+            command = new HelpCommand("functions");
+            resultSet = command.doRun(ctx, null);
 
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("HELP", resultSet.getString(0));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("binary function", resultSet.getString(0));
-        Assert.assertTrue(resultSet.next());
-        Assert.assertEquals("bit function", resultSet.getString(0));
-        Assert.assertFalse(resultSet.next());
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("HELP", resultSet.getString(0));
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("binary function", resultSet.getString(0));
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals("bit function", resultSet.getString(0));
+            Assertions.assertFalse(resultSet.next());
 
-        // empty
-        stmt = new HelpStmt("empty");
-        executor = new ShowExecutor(ctx, stmt);
-        resultSet = executor.execute();
+            // empty
+            command = new HelpCommand("empty");
+            resultSet = command.doRun(ctx, null);
 
-        Assert.assertFalse(resultSet.next());
+            Assertions.assertFalse(resultSet.next());
+        }
     }
 }

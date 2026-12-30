@@ -1,0 +1,262 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+github:
+  description: Apache Doris is a real-time analytics and hybrid search database for AI agents.
+  homepage: https://doris.apache.org
+  labels:
+    - real-time
+    - query-engine
+    - olap
+    - lakehouse
+    - ai
+    - agent
+    - observability
+    - sql
+    - snowflake
+    - redshift
+    - bigquery
+    - iceberg
+    - hudi
+    - delta-lake
+    - paimon
+    - vector
+    - search
+    - database
+  enabled_merge_buttons:
+    squash:  true
+    merge:   false
+    rebase:  false
+  rulesets:
+    # Context-only checks preserve the existing GitHub Actions and TeamCity status matching.
+    # Performance reports results without gating these branches.
+    - name: Master branch protection
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - refs/heads/master
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: pull_request
+          parameters:
+            required_review_thread_resolution: false
+            dismiss_stale_reviews_on_push: true
+            require_last_push_approval: false
+            require_code_owner_review: true
+            required_approving_review_count: 1
+        - type: required_status_checks
+          parameters:
+            strict_required_status_checks_policy: false
+            required_status_checks:
+              - context: Code Style
+              - context: TeamCity/p0
+              - context: TeamCity/nonconcurrent
+              - context: TeamCity/external
+              - context: TeamCity/cloud_p0
+              - context: TeamCity/vault_p0
+              - context: TeamCity/feut
+              - context: TeamCity/beut
+              - context: Build Third Party Libraries (Linux)
+              - context: TeamCity/compile
+              - context: code-review
+              - context: TeamCity/cloudut
+    - name: Release branches 4.2 and 4.1
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - refs/heads/branch-4.2
+            - refs/heads/branch-4.1
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: pull_request
+          parameters:
+            required_review_thread_resolution: false
+            dismiss_stale_reviews_on_push: true
+            require_last_push_approval: false
+            require_code_owner_review: true
+            required_approving_review_count: 1
+        - type: required_status_checks
+          parameters:
+            strict_required_status_checks_policy: false
+            required_status_checks:
+              - context: License Check
+              - context: Clang Formatter
+              - context: Build Broker
+              - context: TeamCity/feut
+              - context: TeamCity/beut
+              - context: TeamCity/cloudut
+              - context: TeamCity/compile
+              - context: TeamCity/p0
+              - context: TeamCity/nonconcurrent
+              - context: TeamCity/external
+              - context: TeamCity/cloud_p0
+              - context: TeamCity/vault_p0
+    - name: Release branch 4.0
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - refs/heads/branch-4.0
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: pull_request
+          parameters:
+            required_review_thread_resolution: false
+            dismiss_stale_reviews_on_push: true
+            require_last_push_approval: false
+            require_code_owner_review: true
+            required_approving_review_count: 1
+        - type: required_status_checks
+          parameters:
+            strict_required_status_checks_policy: false
+            required_status_checks:
+              - context: License Check
+              - context: Clang Formatter
+              - context: CheckStyle
+              - context: Build Broker
+              - context: FE UT (Doris FE UT)
+              - context: BE UT (Doris BE UT)
+              - context: Cloud UT (Doris Cloud UT)
+              - context: COMPILE (DORIS_COMPILE)
+              - context: P0 Regression (Doris Regression)
+              - context: NonConcurrent Regression (nonConcurrent)
+              - context: External Regression (Doris External Regression)
+              - context: cloud_p0 (Doris Cloud Regression)
+              - context: vault_p0 (Doris Cloud Regression)
+    - name: Release branches 3.1 and 3.0
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - refs/heads/branch-3.1
+            - refs/heads/branch-3.0
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: pull_request
+          parameters:
+            required_review_thread_resolution: false
+            dismiss_stale_reviews_on_push: true
+            require_last_push_approval: false
+            require_code_owner_review: true
+            required_approving_review_count: 1
+        - type: required_status_checks
+          parameters:
+            strict_required_status_checks_policy: false
+            required_status_checks:
+              - context: License Check
+              - context: Clang Formatter
+              - context: CheckStyle
+              - context: Build Broker
+              - context: Build Third Party Libraries (Linux)
+              - context: FE UT (Doris FE UT)
+              - context: BE UT (Doris BE UT)
+              - context: Cloud UT (Doris Cloud UT)
+              - context: COMPILE (DORIS_COMPILE)
+              - context: P0 Regression (Doris Regression)
+              - context: NonConcurrent Regression (nonConcurrent)
+              - context: External Regression (Doris External Regression)
+              - context: cloud_p0 (Doris Cloud Regression)
+              - context: vault_p0 (Doris Cloud Regression)
+    - name: Release branch 2.1
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - refs/heads/branch-2.1
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: pull_request
+          parameters:
+            required_review_thread_resolution: false
+            dismiss_stale_reviews_on_push: true
+            require_last_push_approval: false
+            require_code_owner_review: true
+            required_approving_review_count: 1
+        - type: required_status_checks
+          parameters:
+            strict_required_status_checks_policy: false
+            required_status_checks:
+              - context: License Check
+              - context: CheckStyle
+              - context: Build Broker
+              - context: Build Third Party Libraries (Linux)
+              - context: COMPILE (DORIS_COMPILE)
+              - context: External Regression (Doris External Regression)
+              - context: FE UT (Doris FE UT)
+              - context: BE UT (Doris BE UT)
+              - context: P0 Regression (Doris Regression)
+    - name: Release branch 2.0
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - refs/heads/branch-2.0
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: pull_request
+          parameters:
+            required_review_thread_resolution: false
+            dismiss_stale_reviews_on_push: true
+            require_last_push_approval: false
+            require_code_owner_review: false
+            required_approving_review_count: 1
+        - type: required_status_checks
+          parameters:
+            strict_required_status_checks_policy: false
+            required_status_checks:
+              - context: License Check
+              - context: CheckStyle
+              - context: P0 Regression (Doris Regression)
+              - context: External Regression (Doris External Regression)
+              - context: FE UT (Doris FE UT)
+              - context: BE UT (Doris BE UT)
+              - context: Build Broker
+              - context: Build Third Party Libraries (Linux)
+              - context: Build Third Party Libraries (macOS)
+              - context: COMPILE (DORIS_COMPILE)
+
+  collaborators:
+    - Yukang-Lian
+    - Hastyshell
+    - OIiveirra
+    - ixzc
+    - feiniaofeiafei
+    - lsy3993
+    - linrrzqqq
+    - Doris-Breakwater
+notifications:
+  pullrequests_status:  commits@doris.apache.org

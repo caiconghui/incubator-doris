@@ -14,38 +14,32 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/fe/src/main/java/org/apache/impala/SelectNode.java
+// and modified by Doris
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.common.UserException;
-import org.apache.doris.analysis.Expr;
-
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
-import com.google.common.base.Preconditions;
-import org.apache.logging.log4j.Logger;
-import org.apache.logging.log4j.LogManager;
-import java.util.List;
+
+import java.util.ArrayList;
 
 /**
  * Node that applies conjuncts and a limit clause. Has exactly one child.
  */
 public class SelectNode extends PlanNode {
-    private final static Logger LOG = LogManager.getLogger(SelectNode.class);
-
-    protected SelectNode(PlanNodeId id, PlanNode child) {
-        super(id, child.getTupleIds(), "SELECT");
+    /**
+     * Used by nereids only.
+     */
+    public SelectNode(PlanNodeId id, PlanNode child) {
+        super(id, new ArrayList<>(child.getOutputTupleIds()), "SELECT");
         addChild(child);
-        this.nullableTupleIds = child.nullableTupleIds;
-    }
-    protected SelectNode(PlanNodeId id, PlanNode child, List<Expr> conjuncts) {
-        super(id, child.getTupleIds(), "SELECT");
-        addChild(child);
-        this.tblRefIds = child.tblRefIds;
-        this.nullableTupleIds = child.nullableTupleIds;
-        this.conjuncts.addAll(conjuncts);
     }
 
     @Override
@@ -54,35 +48,30 @@ public class SelectNode extends PlanNode {
     }
 
     @Override
-    public void init(Analyzer analyzer) throws UserException {
-      analyzer.markConjunctsAssigned(conjuncts);
-      computeStats(analyzer);
-      createDefaultSmap(analyzer);
-    }
-
-    @Override
-    public void computeStats(Analyzer analyzer) {
-        super.computeStats(analyzer);
-        if (getChild(0).cardinality == -1) {
-            cardinality = -1;
-        } else {
-            cardinality = Math.round(((double) getChild(0).cardinality) * computeSelectivity());
-            Preconditions.checkState(cardinality >= 0);
+    public String getNodeExplainString(String prefix, TExplainLevel detailLevel) {
+        if (detailLevel == TExplainLevel.BRIEF) {
+            return "";
         }
-        LOG.info("stats Select: cardinality=" + Long.toString(cardinality));
-    }
-
-    @Override
-    protected String getNodeExplainString(String prefix, TExplainLevel detailLevel) {
         StringBuilder output = new StringBuilder();
         if (!conjuncts.isEmpty()) {
-            output.append(prefix + "predicates: " + getExplainString(conjuncts) + "\n");
+            output.append(prefix).append("predicates: ").append(getExplainString(conjuncts)).append("\n");
         }
         return output.toString();
     }
 
+    // Determined by its child.
     @Override
-    public int getNumInstances() {
-        return children.get(0).getNumInstances();
+    public boolean isSerialNode() {
+        return children.get(0).isSerialNode();
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        Pair<PlanNode, LocalExchangeType> enforceResult
+                = enforceRequire(translatorContext, children.get(0), 0, parentRequire);
+        this.children = new ArrayList<>();
+        this.children.add(enforceResult.first);
+        return Pair.of(this, enforceResult.second);
     }
 }

@@ -27,10 +27,9 @@ import org.apache.commons.pool2.impl.GenericKeyedObjectPoolConfig;
 
 public class ClientPool {
     static GenericKeyedObjectPoolConfig heartbeatConfig = new GenericKeyedObjectPoolConfig();
-    static int heartbeatTimeoutMs = FeConstants.heartbeat_interval_second * 1000;
+    static int heartbeatTimeoutMs = Config.heartbeat_interval_second * 1000;
 
     static GenericKeyedObjectPoolConfig backendConfig = new GenericKeyedObjectPoolConfig();
-    static int backendTimeoutMs = 60000; // 1min
 
     static {
         heartbeatConfig.setLifo(true);            // set Last In First Out strategy
@@ -40,7 +39,7 @@ public class ClientPool {
         heartbeatConfig.setMaxTotal(-1);          // (default -1)
         heartbeatConfig.setMaxWaitMillis(500);    //  wait for the connection
     }
-    
+
     static {
         backendConfig.setLifo(true);            // set Last In First Out strategy
         backendConfig.setMaxIdlePerKey(128);      // (default 8)
@@ -51,7 +50,7 @@ public class ClientPool {
     }
 
     static GenericKeyedObjectPoolConfig brokerPoolConfig = new GenericKeyedObjectPoolConfig();
-    static int brokerTimeoutMs = 10000;
+    static int brokerTimeoutMs = Config.broker_timeout_ms;
 
     static {
         brokerPoolConfig.setLifo(true);            // set Last In First Out strategy
@@ -62,12 +61,31 @@ public class ClientPool {
         brokerPoolConfig.setMaxWaitMillis(500);    //  wait for the connection
     }
 
-    public static GenericPool<HeartbeatService.Client> heartbeatPool =
-            new GenericPool("HeartbeatService", heartbeatConfig, heartbeatTimeoutMs); 
+    public static GenericPool<HeartbeatService.Client> backendHeartbeatPool =
+            new GenericPool("HeartbeatService", heartbeatConfig, heartbeatTimeoutMs);
+    public static GenericPool<FrontendService.Client> frontendHeartbeatPool =
+            new GenericPool<>("FrontendService", heartbeatConfig, heartbeatTimeoutMs,
+                    Config.thrift_server_type.equalsIgnoreCase(ThriftServer.THREADED_SELECTOR));
+    public static GenericPool<FrontendService.Client> frontendVersionPool =
+            new GenericPool<>("FrontendService", heartbeatConfig, heartbeatTimeoutMs,
+                    Config.thrift_server_type.equalsIgnoreCase(ThriftServer.THREADED_SELECTOR));
     public static GenericPool<FrontendService.Client> frontendPool =
-            new GenericPool("FrontendService", backendConfig, backendTimeoutMs);
+            new GenericPool("FrontendService", backendConfig, Config.backend_rpc_timeout_ms,
+                    Config.thrift_server_type.equalsIgnoreCase(ThriftServer.THREADED_SELECTOR));
+    // Remote Doris catalogs belong to independent clusters and keep their existing plaintext policy.
+    // A separate pool prevents a remote client from being reused for an internal TLS endpoint.
+    public static GenericPool<FrontendService.Client> remoteFrontendPool =
+            new GenericPool<>("FrontendService", backendConfig, Config.backend_rpc_timeout_ms,
+                    Config.thrift_server_type.equalsIgnoreCase(ThriftServer.THREADED_SELECTOR),
+                    ThriftClientTransportProvider.RpcPurpose.EXTERNAL_SERVICE);
+    public static GenericPool<FrontendService.Client> frontendStatsPool =
+            new GenericPool<>("FrontendService", heartbeatConfig, heartbeatTimeoutMs,
+                    Config.thrift_server_type.equalsIgnoreCase(ThriftServer.THREADED_SELECTOR));
     public static GenericPool<BackendService.Client> backendPool =
-            new GenericPool("BackendService", backendConfig, backendTimeoutMs);
+            new GenericPool("BackendService", backendConfig, Config.backend_rpc_timeout_ms);
+    // Broker filesystem clients use plaintext independently of the cluster's private RPC TLS policy.
+    // Heartbeats must use the same transport as filesystem operations on the selected broker endpoint.
     public static GenericPool<TPaloBrokerService.Client> brokerPool =
-            new GenericPool("TPaloBrokerService", brokerPoolConfig, brokerTimeoutMs);
+            new GenericPool("TPaloBrokerService", brokerPoolConfig, brokerTimeoutMs, false,
+                    ThriftClientTransportProvider.RpcPurpose.EXTERNAL_SERVICE);
 }

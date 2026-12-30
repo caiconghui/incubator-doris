@@ -14,26 +14,12 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/fe/src/main/java/org/apache/impala/ParseNode.java
+// and modified by Doris
 
 package org.apache.doris.analysis;
 
-import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.UserException;
-
 public interface ParseNode {
-
-    /**
-     * Perform semantic analysis of node and all of its children.
-     * Throws exception if any errors found.
-     *
-     * @param analyzer
-     * @throws AnalysisException, InternalException
-     */
-    void analyze(Analyzer analyzer) throws UserException;
-
-    /**
-     * @return SQL syntax corresponding to this node.
-     */
-    String toSql();
 
 }

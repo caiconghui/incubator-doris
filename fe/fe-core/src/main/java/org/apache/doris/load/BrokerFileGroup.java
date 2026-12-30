@@ -17,38 +17,40 @@
 
 package org.apache.doris.load;
 
-import org.apache.doris.analysis.ColumnSeparator;
 import org.apache.doris.analysis.DataDescription;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ImportColumnDesc;
-import org.apache.doris.analysis.PartitionNames;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.catalog.AggregateType;
-import org.apache.doris.catalog.BrokerTable;
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
-import org.apache.doris.catalog.HiveTable;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
-import org.apache.doris.catalog.Table;
-import org.apache.doris.common.AnalysisException;
+import org.apache.doris.catalog.Partition.PartitionState;
+import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.Pair;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.DeferredFileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.load.loadv2.LoadTask;
+import org.apache.doris.nereids.load.NereidsBrokerFileGroup;
+import org.apache.doris.nereids.load.NereidsImportColumnDesc;
+import org.apache.doris.nereids.load.NereidsLoadUtils;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.thrift.TBrokerFileStatus;
+import org.apache.doris.thrift.TFileFormatType;
 
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -57,11 +59,13 @@ import java.util.Map;
  * produce one BrokerFileGroup. After parsed by broker, detailed
  * broker file information will be saved here.
  */
-public class BrokerFileGroup implements Writable {
-    private static final Logger LOG = LogManager.getLogger(BrokerFileGroup.class);
+public class BrokerFileGroup {
 
     private long tableId;
-    private String valueSeparator;
+    // columnSeparator and lineDelimiter here are only for toString(),
+    // and may be null if format will be decided by file's suffix
+    // we should get them from fileFormatProperties
+    private String columnSeparator;
     private String lineDelimiter;
     // fileFormat may be null, which means format will be decided by file's suffix
     private String fileFormat;
@@ -69,150 +73,128 @@ public class BrokerFileGroup implements Writable {
     private List<Long> partitionIds; // can be null, means no partition specified
     private List<String> filePaths;
 
+    // this only used in multi load, all filePaths is file not dir
+    private List<Long> fileSize;
+
     private List<String> fileFieldNames;
-    private List<String> columnsFromPath;
+    // partition columnNames
+    private List<String> columnNamesFromPath;
     // columnExprList includes all fileFieldNames, columnsFromPath and column mappings
     // this param will be recreated by data desc when the log replay
     private List<ImportColumnDesc> columnExprList;
     // this is only for hadoop function check
     private Map<String, Pair<String, List<String>>> columnToHadoopFunction;
-    // filter the data which has been conformed
+    // filter the data from source directly
+    private Expr precedingFilterExpr;
+    // filter the data which has been mapped and transformed
     private Expr whereExpr;
+    private Expr deleteCondition;
+    private LoadTask.MergeType mergeType;
+    // sequence column name
+    private String sequenceCol;
 
     // load from table
     private long srcTableId = -1;
     private boolean isLoadFromTable = false;
+    private boolean ignoreCsvRedundantCol = false;
+
+    private FileFormatProperties fileFormatProperties;
 
     // for unit test and edit log persistence
     private BrokerFileGroup() {
     }
 
-    // Used for broker table, no need to parse
-    public BrokerFileGroup(BrokerTable table) throws AnalysisException {
-        this.tableId = table.getId();
-        this.valueSeparator = ColumnSeparator.convertSeparator(table.getColumnSeparator());
-        this.lineDelimiter = table.getLineDelimiter();
-        this.isNegative = false;
-        this.filePaths = table.getPaths();
-        this.fileFormat = table.getFileFormat();
-    }
-
     public BrokerFileGroup(DataDescription dataDescription) {
         this.fileFieldNames = dataDescription.getFileFieldNames();
-        this.columnsFromPath = dataDescription.getColumnsFromPath();
+        this.columnNamesFromPath = dataDescription.getColumnsFromPath();
         this.columnExprList = dataDescription.getParsedColumnExprList();
         this.columnToHadoopFunction = dataDescription.getColumnToHadoopFunction();
+        this.precedingFilterExpr = dataDescription.getPrecdingFilterExpr();
         this.whereExpr = dataDescription.getWhereExpr();
+        this.deleteCondition = dataDescription.getDeleteCondition();
+        this.mergeType = dataDescription.getMergeType();
+        this.sequenceCol = dataDescription.getSequenceCol();
+        this.filePaths = dataDescription.getFilePaths();
+        // use for cloud copy into
+        this.ignoreCsvRedundantCol = dataDescription.getIgnoreCsvRedundantCol();
     }
 
     // NOTE: DBLock will be held
     // This will parse the input DataDescription to list for BrokerFileInfo
     public void parse(Database db, DataDescription dataDescription) throws DdlException {
         // tableId
-        Table table = db.getTable(dataDescription.getTableName());
-        if (table == null) {
-            throw new DdlException("Unknown table " + dataDescription.getTableName()
-                    + " in database " + db.getFullName());
-        }
-        if (!(table instanceof OlapTable)) {
-            throw new DdlException("Table " + table.getName() + " is not OlapTable");
-        }
-        OlapTable olapTable = (OlapTable) table;
-        tableId = table.getId();
-
-        // partitionId
-        PartitionNames partitionNames = dataDescription.getPartitionNames();
-        if (partitionNames != null) {
-            partitionIds = Lists.newArrayList();
-            for (String pName : partitionNames.getPartitionNames()) {
-                Partition partition = olapTable.getPartition(pName, partitionNames.isTemp());
-                if (partition == null) {
-                    throw new DdlException("Unknown partition '" + pName + "' in table '" + table.getName() + "'");
-                }
-                partitionIds.add(partition.getId());
-            }
-        }
-
-        if (olapTable.getState() == OlapTableState.RESTORE) {
-            throw new DdlException("Table [" + table.getName() + "] is under restore");
-        }
-
-        if (olapTable.getKeysType() != KeysType.AGG_KEYS && dataDescription.isNegative()) {
-            throw new DdlException("Load for AGG_KEYS table should not specify NEGATIVE");
-        }
-
-        // check negative for sum aggregate type
-        if (dataDescription.isNegative()) {
-            for (Column column : table.getBaseSchema()) {
-                if (!column.isKey() && column.getAggregationType() != AggregateType.SUM) {
-                    throw new DdlException("Column is not SUM AggreateType. column:" + column.getName());
+        OlapTable olapTable = db.getOlapTableOrDdlException(dataDescription.getTableName());
+        tableId = olapTable.getId();
+        olapTable.readLock();
+        try {
+            // partitionId
+            PartitionNamesInfo partitionNamesInfo = dataDescription.getPartitionNamesInfo();
+            if (partitionNamesInfo != null) {
+                partitionIds = Lists.newArrayList();
+                for (String pName : partitionNamesInfo.getPartitionNames()) {
+                    Partition partition = olapTable.getPartition(pName, partitionNamesInfo.isTemp());
+                    if (partition == null) {
+                        throw new DdlException("Unknown partition '" + pName
+                                + "' in table '" + olapTable.getName() + "'");
+                    }
+                    // partition which need load data
+                    if (partition.getState() == PartitionState.RESTORE) {
+                        throw new DdlException("Table [" + olapTable.getName()
+                                + "], Partition[" + partition.getName() + "] is under restore");
+                    }
+                    partitionIds.add(partition.getId());
                 }
             }
-        }
 
-        // column
-        valueSeparator = dataDescription.getColumnSeparator();
-        if (valueSeparator == null) {
-            valueSeparator = "\t";
-        }
-        lineDelimiter = dataDescription.getLineDelimiter();
-        if (lineDelimiter == null) {
-            lineDelimiter = "\n";
-        }
-
-        fileFormat = dataDescription.getFileFormat();
-        if (fileFormat != null) {
-            if (!fileFormat.toLowerCase().equals("parquet") && !fileFormat.toLowerCase().equals("csv") && !fileFormat.toLowerCase().equals("orc")) {
-                throw new DdlException("File Format Type "+fileFormat+" is invalid.");
+            // only do check when here's restore on this table now
+            if (olapTable.getState() == OlapTableState.RESTORE) {
+                boolean hasPartitionRestoring = olapTable.getPartitions().stream()
+                        .anyMatch(partition -> partition.getState() == PartitionState.RESTORE);
+                // tbl RESTORE && all partition NOT RESTORE -> whole table restore
+                // tbl RESTORE && some partition RESTORE -> just partitions restore, NOT WHOLE TABLE
+                // so check whether the whole table restore here
+                if (!hasPartitionRestoring) {
+                    throw new DdlException("Table [" + olapTable.getName() + "] is under restore");
+                }
             }
+
+            if (olapTable.getKeysType() != KeysType.AGG_KEYS && dataDescription.isNegative()) {
+                throw new DdlException("Load for AGG_KEYS table should not specify NEGATIVE");
+            }
+
+            // check negative for sum aggregate type
+            if (dataDescription.isNegative()) {
+                for (Column column : olapTable.getBaseSchema()) {
+                    if (!column.isKey() && column.getAggregationType() != AggregateType.SUM) {
+                        throw new DdlException("Column is not SUM AggregateType. column:" + column.getName());
+                    }
+                }
+            }
+        } finally {
+            olapTable.readUnlock();
         }
+
+        fileFormatProperties = dataDescription.getFileFormatProperties();
+        if (fileFormatProperties instanceof CsvFileFormatProperties) {
+            fileFormat = fileFormatProperties.getFormatName();
+            columnSeparator = ((CsvFileFormatProperties) fileFormatProperties).getColumnSeparator();
+            lineDelimiter = ((CsvFileFormatProperties) fileFormatProperties).getLineDelimiter();
+        }
+
         isNegative = dataDescription.isNegative();
 
         // FilePath
         filePaths = dataDescription.getFilePaths();
+        fileSize = dataDescription.getFileSize();
 
         if (dataDescription.isLoadFromTable()) {
-            String srcTableName = dataDescription.getSrcTableName();
-            // src table should be hive table
-            Table srcTable = db.getTable(srcTableName);
-            if (srcTable == null) {
-                throw new DdlException("Unknown table " + srcTableName + " in database " + db.getFullName());
-            }
-            if (!(srcTable instanceof HiveTable)) {
-                throw new DdlException("Source table " + srcTableName + " is not HiveTable");
-            }
-            // src table columns should include all columns of loaded table
-            for (Column column : olapTable.getBaseSchema()) {
-                boolean isIncluded = false;
-                for (Column srcColumn : srcTable.getBaseSchema()) {
-                    if (srcColumn.getName().equalsIgnoreCase(column.getName())) {
-                        isIncluded = true;
-                        break;
-                    }
-                }
-                if (!isIncluded) {
-                    throw new DdlException("Column " + column.getName() + " is not in Source table");
-                }
-            }
-            srcTableId = srcTable.getId();
-            isLoadFromTable = true;
+            throw new DdlException("Load from an external hive table is no longer supported. "
+                    + "Please use Hive Catalog and INSERT INTO ... SELECT ... instead.");
         }
     }
 
     public long getTableId() {
         return tableId;
-    }
-
-    public String getValueSeparator() {
-        return valueSeparator;
-    }
-
-    public String getLineDelimiter() {
-        return lineDelimiter;
-    }
-
-    public String getFileFormat() {
-        return fileFormat;
     }
 
     public boolean isNegative() {
@@ -223,6 +205,10 @@ public class BrokerFileGroup implements Writable {
         return partitionIds;
     }
 
+    public Expr getPrecedingFilterExpr() {
+        return precedingFilterExpr;
+    }
+
     public Expr getWhereExpr() {
         return whereExpr;
     }
@@ -231,28 +217,58 @@ public class BrokerFileGroup implements Writable {
         return filePaths;
     }
 
-    public List<String> getColumnsFromPath() {
-        return columnsFromPath;
+    public List<String> getColumnNamesFromPath() {
+        return columnNamesFromPath;
     }
 
-    public List<ImportColumnDesc> getColumnExprList() {
-        return columnExprList;
+    public Expr getDeleteCondition() {
+        return deleteCondition;
     }
 
-    public List<String> getFileFieldNames() {
-        return fileFieldNames;
+    public LoadTask.MergeType getMergeType() {
+        return mergeType;
     }
 
-    public Map<String, Pair<String, List<String>>> getColumnToHadoopFunction() {
-        return columnToHadoopFunction;
+    public String getSequenceCol() {
+        return sequenceCol;
     }
 
-    public long getSrcTableId() {
-        return srcTableId;
+    public boolean hasSequenceCol() {
+        return !Strings.isNullOrEmpty(sequenceCol);
     }
 
-    public boolean isLoadFromTable() {
-        return isLoadFromTable;
+    public List<Long> getFileSize() {
+        return fileSize;
+    }
+
+    public void setFileSize(List<Long> fileSize) {
+        this.fileSize = fileSize;
+    }
+
+    public void initDeferredFileFormatPropertiesIfNecessary(List<TBrokerFileStatus> fileStatuses) {
+        if (fileFormatProperties instanceof DeferredFileFormatProperties) {
+            Preconditions.checkState(fileStatuses != null && !fileStatuses.isEmpty());
+            // Empty markers such as _SUCCESS are discarded later and must not choose the
+            // reader for the non-empty data files. Preserve the original all-empty behavior.
+            TBrokerFileStatus fileStatus = fileStatuses.stream()
+                    .filter(status -> !status.isIsDir() && status.getSize() > 0)
+                    .findFirst().orElse(fileStatuses.get(0));
+            TFileFormatType formatType = Util.getFileFormatTypeFromPath(fileStatus.path);
+            ((DeferredFileFormatProperties) fileFormatProperties).deferInit(formatType);
+        }
+    }
+
+    public boolean isBinaryFileFormat() {
+        // Must call initDeferredFileFormatPropertiesIfNecessary before
+        // Deferred properties retain their wrapper class after inferring the actual file format.
+        TFileFormatType formatType = fileFormatProperties.getFileFormatType();
+        return formatType == TFileFormatType.FORMAT_PARQUET
+                || formatType == TFileFormatType.FORMAT_ORC
+                || formatType == TFileFormatType.FORMAT_AVRO;
+    }
+
+    public FileFormatProperties getFileFormatProperties() {
+        return fileFormatProperties;
     }
 
     @Override
@@ -270,10 +286,10 @@ public class BrokerFileGroup implements Writable {
             }
             sb.append("]");
         }
-        if (columnsFromPath != null) {
+        if (columnNamesFromPath != null) {
             sb.append(",columnsFromPath=[");
             int idx = 0;
-            for (String name : columnsFromPath) {
+            for (String name : columnNamesFromPath) {
                 if (idx++ != 0) {
                     sb.append(",");
                 }
@@ -292,7 +308,7 @@ public class BrokerFileGroup implements Writable {
             }
             sb.append("]");
         }
-        sb.append(",valueSeparator=").append(valueSeparator)
+        sb.append(",valueSeparator=").append(columnSeparator)
                 .append(",lineDelimiter=").append(lineDelimiter)
                 .append(",fileFormat=").append(fileFormat)
                 .append(",isNegative=").append(isNegative);
@@ -312,132 +328,33 @@ public class BrokerFileGroup implements Writable {
         return sb.toString();
     }
 
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        // tableId
-        out.writeLong(tableId);
-        // valueSeparator
-        Text.writeString(out, valueSeparator);
-        // lineDelimiter
-        Text.writeString(out, lineDelimiter);
-        // isNegative
-        out.writeBoolean(isNegative);
-        // partitionIds
-        if (partitionIds == null) {
-            out.writeInt(0);
-        } else {
-            out.writeInt(partitionIds.size());
-            for (long id : partitionIds) {
-                out.writeLong(id);
+    public NereidsBrokerFileGroup toNereidsBrokerFileGroup() throws UserException {
+        Expression deleteCondition = getDeleteCondition() != null
+                ? NereidsLoadUtils.parseExpressionSeq(getDeleteCondition().accept(
+                ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE)).get(0)
+                : null;
+        Expression precedingFilter = getPrecedingFilterExpr() != null
+                ? NereidsLoadUtils.parseExpressionSeq(getPrecedingFilterExpr().accept(
+                ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE)).get(0)
+                : null;
+        Expression whereExpr = getWhereExpr() != null
+                ? NereidsLoadUtils.parseExpressionSeq(getWhereExpr().accept(
+                ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE)).get(0)
+                : null;
+        List<NereidsImportColumnDesc> importColumnDescs = null;
+        if (columnExprList != null && !columnExprList.isEmpty()) {
+            importColumnDescs = new ArrayList<>(columnExprList.size());
+            for (ImportColumnDesc desc : columnExprList) {
+                Expression expression = desc.getExpr() != null
+                        ? NereidsLoadUtils.parseExpressionSeq(desc.getExpr().accept(
+                        ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE)).get(0)
+                        : null;
+                importColumnDescs.add(new NereidsImportColumnDesc(desc.getColumnName(), expression));
             }
         }
-        // fileFieldNames
-        if (fileFieldNames == null) {
-            out.writeInt(0);
-        } else {
-            out.writeInt(fileFieldNames.size());
-            for (String name : fileFieldNames) {
-                Text.writeString(out, name);
-            }
-        }
-        // filePaths
-        out.writeInt(filePaths.size());
-        for (String path : filePaths) {
-            Text.writeString(out, path);
-        }
-        // expr column map will be null after broker load supports function
-        out.writeInt(0);
-
-        // fileFormat
-        if (fileFormat == null) {
-            out.writeBoolean(false);
-        } else {
-            out.writeBoolean(true);
-            Text.writeString(out, fileFormat);
-        }
-
-        // src table
-        out.writeLong(srcTableId);
-        out.writeBoolean(isLoadFromTable);
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        tableId = in.readLong();
-        valueSeparator = Text.readString(in);
-        lineDelimiter = Text.readString(in);
-        isNegative = in.readBoolean();
-        // partitionIds
-        {
-            int partSize = in.readInt();
-            if (partSize > 0) {
-                partitionIds = Lists.newArrayList();
-                for (int i = 0; i < partSize; ++i) {
-                    partitionIds.add(in.readLong());
-                }
-            }
-        }
-        // fileFieldName
-        {
-            int fileFieldNameSize = in.readInt();
-            if (fileFieldNameSize > 0) {
-                fileFieldNames = Lists.newArrayList();
-                for (int i = 0; i < fileFieldNameSize; ++i) {
-                    fileFieldNames.add(Text.readString(in));
-                }
-            }
-        }
-        // fileInfos
-        {
-            int size = in.readInt();
-            filePaths = Lists.newArrayList();
-            for (int i = 0; i < size; ++i) {
-                filePaths.add(Text.readString(in));
-            }
-        }
-        // expr column map
-        Map<String, Expr> exprColumnMap = Maps.newHashMap();
-        {
-            int size = in.readInt();
-            for (int i = 0; i < size; ++i) {
-                final String name = Text.readString(in);
-                exprColumnMap.put(name, Expr.readIn(in));
-            }
-        }
-        // file format
-        if (Catalog.getCurrentCatalogJournalVersion() >= FeMetaVersion.VERSION_50) {
-            if (in.readBoolean()) {
-                fileFormat = Text.readString(in);
-            }
-        }
-        // src table
-        if (Catalog.getCurrentCatalogJournalVersion() >= FeMetaVersion.VERSION_87) {
-            srcTableId = in.readLong();
-            isLoadFromTable = in.readBoolean();
-        }
-
-        // There are no columnExprList in the previous load job which is created before function is supported.
-        // The columnExprList could not be analyzed without origin stmt in the previous load job.
-        // So, the columnExprList need to be merged in here.
-        if (fileFieldNames == null || fileFieldNames.isEmpty()) {
-            return;
-        }
-        // Order of columnExprList: fileFieldNames + columnsFromPath
-        columnExprList = Lists.newArrayList();
-        for (String columnName : fileFieldNames) {
-            columnExprList.add(new ImportColumnDesc(columnName, null));
-        }
-        if (exprColumnMap == null || exprColumnMap.isEmpty()) {
-            return;
-        }
-        for (Map.Entry<String, Expr> columnExpr : exprColumnMap.entrySet()) {
-            columnExprList.add(new ImportColumnDesc(columnExpr.getKey(), columnExpr.getValue()));
-        }
-    }
-
-    public static BrokerFileGroup read(DataInput in) throws IOException {
-        BrokerFileGroup fileGroup = new BrokerFileGroup();
-        fileGroup.readFields(in);
-        return fileGroup;
+        return new NereidsBrokerFileGroup(tableId, isNegative, partitionIds, filePaths, fileSize, fileFieldNames,
+                columnNamesFromPath, importColumnDescs, columnToHadoopFunction, precedingFilter, whereExpr,
+                deleteCondition, mergeType, sequenceCol, srcTableId, isLoadFromTable, ignoreCsvRedundantCol,
+                fileFormatProperties);
     }
 }

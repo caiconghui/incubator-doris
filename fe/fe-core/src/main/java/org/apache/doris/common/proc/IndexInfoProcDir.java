@@ -18,17 +18,19 @@
 package org.apache.doris.common.proc;
 
 import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.catalog.Table;
-import org.apache.doris.catalog.Table.TableType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 
 import java.util.List;
 import java.util.Set;
@@ -38,15 +40,14 @@ import java.util.Set;
  * show indexNames(to schema)
  */
 public class IndexInfoProcDir implements ProcDirInterface {
-    public static final ImmutableList<String> TITLE_NAMES = new ImmutableList.Builder<String>()
-            .add("IndexId").add("IndexName").add("SchemaVersion").add("SchemaHash")
-            .add("ShortKeyColumnCount").add("StorageType").add("Keys")
-            .build();
+    public static final ImmutableList<String> TITLE_NAMES =
+            new ImmutableList.Builder<String>().add("IndexId").add("IndexName").add("SchemaVersion").add("SchemaHash")
+                    .add("ShortKeyColumnCount").add("StorageType").add("Keys").add("IsChangelog").build();
 
-    private Database db;
-    private Table table;
+    private DatabaseIf db;
+    private TableIf table;
 
-    public IndexInfoProcDir(Database db, Table table) {
+    public IndexInfoProcDir(DatabaseIf db, TableIf table) {
         this.db = db;
         this.table = table;
     }
@@ -58,20 +59,20 @@ public class IndexInfoProcDir implements ProcDirInterface {
 
         BaseProcResult result = new BaseProcResult();
         result.setNames(TITLE_NAMES);
-        db.readLock();
+        table.readLock();
         try {
-            if (table.getType() == TableType.OLAP) {
+            if (table.isManagedTable()) {
                 OlapTable olapTable = (OlapTable) table;
 
                 // indices order
                 List<Long> indices = Lists.newArrayList();
                 indices.add(olapTable.getBaseIndexId());
-                indices.addAll(olapTable.getIndexIdListExceptBaseIndex());
+                indices.addAll(olapTable.getIndexIdListExceptBaseIndex(true));
 
                 for (long indexId : indices) {
-                    MaterializedIndexMeta indexMeta = olapTable.getIndexIdToMeta().get(indexId);
+                    MaterializedIndexMeta indexMeta = olapTable.getIndexIdToMeta(true).get(indexId);
 
-                    String type = olapTable.getKeysType().name();
+                    String type = indexMeta.getKeysType().name();
                     StringBuilder builder = new StringBuilder();
                     builder.append(type).append("(");
                     List<String> columnNames = Lists.newArrayList();
@@ -89,15 +90,17 @@ public class IndexInfoProcDir implements ProcDirInterface {
                             String.valueOf(indexMeta.getSchemaHash()),
                             String.valueOf(indexMeta.getShortKeyColumnCount()),
                             indexMeta.getStorageType().name(),
-                            builder.toString()));
+                            builder.toString(),
+                            String.valueOf(indexMeta.isChangelogIndex())));
                 }
             } else {
-                result.addRow(Lists.newArrayList("-1", table.getName(), "", "", "", "", ""));
+                result.addRow(Lists.newArrayList(String.valueOf(table.getId()), table.getName(), "", "", "", "", "",
+                        "false"));
             }
 
             return result;
         } finally {
-            db.readUnlock();
+            table.readUnlock();
         }
     }
 
@@ -110,7 +113,7 @@ public class IndexInfoProcDir implements ProcDirInterface {
     public ProcNodeInterface lookup(String idxIdStr) throws AnalysisException {
         Preconditions.checkNotNull(db);
         Preconditions.checkNotNull(table);
-        
+
         long idxId;
         try {
             idxId = Long.valueOf(idxIdStr);
@@ -118,24 +121,36 @@ public class IndexInfoProcDir implements ProcDirInterface {
             throw new AnalysisException("Invalid index id format: " + idxIdStr);
         }
 
-        db.readLock();
+        table.readLock();
         try {
             List<Column> schema = null;
             Set<String> bfColumns = null;
-            if (table.getType() == TableType.OLAP) {
+            if (table.isManagedTable()) {
                 OlapTable olapTable = (OlapTable) table;
-                schema = olapTable.getSchemaByIndexId(idxId);
-                if (schema == null) {
+                if (olapTable.getIndexMetaByIndexId(idxId) == null) {
                     throw new AnalysisException("Index " + idxId + " does not exist");
                 }
-                bfColumns = olapTable.getCopiedBfColumns();
+                if (olapTable.hasVariantColumns() && SessionVariable.enableDescribeExtendVariantColumn()) {
+                    return new RemoteIndexSchemaProcDir(olapTable, idxId);
+                }
+                schema = olapTable.getSchemaByIndexId(idxId);
+                bfColumns = getBloomFilterColumns(olapTable);
             } else {
-                schema = table.getBaseSchema();
+                schema = table.getBaseSchemaForDisplay();
             }
             return new IndexSchemaProcNode(schema, bfColumns);
         } finally {
-            db.readUnlock();
+            table.readUnlock();
         }
     }
 
+    static Set<String> getBloomFilterColumns(OlapTable table) {
+        Set<String> bfColumns = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        Set<String> copiedBfColumns = table.getCopiedBfColumns();
+        if (copiedBfColumns != null) {
+            bfColumns.addAll(copiedBfColumns);
+        }
+        bfColumns.addAll(Index.getBfIndexColumns(table.getIndexes()));
+        return bfColumns.isEmpty() ? null : bfColumns;
+    }
 }

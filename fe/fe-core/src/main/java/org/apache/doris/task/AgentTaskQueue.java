@@ -17,16 +17,17 @@
 
 package org.apache.doris.task;
 
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Status;
 import org.apache.doris.thrift.TPushType;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTaskType;
 
 import com.google.common.collect.HashBasedTable;
-import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import com.google.common.collect.Multimap;
 import com.google.common.collect.Table;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -36,6 +37,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Task queue
@@ -52,32 +54,37 @@ public class AgentTaskQueue {
             addTask(task);
         }
     }
- 
+
     public static synchronized boolean addTask(AgentTask task) {
         long backendId = task.getBackendId();
         TTaskType type = task.getTaskType();
+        if (type == TTaskType.PUBLISH_VERSION) {
+            // These lock-free metadata reads serialize late arrivals with terminal queue cleanup.
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(task.getDbId());
+            if (Env.getCurrentSystemInfo().getBackend(backendId) == null || db == null || db.isDropped()) {
+                abortTask(task, "Backend or database has been removed");
+                return false;
+            }
+        }
 
         Map<Long, AgentTask> signatureMap = tasks.get(backendId, type);
         if (signatureMap == null) {
             signatureMap = Maps.newHashMap();
             tasks.put(backendId, type, signatureMap);
         }
-        
+
         long signature = task.getSignature();
         if (signatureMap.containsKey(signature)) {
             return false;
         }
         signatureMap.put(signature, task);
         ++taskNum;
-        LOG.debug("add task: type[{}], backend[{}], signature[{}]", type, backendId, signature);
-        if (type == TTaskType.PUSH) {
-            PushTask pushTask = (PushTask) task;
-            LOG.debug("push task info: version[{}], version hash[{}]", 
-                      pushTask.getVersion(), pushTask.getVersionHash());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("add task: type[{}], backend[{}], signature[{}]", type, backendId, signature);
         }
         return true;
     }
-    
+
     // remove all task in AgentBatchTask.
     // the caller should make sure all tasks in AgentBatchTask is type of 'type'
     public static synchronized void removeBatchTask(AgentBatchTask batchTask, TTaskType type) {
@@ -96,15 +103,70 @@ public class AgentTaskQueue {
             return;
         }
         signatureMap.remove(signature);
-        LOG.debug("remove task: type[{}], backend[{}], signature[{}]", type, backendId, signature);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("remove task: type[{}], backend[{}], signature[{}]", type, backendId, signature);
+        }
         --taskNum;
     }
-    
+
+    public static synchronized void removeTask(long backendId, Consumer<AgentTask> onTaskRemoved) {
+        removeTask(backendId, onTaskRemoved, true);
+    }
+
+    public static synchronized void removeBackendTasks(long backendId) {
+        removeTask(backendId, task -> abortTask(task, "BE has been removed"), false);
+        tasks.row(backendId).clear();
+    }
+
+    public static synchronized void removePublishVersionTasks(long dbId) {
+        for (Map<Long, AgentTask> taskSet : tasks.column(TTaskType.PUBLISH_VERSION).values()) {
+            Iterator<AgentTask> it = taskSet.values().iterator();
+            while (it.hasNext()) {
+                AgentTask task = it.next();
+                if (task.getDbId() == dbId) {
+                    it.remove();
+                    --taskNum;
+                    abortTask(task, "Database has been removed");
+                }
+            }
+        }
+    }
+
+    private static void removeTask(long backendId, Consumer<AgentTask> onTaskRemoved, boolean keepPublishTasks) {
+        Map<TTaskType, Map<Long, AgentTask>> backendTasks = tasks.row(backendId);
+        backendTasks.forEach((type, taskSet) -> {
+            if (keepPublishTasks && type == TTaskType.PUBLISH_VERSION) {
+                // Keep publish tasks retryable during temporary backend outages.
+                return;
+            }
+            Iterator<AgentTask> it = taskSet.values().iterator();
+            while (it.hasNext()) {
+                AgentTask task = it.next();
+                it.remove();
+                --taskNum;
+                onTaskRemoved.accept(task);
+            }
+        });
+    }
+
+    static void abortTask(AgentTask task, String errMsg) {
+        if (task instanceof PushTask) {
+            ((PushTask) task).countDownLatchWithStatus(task.getBackendId(), task.getTabletId(),
+                    new Status(TStatusCode.ABORTED, errMsg));
+        }
+        task.setFinished(true);
+        task.setErrorCode(TStatusCode.ABORTED);
+        task.setErrorMsg(errMsg);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("abort agent task: {}", task);
+        }
+    }
+
     /*
      * we cannot define a push task with only 'backendId', 'signature' and 'TTaskType'
-     * add version, versionHash and TPushType to help
+     * add version and TPushType to help
      */
-    public static synchronized void removePushTask(long backendId, long signature, long version, long versionHash,
+    public static synchronized void removePushTask(long backendId, long signature, long version,
                                                    TPushType pushType, TTaskType taskType) {
         if (!tasks.contains(backendId, taskType)) {
             return;
@@ -122,7 +184,9 @@ public class AgentTaskQueue {
         }
 
         signatureMap.remove(signature);
-        LOG.debug("remove task: type[{}], backend[{}], signature[{}]", taskType, backendId, signature);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("remove task: type[{}], backend[{}], signature[{}]", taskType, backendId, signature);
+        }
         --taskNum;
     }
 
@@ -134,6 +198,19 @@ public class AgentTaskQueue {
         }
     }
 
+    public static synchronized boolean contains(AgentTask task) {
+        long backendId = task.getBackendId();
+        TTaskType type = task.getTaskType();
+        long signature = task.getSignature();
+
+        if (!tasks.contains(backendId, type)) {
+            return false;
+        }
+
+        Map<Long, AgentTask> signatureMap = tasks.get(backendId, type);
+        return signatureMap.containsKey(signature);
+    }
+
     public static synchronized AgentTask getTask(long backendId, TTaskType type, long signature) {
         if (!tasks.contains(backendId, type)) {
             return null;
@@ -142,14 +219,32 @@ public class AgentTaskQueue {
         Map<Long, AgentTask> signatureMap = tasks.get(backendId, type);
         return signatureMap.get(signature);
     }
-    
+
+    public static synchronized void updateTask(long backendId, TTaskType type, long signature, AgentTask newTask) {
+        if (!tasks.contains(backendId, type)) {
+            return;
+        }
+
+        Map<Long, AgentTask> signatureMap = tasks.get(backendId, type);
+        if (!signatureMap.containsKey(signature)) {
+            return;
+        }
+        signatureMap.put(signature, newTask);
+    }
+
     // this is just for unit test
     public static synchronized List<AgentTask> getTask(TTaskType type) {
         List<AgentTask> res = Lists.newArrayList();
-        for (Map<Long, AgentTask> agentTasks : tasks.column(TTaskType.ALTER).values()) {
+        for (Map<Long, AgentTask> agentTasks : tasks.column(type).values()) {
             res.addAll(agentTasks.values());
         }
         return res;
+    }
+
+    public static synchronized List<AgentTask> getTask(long dbId, TTaskType type) {
+        Map<Long, Map<Long, AgentTask>> taskMap = tasks.column(type);
+        Map<Long, AgentTask> signatureMap = taskMap == null ? null : taskMap.get(dbId);
+        return signatureMap == null ? new ArrayList<>() : new ArrayList<>(signatureMap.values());
     }
 
     public static synchronized List<AgentTask> getDiffTasks(long backendId, Map<TTaskType, Set<Long>> runningTasks) {
@@ -157,7 +252,7 @@ public class AgentTaskQueue {
         if (!tasks.containsRow(backendId)) {
             return diffTasks;
         }
-        
+
         Map<TTaskType, Map<Long, AgentTask>> backendAllTasks = tasks.row(backendId);
         for (Map.Entry<TTaskType, Map<Long, AgentTask>> entry : backendAllTasks.entrySet()) {
             TTaskType taskType = entry.getKey();
@@ -166,7 +261,7 @@ public class AgentTaskQueue {
             if (runningTasks.containsKey(taskType)) {
                 excludeSignatures = runningTasks.get(taskType);
             }
-            
+
             for (Map.Entry<Long, AgentTask> taskEntry : tasks.entrySet()) {
                 long signature = taskEntry.getKey();
                 AgentTask task = taskEntry.getValue();
@@ -199,7 +294,9 @@ public class AgentTaskQueue {
                 } else {
                     if (typeTasks.containsKey(tabletId)) {
                         typeTasks.remove(tabletId);
-                        LOG.debug("remove task: type[{}], backend[{}], signature[{}]", type, backendId, tabletId);
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("remove task: type[{}], backend[{}], signature[{}]", type, backendId, tabletId);
+                        }
                         --taskNum;
                     }
                 }
@@ -215,19 +312,6 @@ public class AgentTaskQueue {
 
     public static synchronized int getTaskNum() {
         return taskNum;
-    }
-
-    public static synchronized Multimap<Long, Long> getTabletIdsByType(TTaskType type) {
-        Multimap<Long, Long> tabletIds = HashMultimap.create();
-        Map<Long, Map<Long, AgentTask>> taskMap = tasks.column(type);
-        if (taskMap != null) {
-            for (Map<Long, AgentTask> signatureMap : taskMap.values()) {
-                for (AgentTask task : signatureMap.values()) {
-                    tabletIds.put(task.getDbId(), task.getTabletId());
-                }
-            }
-        }
-        return tabletIds;
     }
 
     public static synchronized int getTaskNum(long backendId, TTaskType type, boolean isFailed) {
@@ -280,4 +364,3 @@ public class AgentTaskQueue {
         return tasks;
     }
 }
-

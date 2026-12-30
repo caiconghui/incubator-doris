@@ -22,6 +22,6 @@ import org.apache.doris.common.AnalysisException;
 import java.util.Collection;
 
 public interface PartitionPruner {
-    // return partition after prunning
-    public Collection<Long> prune() throws AnalysisException;
-};
+    // return partition after pruning
+    Collection<Long> prune() throws AnalysisException;
+}

@@ -25,24 +25,35 @@ public class CommandLineOptions {
     private String helperNode;
     private boolean runBdbTools;
     private BDBToolOptions bdbToolOpts = null;
+    private boolean runImageTool;
+    private String imagePath;
+    private String clusterSnapshotPath;
 
-    public CommandLineOptions(boolean isVersion, String helperNode, BDBToolOptions bdbToolOptions) {
+    public CommandLineOptions(boolean isVersion, String helperNode, BDBToolOptions bdbToolOptions, String imagePath) {
         this.isVersion = isVersion;
         this.helperNode = helperNode;
         this.bdbToolOpts = bdbToolOptions;
+        this.imagePath = imagePath;
         if (this.bdbToolOpts != null) {
             runBdbTools = true;
         } else {
             runBdbTools = false;
         }
+        if (!imagePath.isEmpty()) {
+            runImageTool = true;
+        } else {
+            runImageTool = false;
+        }
+    }
+
+    public CommandLineOptions(boolean isVersion, String helperNode, BDBToolOptions bdbToolOptions, String imagePath,
+            String clusterSnapshotPath) {
+        this(isVersion, helperNode, bdbToolOptions, imagePath);
+        this.clusterSnapshotPath = clusterSnapshotPath;
     }
 
     public boolean isVersion() {
         return isVersion;
-    }
-
-    public String getHelperNode() {
-        return helperNode;
     }
 
     public boolean runBdbTools() {
@@ -53,12 +64,26 @@ public class CommandLineOptions {
         return bdbToolOpts;
     }
 
+    public boolean runImageTool() {
+        return runImageTool;
+    }
+
+    public String getImagePath() {
+        return imagePath;
+    }
+
+    public String getClusterSnapshotPath() {
+        return clusterSnapshotPath;
+    }
+
     @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();
         sb.append("print version: " + isVersion).append("\n");
         sb.append("helper node: " + helperNode).append("\n");
         sb.append("bdb tool options: \n(\n" + bdbToolOpts).append("\n)\n");
+        sb.append("image tool options:  \n(\n" + imagePath).append("\n)\n");
+        sb.append("cluster snapshot options:  \n(\n" + clusterSnapshotPath).append("\n)\n");
         return sb.toString();
     }
 

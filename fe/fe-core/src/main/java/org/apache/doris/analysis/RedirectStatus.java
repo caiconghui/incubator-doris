@@ -18,36 +18,28 @@
 package org.apache.doris.analysis;
 
 public class RedirectStatus {
-    private boolean isForwardToMaster;
-    private boolean needToWaitJournalSync;
-    
+    private final boolean isForwardToMaster;
+    private final boolean needToWaitJournalSync;
+
     public RedirectStatus() {
         isForwardToMaster = true;
         needToWaitJournalSync  = true;
     }
-    
+
     public RedirectStatus(boolean isForwardToMaster, boolean needToWaitJournalSync) {
         this.isForwardToMaster = isForwardToMaster;
-        this.needToWaitJournalSync  = needToWaitJournalSync;
-    }
-    
-    public boolean isForwardToMaster() {
-        return isForwardToMaster;
+        this.needToWaitJournalSync = needToWaitJournalSync;
     }
 
-    public void setForwardToMaster(boolean isForwardToMaster) {
-        this.isForwardToMaster = isForwardToMaster;
+    public boolean isForwardToMaster() {
+        return isForwardToMaster;
     }
 
     public boolean isNeedToWaitJournalSync() {
         return needToWaitJournalSync;
     }
 
-    public void setNeedToWaitJournalSync(boolean needToWaitJournalSync) {
-        this.needToWaitJournalSync = needToWaitJournalSync;
-    }
-    
-    public static RedirectStatus FORWARD_NO_SYNC  = new RedirectStatus(true, false);
+    public static RedirectStatus FORWARD_NO_SYNC = new RedirectStatus(true, false);
     public static RedirectStatus FORWARD_WITH_SYNC = new RedirectStatus(true, true);
-    public static RedirectStatus NO_FORWARD =   new RedirectStatus(false, false);
+    public static RedirectStatus NO_FORWARD = new RedirectStatus(false, false);
 }

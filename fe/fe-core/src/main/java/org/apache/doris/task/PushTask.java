@@ -25,13 +25,17 @@ import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.Predicate;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.common.MarkedCountDownLatch;
+import org.apache.doris.common.Status;
 import org.apache.doris.thrift.TBrokerScanRange;
+import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TCondition;
 import org.apache.doris.thrift.TDescriptorTable;
+import org.apache.doris.thrift.TOlapTableIndex;
 import org.apache.doris.thrift.TPriority;
 import org.apache.doris.thrift.TPushReq;
 import org.apache.doris.thrift.TPushType;
 import org.apache.doris.thrift.TResourceInfo;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTaskType;
 
 import org.apache.logging.log4j.LogManager;
@@ -39,14 +43,14 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public class PushTask extends AgentTask {
-    private static final Logger LOG = LogManager.getLogger(CreateReplicaTask.class);
+    private static final Logger LOG = LogManager.getLogger(PushTask.class);
 
     private long replicaId;
     private int schemaHash;
     private long version;
-    private long versionHash;
     private String filePath;
     private long fileSize;
     private int timeoutSecond;
@@ -54,7 +58,7 @@ public class PushTask extends AgentTask {
     private TPushType pushType;
     private List<Predicate> conditions;
     // for synchronous delete
-    private MarkedCountDownLatch latch;
+    private MarkedCountDownLatch<Long, Long> latch;
 
     // lzop decompress or not
     private boolean needDecompress;
@@ -62,24 +66,32 @@ public class PushTask extends AgentTask {
     private TPriority priority;
     private boolean isSyncDelete;
     private long asyncDeleteJobId;
-    
+
     private long transactionId;
     private boolean isSchemaChanging;
 
     // for load v2 (spark load)
     private TBrokerScanRange tBrokerScanRange;
     private TDescriptorTable tDescriptorTable;
-    
-    public PushTask(TResourceInfo resourceInfo, long backendId, long dbId, long tableId, long partitionId,
-                    long indexId, long tabletId, long replicaId, int schemaHash, long version, long versionHash, 
-                    String filePath, long fileSize, int timeoutSecond, long loadJobId, TPushType pushType,
-                    List<Predicate> conditions, boolean needDecompress, TPriority priority, TTaskType taskType, 
-                    long transactionId, long signature) {
+
+    // for light schema change
+    private int schemaVersion;
+    private List<TColumn> columnsDesc = null;
+    private List<TOlapTableIndex> indexList = null;
+
+    private String vaultId;
+    private Map<String, TColumn> colNameToColDesc;
+
+    public PushTask(TResourceInfo resourceInfo, long backendId, long dbId, long tableId, long partitionId, long indexId,
+            long tabletId, long replicaId, int schemaHash, long version, String filePath, long fileSize,
+            int timeoutSecond, long loadJobId, TPushType pushType, List<Predicate> conditions, boolean needDecompress,
+            TPriority priority, TTaskType taskType, long transactionId, long signature, List<TColumn> columnsDesc,
+            Map<String, TColumn> colNameToColDesc, String vaultId, int schemaVersion,
+            List<TOlapTableIndex> tIndexList) {
         super(resourceInfo, backendId, taskType, dbId, tableId, partitionId, indexId, tabletId, signature);
         this.replicaId = replicaId;
         this.schemaHash = schemaHash;
         this.version = version;
-        this.versionHash = versionHash;
         this.filePath = filePath;
         this.fileSize = fileSize;
         this.timeoutSecond = timeoutSecond;
@@ -94,100 +106,97 @@ public class PushTask extends AgentTask {
         this.transactionId = transactionId;
         this.tBrokerScanRange = null;
         this.tDescriptorTable = null;
-    }
-
-    public PushTask(TResourceInfo resourceInfo, long backendId, long dbId, long tableId, long partitionId,
-            long indexId, long tabletId, long replicaId, int schemaHash, long version, long versionHash, 
-            String filePath, long fileSize, int timeoutSecond, long loadJobId, TPushType pushType,
-            List<Predicate> conditions, boolean needDecompress, TPriority priority) {
-        this(resourceInfo, backendId, dbId, tableId, partitionId, indexId, 
-             tabletId, replicaId, schemaHash, version, versionHash, filePath, 
-             fileSize, timeoutSecond, loadJobId, pushType, conditions, needDecompress, 
-             priority, TTaskType.PUSH, -1, tableId);
+        this.columnsDesc = columnsDesc;
+        this.colNameToColDesc = colNameToColDesc;
+        this.vaultId = vaultId;
+        this.schemaVersion = schemaVersion;
+        this.indexList = tIndexList;
     }
 
     // for load v2 (SparkLoadJob)
     public PushTask(long backendId, long dbId, long tableId, long partitionId, long indexId, long tabletId,
-                    long replicaId, int schemaHash, int timeoutSecond, long loadJobId, TPushType pushType,
-                    TPriority priority, long transactionId, long signature,
-                    TBrokerScanRange tBrokerScanRange, TDescriptorTable tDescriptorTable) {
-        this(null, backendId, dbId, tableId, partitionId, indexId,
-             tabletId, replicaId, schemaHash, -1, 0, null,
-             0, timeoutSecond, loadJobId, pushType, null, false,
-             priority, TTaskType.REALTIME_PUSH, transactionId, signature);
+            long replicaId, int schemaHash, int timeoutSecond, long loadJobId, TPushType pushType, TPriority priority,
+            long transactionId, long signature, TBrokerScanRange tBrokerScanRange, TDescriptorTable tDescriptorTable,
+            List<TColumn> columnsDesc, Map<String, TColumn> colNameToColDesc, String vaultId, int schemaVersion) {
+        this(null, backendId, dbId, tableId, partitionId, indexId, tabletId, replicaId, schemaHash, -1, null, 0,
+                timeoutSecond, loadJobId, pushType, null, false, priority, TTaskType.REALTIME_PUSH, transactionId,
+                signature, columnsDesc, colNameToColDesc, vaultId, schemaVersion, null);
         this.tBrokerScanRange = tBrokerScanRange;
         this.tDescriptorTable = tDescriptorTable;
     }
 
     public TPushReq toThrift() {
-        TPushReq request = new TPushReq(tabletId, schemaHash, version, versionHash, timeoutSecond, pushType);
+        TPushReq request = new TPushReq(tabletId, schemaHash, version, 0 /*versionHash*/, timeoutSecond, pushType);
         if (taskType == TTaskType.REALTIME_PUSH) {
-            request.setPartition_id(partitionId);
-            request.setTransaction_id(transactionId);
+            request.setPartitionId(partitionId);
+            request.setTransactionId(transactionId);
         }
-        request.setIs_schema_changing(isSchemaChanging);
+        request.setIsSchemaChanging(isSchemaChanging);
         switch (pushType) {
             case LOAD:
-            case LOAD_DELETE:
-                request.setHttp_file_path(filePath);
+                request.setHttpFilePath(filePath);
                 if (fileSize != -1) {
-                    request.setHttp_file_size(fileSize);
+                    request.setHttpFileSize(fileSize);
                 }
-                request.setNeed_decompress(needDecompress);
+                request.setNeedDecompress(needDecompress);
                 break;
             case DELETE:
                 List<TCondition> tConditions = new ArrayList<TCondition>();
                 for (Predicate condition : conditions) {
                     TCondition tCondition = new TCondition();
                     ArrayList<String> conditionValues = new ArrayList<String>();
+                    SlotRef slotRef = (SlotRef) condition.getChild(0);
+                    TColumn column = colNameToColDesc.get(slotRef.getColumnName());
+                    tCondition.setColumnName(column.getColumnName());
+                    int uniqueId = column.getColUniqueId();
+                    if (uniqueId >= 0) {
+                        tCondition.setColumnUniqueId(uniqueId);
+                    }
                     if (condition instanceof BinaryPredicate) {
                         BinaryPredicate binaryPredicate = (BinaryPredicate) condition;
-                        String columnName = ((SlotRef) binaryPredicate.getChild(0)).getColumnName();
                         String value = ((LiteralExpr) binaryPredicate.getChild(1)).getStringValue();
                         Operator op = binaryPredicate.getOp();
-                        tCondition.setColumn_name(columnName);
-                        tCondition.setCondition_op(op.toString());
+                        tCondition.setConditionOp(op.toString());
                         conditionValues.add(value);
                     } else if (condition instanceof IsNullPredicate) {
                         IsNullPredicate isNullPredicate = (IsNullPredicate) condition;
-                        String columnName = ((SlotRef) isNullPredicate.getChild(0)).getColumnName();
                         String op = "IS";
                         String value = "NULL";
                         if (isNullPredicate.isNotNull()) {
                             value = "NOT NULL";
                         }
-                        tCondition.setColumn_name(columnName);
-                        tCondition.setCondition_op(op);
+                        tCondition.setConditionOp(op);
                         conditionValues.add(value);
                     } else if (condition instanceof InPredicate) {
                         InPredicate inPredicate = (InPredicate) condition;
-                        String columnName = ((SlotRef) inPredicate.getChild(0)).getColumnName();
                         String op = inPredicate.isNotIn() ? "!*=" : "*=";
-                        tCondition.setColumn_name(columnName);
-                        tCondition.setCondition_op(op);
+                        tCondition.setConditionOp(op);
                         for (int i = 1; i <= inPredicate.getInElementNum(); i++) {
-                            conditionValues.add(((LiteralExpr)inPredicate.getChild(i)).getStringValue());
+                            conditionValues.add(inPredicate.getChild(i).getStringValue());
                         }
                     }
 
-                    tCondition.setCondition_values(conditionValues);
+                    tCondition.setConditionValues(conditionValues);
 
                     tConditions.add(tCondition);
                 }
-                request.setDelete_conditions(tConditions);
+                request.setDeleteConditions(tConditions);
                 break;
             case LOAD_V2:
-                request.setBroker_scan_range(tBrokerScanRange);
-                request.setDesc_tbl(tDescriptorTable);
+                request.setBrokerScanRange(tBrokerScanRange);
+                request.setDescTbl(tDescriptorTable);
                 break;
             default:
                 LOG.warn("unknown push type. type: " + pushType.name());
                 break;
         }
-
+        request.setColumnsDesc(columnsDesc);
+        request.setStorageVaultId(this.vaultId);
+        request.setSchemaVersion(schemaVersion);
+        request.setIndexList(indexList);
         return request;
     }
-    
+
     public void setCountDownLatch(MarkedCountDownLatch latch) {
         this.latch = latch;
     }
@@ -195,8 +204,38 @@ public class PushTask extends AgentTask {
     public void countDownLatch(long backendId, long tabletId) {
         if (this.latch != null) {
             if (latch.markedCountDown(backendId, tabletId)) {
-                LOG.info("pushTask current latch count: {}. backend: {}, tablet:{}",
-                         latch.getCount(), backendId, tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("pushTask current latch count: {}. backend: {}, tablet:{}", latch.getCount(), backendId,
+                            tabletId);
+                }
+            }
+        }
+    }
+
+    public void countDownLatchWithStatus(long backendId, long tabletId, Status st) {
+        if (this.latch == null) {
+            return;
+        }
+        if (latch.markedCountDownWithStatus(backendId, tabletId, st)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("pushTask current latch count with status: {}. backend: {}, tablet:{}, st::{}",
+                        latch.getCount(), backendId, tabletId, st);
+            }
+        }
+    }
+
+    @Override
+    public void failedWithMsg(String errMsg) {
+        super.failedWithMsg(errMsg);
+        countDownLatchWithStatus(getBackendId(), getTabletId(), new Status(TStatusCode.CANCELLED, errMsg));
+    }
+
+    // call this always means one of tasks is failed. count down to zero to finish entire task
+    public void countDownToZero(TStatusCode code, String errMsg) {
+        if (this.latch != null) {
+            latch.countDownToZero(new Status(code, errMsg));
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("PushTask count down to zero. error msg: {}", errMsg);
             }
         }
     }
@@ -204,23 +243,19 @@ public class PushTask extends AgentTask {
     public long getReplicaId() {
         return replicaId;
     }
-    
+
     public int getSchemaHash() {
         return schemaHash;
     }
-    
+
     public long getVersion() {
         return version;
-    }
-    
-    public long getVersionHash() {
-        return versionHash;
     }
 
     public long getLoadJobId() {
         return loadJobId;
     }
-    
+
     public TPushType getPushType() {
         return pushType;
     }
@@ -248,7 +283,7 @@ public class PushTask extends AgentTask {
     public long getTransactionId() {
         return transactionId;
     }
-    
+
     public void setIsSchemaChanging(boolean isSchemaChanging) {
         this.isSchemaChanging = isSchemaChanging;
     }

@@ -17,54 +17,38 @@
 
 package org.apache.doris.transaction;
 
-import org.apache.doris.common.io.Writable;
+import org.apache.doris.thrift.TPartitionVersionInfo;
 
 import com.google.common.collect.Maps;
+import com.google.gson.annotations.SerializedName;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
-public class TableCommitInfo implements Writable {
-    
+public class TableCommitInfo {
+    private static final Logger LOG = LogManager.getLogger(TableCommitInfo.class);
+
+    @SerializedName(value = "tableId")
     private long tableId;
+    @SerializedName(value = "idToPartitionCommitInfo")
     private Map<Long, PartitionCommitInfo> idToPartitionCommitInfo;
+    @SerializedName(value = "version")
+    private long version;
+    @SerializedName(value = "versionTime")
+    private long versionTime;
+    @SerializedName(value = "ctso", alternate = {"commitTSO"})
+    private long commitTSO = -1;
 
     public TableCommitInfo() {
-        
+
     }
-    
+
     public TableCommitInfo(long tableId) {
         this.tableId = tableId;
         idToPartitionCommitInfo = Maps.newHashMap();
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        out.writeLong(tableId);
-        if (idToPartitionCommitInfo == null) {
-            out.writeBoolean(false);
-        } else {
-            out.writeBoolean(true);
-            out.writeInt(idToPartitionCommitInfo.size());
-            for (PartitionCommitInfo partitionCommitInfo : idToPartitionCommitInfo.values()) {
-                partitionCommitInfo.write(out);
-            }
-        }
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        tableId = in.readLong();
-        boolean hasPartitionInfo = in.readBoolean();
-        idToPartitionCommitInfo = Maps.newHashMap();
-        if (hasPartitionInfo) {
-            int elementNum = in.readInt();
-            for (int i = 0; i < elementNum; ++i) {
-                PartitionCommitInfo partitionCommitInfo = PartitionCommitInfo.read(in);
-                idToPartitionCommitInfo.put(partitionCommitInfo.getPartitionId(), partitionCommitInfo);
-            }
-        }
     }
 
     public long getTableId() {
@@ -74,16 +58,60 @@ public class TableCommitInfo implements Writable {
     public Map<Long, PartitionCommitInfo> getIdToPartitionCommitInfo() {
         return idToPartitionCommitInfo;
     }
-    
+
     public void addPartitionCommitInfo(PartitionCommitInfo info) {
         this.idToPartitionCommitInfo.put(info.getPartitionId(), info);
     }
-    
-    public void removePartition(long partitionId) {
-        this.idToPartitionCommitInfo.remove(partitionId);
-    }
-    
+
     public PartitionCommitInfo getPartitionCommitInfo(long partitionId) {
         return this.idToPartitionCommitInfo.get(partitionId);
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public void setVersion(long version) {
+        this.version = version;
+    }
+
+    public long getVersionTime() {
+        return versionTime;
+    }
+
+    public void setVersionTime(long versionTime) {
+        this.versionTime = versionTime;
+    }
+
+    public long getCommitTSO() {
+        return commitTSO;
+    }
+
+    public void setCommitTSO(long commitTSO) {
+        this.commitTSO = commitTSO;
+    }
+
+    public List<TPartitionVersionInfo> generateTPartitionVersionInfos() {
+        return idToPartitionCommitInfo
+                .values().stream()
+                .map(commitInfo -> {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("try to publish version info partitionid [{}], version [{}]",
+                                commitInfo.getPartitionId(), commitInfo.getVersion());
+                    }
+                    TPartitionVersionInfo info = new TPartitionVersionInfo(commitInfo.getPartitionId(),
+                            commitInfo.getVersion(), 0L);
+                    info.setCommitTso(commitTSO);
+                    return info;
+                }).collect(Collectors.toList());
+    }
+
+    @Override
+    public String toString() {
+        return new StringBuilder("TableCommitInfo{tableId=").append(tableId)
+                .append(", idToPartitionCommitInfo=").append(idToPartitionCommitInfo)
+                .append(", version=").append(version).append(", versionTime=").append(versionTime)
+                .append(", commitTSO=").append(commitTSO)
+                .append('}').toString();
     }
 }

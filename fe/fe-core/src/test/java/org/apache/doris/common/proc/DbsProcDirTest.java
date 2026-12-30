@@ -17,19 +17,22 @@
 
 package org.apache.doris.common.proc;
 
-import mockit.Expectations;
-import mockit.Mocked;
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.transaction.GlobalTransactionMgr;
 
 import com.google.common.collect.Lists;
-
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.Arrays;
 import java.util.List;
@@ -37,105 +40,87 @@ import java.util.List;
 public class DbsProcDirTest {
     private Database db1;
     private Database db2;
-    @Mocked
-    private Catalog catalog;
+    private Env env = Mockito.mock(Env.class);
+    private InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+
+    GlobalTransactionMgr transactionMgr = Mockito.mock(GlobalTransactionMgr.class);
 
     // construct test case
     //  catalog
     //  | - db1
     //  | - db2
 
-    @Before
+    @BeforeEach
     public void setUp() {
         db1 = new Database(10000L, "db1");
         db2 = new Database(10001L, "db2");
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
-        catalog = null;
+        env = null;
     }
 
     @Test
     public void testRegister() {
         DbsProcDir dir;
 
-        dir = new DbsProcDir(catalog);
-        Assert.assertFalse(dir.register("db1", new BaseProcDir()));
+        dir = new DbsProcDir(env, catalog);
+        Assertions.assertFalse(dir.register("db1", new BaseProcDir()));
     }
 
-    @Test(expected = AnalysisException.class)
+    @Test
     public void testLookupNormal() throws AnalysisException {
-        new Expectations(catalog) {
-            {
-                catalog.getDb("db1");
-                minTimes = 0;
-                result = db1;
+        Assertions.assertThrows(AnalysisException.class, () -> {
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(catalog.getDbNullable("db1")).thenReturn(db1);
+            Mockito.when(catalog.getDbNullable("db2")).thenReturn(db2);
+            Mockito.when(catalog.getDbNullable("db3")).thenReturn(null);
+            Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(null);
+            Mockito.when(catalog.getDbNullable(db1.getId())).thenReturn(db1);
+            Mockito.when(catalog.getDbNullable(db2.getId())).thenReturn(db2);
 
-                catalog.getDb("db2");
-                minTimes = 0;
-                result = db2;
+            DbsProcDir dir;
+            ProcNodeInterface node;
 
-                catalog.getDb("db3");
-                minTimes = 0;
-                result = null;
-
-                catalog.getDb(db1.getId());
-                minTimes = 0;
-                result = db1;
-
-                catalog.getDb(db2.getId());
-                minTimes = 0;
-                result = db2;
-
-                catalog.getDb(anyLong);
-                minTimes = 0;
-                result = null;
+            dir = new DbsProcDir(env, catalog);
+            try {
+                node = dir.lookup(String.valueOf(db1.getId()));
+                Assertions.assertNotNull(node);
+                Assertions.assertTrue(node instanceof TablesProcDir);
+            } catch (AnalysisException e) {
+                Assertions.fail();
             }
-        };
 
-        DbsProcDir dir;
-        ProcNodeInterface node;
+            dir = new DbsProcDir(env, catalog);
+            try {
+                node = dir.lookup(String.valueOf(db2.getId()));
+                Assertions.assertNotNull(node);
+                Assertions.assertTrue(node instanceof TablesProcDir);
+            } catch (AnalysisException e) {
+                Assertions.fail();
+            }
 
-        dir = new DbsProcDir(catalog);
-        try {
-            node = dir.lookup(String.valueOf(db1.getId()));
-            Assert.assertNotNull(node);
-            Assert.assertTrue(node instanceof TablesProcDir);
-        } catch (AnalysisException e) {
-            Assert.fail();
-        }
-
-
-        dir = new DbsProcDir(catalog);
-        try {
-            node = dir.lookup(String.valueOf(db2.getId()));
-            Assert.assertNotNull(node);
-            Assert.assertTrue(node instanceof TablesProcDir);
-        } catch (AnalysisException e) {
-            Assert.fail();
-        }
-
-        dir = new DbsProcDir(catalog);
-        node = dir.lookup("10002");
-        Assert.assertNull(node);
+            dir = new DbsProcDir(env, catalog);
+            node = dir.lookup("10002");
+            Assertions.assertNull(node);
+        });
     }
 
     @Test
     public void testLookupInvalid() {
         DbsProcDir dir;
-        ProcNodeInterface node;
 
-        dir = new DbsProcDir(catalog);
+        dir = new DbsProcDir(env, catalog);
         try {
-            node = dir.lookup(null);
+            dir.lookup(null);
         } catch (AnalysisException e) {
             // TODO Auto-generated catch block
             e.printStackTrace();
         }
 
         try {
-            node = dir.lookup("");
+            dir.lookup("");
         } catch (AnalysisException e) {
             // TODO Auto-generated catch block
             e.printStackTrace();
@@ -144,79 +129,79 @@ public class DbsProcDirTest {
 
     @Test
     public void testFetchResultNormal() throws AnalysisException {
-        new Expectations(catalog) {
-            {
-                catalog.getDbNames();
-                minTimes = 0;
-                result = Lists.newArrayList("db1", "db2");
-
-                catalog.getDb("db1");
-                minTimes = 0;
-                result = db1;
-
-                catalog.getDb("db2");
-                minTimes = 0;
-                result = db2;
-
-                catalog.getDb("db3");
-                minTimes = 0;
-                result = null;
-
-                catalog.getDb(db1.getId());
-                minTimes = 0;
-                result = db1;
-
-                catalog.getDb(db2.getId());
-                minTimes = 0;
-                result = db2;
-
-                catalog.getDb(anyLong);
-                minTimes = 0;
-                result = null;
-            }
-        };
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(transactionMgr);
+        Mockito.when(transactionMgr.getRunningTxnNums(db1.getId())).thenReturn(10);
+        Mockito.when(transactionMgr.getRunningTxnNums(db2.getId())).thenReturn(20);
+        Mockito.when(catalog.getDbNames()).thenReturn(Lists.newArrayList("db1", "db2"));
+        Mockito.when(catalog.getDbNullable("db1")).thenReturn(db1);
+        Mockito.when(catalog.getDbNullable("db2")).thenReturn(db2);
+        Mockito.when(catalog.getDbNullable("db3")).thenReturn(null);
+        Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(null);
+        Mockito.when(catalog.getDbNullable(db1.getId())).thenReturn(db1);
+        Mockito.when(catalog.getDbNullable(db2.getId())).thenReturn(db2);
 
         DbsProcDir dir;
         ProcResult result;
 
-        dir = new DbsProcDir(catalog);
+        dir = new DbsProcDir(env, catalog);
         result = dir.fetchResult();
-        Assert.assertNotNull(result);
-        Assert.assertTrue(result instanceof BaseProcResult);
+        Assertions.assertNotNull(result);
+        Assertions.assertTrue(result instanceof BaseProcResult);
 
-        Assert.assertEquals(Lists.newArrayList("DbId", "DbName", "TableNum", "Quota", "LastConsistencyCheckTime", "ReplicaQuota"),
-                            result.getColumnNames());
+        Assertions.assertEquals(Lists.newArrayList("DbId", "DbName", "TableNum", "Size", "Quota",
+                "LastConsistencyCheckTime", "ReplicaCount", "ReplicaQuota", "RunningTransactionNum", "TransactionQuota",
+                "LastUpdateTime"), result.getColumnNames());
         List<List<String>> rows = Lists.newArrayList();
-        rows.add(Arrays.asList(String.valueOf(db1.getId()), db1.getFullName(), "0", "1024.000 GB", FeConstants.null_string, "1073741824"));
-        rows.add(Arrays.asList(String.valueOf(db2.getId()), db2.getFullName(), "0", "1024.000 GB", FeConstants.null_string, "1073741824"));
-        Assert.assertEquals(rows, result.getRows());
+        rows.add(Arrays.asList(String.valueOf(db1.getId()), db1.getFullName(), "0", "0.000 ", "8388608.000 TB",
+                FeConstants.null_string, "0", "1073741824", "10", String.valueOf(Config.max_running_txn_num_per_db), FeConstants.null_string));
+        rows.add(Arrays.asList(String.valueOf(db2.getId()), db2.getFullName(), "0", "0.000 ", "8388608.000 TB",
+                FeConstants.null_string, "0", "1073741824", "20", String.valueOf(Config.max_running_txn_num_per_db), FeConstants.null_string));
+        Assertions.assertEquals(rows, result.getRows());
     }
 
     @Test
     public void testFetchResultInvalid() throws AnalysisException {
-        new Expectations(catalog) {
-            {
-                catalog.getDbNames();
-                minTimes = 0;
-                result = null;
-            }
-        };
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbNames()).thenReturn(null);
 
         DbsProcDir dir;
         ProcResult result;
 
-        dir = new DbsProcDir(null);
+        dir = new DbsProcDir(null, catalog);
         try {
             result = dir.fetchResult();
         } catch (NullPointerException e) {
             e.printStackTrace();
         }
 
-        dir = new DbsProcDir(catalog);
+        dir = new DbsProcDir(env, catalog);
         result = dir.fetchResult();
-        Assert.assertEquals(Lists.newArrayList("DbId", "DbName", "TableNum", "Quota", "LastConsistencyCheckTime", "ReplicaQuota"),
-                            result.getColumnNames());
+        Assertions.assertEquals(Lists.newArrayList("DbId", "DbName", "TableNum", "Size", "Quota",
+                "LastConsistencyCheckTime", "ReplicaCount", "ReplicaQuota", "RunningTransactionNum", "TransactionQuota",
+                "LastUpdateTime"),
+                result.getColumnNames());
         List<List<String>> rows = Lists.newArrayList();
-        Assert.assertEquals(rows, result.getRows());
+        Assertions.assertEquals(rows, result.getRows());
+    }
+
+    @Test
+    public void testListTableNameFailed() throws AnalysisException {
+        ExternalCatalog ctlg = Mockito.mock(ExternalCatalog.class);
+        Mockito.when(ctlg.getDbNames()).thenReturn(Lists.newArrayList("db1"));
+
+        ExternalDatabase mockDb = Mockito.mock(ExternalDatabase.class);
+        Mockito.when(mockDb.getId()).thenReturn(3L);
+        Mockito.when(mockDb.getTables()).thenThrow(new RuntimeException("list table failed"));
+        Mockito.doReturn(mockDb).when(ctlg).getDbNullable("db1");
+
+        DbsProcDir dbsProcDir = new DbsProcDir(env, ctlg);
+        ProcResult procResult = dbsProcDir.fetchResult();
+        List<List<String>> rows = procResult.getRows();
+        Assertions.assertEquals(1, rows.size());
+        List<String> strings = rows.get(0);
+        Assertions.assertEquals("3", strings.get(0));  // id
+        Assertions.assertEquals("db1", strings.get(1)); // name
+        Assertions.assertEquals("-1", strings.get(2)); // tableNum
     }
 }

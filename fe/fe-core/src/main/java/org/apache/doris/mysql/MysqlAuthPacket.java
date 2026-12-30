@@ -22,6 +22,7 @@ import org.apache.doris.common.Config;
 import com.google.common.collect.Maps;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Map;
 
 // MySQL protocol handshake response packet, which contain authenticate information.
@@ -44,6 +45,10 @@ public class MysqlAuthPacket extends MysqlPacket {
         return authResponse;
     }
 
+    public void setAuthResponse(byte[] bytes) {
+        authResponse = bytes;
+    }
+
     public String getDb() {
         return database;
     }
@@ -54,6 +59,14 @@ public class MysqlAuthPacket extends MysqlPacket {
 
     public MysqlCapability getCapability() {
         return capability;
+    }
+
+    public String getPluginName() {
+        return pluginName;
+    }
+
+    public Map<String, String> getConnectAttributes() {
+        return connectAttributes == null ? Collections.emptyMap() : connectAttributes;
     }
 
     @Override
@@ -93,11 +106,12 @@ public class MysqlAuthPacket extends MysqlPacket {
         if (buffer.remaining() > 0 && capability.isPluginAuth()) {
             pluginName = new String(MysqlProto.readNulTerminateString(buffer));
         }
-        // attribute map, no use now.
+        // connection attributes (e.g. scheduleInfo for lineage tracking)
         if (buffer.remaining() > 0 && capability.isConnectAttrs()) {
             connectAttributes = Maps.newHashMap();
-            long numPair = MysqlProto.readVInt(buffer);
-            for (long i = 0; i < numPair; ++i) {
+            long attrsLength = MysqlProto.readVInt(buffer);
+            long initialPosition = buffer.position();
+            while (buffer.position() - initialPosition < attrsLength) {
                 String key = new String(MysqlProto.readLenEncodedString(buffer));
                 String value = new String(MysqlProto.readLenEncodedString(buffer));
                 connectAttributes.put(key, value);

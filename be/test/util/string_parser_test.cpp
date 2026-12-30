@@ -17,15 +17,15 @@
 
 #include "util/string_parser.hpp"
 
-#include <cstdio>
-#include <cstdint>
-
-#include <string>
+#include <gtest/gtest-message.h>
+#include <gtest/gtest-test-part.h>
 
 #include <boost/lexical_cast.hpp>
-#include <gtest/gtest.h>
+#include <cstdint>
+#include <cstdio>
+#include <string>
 
-#include "util/logging.h"
+#include "gtest/gtest_pred_impl.h"
 
 namespace doris {
 
@@ -33,22 +33,55 @@ std::string space[] = {"", "   ", "\t\t\t", "\n\n\n", "\v\v\v", "\f\f\f", "\r\r\
 const int space_len = 7;
 
 // Tests conversion of s to integer with and without leading/trailing whitespace
-template<typename T>
+template <typename T, bool enable_strict_mode = false>
 void test_int_value(const char* s, T exp_val, StringParser::ParseResult exp_result) {
     for (int i = 0; i < space_len; ++i) {
         for (int j = 0; j < space_len; ++j) {
             // All combinations of leading and/or trailing whitespace.
             std::string str = space[i] + s + space[j];
             StringParser::ParseResult result;
-            T val = StringParser::string_to_int<T>(str.data(), str.length(), &result);
+            T val = StringParser::string_to_int<T, enable_strict_mode>(str.data(), str.length(),
+                                                                       &result);
             EXPECT_EQ(exp_val, val) << str;
             EXPECT_EQ(result, exp_result);
         }
     }
 }
 
+template <typename T, bool enable_strict_mode>
+void test_unsigned_negative_int_bounds(const char* limit, const char* overflow,
+                                       const char* all_nines) {
+    constexpr T max_value = std::numeric_limits<T>::max();
+    constexpr T negative_ten = max_value - 9;
+    test_int_value<T, enable_strict_mode>("-0", T {0}, StringParser::PARSE_SUCCESS);
+    test_int_value<T, enable_strict_mode>("-10", negative_ten, StringParser::PARSE_SUCCESS);
+    test_int_value<T, enable_strict_mode>("-00000000000000000010", negative_ten,
+                                          StringParser::PARSE_SUCCESS);
+    test_int_value<T, enable_strict_mode>(limit, T {1}, StringParser::PARSE_SUCCESS);
+    test_int_value<T, enable_strict_mode>(overflow, T {1}, StringParser::PARSE_OVERFLOW);
+    test_int_value<T, enable_strict_mode>(all_nines, T {1}, StringParser::PARSE_OVERFLOW);
+    test_int_value<T, enable_strict_mode>(limit + 1, max_value, StringParser::PARSE_SUCCESS);
+    test_int_value<T, enable_strict_mode>(overflow + 1, max_value, StringParser::PARSE_OVERFLOW);
+    test_int_value<T, enable_strict_mode>(
+            "-10.5", enable_strict_mode ? T {0} : negative_ten,
+            enable_strict_mode ? StringParser::PARSE_FAILURE : StringParser::PARSE_SUCCESS);
+}
+
+template <bool enable_strict_mode>
+void test_unsigned_negative_int_bounds() {
+    test_unsigned_negative_int_bounds<uint8_t, enable_strict_mode>("-255", "-256", "-999");
+    test_unsigned_negative_int_bounds<uint16_t, enable_strict_mode>("-65535", "-65536", "-99999");
+    test_unsigned_negative_int_bounds<uint32_t, enable_strict_mode>("-4294967295", "-4294967296",
+                                                                    "-9999999999");
+    test_unsigned_negative_int_bounds<uint64_t, enable_strict_mode>(
+            "-18446744073709551615", "-18446744073709551616", "-99999999999999999999");
+    test_unsigned_negative_int_bounds<uint128_t, enable_strict_mode>(
+            "-340282366920938463463374607431768211455", "-340282366920938463463374607431768211456",
+            "-999999999999999999999999999999999999999");
+}
+
 // Tests conversion of s to integer with and without leading/trailing whitespace
-template<typename T>
+template <typename T>
 void test_unsigned_int_value(const char* s, T exp_val, StringParser::ParseResult exp_result) {
     for (int i = 0; i < space_len; ++i) {
         for (int j = 0; j < space_len; ++j) {
@@ -63,7 +96,7 @@ void test_unsigned_int_value(const char* s, T exp_val, StringParser::ParseResult
 }
 
 // Tests conversion of s, given a base, to an integer with and without leading/trailing whitespace
-template<typename T>
+template <typename T>
 void test_int_value(const char* s, int base, T exp_val, StringParser::ParseResult exp_result) {
     for (int i = 0; i < space_len; ++i) {
         for (int j = 0; j < space_len; ++j) {
@@ -91,19 +124,19 @@ void test_bool_value(const char* s, bool exp_val, StringParser::ParseResult exp_
 }
 
 // Compare Impala's float conversion function against strtod.
-template<typename T>
+template <typename T>
 void test_float_value(const std::string& s, StringParser::ParseResult exp_result) {
     StringParser::ParseResult result;
     T val = StringParser::string_to_float<T>(s.data(), s.length(), &result);
     EXPECT_EQ(exp_result, result);
 
     if (exp_result == StringParser::PARSE_SUCCESS && result == exp_result) {
-        T exp_val = strtod(s.c_str(), NULL);
+        T exp_val = strtod(s.c_str(), nullptr);
         EXPECT_EQ(exp_val, val);
     }
 }
 
-template<typename T>
+template <typename T>
 void test_float_value_is_nan(const std::string& s, StringParser::ParseResult exp_result) {
     StringParser::ParseResult result;
     T val = StringParser::string_to_float<T>(s.data(), s.length(), &result);
@@ -130,7 +163,7 @@ void test_all_float_variants(const std::string& s, StringParser::ParseResult exp
     }
 }
 
-template<typename T>
+template <typename T>
 void TestFloatBruteForce() {
     T min_val = std::numeric_limits<T>::min();
     T max_val = std::numeric_limits<T>::max();
@@ -154,15 +187,12 @@ void TestFloatBruteForce() {
 
 class StringParserTest : public testing::Test {
 public:
-    StringParserTest(){}
-    ~StringParserTest(){}
+    StringParserTest() {}
+    ~StringParserTest() {}
 
 protected:
-    virtual void SetUp() {
-        init();
-    }
-    virtual void TearDown() {
-    }
+    virtual void SetUp() { init(); }
+    virtual void TearDown() {}
 
     void init();
 
@@ -223,14 +253,33 @@ TEST(StringToInt, Limit) {
     test_int_value<int16_t>("-32768", -32768, StringParser::PARSE_SUCCESS);
     test_int_value<int32_t>("2147483647", 2147483647, StringParser::PARSE_SUCCESS);
     test_int_value<int32_t>("-2147483648", -2147483648, StringParser::PARSE_SUCCESS);
-    test_int_value<int64_t>(
-        "9223372036854775807",
-        std::numeric_limits<int64_t>::max(),
-        StringParser::PARSE_SUCCESS);
-    test_int_value<int64_t>(
-        "-9223372036854775808",
-        std::numeric_limits<int64_t>::min(),
-        StringParser::PARSE_SUCCESS);
+    test_int_value<int64_t>("9223372036854775807", std::numeric_limits<int64_t>::max(),
+                            StringParser::PARSE_SUCCESS);
+    test_int_value<int64_t>("-9223372036854775808", std::numeric_limits<int64_t>::min(),
+                            StringParser::PARSE_SUCCESS);
+}
+
+TEST(StringToInt, UnsignedNegativeBounds) {
+    test_unsigned_negative_int_bounds<false>();
+}
+
+TEST(StringToInt, UnsignedNegativeBoundsStrict) {
+    test_unsigned_negative_int_bounds<true>();
+}
+
+TEST(StringToInt, SignedLimitsStrict) {
+    test_int_value<int8_t, true>("127", 127, StringParser::PARSE_SUCCESS);
+    test_int_value<int8_t, true>("-128", -128, StringParser::PARSE_SUCCESS);
+    test_int_value<int8_t, true>("-129", -128, StringParser::PARSE_OVERFLOW);
+    test_int_value<int64_t, true>("9223372036854775807", std::numeric_limits<int64_t>::max(),
+                                  StringParser::PARSE_SUCCESS);
+    test_int_value<int64_t, true>("-9223372036854775808", std::numeric_limits<int64_t>::min(),
+                                  StringParser::PARSE_SUCCESS);
+    test_int_value<int64_t, true>("-9223372036854775809", std::numeric_limits<int64_t>::min(),
+                                  StringParser::PARSE_OVERFLOW);
+    test_int_value<int128_t, true>("-170141183460469231731687303715884105728",
+                                   std::numeric_limits<int128_t>::min(),
+                                   StringParser::PARSE_SUCCESS);
 }
 
 TEST(StringToUnsignedInt, Basic) {
@@ -242,7 +291,8 @@ TEST(StringToUnsignedInt, Basic) {
     test_unsigned_int_value<uint8_t>("123", 123, StringParser::PARSE_SUCCESS);
     test_unsigned_int_value<uint16_t>("12345", 12345, StringParser::PARSE_SUCCESS);
     test_unsigned_int_value<uint32_t>("12345678", 12345678, StringParser::PARSE_SUCCESS);
-    test_unsigned_int_value<uint64_t>("12345678901234", 12345678901234, StringParser::PARSE_SUCCESS);
+    test_unsigned_int_value<uint64_t>("12345678901234", 12345678901234,
+                                      StringParser::PARSE_SUCCESS);
 
     test_unsigned_int_value<uint8_t>("-10", 0, StringParser::PARSE_FAILURE);
     test_unsigned_int_value<uint16_t>("-10", 0, StringParser::PARSE_FAILURE);
@@ -264,8 +314,7 @@ TEST(StringToUnsignedInt, Limit) {
     test_unsigned_int_value<uint8_t>("255", 255, StringParser::PARSE_SUCCESS);
     test_unsigned_int_value<uint16_t>("65535", 65535, StringParser::PARSE_SUCCESS);
     test_unsigned_int_value<uint32_t>("4294967295", 4294967295, StringParser::PARSE_SUCCESS);
-    test_unsigned_int_value<uint64_t>("18446744073709551615",
-                                      std::numeric_limits<uint64_t>::max(),
+    test_unsigned_int_value<uint64_t>("18446744073709551615", std::numeric_limits<uint64_t>::max(),
                                       StringParser::PARSE_SUCCESS);
 }
 
@@ -273,10 +322,8 @@ TEST(StringToUnsignedInt, Overflow) {
     test_unsigned_int_value<uint8_t>("256", 255, StringParser::PARSE_OVERFLOW);
     test_unsigned_int_value<uint16_t>("65536", 65535, StringParser::PARSE_OVERFLOW);
     test_unsigned_int_value<uint32_t>("4294967296", 4294967295, StringParser::PARSE_OVERFLOW);
-    test_unsigned_int_value<uint64_t>(
-        "18446744073709551616",
-        std::numeric_limits<uint64_t>::max(),
-        StringParser::PARSE_OVERFLOW);
+    test_unsigned_int_value<uint64_t>("18446744073709551616", std::numeric_limits<uint64_t>::max(),
+                                      StringParser::PARSE_OVERFLOW);
 }
 
 TEST(StringToInt, Overflow) {
@@ -286,14 +333,10 @@ TEST(StringToInt, Overflow) {
     test_int_value<int16_t>("-32769", -32768, StringParser::PARSE_OVERFLOW);
     test_int_value<int32_t>("2147483648", 2147483647, StringParser::PARSE_OVERFLOW);
     test_int_value<int32_t>("-2147483649", -2147483648, StringParser::PARSE_OVERFLOW);
-    test_int_value<int64_t>(
-            "9223372036854775808",
-            9223372036854775807LL,
-            StringParser::PARSE_OVERFLOW);
-    test_int_value<int64_t>(
-            "-9223372036854775809",
-            std::numeric_limits<int64_t>::min(),
-            StringParser::PARSE_OVERFLOW);
+    test_int_value<int64_t>("9223372036854775808", 9223372036854775807LL,
+                            StringParser::PARSE_OVERFLOW);
+    test_int_value<int64_t>("-9223372036854775809", std::numeric_limits<int64_t>::min(),
+                            StringParser::PARSE_OVERFLOW);
 }
 
 TEST(StringToInt, Int8_Exhaustive) {
@@ -306,7 +349,8 @@ TEST(StringToInt, Int8_Exhaustive) {
         } else if (i < -128) {
             expected = -128;
         }
-        test_int_value<int8_t>(buffer, expected,
+        test_int_value<int8_t>(
+                buffer, expected,
                 i == expected ? StringParser::PARSE_SUCCESS : StringParser::PARSE_OVERFLOW);
     }
 }
@@ -379,9 +423,9 @@ TEST(StringToIntWithBase, Limit) {
     test_int_value<int32_t>("2147483647", 10, 2147483647, StringParser::PARSE_SUCCESS);
     test_int_value<int32_t>("-2147483648", 10, -2147483648, StringParser::PARSE_SUCCESS);
     test_int_value<int64_t>("9223372036854775807", 10, std::numeric_limits<int64_t>::max(),
-            StringParser::PARSE_SUCCESS);
+                            StringParser::PARSE_SUCCESS);
     test_int_value<int64_t>("-9223372036854775808", 10, std::numeric_limits<int64_t>::min(),
-            StringParser::PARSE_SUCCESS);
+                            StringParser::PARSE_SUCCESS);
 }
 
 TEST(StringToIntWithBase, Overflow) {
@@ -392,9 +436,30 @@ TEST(StringToIntWithBase, Overflow) {
     test_int_value<int32_t>("2147483648", 10, 2147483647, StringParser::PARSE_OVERFLOW);
     test_int_value<int32_t>("-2147483649", 10, -2147483648, StringParser::PARSE_OVERFLOW);
     test_int_value<int64_t>("9223372036854775808", 10, 9223372036854775807LL,
-            StringParser::PARSE_OVERFLOW);
+                            StringParser::PARSE_OVERFLOW);
     test_int_value<int64_t>("-9223372036854775809", 10, std::numeric_limits<int64_t>::min(),
-            StringParser::PARSE_OVERFLOW);
+                            StringParser::PARSE_OVERFLOW);
+}
+
+TEST(StringToIntWithBase, UnsignedNegative) {
+    test_int_value<uint8_t>("-10", 10, 246, StringParser::PARSE_SUCCESS);
+    test_int_value<uint8_t>("-255", 10, 1, StringParser::PARSE_SUCCESS);
+    test_int_value<uint8_t>("-256", 10, 1, StringParser::PARSE_OVERFLOW);
+    test_int_value<uint64_t>("-0", 10, 0, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-10", 10, 18446744073709551606ULL, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-10", 2, 18446744073709551614ULL, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-121", 2, 18446744073709551615ULL, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-1a1", 10, 18446744073709551615ULL, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-100", 10, 18446744073709551516ULL, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-ff", 16, 18446744073709551361ULL, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-8000000000000000", 16, 9223372036854775808ULL,
+                             StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-9223372036854775809", 10, 9223372036854775807ULL,
+                             StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("18446744073709551615", 10, 18446744073709551615ULL,
+                             StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-18446744073709551615", 10, 1, StringParser::PARSE_SUCCESS);
+    test_int_value<uint64_t>("-18446744073709551616", 10, 1, StringParser::PARSE_OVERFLOW);
 }
 
 TEST(StringToIntWithBase, Int8_Exhaustive) {
@@ -407,7 +472,8 @@ TEST(StringToIntWithBase, Int8_Exhaustive) {
         } else if (i < -128) {
             expected = -128;
         }
-        test_int_value<int8_t>(buffer, 10, expected,
+        test_int_value<int8_t>(
+                buffer, 10, expected,
                 i == expected ? StringParser::PARSE_SUCCESS : StringParser::PARSE_OVERFLOW);
     }
 }
@@ -455,7 +521,6 @@ TEST(StringToFloat, Basic) {
     std::string double_max = boost::lexical_cast<std::string>(std::numeric_limits<double>::max());
     test_float_value<double>(double_min, StringParser::PARSE_SUCCESS);
     test_float_value<double>(double_max, StringParser::PARSE_SUCCESS);
-
     // Non-finite values
     test_all_float_variants("INFinity", StringParser::PARSE_SUCCESS);
     test_all_float_variants("infinity", StringParser::PARSE_SUCCESS);
@@ -465,20 +530,19 @@ TEST(StringToFloat, Basic) {
     test_float_value_is_nan<double>("nan", StringParser::PARSE_SUCCESS);
     test_float_value_is_nan<float>("NaN", StringParser::PARSE_SUCCESS);
     test_float_value_is_nan<double>("NaN", StringParser::PARSE_SUCCESS);
-    test_float_value_is_nan<float>("nana", StringParser::PARSE_SUCCESS);
-    test_float_value_is_nan<double>("nana", StringParser::PARSE_SUCCESS);
+    test_float_value_is_nan<float>("nana", StringParser::PARSE_FAILURE);
+    test_float_value_is_nan<double>("nana", StringParser::PARSE_FAILURE);
     test_float_value_is_nan<float>("naN", StringParser::PARSE_SUCCESS);
     test_float_value_is_nan<double>("naN", StringParser::PARSE_SUCCESS);
 
     test_float_value_is_nan<float>("n aN", StringParser::PARSE_FAILURE);
     test_float_value_is_nan<float>("nnaN", StringParser::PARSE_FAILURE);
 
-
     // Overflow.
-    test_float_value<float>(float_max + "11111", StringParser::PARSE_OVERFLOW);
-    test_float_value<double>(double_max + "11111", StringParser::PARSE_OVERFLOW);
-    test_float_value<float>("-" + float_max + "11111", StringParser::PARSE_OVERFLOW);
-    test_float_value<double>("-" + double_max + "11111", StringParser::PARSE_OVERFLOW);
+    test_float_value<float>(float_max + "11111", StringParser::PARSE_SUCCESS);
+    test_float_value<double>(double_max + "11111", StringParser::PARSE_SUCCESS);
+    test_float_value<float>("-" + float_max + "11111", StringParser::PARSE_SUCCESS);
+    test_float_value<double>("-" + double_max + "11111", StringParser::PARSE_SUCCESS);
 
     // Precision limits
     // Regression test for IMPALA-1622 (make sure we get correct result with many digits
@@ -491,18 +555,18 @@ TEST(StringToFloat, Basic) {
     test_all_float_variants("0.01234567890123456789012", StringParser::PARSE_SUCCESS);
     test_all_float_variants(".1234567890123456789012", StringParser::PARSE_SUCCESS);
     test_all_float_variants("0.01234567890123456789012", StringParser::PARSE_SUCCESS);
-    test_all_float_variants(
-            "12345678901234567890.1234567890123456789012", StringParser::PARSE_SUCCESS);
-    test_all_float_variants(
-            "12345678901234567890.01234567890123456789012", StringParser::PARSE_SUCCESS);
+    test_all_float_variants("12345678901234567890.1234567890123456789012",
+                            StringParser::PARSE_SUCCESS);
+    test_all_float_variants("12345678901234567890.01234567890123456789012",
+                            StringParser::PARSE_SUCCESS);
     test_all_float_variants("0.000000000000000000001234", StringParser::PARSE_SUCCESS);
     test_all_float_variants("1.000000000000000000001234", StringParser::PARSE_SUCCESS);
     test_all_float_variants(".000000000000000000001234", StringParser::PARSE_SUCCESS);
     test_all_float_variants("0.000000000000000000001234e10", StringParser::PARSE_SUCCESS);
-    test_all_float_variants(
-            "00000000000000000000.000000000000000000000", StringParser::PARSE_SUCCESS);
-    test_all_float_variants(
-            "00000000000000000000.000000000000000000001", StringParser::PARSE_SUCCESS);
+    test_all_float_variants("00000000000000000000.000000000000000000000",
+                            StringParser::PARSE_SUCCESS);
+    test_all_float_variants("00000000000000000000.000000000000000000001",
+                            StringParser::PARSE_SUCCESS);
     test_all_float_variants("12345678901234567890123456", StringParser::PARSE_SUCCESS);
     test_all_float_variants("12345678901234567890123456e10", StringParser::PARSE_SUCCESS);
 
@@ -548,15 +612,3 @@ TEST(StringToFloat, BruteForce) {
 }
 
 } // end namespace doris
-
-int main(int argc, char** argv) {
-    std::string conffile = std::string(getenv("DORIS_HOME")) + "/conf/be.conf";
-    // if (!doris::config::init(conffile.c_str(), false)) {
-    //     fprintf(stderr, "error read config file. \n");
-    //     return -1;
-    // }
-    doris::init_glog("be-test");
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}
-

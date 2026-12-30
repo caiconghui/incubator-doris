@@ -17,11 +17,12 @@
 
 package org.apache.doris.load;
 
-import org.apache.doris.catalog.FakeCatalog;
+import org.apache.doris.catalog.FakeEnv;
 import org.apache.doris.common.FeConstants;
 
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -30,12 +31,20 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 
 public class TabletLoadInfoTest {
-    private FakeCatalog fakeCatalog;
+    private FakeEnv fakeEnv;
+
+    @AfterEach
+    public void tearDown() {
+        if (fakeEnv != null) {
+            fakeEnv.close();
+        }
+    }
+
     @Test
     public void testSerialization() throws Exception {
         // mock catalog
-        fakeCatalog = new FakeCatalog();
-        FakeCatalog.setMetaVersion(FeConstants.meta_version);
+        fakeEnv = new FakeEnv();
+        FakeEnv.setMetaVersion(FeConstants.meta_version);
 
         // test
         File file = new File("./tabletLoadInfoTest");
@@ -44,7 +53,7 @@ public class TabletLoadInfoTest {
 
         TabletLoadInfo tabletLoadInfo0 = new TabletLoadInfo();
         tabletLoadInfo0.write(dos);
-        
+
         TabletLoadInfo tabletLoadInfo = new TabletLoadInfo("hdfs://host:port/dir", 1L);
         tabletLoadInfo.write(dos);
         dos.flush();
@@ -53,17 +62,17 @@ public class TabletLoadInfoTest {
         DataInputStream dis = new DataInputStream(new FileInputStream(file));
         TabletLoadInfo rTabletLoadInfo0 = new TabletLoadInfo();
         rTabletLoadInfo0.readFields(dis);
-        
+
         TabletLoadInfo tabletLoadInfo1 = new TabletLoadInfo();
         tabletLoadInfo1.readFields(dis);
 
-        Assert.assertEquals("hdfs://host:port/dir", tabletLoadInfo1.getFilePath());
-        Assert.assertEquals(1L, tabletLoadInfo1.getFileSize());
-        
-        Assert.assertTrue(tabletLoadInfo1.equals(tabletLoadInfo));
-        Assert.assertTrue(rTabletLoadInfo0.equals(tabletLoadInfo0));
-        Assert.assertFalse(rTabletLoadInfo0.equals(tabletLoadInfo1));
- 
+        Assertions.assertEquals("hdfs://host:port/dir", tabletLoadInfo1.getFilePath());
+        Assertions.assertEquals(1L, tabletLoadInfo1.getFileSize());
+
+        Assertions.assertEquals(tabletLoadInfo1, tabletLoadInfo);
+        Assertions.assertEquals(rTabletLoadInfo0, tabletLoadInfo0);
+        Assertions.assertNotEquals(rTabletLoadInfo0, tabletLoadInfo1);
+
         dis.close();
         file.delete();
     }

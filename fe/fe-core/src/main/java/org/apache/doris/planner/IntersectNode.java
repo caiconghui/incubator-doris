@@ -17,25 +17,23 @@
 
 package org.apache.doris.planner;
 
-import java.util.List;
-
-import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 
 public class IntersectNode extends SetOperationNode {
-    protected IntersectNode(PlanNodeId id, TupleId tupleId) {
+    public IntersectNode(PlanNodeId id, TupleId tupleId) {
         super(id, tupleId, "INTERSECT");
-    }
-
-    protected IntersectNode(PlanNodeId id, TupleId tupleId,
-                            List<Expr> setOpResultExprs, boolean isInSubplan) {
-        super(id, tupleId, "INTERSECT", setOpResultExprs, isInSubplan);
     }
 
     @Override
     protected void toThrift(TPlanNode msg) {
         toThrift(msg, TPlanNodeType.INTERSECT_NODE);
+    }
+
+    @Override
+    public boolean requiresShuffleForCorrectness() {
+        // BE: SetSinkOperatorX / SetSourceOperatorX.is_shuffled_operator() = true (unconditional).
+        return true;
     }
 }
