@@ -31,6 +31,7 @@ import com.google.common.collect.Maps;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 /**
  * Extract table stream consumption info from the analyzed plan. The optimized plan is not enough: a
@@ -44,7 +45,11 @@ public class StreamConsumptionInfoExtractor {
      * @param analyzedPlan the plan to extract table stream consumption info from
      * @return one merged update per consumed stream
      */
-    public static List<TableStreamUpdateInfo> extract(Plan analyzedPlan) {
+    public static List<TableStreamUpdateInfo> extract(@Nullable Plan analyzedPlan) {
+        if (analyzedPlan == null) {
+            // FastInsertIntoValuesPlanner records no analyzed plan: INSERT INTO ... VALUES reads no table.
+            return new ArrayList<>();
+        }
         // key -> (dbId, streamId)
         Map<Pair<Long, Long>, OlapTableStreamUpdate> distinctUpdates = Maps.newHashMap();
         collect(analyzedPlan, distinctUpdates);
