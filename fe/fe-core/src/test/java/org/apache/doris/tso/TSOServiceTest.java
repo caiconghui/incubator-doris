@@ -252,7 +252,7 @@ public class TSOServiceTest {
     @Test
     public void testReplayWindowEndTSOUpdatesServiceState() {
         long windowEnd = 12345L;
-        tsoService.replayWindowEndTSO(new TSOTimestamp(windowEnd, 0L));
+        tsoService.replayWindowEndTSO(new TSOServiceState(windowEnd, 0L));
         Assert.assertEquals(windowEnd, tsoService.getWindowEndTSO());
     }
 
@@ -262,7 +262,7 @@ public class TSOServiceTest {
         try {
             Config.enable_feature_binlog = true;
             long windowEnd = 12345L;
-            tsoService.replayWindowEndTSO(new TSOTimestamp(windowEnd, 0L));
+            tsoService.replayWindowEndTSO(new TSOServiceState(windowEnd, 0L));
 
             byte[] bytes = saveTSOBytes(tsoService);
             Assert.assertTrue(bytes.length > 0);
@@ -321,7 +321,7 @@ public class TSOServiceTest {
         Mockito.when(editLog.getJournal()).thenReturn(journal);
 
         invokeWriteTimestampToBdbJe(tsoService, 123L);
-        Mockito.verify(editLog).logTSOTimestampWindowEnd(Mockito.any(TSOTimestamp.class));
+        Mockito.verify(editLog).logTSOTimestampWindowEnd(Mockito.any(TSOServiceState.class));
     }
 
     @Test
@@ -372,7 +372,7 @@ public class TSOServiceTest {
         Mockito.when(env.isReady()).thenReturn(true);
         Mockito.when(env.isMaster()).thenReturn(true);
         long now = System.currentTimeMillis() + Config.tso_time_offset_debug_mode;
-        tsoService.replayWindowEndTSO(new TSOTimestamp(
+        tsoService.replayWindowEndTSO(new TSOServiceState(
                 now + Config.tso_clock_backward_startup_threshold_ms + 60_000, 0L));
         try {
             invokeCalibrateTimestamp(tsoService);
@@ -407,7 +407,7 @@ public class TSOServiceTest {
         Mockito.when(env.isReady()).thenReturn(true);
         Mockito.when(env.isMaster()).thenReturn(true);
         long initialWindowEnd = 12345L;
-        tsoService.replayWindowEndTSO(new TSOTimestamp(initialWindowEnd, 0L));
+        tsoService.replayWindowEndTSO(new TSOServiceState(initialWindowEnd, 0L));
 
         invokeUpdateTimestamp(tsoService);
 

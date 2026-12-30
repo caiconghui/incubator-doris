@@ -445,8 +445,6 @@ public class TSOService extends MasterDaemon {
                     + "timestamp=" + timestamp);
         }
 
-        TSOTimestamp tsoTimestamp = new TSOTimestamp(timestamp, 0);
-
         // Check if EditLog is available
         EditLog editLog = env.getEditLog();
         if (editLog == null) {
@@ -468,7 +466,7 @@ public class TSOService extends MasterDaemon {
         }
 
         try {
-            editLog.logTSOTimestampWindowEnd(tsoTimestamp);
+            editLog.logTSOTimestampWindowEnd(newState(timestamp));
         } catch (Exception e) {
             throw new RuntimeException("Failed to write TSO timestamp to BDBJE, timestamp=" + timestamp, e);
         }
@@ -530,12 +528,20 @@ public class TSOService extends MasterDaemon {
      *
      * @param windowEnd New window end physical time
      */
-    public void replayWindowEndTSO(TSOTimestamp windowEnd) {
-        windowEndTSO.set(windowEnd.getPhysicalTimestamp());
+    public void replayWindowEndTSO(TSOServiceState state) {
+        windowEndTSO.set(state.getWindowEndPhysicalTimeMs());
     }
 
     public long getWindowEndTSO() {
         return windowEndTSO.get();
+    }
+
+    /**
+     * The journal and image record. Committed TSO is only tracked for bounded cloud reads, which this
+     * branch does not have, so it stays 0 (no readable prefix).
+     */
+    private static TSOServiceState newState(long windowEndPhysicalTimeMs) {
+        return new TSOServiceState(windowEndPhysicalTimeMs, 0);
     }
 
     public long saveTSO(CountingDataOutputStream dos, long checksum) throws IOException {
@@ -546,17 +552,16 @@ public class TSOService extends MasterDaemon {
         if (currentWindowEnd <= 0) {
             return checksum;
         }
-        TSOTimestamp tsoTimestamp = new TSOTimestamp(currentWindowEnd, 0);
-        tsoTimestamp.write(dos);
-        checksum ^= tsoTimestamp.getPhysicalTimestamp();
-        LOG.info("Save TSO windowEndTSO {} to image", tsoTimestamp);
+        newState(currentWindowEnd).write(dos);
+        checksum ^= currentWindowEnd;
+        LOG.info("Save TSO windowEndTSO {} to image", currentWindowEnd);
         return checksum;
     }
 
     public long loadTSO(DataInputStream dis, long checksum) throws IOException {
-        TSOTimestamp tsoTimestamp = TSOTimestamp.read(dis);
-        windowEndTSO.set(tsoTimestamp.getPhysicalTimestamp());
-        long newChecksum = checksum ^ tsoTimestamp.getPhysicalTimestamp();
+        TSOServiceState state = TSOServiceState.read(dis);
+        windowEndTSO.set(state.getWindowEndPhysicalTimeMs());
+        long newChecksum = checksum ^ state.getWindowEndPhysicalTimeMs();
         LOG.info("Finished replay TSO windowEndTSO {} from image", windowEndTSO.get());
         return newChecksum;
     }
