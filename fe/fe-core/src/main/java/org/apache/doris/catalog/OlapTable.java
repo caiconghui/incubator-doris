@@ -22,6 +22,7 @@ import org.apache.doris.analysis.ColumnDef;
 import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.IndexDef;
 import org.apache.doris.analysis.InvertedIndexUtil;
+import org.apache.doris.analysis.TypeDef;
 import org.apache.doris.backup.Status;
 import org.apache.doris.backup.Status.ErrCode;
 import org.apache.doris.binlog.BinlogUtils;
