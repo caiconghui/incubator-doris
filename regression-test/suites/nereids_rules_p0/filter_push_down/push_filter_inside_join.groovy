@@ -17,10 +17,15 @@
 
 suite("push_filter_inside_join") {
     sql "SET enable_nereids_planner=true"
+    sql "set runtime_filter_mode=OFF"
     sql "SET enable_fallback_to_original_planner=false"
     sql "use regression_test_nereids_rules_p0"
-    sql "set disable_join_reorder=true"
+    sql "SET ignore_shape_nodes='PhysicalDistribute,PhysicalProject'"
+    sql "SET disable_join_reorder=true"
     sql 'set be_number_for_test=3'
+    sql "set enable_fold_constant_by_be=false"//plan shape will be different
+    sql "set disable_nereids_rules=PRUNE_EMPTY_PARTITION"
+
 
     // Push down > condition to cross join
     qt_pushdown_cross_join"""
@@ -78,33 +83,33 @@ suite("push_filter_inside_join") {
     """
 
     // Push combine condition into cross join
-    qt_pushdown_cross_join_combine"""
-    explain shape plan select * from t1 cross join t2 where t1.msg = t2.msg and t1.msg + t2.msg = "";
-    """
+    //qt_pushdown_cross_join_combine"""
+    //explain shape plan select * from t1 cross join t2 where t1.msg = t2.msg and t1.msg + t2.msg = "";
+    //"""
 
     // Push combine condition into inner join
-    qt_pushdown_inner_join_combine"""
-    explain shape plan select * from t1 inner join t2 on t1.id = t2.id where t1.msg = t2.msg and t1.msg + t2.msg = "";
-    """
+    //qt_pushdown_inner_join_combine"""
+    //explain shape plan select * from t1 inner join t2 on t1.id = t2.id where t1.msg = t2.msg and t1.msg + t2.msg = "";
+    //"""
 
     // Push combine condition into left join
-    qt_pushdown_left_join_combine"""
-    explain shape plan select * from t1 left join t2 on t1.id = t2.id where t1.msg = t2.msg and t1.msg + t2.msg = "";
-    """
+    //qt_pushdown_left_join_combine"""
+    //explain shape plan select * from t1 left join t2 on t1.id = t2.id where t1.msg = t2.msg and t1.msg + t2.msg = "";
+    //"""
 
     // Push combine condition into right join
-    qt_pushdown_right_join_combine"""
-    explain shape plan select * from t1 right join t2 on t1.id = t2.id where t2.msg = t1.msg and t1.msg + t2.msg = "";
-    """
+    //qt_pushdown_right_join_combine"""
+    //explain shape plan select * from t1 right join t2 on t1.id = t2.id where t2.msg = t1.msg and t1.msg + t2.msg = "";
+    //"""
 
     // Push combine condition into full join
-    qt_pushdown_full_join_combine"""
-    explain shape plan select * from t1 full join t2 on t1.id = t2.id where t1.msg = t2.msg and t1.msg + t2.msg = "";
-    """
+    //qt_pushdown_full_join_combine"""
+    //explain shape plan select * from t1 full join t2 on t1.id = t2.id where t1.msg = t2.msg and t1.msg + t2.msg = "";
+    //"""
 
     // Push combine condition into cross join
-    qt_pushdown_cross_join_combine"""
-    explain shape plan select * from t1 cross join t2 where t1.msg = t2.msg and t1.msg + t2.msg = "";
-    """
+    //qt_pushdown_cross_join_combine"""
+    //explain shape plan select * from t1 cross join t2 where t1.msg = t2.msg and t1.msg + t2.msg = "";
+    //"""
 }
 

@@ -18,16 +18,18 @@
 package org.apache.doris.nereids.trees.plans.logical;
 
 import org.apache.doris.nereids.analyzer.Unbound;
-import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.memo.GroupExpression;
-import org.apache.doris.nereids.properties.FunctionalDependencies;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
-import org.apache.doris.nereids.trees.expressions.BoundStar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Uuid;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
+import org.apache.doris.nereids.trees.plans.DiffOutputInAsterisk;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.algebra.Project;
@@ -36,48 +38,63 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import org.json.JSONObject;
 
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Supplier;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Logical project plan.
  */
 public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_TYPE>
-        implements Project, OutputPrunable {
+        implements Project, OutputPrunable, ProjectMergeable, DiffOutputInAsterisk {
 
     private final List<NamedExpression> projects;
-    private final List<NamedExpression> excepts;
+    private final Supplier<Set<NamedExpression>> projectsSet;
     private final boolean isDistinct;
-    private final boolean canEliminate;
+    private final List<NamedExpression> asteriskOutputs;
+
+    private final HashMap projectMap;
 
     public LogicalProject(List<NamedExpression> projects, CHILD_TYPE child) {
-        this(projects, ImmutableList.of(), false, true, ImmutableList.of(child));
+        this(projects, false, ImmutableList.of(child));
     }
 
-    public LogicalProject(List<NamedExpression> projects, List<NamedExpression> excepts,
-            boolean isDistinct, List<Plan> child) {
-        this(projects, excepts, isDistinct, true, Optional.empty(), Optional.empty(), child);
+    public LogicalProject(List<NamedExpression> projects, boolean isDistinct, List<Plan> child) {
+        this(projects, isDistinct, ImmutableList.of(), Optional.empty(), Optional.empty(), child);
     }
 
-    public LogicalProject(List<NamedExpression> projects, List<NamedExpression> excepts,
-            boolean isDistinct, Plan child) {
-        this(projects, excepts, isDistinct, true, Optional.empty(), Optional.empty(), ImmutableList.of(child));
+    public LogicalProject(List<NamedExpression> projects, boolean isDistinct, Plan child) {
+        this(projects, isDistinct, ImmutableList.of(),
+                Optional.empty(), Optional.empty(), ImmutableList.of(child));
     }
 
-    private LogicalProject(List<NamedExpression> projects, List<NamedExpression> excepts,
-            boolean isDistinct, boolean canEliminate, List<Plan> child) {
-        this(projects, excepts, isDistinct, canEliminate, Optional.empty(), Optional.empty(), child);
+    public LogicalProject(List<NamedExpression> projects, boolean isDistinct,
+            List<NamedExpression> asteriskOutputs, List<Plan> child) {
+        this(projects, isDistinct, asteriskOutputs,
+                Optional.empty(), Optional.empty(), child);
     }
 
-    private LogicalProject(List<NamedExpression> projects, List<NamedExpression> excepts, boolean isDistinct,
-            boolean canEliminate,
+    public LogicalProject(List<NamedExpression> projects, boolean isDistinct,
+            List<NamedExpression> asteriskOutputs, Plan child) {
+        this(projects, isDistinct, asteriskOutputs,
+                Optional.empty(), Optional.empty(), ImmutableList.of(child));
+    }
+
+    private LogicalProject(List<NamedExpression> projects, boolean isDistinct,
+            List<NamedExpression> asteriskOutputs,
             Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties,
             List<Plan> child) {
         super(PlanType.LOGICAL_PROJECT, groupExpression, logicalProperties, child);
@@ -87,11 +104,22 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
         Preconditions.checkArgument(!projects.isEmpty() || !(child instanceof Unbound),
                 "projects can not be empty when child plan is unbound");
         this.projects = projects.isEmpty()
-                ? ImmutableList.of(ExpressionUtils.selectMinimumColumn(child.get(0).getOutput()))
+                ? ImmutableList.of(new Alias(new TinyIntLiteral((byte) 1)))
                 : projects;
-        this.excepts = ImmutableList.copyOf(excepts);
+        this.projectsSet = Suppliers.memoize(() -> Utils.fastToImmutableSet(this.projects));
         this.isDistinct = isDistinct;
-        this.canEliminate = canEliminate;
+        this.asteriskOutputs = Utils.fastToImmutableList(asteriskOutputs);
+        this.projectMap = new HashMap<>();
+        for (NamedExpression namedExpression : projects) {
+            if (namedExpression.hasUnbound()) {
+                projectMap.clear();
+                break;
+            }
+            if (namedExpression instanceof Alias) {
+                Alias alias = (Alias) namedExpression;
+                projectMap.put(alias.toSlot(), alias.child());
+            }
+        }
     }
 
     /**
@@ -104,28 +132,68 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
         return projects;
     }
 
-    public List<NamedExpression> getExcepts() {
-        return excepts;
-    }
-
-    public boolean isAllSlots() {
-        return projects.stream().allMatch(NamedExpression::isSlot);
+    @Override
+    public List<Slot> getOutput() {
+        return Lists.transform(this.projects, NamedExpression::toSlot);
     }
 
     @Override
     public List<Slot> computeOutput() {
-        return projects.stream()
-                .map(NamedExpression::toSlot)
-                .collect(ImmutableList.toImmutableList());
+        Builder<Slot> slots = ImmutableList.builderWithExpectedSize(projects.size());
+        for (NamedExpression project : projects) {
+            slots.add(project.toSlot());
+        }
+        return slots.build();
+    }
+
+    @Override
+    public List<Slot> computeAsteriskOutput() {
+        if (asteriskOutputs.isEmpty()) {
+            return computeOutput();
+        }
+        Builder<Slot> slots = ImmutableList.builderWithExpectedSize(asteriskOutputs.size());
+        for (NamedExpression asteriskOutput : asteriskOutputs) {
+            slots.add(asteriskOutput.toSlot());
+        }
+        return slots.build();
+    }
+
+    @Override
+    public List<Slot> getAsteriskOutput() {
+        boolean outputIsDiff = !asteriskOutputs.isEmpty();
+        return outputIsDiff ? getLogicalProperties().getAsteriskOutput()
+                : getLogicalProperties().getOutput();
+    }
+
+    public List<NamedExpression> getAsteriskOutputs() {
+        return asteriskOutputs;
     }
 
     @Override
     public String toString() {
-        return Utils.toSqlString("LogicalProject[" + id.asInt() + "]",
+        return Utils.toSqlStringSkipNull("LogicalProject[" + id.asInt() + "]",
                 "distinct", isDistinct,
                 "projects", projects,
-                "excepts", excepts
+                "stats", statistics
         );
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("SELECT ");
+        if (isDistinct) {
+            sb.append("DISTINCT ");
+        }
+        sb.append(
+                projects.stream().map(NamedExpression::toDigest)
+                        .collect(Collectors.joining(", "))
+        );
+        if (child().getType() != PlanType.LOGICAL_UNBOUND_ONE_ROW_RELATION) {
+            sb.append(" FROM ");
+        }
+        sb.append(child().toDigest());
+        return sb.toString();
     }
 
     @Override
@@ -147,59 +215,57 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
             return false;
         }
         LogicalProject<?> that = (LogicalProject<?>) o;
-        boolean equal = projects.equals(that.projects)
-                && excepts.equals(that.excepts)
-                && isDistinct == that.isDistinct;
-        // TODO: should add exprId for UnBoundStar and BoundStar for equality comparison
-        if (!projects.isEmpty() && (projects.get(0) instanceof UnboundStar || projects.get(0) instanceof BoundStar)) {
-            equal = child().getLogicalProperties().equals(that.child().getLogicalProperties());
-        }
-        return equal;
+        return projectsSet.get().equals(that.projectsSet.get()) && isDistinct == that.isDistinct
+                && asteriskOutputs.equals(that.asteriskOutputs);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(projects, canEliminate);
+        return Objects.hash(projectsSet.get(), isDistinct, asteriskOutputs);
     }
 
     @Override
     public LogicalProject<Plan> withChildren(List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new LogicalProject<>(projects, excepts, isDistinct, canEliminate, ImmutableList.copyOf(children));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalProject<>(projects, isDistinct, asteriskOutputs,
+                        Utils.fastToImmutableList(children)));
     }
 
     @Override
     public LogicalProject<Plan> withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalProject<>(projects, excepts, isDistinct, canEliminate,
-                groupExpression, Optional.of(getLogicalProperties()), children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalProject<>(projects, isDistinct, asteriskOutputs,
+                groupExpression, Optional.of(getLogicalProperties()), children));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new LogicalProject<>(projects, excepts, isDistinct, canEliminate,
-                groupExpression, logicalProperties, children);
-    }
-
-    public LogicalProject<Plan> withEliminate(boolean isEliminate) {
-        return new LogicalProject<>(projects, excepts, isDistinct, isEliminate, children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalProject<>(projects, isDistinct, asteriskOutputs,
+                groupExpression, logicalProperties, children));
     }
 
     public LogicalProject<Plan> withProjects(List<NamedExpression> projects) {
-        return new LogicalProject<>(projects, excepts, isDistinct, canEliminate, children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalProject<>(projects, isDistinct, asteriskOutputs, children));
     }
 
     public LogicalProject<Plan> withProjectsAndChild(List<NamedExpression> projects, Plan child) {
-        return new LogicalProject<>(projects, excepts, isDistinct, canEliminate, ImmutableList.of(child));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalProject<>(projects, isDistinct, asteriskOutputs,
+                        ImmutableList.of(child)));
+    }
+
+    public LogicalProject<Plan> withDistinct(boolean isDistinct) {
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalProject<>(projects, isDistinct, asteriskOutputs, children));
     }
 
     public boolean isDistinct() {
         return isDistinct;
-    }
-
-    public boolean canEliminate() {
-        return canEliminate;
     }
 
     @Override
@@ -209,7 +275,15 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
 
     @Override
     public Plan pruneOutputs(List<NamedExpression> prunedOutputs) {
-        return withProjects(prunedOutputs);
+        List<NamedExpression> allProjects = new ArrayList<>(prunedOutputs);
+        for (NamedExpression expression : projects) {
+            if (expression.containsType(NoneMovableFunction.class)) {
+                if (!prunedOutputs.contains(expression)) {
+                    allProjects.add(expression);
+                }
+            }
+        }
+        return withProjects(allProjects);
     }
 
     @Override
@@ -217,31 +291,99 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
         JSONObject logicalProject = super.toJson();
         JSONObject properties = new JSONObject();
         properties.put("Projects", projects.toString());
-        properties.put("Excepts", excepts.toString());
         properties.put("IsDistinct", isDistinct);
         logicalProject.put("Properties", properties);
         return logicalProject;
     }
 
     @Override
-    public FunctionalDependencies computeFuncDeps(Supplier<List<Slot>> outputSupplier) {
-        FunctionalDependencies childFuncDeps = child().getLogicalProperties().getFunctionalDependencies();
-        FunctionalDependencies.Builder builder = new FunctionalDependencies.Builder(childFuncDeps);
-        builder.pruneSlots(new HashSet<>(outputSupplier.get()));
-        projects.stream().filter(Alias.class::isInstance).forEach(proj -> {
-            if (proj.child(0).isConstant()) {
-                builder.addUniformSlot(proj.toSlot());
-            } else if (proj.child(0) instanceof Uuid) {
+    public void computeUnique(DataTrait.Builder builder) {
+        builder.addUniqueSlot(child(0).getLogicalProperties().getTrait());
+        for (NamedExpression proj : getProjects()) {
+            if (proj.children().isEmpty()) {
+                continue;
+            }
+            if (proj.child(0) instanceof Uuid) {
                 builder.addUniqueSlot(proj.toSlot());
             } else if (ExpressionUtils.isInjective(proj.child(0))) {
                 ImmutableSet<Slot> inputs = ImmutableSet.copyOf(proj.getInputSlots());
-                if (childFuncDeps.isUnique(inputs)) {
+                if (child(0).getLogicalProperties().getTrait().isUnique(inputs)) {
                     builder.addUniqueSlot(proj.toSlot());
-                } else if (childFuncDeps.isUniform(inputs)) {
-                    builder.addUniformSlot(proj.toSlot());
                 }
             }
-        });
-        return builder.build();
+        }
+    }
+
+    @Override
+    public void computeUniform(DataTrait.Builder builder) {
+        builder.addUniformSlot(child(0).getLogicalProperties().getTrait());
+        for (NamedExpression proj : getProjects()) {
+            if (!(proj instanceof Alias)) {
+                continue;
+            }
+            if (proj.child(0).isConstant()) {
+                builder.addUniformSlotAndLiteral(proj.toSlot(), proj.child(0));
+            } else if (proj.child(0) instanceof Slot) {
+                Slot slot = (Slot) proj.child(0);
+                DataTrait childTrait = child(0).getLogicalProperties().getTrait();
+                if (childTrait.isUniformAndHasConstValue(slot)) {
+                    builder.addUniformSlotAndLiteral(proj.toSlot(),
+                            child(0).getLogicalProperties().getTrait().getUniformValue(slot).get());
+                } else if (childTrait.isUniform(slot)) {
+                    builder.addUniformSlot(proj.toSlot());
+                }
+            } else {
+                // e.g. project `days_sub(begin_time, 1)` over a uniform constant slot `begin_time`:
+                // substitute the constant values so the projected slot also becomes a uniform
+                // constant, then downstream constant propagation can fold predicates over it.
+                Optional<Expression> constantExpr = ExpressionUtils.foldToConstantByUniformValues(
+                        proj.child(0), child(0).getLogicalProperties().getTrait());
+                constantExpr.ifPresent(expr -> builder.addUniformSlotAndLiteral(proj.toSlot(), expr));
+            }
+        }
+    }
+
+    @Override
+    public void computeEqualSet(DataTrait.Builder builder) {
+        Map<Expression, NamedExpression> aliasMap = new HashMap<>();
+        builder.addEqualSet(child().getLogicalProperties().getTrait());
+        for (NamedExpression expr : getProjects()) {
+            if (expr instanceof Alias) {
+                if (aliasMap.containsKey(expr.child(0))) {
+                    builder.addEqualPair(expr.toSlot(), aliasMap.get(expr.child(0)).toSlot());
+                }
+                aliasMap.put(expr.child(0), expr);
+                if (expr.child(0).isSlot()) {
+                    builder.addEqualPair(expr.toSlot(), (Slot) expr.child(0));
+                }
+            }
+        }
+    }
+
+    @Override
+    public void computeFd(DataTrait.Builder builder) {
+        builder.addFuncDepsDG(child().getLogicalProperties().getTrait());
+        for (NamedExpression expr : getProjects()) {
+            if (!(expr instanceof Alias)) {
+                continue;
+            }
+            // a+random(1,10) should continue, otherwise the a(determinant), a+random(1,10) (dependency) will be added.
+            if (expr.containsVolatileExpression()) {
+                continue;
+            }
+            builder.addDeps(expr.getInputSlots(), ImmutableSet.of(expr.toSlot()));
+        }
+    }
+
+    /**
+     *
+     * example:
+     * expression: x + 1
+     * project(a+b as x)
+     * then before project, the expression is a+b+1
+     *
+     */
+    public Expression pushDownExpressionPastProject(Expression expression) {
+        return ExpressionUtils.replace(expression, projectMap);
     }
 }

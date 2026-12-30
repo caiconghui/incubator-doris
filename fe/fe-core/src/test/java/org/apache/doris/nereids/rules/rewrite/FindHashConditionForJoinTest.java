@@ -17,14 +17,16 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
-import org.apache.doris.nereids.trees.plans.JoinHint;
+import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
@@ -86,7 +88,7 @@ class FindHashConditionForJoinTest implements MemoPatternMatchSupported {
         Expression eq5 = new EqualTo(studentId, new Add(studentId, cid));
         List<Expression> expr = ImmutableList.of(eq1, eq2, eq3, or, less, eq4, eq5);
         LogicalJoin join = new LogicalJoin<>(JoinType.INNER_JOIN, new ArrayList<>(),
-                expr, JoinHint.NONE, Optional.empty(), studentScan, scoreScan);
+                expr, new DistributeHint(DistributeType.NONE), Optional.empty(), studentScan, scoreScan, null);
 
         PlanChecker.from(new ConnectContext(), join)
                 .applyTopDown(new FindHashConditionForJoin())
@@ -105,7 +107,7 @@ class FindHashConditionForJoinTest implements MemoPatternMatchSupported {
         Expression eq2 = new EqualTo(studentId, new IntegerLiteral(1)); // a=1
 
         LogicalJoin join = new LogicalJoin<>(JoinType.CROSS_JOIN, new ArrayList<>(),
-                ImmutableList.of(eq1, eq2), JoinHint.NONE, Optional.empty(), studentScan, scoreScan);
+                ImmutableList.of(eq1, eq2), new DistributeHint(DistributeType.NONE), Optional.empty(), studentScan, scoreScan, null);
 
         PlanChecker.from(MemoTestUtils.createConnectContext(), join)
                 .applyTopDown(new FindHashConditionForJoin())
@@ -113,6 +115,27 @@ class FindHashConditionForJoinTest implements MemoPatternMatchSupported {
                         logicalJoin()
                                 .when(j -> j.getHashJoinConjuncts().equals(ImmutableList.of(eq1)))
                                 .when(j -> j.getJoinType().isInnerJoin())
+                );
+    }
+
+    @Test
+    void testDoNotExtractVolatileEqualPredicateAsHashCondition() {
+        Slot studentId = studentScan.getOutput().get(0);
+        Slot sid = scoreScan.getOutput().get(0);
+
+        Expression deterministicEq = new EqualTo(studentId, sid);
+        Expression volatileEq = new EqualTo(studentId, new Add(sid, new Random()));
+
+        LogicalJoin join = new LogicalJoin<>(JoinType.INNER_JOIN, new ArrayList<>(),
+                ImmutableList.of(deterministicEq, volatileEq),
+                new DistributeHint(DistributeType.NONE), Optional.empty(), studentScan, scoreScan, null);
+
+        PlanChecker.from(MemoTestUtils.createConnectContext(), join)
+                .applyTopDown(new FindHashConditionForJoin())
+                .matches(
+                        logicalJoin()
+                                .when(j -> j.getHashJoinConjuncts().equals(ImmutableList.of(deterministicEq)))
+                                .when(j -> j.getOtherJoinConjuncts().equals(ImmutableList.of(volatileEq)))
                 );
     }
 }

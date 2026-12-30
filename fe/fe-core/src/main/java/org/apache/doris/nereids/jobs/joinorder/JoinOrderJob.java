@@ -23,12 +23,12 @@ import org.apache.doris.nereids.jobs.Job;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.JobType;
 import org.apache.doris.nereids.jobs.cascades.DeriveStatsJob;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.GraphSimplifier;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.HyperGraph;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.SubgraphEnumerator;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.node.AbstractNode;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.node.DPhyperNode;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.receiver.PlanReceiver;
+import org.apache.doris.nereids.jobs.joinorder.hypergraphv2.GraphSimplifier;
+import org.apache.doris.nereids.jobs.joinorder.hypergraphv2.HyperGraph;
+import org.apache.doris.nereids.jobs.joinorder.hypergraphv2.SubgraphEnumerator;
+import org.apache.doris.nereids.jobs.joinorder.hypergraphv2.node.AbstractNode;
+import org.apache.doris.nereids.jobs.joinorder.hypergraphv2.node.DPhyperNode;
+import org.apache.doris.nereids.jobs.joinorder.hypergraphv2.receiver.PlanReceiver;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 
@@ -73,15 +73,17 @@ public class JoinOrderJob extends Job {
     }
 
     private Group optimizeJoin(Group group) {
-        HyperGraph hyperGraph = HyperGraph.toDPhyperGraph(group);
-        for (AbstractNode node : hyperGraph.getNodes()) {
+        HyperGraph.Builder builder = HyperGraph.builderForDPhyper(group, context.getCascadesContext());
+        for (AbstractNode node : builder.getNodes()) {
             DPhyperNode dPhyperNode = (DPhyperNode) node;
-            hyperGraph.updateNode(node.getIndex(), optimizePlan(dPhyperNode.getGroup()));
+            builder.updateNode(node.getIndex(), optimizePlan(dPhyperNode.getGroup()));
         }
-        // TODO: Right now, we just hardcode the limit with 10000, maybe we need a better way to set it
+        HyperGraph hyperGraph = builder.build();
         int limit = 1000;
-        PlanReceiver planReceiver = new PlanReceiver(this.context, limit, hyperGraph,
-                group.getLogicalProperties().getOutputSet());
+        if (this.context.getCascadesContext().getConnectContext() != null) {
+            limit = this.context.getCascadesContext().getConnectContext().getSessionVariable().dphyperLimit;
+        }
+        PlanReceiver planReceiver = new PlanReceiver(this.context, limit, hyperGraph);
         if (!tryEnumerateJoin(hyperGraph, planReceiver, limit)) {
             return group;
         }

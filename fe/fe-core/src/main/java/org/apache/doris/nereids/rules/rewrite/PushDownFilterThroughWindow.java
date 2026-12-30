@@ -64,18 +64,9 @@ public class PushDownFilterThroughWindow extends OneRewriteRuleFactory {
             Set<Expression> bottomConjuncts = Sets.newHashSet();
             Set<Expression> upperConjuncts = Sets.newHashSet();
             for (Expression expr : filter.getConjuncts()) {
-                boolean pushed = false;
-                for (Expression partitionKey : commonPartitionKeys) {
-                    // partitionKey is a single slot reference,
-                    // we want to push expressions which have only one input slot, and the input slot is used as
-                    // partition key in all windowExpressions.
-                    if (partitionKey.getInputSlots().containsAll(expr.getInputSlots())) {
-                        bottomConjuncts.add(expr);
-                        pushed = true;
-                        break;
-                    }
-                }
-                if (!pushed) {
+                if (canPushDown(expr, commonPartitionKeys)) {
+                    bottomConjuncts.add(expr);
+                } else {
                     upperConjuncts.add(expr);
                 }
             }
@@ -95,4 +86,18 @@ public class PushDownFilterThroughWindow extends OneRewriteRuleFactory {
         }).toRule(RuleType.PUSH_DOWN_FILTER_THROUGH_WINDOW);
     }
 
+    /**
+     * Returns whether {@code conjunct} can be pushed below a window operator with the given
+     * common partition keys.
+     */
+    public static boolean canPushDown(Expression conjunct, Set<SlotReference> commonPartitionKeys) {
+        // A conjunct that contains a volatile function such as rand()/uuid()
+        // must NOT be pushed below the window node. Pushing it down filters base rows before
+        // window evaluation, which changes which rows belong to each partition and therefore
+        // changes the value of every window function (row_number, rank, sum, ...). In addition,
+        // a predicate like `rand() > 0.5` has empty input slots, so `containsAll(emptySet)`
+        // would otherwise wrongly return true.
+        return !conjunct.containsVolatileOrNoneMovableExpression()
+                && commonPartitionKeys.containsAll(conjunct.getInputSlots());
+    }
 }

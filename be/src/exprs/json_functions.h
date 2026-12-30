@@ -39,14 +39,6 @@ class value;
 
 namespace doris {
 
-enum JsonFunctionType {
-    JSON_FUN_INT = 0,
-    JSON_FUN_DOUBLE,
-    JSON_FUN_STRING,
-
-    JSON_FUN_UNKNOWN //The last
-};
-
 struct JsonPath {
     std::string key; // key of a json object
     int idx;         // array index of a json array, -1 means not set, -2 means *
@@ -115,6 +107,8 @@ public:
                               rapidjson::Document::AllocatorType& allocator);
 
     static std::string print_json_value(const rapidjson::Value& value);
+
+    static bool is_root_path(const std::vector<JsonPath>& json_path);
 
 private:
     static rapidjson::Value* match_value(const std::vector<JsonPath>& parsed_paths,

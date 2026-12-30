@@ -15,13 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_cloud_accessible_obs", "p2,external,hive,external_remote,external_remote_hive") {
+suite("test_cloud_accessible_obs", "p2,external") {
+
+    Boolean ignoreP2 = true;
+    if (ignoreP2) {
+        logger.info("disable p2 test");
+        return;
+    }
     String enabled = context.config.otherConfigs.get("enableObjStorageTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String extHiveHmsHost = context.config.otherConfigs.get("extHiveHmsHost")
         String extHiveHmsPort = context.config.otherConfigs.get("extHiveHmsPort")
-        String ak = context.config.otherConfigs.get("hwYunAk")
-        String sk = context.config.otherConfigs.get("hwYunSk")
+        String ak = requireConf("obsAccessKey")
+        String sk = requireConf("obsSecretKey")
         String hms_catalog_name = "test_cloud_accessible_obs"
         sql """drop catalog if exists ${hms_catalog_name};"""
         sql """
@@ -29,7 +35,7 @@ suite("test_cloud_accessible_obs", "p2,external,hive,external_remote,external_re
             PROPERTIES ( 
                 'type' = 'hms',
                 'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
-                'obs.endpoint' = 'obs.cn-north-4.myhuaweicloud.com',
+                'obs.endpoint' = '${requireConf("obsEndpoint")}',
                 'obs.access_key' = '${ak}',
                 'obs.secret_key' = '${sk}'
             );

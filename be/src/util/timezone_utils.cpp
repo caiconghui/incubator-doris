@@ -21,343 +21,291 @@
 #include <cctz/time_zone.h>
 #include <fcntl.h>
 #include <glog/logging.h>
+#include <re2/re2.h>
 #include <re2/stringpiece.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <boost/algorithm/string/case_conv.hpp>
 #include <cctype>
-#include <exception>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
-#include <mutex>
-#include <shared_mutex>
+#include <set>
 #include <string>
+#include <string_view>
 
-#include "common/config.h"
 #include "common/exception.h"
 #include "common/logging.h"
+#include "common/status.h"
+
+using boost::algorithm::to_lower_copy;
+
+namespace fs = std::filesystem;
 
 namespace doris {
 
-namespace vectorized {
 using ZoneList = std::unordered_map<std::string, cctz::time_zone>;
-}
+using FixedZoneList = std::unordered_map<int32_t, cctz::time_zone>;
 
-RE2 TimezoneUtils::time_zone_offset_format_reg("^[+-]{1}\\d{2}\\:\\d{2}$");
+static RE2 tz_offset_format_reg(R"(^[+-]{1}\d{2}\:\d{2}$)"); // visiting is thread-safe
 
-std::unordered_map<std::string, std::string> TimezoneUtils::timezone_names_map_;
-bool TimezoneUtils::inited_ = false;
 // for ut, make it never nullptr.
-std::unique_ptr<vectorized::ZoneList> zone_cache = std::make_unique<vectorized::ZoneList>();
-std::shared_mutex zone_cache_rw_lock;
+std::unique_ptr<ZoneList> lower_zone_cache_ = std::make_unique<ZoneList>();
+std::unique_ptr<FixedZoneList> fixed_zone_cache_ = std::make_unique<FixedZoneList>();
 
 const std::string TimezoneUtils::default_time_zone = "+08:00";
 static const char* tzdir = "/usr/share/zoneinfo"; // default value, may change by TZDIR env var
 
+cctz::time_zone TimezoneUtils::create_fixed_offset_time_zone(int32_t offset_seconds) {
+    if (auto it = fixed_zone_cache_->find(offset_seconds); it != fixed_zone_cache_->end()) {
+        return it->second;
+    }
+    return cctz::fixed_time_zone(cctz::seconds(offset_seconds));
+}
+
 void TimezoneUtils::clear_timezone_caches() {
-    zone_cache->clear();
-    timezone_names_map_.clear();
-    inited_ = false;
+    lower_zone_cache_->clear();
+    fixed_zone_cache_->clear();
+}
+size_t TimezoneUtils::cache_size() {
+    return lower_zone_cache_->size();
 }
 
-void TimezoneUtils::load_timezone_names() {
-    if (inited_) {
-        return;
-    }
-
-    inited_ = true;
-    std::string path;
-    char* tzdir_env = std::getenv("TZDIR");
-    if (tzdir_env && *tzdir_env) {
-        tzdir = tzdir_env;
-    }
-    path += tzdir;
-    path += '/';
-
-    if (!std::filesystem::exists(path)) {
-        LOG_WARNING("Cannot find system tzfile. Use default instead.");
-        path = config::default_tzfiles_path + '/';
-        CHECK(std::filesystem::exists(path))
-                << "Can't find system tzfiles or default tzfiles neither.";
-    }
-
-    auto path_prefix_len = path.size();
-    for (auto const& dir_entry : std::filesystem::recursive_directory_iterator {path}) {
-        if (dir_entry.is_regular_file()) {
-            auto timezone_full_name = dir_entry.path().string().substr(path_prefix_len);
-            timezone_names_map_[boost::algorithm::to_lower_copy(timezone_full_name)] =
-                    timezone_full_name;
-        }
-    }
-}
-
-namespace { // functions use only in this file
-
-template <typename T>
-T swapEndianness(T value) {
-    constexpr int numBytes = sizeof(T);
-    T result = 0;
-    for (int i = 0; i < numBytes; ++i) {
-        result = (result << 8) | ((value >> (8 * i)) & 0xFF);
-    }
-    return result;
-}
-
-template <typename T>
-T next_from_charstream(int8_t*& src) {
-    T value = *reinterpret_cast<T*>(src);
-    src += sizeof(T) / sizeof(int8_t);
-    if constexpr (std::endian::native == std::endian::little) {
-        return swapEndianness(
-                value); // timezone information files use network endianess, which is big-endian
-    } else if (std::endian::native == std::endian::big) {
-        return value;
-    } else {
-        LOG(FATAL) << "Unknown endianess";
-    }
-    LOG(FATAL) << "__builtin_unreachable";
-    __builtin_unreachable();
-}
-
-std::pair<int8_t*, int> load_file_to_memory(const std::string& path) {
-    int fd = open(path.c_str(), O_RDONLY);
-    int len = lseek(fd, 0, SEEK_END); // bytes
-
-    int8_t* addr = (int8_t*)mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    int8_t* data = new int8_t[len];
-    memcpy(data, addr, len);
-    close(fd);
-    munmap(addr, len);
-
-    return {data, len};
-}
-
-struct alignas(alignof(uint8_t)) ttinfo {
-    uint8_t tt_utoff[4]; // need force cast to int32_t
-    uint8_t tt_isdst;
-    uint8_t tt_desigidx;
-};
-constexpr static int TTINFO_SIZE = sizeof(ttinfo);
-static_assert(TTINFO_SIZE == 6);
-
-struct real_ttinfo {
-    [[maybe_unused]] real_ttinfo() = default; // actually it's used. how stupid compiler!
-    real_ttinfo(const ttinfo& arg) {
-        diff_seconds = *reinterpret_cast<const int32_t*>(arg.tt_utoff + 0);
-        is_dst = arg.tt_isdst;
-        name_index = arg.tt_desigidx;
-    }
-
-    int32_t diff_seconds; // to UTC
-    bool is_dst;
-    uint8_t name_index;
-};
-
-template <>
-ttinfo next_from_charstream<ttinfo>(int8_t*& src) {
-    ttinfo value = *reinterpret_cast<ttinfo*>(src);
-    src += TTINFO_SIZE;
-    if constexpr (std::endian::native == std::endian::little) {
-        std::swap(value.tt_utoff[0], value.tt_utoff[3]);
-        std::swap(value.tt_utoff[1], value.tt_utoff[2]);
-    }
-    return value;
-}
-
-/* 
- * follow the rule of tzfile(5) which defined in https://man7.org/linux/man-pages/man5/tzfile.5.html.
- * should change when it changes.
- */
-bool parse_load_timezone(vectorized::ZoneList& zone_list, int8_t* data, int len,
-                         bool first_time = true) {
-    int8_t* begin_pos = data;
-    /* HEADERS */
-    if (memcmp(data, "TZif", 4) != 0) [[unlikely]] { // magic number
-        return false;
-    }
-    data += 4;
-
-    // if version = 2, the whole header&data will repeat itself one time.
-    int8_t version = next_from_charstream<int8_t>(data) - '0';
-    data += 15; // null bits
-    int32_t ut_count = next_from_charstream<int32_t>(data);
-    int32_t wall_count = next_from_charstream<int32_t>(data);
-    int32_t leap_count = next_from_charstream<int32_t>(data);
-    int32_t trans_time_count = next_from_charstream<int32_t>(data);
-    int32_t type_count = next_from_charstream<int32_t>(data);
-    int32_t char_count = next_from_charstream<int32_t>(data);
-
-    /* HEADERS end, FIELDS begin*/
-    // transaction time points, which we don't need
-    data += (first_time ? 5 : 9) * trans_time_count;
-
-    // timezones
-    std::vector<real_ttinfo> timezones(type_count);
-    for (int i = 0; i < type_count; i++) {
-        ttinfo tz_data = next_from_charstream<ttinfo>(data);
-        timezones[i] = tz_data; // cast by c'tor
-    }
-
-    // timezone names
-    const char* name_zone = (char*)data;
-    data += char_count;
-
-    // concate names
-    for (auto& tz : timezones) {
-        int len = strlen(name_zone + tz.name_index);
-        zone_list.emplace(std::string {name_zone + tz.name_index, name_zone + tz.name_index + len},
-                          cctz::fixed_time_zone(cctz::seconds(tz.diff_seconds)));
-    }
-
-    // the second part.
-    if (version == 2 && first_time) {
-        // leap seconds, standard/wall indicators, UT/local indicators, which we don't need
-        data += 4 * leap_count + wall_count + ut_count;
-
-        return (data < begin_pos + len) &&
-               parse_load_timezone(zone_list, data, len - (data - begin_pos), false);
-    }
-
+static bool parse_save_name_tz(const std::string& tz_name) {
+    cctz::time_zone tz;
+    PROPAGATE_FALSE(cctz::load_time_zone(tz_name, &tz));
+    lower_zone_cache_->emplace(to_lower_copy(tz_name), tz);
     return true;
 }
 
-} // namespace
-
 void TimezoneUtils::load_timezones_to_cache() {
-    (*zone_cache)["CST"] = cctz::fixed_time_zone(cctz::seconds(8 * 3600));
-
     std::string base_str;
-    // try get from System
+    // try get from system
     char* tzdir_env = std::getenv("TZDIR");
     if (tzdir_env && *tzdir_env) {
         tzdir = tzdir_env;
     }
 
-    base_str += tzdir;
+    base_str = tzdir;
     base_str += '/';
 
-    auto root_path = std::filesystem::path {base_str};
-    if (!std::filesystem::exists(root_path)) {
-        LOG_WARNING("Cannot find system tzfile. Use default instead.");
-        root_path = config::default_tzfiles_path + '/';
-        CHECK(std::filesystem::exists(root_path))
-                << "Can't find system tzfiles or default tzfiles neither.";
+    const auto root_path = fs::path {base_str};
+    if (!exists(root_path)) {
+        throw Exception(Status::FatalError("Cannot find system tzfile. Doris exiting!"));
     }
 
-    std::set<std::string> ignore_paths = {"posix", "right"}; // duplications
+    std::set<std::string> ignore_paths = {"posix", "right"}; // duplications. ignore them.
 
-    for (std::filesystem::recursive_directory_iterator it {base_str}; it != end(it); it++) {
+    for (fs::recursive_directory_iterator it {base_str}; it != end(it); it++) {
         const auto& dir_entry = *it;
-        if (dir_entry.is_regular_file()) {
-            auto tz_name = relative(dir_entry, base_str);
-
-            auto tz_path = dir_entry.path().string();
-            auto [handle, length] = load_file_to_memory(tz_path);
-
-            parse_load_timezone(*zone_cache, handle, length);
-
-            delete[] handle;
-        } else if (dir_entry.is_directory() && ignore_paths.contains(dir_entry.path().filename())) {
-            it.disable_recursion_pending();
+        try {
+            if (dir_entry.is_regular_file() ||
+                (dir_entry.is_symlink() && is_regular_file(read_symlink(dir_entry)))) {
+                auto tz_name = dir_entry.path().string().substr(base_str.length());
+                if (!parse_save_name_tz(tz_name)) {
+                    LOG(WARNING) << "Meet illegal tzdata file: " << tz_name << ". skipped";
+                }
+            } else if (dir_entry.is_directory() &&
+                       ignore_paths.contains(dir_entry.path().filename())) {
+                it.disable_recursion_pending();
+            }
+        } catch (const fs::filesystem_error& e) {
+            // maybe symlink loop or to nowhere...
+            LOG(WARNING) << "filesystem error when loading timezone file from " << dir_entry.path()
+                         << ": " << e.what();
         }
     }
+    // some special cases. Z = Zulu. CST = Asia/Shanghai
+    if (auto it = lower_zone_cache_->find("zulu"); it != lower_zone_cache_->end()) {
+        lower_zone_cache_->emplace("z", it->second);
+    }
+    if (auto it = lower_zone_cache_->find("asia/shanghai"); it != lower_zone_cache_->end()) {
+        lower_zone_cache_->emplace("cst", it->second);
+    }
 
-    zone_cache->erase("LMT"); // local mean time for every timezone
-    LOG(INFO) << "Read " << zone_cache->size() << " timezones.";
+    lower_zone_cache_->erase("lmt"); // local mean time for every timezone
+
+    load_offsets_to_cache();
+    LOG(INFO) << "Preloaded" << lower_zone_cache_->size() << " timezones.";
+}
+
+static std::string to_hour_string(int arg) {
+    if (arg < 0 && arg > -10) { // -9 to -1
+        return std::string {"-0"} + std::to_string(std::abs(arg));
+    } else if (arg >= 0 && arg < 10) { //0 to 9
+        return std::string {"0"} + std::to_string(arg);
+    }
+    return std::to_string(arg);
+}
+
+void TimezoneUtils::load_offsets_to_cache() {
+    static constexpr int supported_minutes[] = {0, 30, 45};
+    for (int hour = -12; hour <= +14; hour++) {
+        for (int minute : supported_minutes) {
+            if ((hour == -12 || hour == 14) && minute != 0) {
+                continue;
+            }
+            char min_str[3];
+            snprintf(min_str, sizeof(min_str), "%02d", minute);
+            std::string offset_str = (hour >= 0 ? "+" : "") + to_hour_string(hour) + ':' + min_str;
+            cctz::time_zone result;
+            CHECK(parse_tz_offset_string(offset_str, result));
+            lower_zone_cache_->emplace(offset_str, result);
+            const int offset_seconds = hour * 3600 + (hour < 0 ? -minute : minute) * 60;
+            fixed_zone_cache_->emplace(offset_seconds, result);
+        }
+    }
+    // -00 for hour is also valid
+    std::string offset_str = "-00:00";
+    cctz::time_zone result;
+    CHECK(parse_tz_offset_string(offset_str, result));
+    lower_zone_cache_->emplace(offset_str, result);
+    fixed_zone_cache_->emplace(0, result);
+    offset_str = "-00:30";
+    CHECK(parse_tz_offset_string(offset_str, result));
+    lower_zone_cache_->emplace(offset_str, result);
+    fixed_zone_cache_->emplace(-30 * 60, result);
+    offset_str = "-00:45";
+    CHECK(parse_tz_offset_string(offset_str, result));
+    lower_zone_cache_->emplace(offset_str, result);
+    fixed_zone_cache_->emplace(-45 * 60, result);
 }
 
 bool TimezoneUtils::find_cctz_time_zone(const std::string& timezone, cctz::time_zone& ctz) {
-    zone_cache_rw_lock.lock_shared();
-    if (auto it = zone_cache->find(timezone); it != zone_cache->end()) {
+    if (auto it = lower_zone_cache_->find(to_lower_copy(timezone)); it != lower_zone_cache_->end())
+            [[likely]] {
         ctz = it->second;
-        zone_cache_rw_lock.unlock_shared();
         return true;
     }
-    zone_cache_rw_lock.unlock_shared();
-    return find_cctz_time_zone_impl(timezone, ctz);
+
+    std::string normalized;
+    if (!normalize_timezone_name(timezone, &normalized)) {
+        return false;
+    }
+    if (auto it = lower_zone_cache_->find(to_lower_copy(normalized));
+        it != lower_zone_cache_->end()) [[likely]] {
+        ctz = it->second;
+        return true;
+    }
+    return parse_tz_offset_string(normalized, ctz);
 }
 
-bool TimezoneUtils::find_cctz_time_zone_impl(const std::string& timezone, cctz::time_zone& ctz) {
-    // now timezone is not in zone_cache
+bool TimezoneUtils::try_get_fixed_offset_seconds(const cctz::time_zone& timezone,
+                                                 int32_t* offset_seconds) {
+    const std::string& timezone_name = timezone.name();
+    if (timezone_name == "UTC" || timezone_name == "Etc/UTC" || timezone_name == "Etc/GMT") {
+        *offset_seconds = 0;
+        return true;
+    }
 
-    auto timezone_lower = boost::algorithm::to_lower_copy(timezone);
-    re2::StringPiece value;
-    // +08:00
-    if (time_zone_offset_format_reg.Match(timezone, 0, timezone.size(), RE2::UNANCHORED, &value,
-                                          1)) {
-        bool positive = value[0] != '-';
+    // cctz names fixed_time_zone() instances with the "Fixed/" prefix. TZDB's Etc/GMT*
+    // zones are fixed offsets too; cctz handles their POSIX-style reversed sign in lookup_offset().
+    // If this naming convention changes, falling through to the generic path remains correct.
+    static const auto epoch = std::chrono::time_point_cast<cctz::sys_seconds>(
+            std::chrono::system_clock::from_time_t(0));
+    if (timezone_name.compare(0, 6, "Fixed/") == 0 || timezone_name.compare(0, 7, "Etc/GMT") == 0) {
+        *offset_seconds = timezone.lookup_offset(epoch).offset;
+        return true;
+    }
+    return false;
+}
 
-        //Regular expression guarantees hour and minute must be int
-        int hour = std::stoi(value.substr(1, 2).as_string());
-        int minute = std::stoi(value.substr(4, 2).as_string());
+static bool normalize_offset_string(const std::string& timezone, bool allow_hour_only,
+                                    std::string* normalized) {
+    if (timezone.size() < 2 || (timezone[0] != '+' && timezone[0] != '-')) {
+        return false;
+    }
 
-        // timezone offsets around the world extended from -12:00 to +14:00
-        if (!positive && hour > 12) {
-            return false;
-        } else if (positive && hour > 14) {
+    const bool positive = timezone[0] == '+';
+    const std::string_view rest(timezone.data() + 1, timezone.size() - 1);
+    int hour = 0;
+    int minute = 0;
+
+    const auto parse_digit = [](char c) -> int { return c - '0'; };
+    const auto is_two_digits = [](std::string_view value) -> bool {
+        return value.size() == 2 && std::isdigit(static_cast<unsigned char>(value[0])) &&
+               std::isdigit(static_cast<unsigned char>(value[1]));
+    };
+    const auto is_one_or_two_digits = [](std::string_view value) -> bool {
+        return (value.size() == 1 || value.size() == 2) &&
+               std::all_of(value.begin(), value.end(),
+                           [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
+    };
+
+    auto colon_pos = rest.find(':');
+    if (colon_pos != std::string_view::npos) {
+        std::string_view hour_part = rest.substr(0, colon_pos);
+        std::string_view minute_part = rest.substr(colon_pos + 1);
+        if (!is_one_or_two_digits(hour_part) || !is_two_digits(minute_part)) {
             return false;
         }
+        hour = std::stoi(std::string(hour_part));
+        minute = parse_digit(minute_part[0]) * 10 + parse_digit(minute_part[1]);
+    } else {
+        if (!allow_hour_only || !is_one_or_two_digits(rest)) {
+            return false;
+        }
+        hour = std::stoi(std::string(rest));
+        minute = 0;
+    }
+
+    const int limit = positive ? 14 : 12;
+    if (hour > limit || (hour == limit && minute != 0) || minute >= 60) {
+        return false;
+    }
+
+    *normalized = std::string(1, positive ? '+' : '-') + (hour < 10 ? "0" : "") +
+                  std::to_string(hour) + ":" + (minute < 10 ? "0" : "") + std::to_string(minute);
+    return true;
+}
+
+bool TimezoneUtils::normalize_timezone_name(const std::string& timezone, std::string* normalized) {
+    const std::string lower = to_lower_copy(timezone);
+    if (lower == "utc" || lower == "etc/utc" || lower == "zulu") {
+        *normalized = "UTC";
+        return true;
+    }
+
+    if (lower.rfind("utc", 0) == 0 || lower.rfind("gmt", 0) == 0) {
+        if (timezone.size() <= 3) {
+            return false;
+        }
+        return normalize_offset_string(timezone.substr(3), true, normalized);
+    }
+
+    if (!timezone.empty() && (timezone[0] == '+' || timezone[0] == '-')) {
+        return normalize_offset_string(timezone, false, normalized);
+    }
+
+    return false;
+}
+
+bool TimezoneUtils::parse_tz_offset_string(const std::string& timezone, cctz::time_zone& ctz) {
+    std::string normalized;
+    if (!normalize_timezone_name(timezone, &normalized)) {
+        return false;
+    }
+    if (normalized == "UTC") {
+        ctz = cctz::utc_time_zone();
+        return true;
+    }
+
+    re2::StringPiece value;
+    if (tz_offset_format_reg.Match(normalized, 0, normalized.size(), RE2::UNANCHORED, &value, 1))
+            [[likely]] {
+        const bool positive = value[0] != '-';
+        const int hour = std::stoi(value.substr(1, 2).as_string());
+        const int minute = std::stoi(value.substr(4, 2).as_string());
         int offset = hour * 60 * 60 + minute * 60;
         offset *= positive ? 1 : -1;
-        ctz = cctz::fixed_time_zone(cctz::seconds(offset));
-        std::unique_lock<std::shared_mutex> l(zone_cache_rw_lock);
-        zone_cache->emplace(timezone, ctz);
+        ctz = create_fixed_offset_time_zone(offset);
         return true;
-    } else { // not only offset, GMT or GMT+8
-        // split tz_name and offset
-        int split = timezone_lower.find('+') != std::string::npos ? timezone_lower.find('+')
-                                                                  : timezone_lower.find('-');
-        cctz::time_zone offset;
-        bool have_both = split != std::string::npos && split + 1 < timezone_lower.length() &&
-                         std::isdigit(timezone_lower[split + 1]);
-        if (have_both) {
-            auto offset_str = timezone_lower.substr(split);
-            timezone_lower = timezone_lower.substr(0, split);
-            int offset_hours = 0;
-            try {
-                offset_hours = std::stoi(offset_str);
-            } catch ([[maybe_unused]] std::exception& e) {
-                VLOG_DEBUG << "Unable to cast " << timezone << " as timezone";
-                return false;
-            }
-            offset = cctz::fixed_time_zone(cctz::seconds(offset_hours * 60 * 60));
-        }
-
-        bool tz_parsed = false;
-        if (timezone_lower == "cst") {
-            // Supports offset and region timezone type, "CST" use here is compatibility purposes.
-            ctz = cctz::fixed_time_zone(cctz::seconds(8 * 60 * 60));
-            tz_parsed = true;
-        } else if (timezone_lower == "z") {
-            ctz = cctz::utc_time_zone();
-            tz_parsed = true;
-        } else {
-            auto it = timezone_names_map_.find(timezone_lower);
-            if (it != timezone_names_map_.end()) {
-                tz_parsed = cctz::load_time_zone(it->second, &ctz);
-            } else {
-                tz_parsed = cctz::load_time_zone(timezone, &ctz);
-            }
-        }
-        if (tz_parsed) {
-            if (!have_both) { // GMT only
-                std::unique_lock<std::shared_mutex> l(zone_cache_rw_lock);
-                zone_cache->emplace(timezone, ctz);
-                return true;
-            }
-            // GMT+8
-            auto tz = (cctz::convert(cctz::civil_second {}, ctz) -
-                       cctz::time_point<cctz::seconds>()) -
-                      (cctz::convert(cctz::civil_second {}, offset) -
-                       cctz::time_point<cctz::seconds>());
-            ctz = cctz::fixed_time_zone(std::chrono::duration_cast<std::chrono::seconds>(tz));
-            std::unique_lock<std::shared_mutex> l(zone_cache_rw_lock);
-            zone_cache->emplace(timezone, ctz);
-            return true;
-        }
     }
     return false;
 }

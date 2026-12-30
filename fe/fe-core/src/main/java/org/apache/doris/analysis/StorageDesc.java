@@ -17,6 +17,13 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.persist.gson.GsonPostProcessable;
+
+import com.google.gson.annotations.SerializedName;
+
+import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
 
 
@@ -29,9 +36,14 @@ import java.util.Map;
  *        |
  *  The broker's StorageBackend.StorageType desc
  */
-public class StorageDesc extends ResourceDesc {
+public class StorageDesc extends ResourceDesc implements GsonPostProcessable {
 
+    @Deprecated
+    @SerializedName("st")
     protected StorageBackend.StorageType storageType;
+
+    /** SPI facade binding; lazily bound from the raw properties. Not Gson-serialized. */
+    protected StorageAdapter storageAdapter;
 
     public StorageDesc() {
     }
@@ -40,6 +52,23 @@ public class StorageDesc extends ResourceDesc {
         this.name = name;
         this.storageType = storageType;
         this.properties = properties;
+        initStorageAdapter();
+    }
+
+    protected void initStorageAdapter() {
+        if (storageAdapter != null) {
+            return;
+        }
+        if (properties == null) {
+            properties = new HashMap<>();
+        }
+        if (null != storageType && storageType.equals(StorageBackend.StorageType.BROKER)) {
+            this.storageAdapter = StorageAdapter.ofBroker(name, properties);
+            return;
+        }
+        if (!properties.isEmpty()) {
+            this.storageAdapter = StorageAdapter.of(properties);
+        }
     }
 
     public void setName(String name) {
@@ -64,5 +93,23 @@ public class StorageDesc extends ResourceDesc {
 
     public Map<String, String> getProperties() {
         return properties;
+    }
+
+    public Map<String, String> getBackendConfigProperties() {
+        initStorageAdapter();
+        if (null == storageAdapter) {
+            return properties;
+        }
+        return storageAdapter.getBackendConfigProperties();
+    }
+
+    public StorageAdapter getStorageAdapter() {
+        initStorageAdapter();
+        return storageAdapter;
+    }
+
+    @Override
+    public void gsonPostProcess() throws IOException {
+        initStorageAdapter();
     }
 }

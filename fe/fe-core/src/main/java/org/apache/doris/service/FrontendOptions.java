@@ -42,6 +42,7 @@ public class FrontendOptions {
     private static List<CIDR> priorityCidrs = Lists.newArrayList();
     private static InetAddress localAddr = InetAddress.getLoopbackAddress();
     private static boolean useFqdn = false;
+    private static String cachedAddr;
 
     public static void init() throws UnknownHostException {
         localAddr = null;
@@ -56,6 +57,7 @@ public class FrontendOptions {
         } else {
             initAddrUseIp(hosts);
         }
+        cachedAddr = getLocalHostAddress();
     }
 
     // 1. If priority_networks is configured . Obtain the IP that complies with the rules,
@@ -68,7 +70,9 @@ public class FrontendOptions {
         boolean hasMatchedIp = false;
         if (!priorityCidrs.isEmpty()) {
             for (InetAddress addr : hosts) {
-                LOG.debug("check ip address: {}", addr);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("check ip address: {}", addr);
+                }
                 if (isInPriorNetwork(addr.getHostAddress())) {
                     localAddr = addr;
                     hasMatchedIp = true;
@@ -107,7 +111,9 @@ public class FrontendOptions {
         try {
             fqdnString = InetAddress.getLocalHost().getCanonicalHostName();
             String ip = InetAddress.getLocalHost().getHostAddress();
-            LOG.debug("ip is {}", ip);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("ip is {}", ip);
+            }
         } catch (UnknownHostException e) {
             LOG.error("Got a UnknownHostException when try to get FQDN");
             System.exit(-1);
@@ -141,10 +147,14 @@ public class FrontendOptions {
 
         // Check the InetAddress obtained via FQDN
         boolean hasInetAddr = false;
-        LOG.debug("fqdnString is {}", fqdnString);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("fqdnString is {}", fqdnString);
+        }
         for (InetAddress addr : hosts) {
-            LOG.debug("Try to match addr, ip: {}, FQDN: {}",
-                    addr.getHostAddress(), addr.getCanonicalHostName());
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Try to match addr, ip: {}, FQDN: {}",
+                        addr.getHostAddress(), addr.getCanonicalHostName());
+            }
             if (addr.getCanonicalHostName().equals(uncheckedInetAddress.getCanonicalHostName())) {
                 hasInetAddr = true;
                 break;
@@ -161,6 +171,10 @@ public class FrontendOptions {
                 localAddr.getCanonicalHostName(), localAddr.getHostAddress());
     }
 
+    public static String getLocalHostAddressCached() {
+        return Strings.nullToEmpty(cachedAddr);
+    }
+
     public static String getLocalHostAddress() {
         if (useFqdn) {
             // localAddr.getHostName() is same as run `hostname`
@@ -175,7 +189,20 @@ public class FrontendOptions {
             // so we call localAddr.getCanonicalHostName() at here
             return localAddr.getCanonicalHostName();
         }
-        return InetAddresses.toAddrString(localAddr);
+        return getIpByLocalAddr(localAddr);
+    }
+
+    /**
+     * get ip from addr
+     * @param addr InetAddress
+     * @return ip
+     */
+    public static String getIpByLocalAddr(InetAddress addr) {
+        String addrString = InetAddresses.toAddrString(addr);
+        if (addrString.contains("%")) {
+            addrString = addrString.split("%")[0];
+        }
+        return addrString;
     }
 
     private static void analyzePriorityCidrs() {

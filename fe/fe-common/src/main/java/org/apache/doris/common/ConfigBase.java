@@ -17,25 +17,34 @@
 
 package org.apache.doris.common;
 
+import org.apache.doris.common.util.NumericRange;
+import org.apache.doris.qe.QueryAuditPolicy;
+
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Field;
+import java.nio.charset.Charset;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -50,17 +59,25 @@ public class ConfigBase {
 
         boolean masterOnly() default false;
 
+        // Bounds apply to startup files and runtime updates before a value is stored.
+        String minValue() default "";
+
+        String maxValue() default "";
+
+        // If true, the value is a secret (e.g. a token or password) and is masked in every
+        // config dump API (Config.dump / getConfigInfo), so it is never returned in plaintext.
+        boolean sensitive() default false;
+
         String comment() default "";
 
         VariableAnnotation varType() default VariableAnnotation.NONE;
 
         Class<? extends ConfHandler> callback() default DefaultConfHandler.class;
 
+        String callbackClassString() default "";
+
         // description for this config item.
-        // There should be 2 elements in the array.
-        // The first element is the description in Chinese.
-        // The second element is the description in English.
-        String[] description() default {"待补充", "TODO"};
+        String description() default "TODO";
 
         // Enum options for this config item, if it has.
         String[] options() default {};
@@ -70,15 +87,73 @@ public class ConfigBase {
         void handle(Field field, String confVal) throws Exception;
     }
 
-    static class DefaultConfHandler implements ConfHandler {
+    public static class DefaultConfHandler implements ConfHandler {
         @Override
         public void handle(Field field, String confVal) throws Exception {
             setConfigField(field, confVal);
         }
     }
 
+    public static class RegexConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String confVal) throws Exception {
+            Pattern.compile(confVal.trim());
+            setConfigField(field, confVal);
+        }
+    }
+
+    // The value must be one of the annotation's options; stored as the option's own spelling.
+    public static class OptionsConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String confVal) throws Exception {
+            setConfigField(field, checkedOption(field, confVal));
+        }
+
+        // Pure validation shared by startup loading and dynamic updates.
+        private static String checkedOption(Field field, String confVal) throws ConfigException {
+            for (String option : field.getAnnotation(ConfField.class).options()) {
+                if (option.equalsIgnoreCase(confVal.trim())) {
+                    return option;
+                }
+            }
+            throw new ConfigException("Config '" + field.getName() + "' must be one of "
+                    + String.join(", ", field.getAnnotation(ConfField.class).options()));
+        }
+    }
+
+    static class CommaSeparatedIntersectConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String newVal) throws Exception {
+            String oldVal = String.valueOf(field.get(null));
+            Set<String> oldSets = Sets.newHashSet(oldVal.split(","));
+            Set<String> newSets = Sets.newHashSet(newVal.split(","));
+            if (!oldSets.removeAll(newSets)) {
+                throw new ConfigException("Config '" + field.getName()
+                    + "' must have intersection between the configs");
+            }
+            setConfigField(field, newVal);
+        }
+    }
+
+    static class PartitionInvertedIndexStorageFormatRolloutConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String confVal) throws Exception {
+            confVal = confVal.trim();
+            if (!"true".equalsIgnoreCase(confVal) && !"false".equalsIgnoreCase(confVal)) {
+                throw new IllegalArgumentException("value must be true or false");
+            }
+            boolean enabled = Boolean.parseBoolean(confVal);
+            if (!enabled && field.getBoolean(null)) {
+                throw new IllegalStateException("can only be enabled and cannot be disabled");
+            }
+            setConfigField(field, confVal);
+        }
+    }
+
     private static String confFile;
     private static String customConfFile;
+    private static String lastReadableCustomAuditPolicy;
+    private static String lastReadableCustomHttpToken;
     public static Class<? extends ConfigBase> confClass;
     public static Map<String, Field> confFields;
 
@@ -121,23 +196,76 @@ public class ConfigBase {
         }
     }
 
+    public static Field getField(String name) {
+        return confFields.get(name);
+    }
+
     public void initCustom(String customConfFile) throws Exception {
         this.customConfFile = customConfFile;
+        lastReadableCustomAuditPolicy = null;
+        lastReadableCustomHttpToken = null;
         File file = new File(customConfFile);
         if (file.exists() && file.isFile()) {
             // customConfFile is introduced in version 0.14, for compatibility, check if it exist
             // config in customConfFile will overwrite the config in confFile
-            initConf(customConfFile);
+            Properties customProps = initConf(customConfFile);
+            lastReadableCustomAuditPolicy = customProps.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+            lastReadableCustomHttpToken = customProps.getProperty("http_token");
         }
     }
 
-    private void initConf(String confFile) throws Exception {
+    private Properties initConf(String confFile) throws Exception {
         Properties props = new Properties();
         try (FileReader fr = new FileReader(confFile)) {
             props.load(fr);
         }
+        Properties rawProps = new Properties();
+        rawProps.putAll(props);
         replacedByEnv(props);
         setFields(props, isLdapConfig);
+        warnUnknownConfigKeys(confFile, props);
+        return rawProps;
+    }
+
+    // Keys that start with an uppercase letter and consist only of uppercase letters,
+    // digits and underscores (e.g. JAVA_OPTS, LOG_DIR) are exported as environment
+    // variables by bin/start_fe.sh and are not Doris config fields, so they must not
+    // be reported as unknown.
+    private static final Pattern ENV_STYLE_KEY_PATTERN = Pattern.compile("[A-Z][A-Z0-9_]*");
+
+    // Emit a warning for every key present in the config file that does not correspond
+    // to a known config field. Such keys (typos or configs removed in a newer version)
+    // are silently ignored by setFields(), so without this warning operators would have
+    // no feedback that the value is not taking effect. FE startup is not affected.
+    private void warnUnknownConfigKeys(String confFile, Properties props) {
+        Map<String, Field> fieldMap = isLdapConfig ? ldapConfFields : confFields;
+        if (fieldMap == null) {
+            return;
+        }
+        for (String key : props.stringPropertyNames()) {
+            if (ENV_STYLE_KEY_PATTERN.matcher(key).matches()) {
+                continue;
+            }
+            if (fieldMap.containsKey(key)) {
+                continue;
+            }
+            System.err.println(String.format(
+                    "[WARN] Unknown config '%s' in %s is ignored, please check whether it is a typo "
+                            + "or has been removed in this version.", key, confFile));
+        }
+    }
+
+    // Placeholder returned instead of a sensitive config's real value in any dump API.
+    public static final String SENSITIVE_CONF_MASK = "********";
+
+    // Mask the value of a sensitive config (a non-empty secret) so it is never dumped in plaintext.
+    // An empty value is left as-is: it reveals nothing and keeps "unset" visible.
+    private static String maskIfSensitive(Field field, String value) {
+        ConfField anno = field.getAnnotation(ConfField.class);
+        if (anno != null && anno.sensitive() && !Strings.isNullOrEmpty(value)) {
+            return SENSITIVE_CONF_MASK;
+        }
+        return value;
     }
 
     public static HashMap<String, String> dump() {
@@ -146,7 +274,7 @@ public class ConfigBase {
         for (Field f : fields) {
             ConfField anno = f.getAnnotation(ConfField.class);
             if (anno != null) {
-                map.put(f.getName(), getConfValue(f));
+                map.put(f.getName(), maskIfSensitive(f, getConfValue(f)));
             }
         }
         return map;
@@ -186,7 +314,7 @@ public class ConfigBase {
     // there is some config in fe.conf like:
     // config_key={CONFIG_VALUE}
     // the "CONFIG_VALUE" should be replaced be env variable CONFIG_VALUE
-    private void replacedByEnv(Properties props) throws Exception {
+    private static void replacedByEnv(Properties props) throws Exception {
         // pattern to match string like "{CONFIG_VALUE}"
         Pattern pattern = Pattern.compile("\\$\\{([^}]*)\\}");
         for (String key : props.stringPropertyNames()) {
@@ -218,20 +346,44 @@ public class ConfigBase {
             // ensure that field has property string
             String confKey = f.getName();
             String confVal = props.getProperty(confKey, props.getProperty(anno.varType().getPrefix() + confKey));
-            if (Strings.isNullOrEmpty(confVal)) {
+            if (confVal == null) {
                 continue;
             }
 
-            setConfigField(f, confVal);
+            try {
+                // Regex validation must run at startup too; a bad masking rule cannot reach query rendering.
+                if (anno.callback() == RegexConfHandler.class) {
+                    new RegexConfHandler().handle(f, confVal);
+                    continue;
+                }
+                // Other runtime callbacks can have side effects; only pure validators run at startup.
+                if (anno.callback() == OptionsConfHandler.class) {
+                    confVal = OptionsConfHandler.checkedOption(f, confVal);
+                }
+                if (confVal.isEmpty()) {
+                    continue;
+                }
+                setConfigField(f, confVal);
+            } catch (Exception e) {
+                String msg = String.format("Failed to set config, name: %s, value: %s", f.getName(), confVal);
+                throw new IllegalArgumentException(msg, e);
+            }
         }
     }
 
     private static void setConfigField(Field f, String confVal) throws Exception {
         confVal = confVal.trim();
+        ConfField bounds = f.getAnnotation(ConfField.class);
+        NumericRange.check(f.getName(), confVal, bounds.minValue(), bounds.maxValue());
 
         String[] sa = confVal.split(",");
         for (int i = 0; i < sa.length; i++) {
             sa[i] = sa[i].trim();
+        }
+        if (Strings.isNullOrEmpty(confVal)) {
+            // if confVal is empty, confVal.split(",") will be [""]
+            // so reset it with an empty array
+            sa = new String[0];
         }
 
         // set config field
@@ -324,9 +476,21 @@ public class ConfigBase {
         }
 
         try {
+            // Reject invalid values before a callback can change a pool or another live resource.
+            NumericRange.check(key, value, anno.minValue(), anno.maxValue());
             anno.callback().newInstance().handle(field, value);
         } catch (Exception e) {
             throw new ConfigException("Failed to set config '" + key + "'. err: " + e.getMessage());
+        }
+
+        String callbackClassString = anno.callbackClassString();
+        if (!Strings.isNullOrEmpty(callbackClassString)) {
+            try {
+                ConfHandler confHandler = (ConfHandler) Class.forName(anno.callbackClassString()).newInstance();
+                confHandler.handle(field, value);
+            } catch (Exception e) {
+                throw new ConfigException("Failed to set config '" + key + "'. err: " + e.getMessage());
+            }
         }
 
         LOG.info("set config {} to {}", key, value);
@@ -364,7 +528,14 @@ public class ConfigBase {
             if (matcher == null || matcher.match(confKey)) {
                 List<String> config = Lists.newArrayList();
                 config.add(confKey);
-                config.add(getConfValue(f));
+                String value = getConfValue(f);
+                // For compatibility, this PR #32933 change the log dir's config logic,
+                // and deprecate the `sys_log_dir` config.
+                if (confKey.equals("sys_log_dir") && Strings.isNullOrEmpty(value)) {
+                    value = System.getenv("DORIS_HOME") + "/log";
+                }
+                value = maskIfSensitive(f, value);
+                config.add(value);
                 config.add(f.getType().getSimpleName());
                 config.add(String.valueOf(confField.mutable()));
                 config.add(String.valueOf(confField.masterOnly()));
@@ -391,17 +562,34 @@ public class ConfigBase {
             throws IOException {
         File file = new File(customConfFile);
         if (!file.exists()) {
+            file.getParentFile().mkdirs();
             file.createNewFile();
-        } else if (resetPersist) {
-            // clear the customConfFile content
-            try (PrintWriter writer = new PrintWriter(file)) {
-                writer.print("");
+        }
+        Properties props = new Properties();
+        String auditPolicy;
+        String persistedHttpToken = null;
+        try (FileReader fr = new FileReader(file)) {
+            props.load(fr);
+            auditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+            persistedHttpToken = props.getProperty("http_token");
+        } catch (IllegalArgumentException e) {
+            if (!resetPersist) {
+                throw e;
             }
+            // Reset must still repair an invalid overlay. Keep the opt-in from the last readable version.
+            LOG.warn("Resetting malformed custom configuration", e);
+            auditPolicy = lastReadableCustomAuditPolicy;
+            persistedHttpToken = lastReadableCustomHttpToken;
         }
 
-        Properties props = new Properties();
-        try (FileReader fr = new FileReader(customConfFile)) {
-            props.load(fr);
+        if (resetPersist) {
+            props.clear();
+            if (auditPolicy != null) {
+                props.setProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON, auditPolicy);
+            }
+            if (persistedHttpToken != null) {
+                props.setProperty("http_token", persistedHttpToken);
+            }
         }
 
         for (Map.Entry<String, String> entry : customConf.entrySet()) {
@@ -413,6 +601,8 @@ public class ConfigBase {
                     + "You can modify this file manually, and the configurations in this file\n"
                     + "will overwrite the configurations in fe.conf");
         }
+        lastReadableCustomAuditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+        lastReadableCustomHttpToken = props.getProperty("http_token");
     }
 
     public static int getConfigNumByVariableAnnotation(VariableAnnotation type) {
@@ -427,5 +617,46 @@ public class ConfigBase {
             }
         }
         return num;
+    }
+
+    private static String resolvePropertyValue(Properties props, String key) throws Exception {
+        String raw = props.getProperty(key);
+        if (raw == null) {
+            return "";
+        }
+        Properties single = new Properties();
+        single.setProperty(key, raw);
+        replacedByEnv(single);
+        return single.getProperty(key).trim();
+    }
+
+    // Reads a single string config from fe.conf overlaid by fe_custom.conf without mutating
+    // unrelated runtime configs, matching startup precedence (non-empty custom value overrides base).
+    public static synchronized String readEffectiveConfigValue(String key) throws Exception {
+        if (Strings.isNullOrEmpty(confFile)) {
+            throw new IOException("FE config file path is not initialized");
+        }
+        Properties baseProps = new Properties();
+        try (FileReader fr = new FileReader(confFile)) {
+            baseProps.load(fr);
+        }
+        String value = resolvePropertyValue(baseProps, key);
+        if (!Strings.isNullOrEmpty(customConfFile)) {
+            Properties customProps = new Properties();
+            try (BufferedReader br = Files.newBufferedReader(Paths.get(customConfFile), Charset.defaultCharset())) {
+                customProps.load(br);
+                String customValue = resolvePropertyValue(customProps, key);
+                if (!customValue.isEmpty()) {
+                    value = customValue;
+                }
+            } catch (NoSuchFileException e) {
+                // Optional custom overlay does not exist.
+            }
+            if ("http_token".equals(key)) {
+                // A removed overlay must not be restored by a later reset.
+                lastReadableCustomHttpToken = customProps.getProperty(key);
+            }
+        }
+        return value;
     }
 }

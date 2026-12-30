@@ -25,6 +25,7 @@ import org.apache.doris.monitor.jvm.JvmStats.Threads;
 
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Snapshot;
+import com.google.gson.JsonPrimitive;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -132,7 +133,8 @@ public class JsonMetricVisitor extends MetricVisitor {
                 if (i++ > 0) {
                     sb.append(",\n");
                 }
-                sb.append("\t\t\"").append(label.getKey()).append("\":\"").append(label.getValue()).append("\"");
+                sb.append("\t\t").append(new JsonPrimitive(label.getKey())).append(':')
+                        .append(new JsonPrimitive(String.valueOf(label.getValue())));
             }
         }
         sb.append("\n\t},\n");
@@ -160,6 +162,24 @@ public class JsonMetricVisitor extends MetricVisitor {
             }
         }
         final String fullName = prefix + String.join("_", names);
+        appendHistogram(fullName, histogram, tags);
+    }
+
+    @Override
+    public void visitHistogram(String prefix, String name, Histogram histogram, List<MetricLabel> labels) {
+        if (histogramOrdinal++ == 0) {
+            sb.append(",\n");
+        }
+
+        final String fullName = prefix + name.replace('.', '_');
+        List<String> tags = new ArrayList<>();
+        for (MetricLabel label : labels) {
+            tags.add(String.format("\"%s\":\"%s\"", label.getKey(), label.getValue()));
+        }
+        appendHistogram(fullName, histogram, tags);
+    }
+
+    private void appendHistogram(String fullName, Histogram histogram, List<String> tags) {
         Snapshot snapshot = histogram.getSnapshot();
         setHistogramJsonMetric(sb, fullName, "\"quantile\":\"0.75\"", tags, snapshot.get75thPercentile());
         setHistogramJsonMetric(sb, fullName, "\"quantile\":\"0.95\"", tags, snapshot.get95thPercentile());
@@ -192,7 +212,7 @@ public class JsonMetricVisitor extends MetricVisitor {
     }
 
     @Override
-    public void getNodeInfo() {
+    public void visitNodeInfo() {
         if (Env.getCurrentEnv().isMaster()) {
             setNodeInfo(sb, "node_info", "is_master", null, 1, false);
         }
@@ -206,6 +226,11 @@ public class JsonMetricVisitor extends MetricVisitor {
                 Env.getCurrentSystemInfo().getDecommissionedBackendIds().size(), false);
         setNodeInfo(sb, "node_info", "be_node_num", "dead",
                 Env.getCurrentEnv().getBrokerMgr().getAllBrokers().stream().filter(b -> !b.isAlive).count(), true);
+    }
+
+    @Override
+    public void visitCloudTableStats() {
+        return;
     }
 
     private void setNodeInfo(StringBuilder sb, String metric, String type,
@@ -226,6 +251,11 @@ public class JsonMetricVisitor extends MetricVisitor {
         if (!lastMetric) {
             sb.append(",\n");
         }
+    }
+
+    @Override
+    public void visitWorkloadGroup() {
+        return;
     }
 
     @Override

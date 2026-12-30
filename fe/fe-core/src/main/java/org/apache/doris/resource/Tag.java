@@ -29,6 +29,7 @@ import com.google.gson.annotations.SerializedName;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -66,6 +67,22 @@ public class Tag implements Writable {
     public static final String VALUE_DEFAULT_TAG = "default";
     public static final String VALUE_INVALID_TAG = "invalid";
 
+    public static final String CLOUD_CLUSTER_NAME = "cloud_cluster_name";
+    public static final String CLOUD_CLUSTER_ID = "cloud_cluster_id";
+    public static final String CLOUD_UNIQUE_ID = "cloud_unique_id";
+    public static final String CLOUD_CLUSTER_STATUS = "cloud_cluster_status";
+    public static final String CLOUD_CLUSTER_PUBLIC_ENDPOINT = "cloud_cluster_public_endpoint";
+    public static final String CLOUD_CLUSTER_PRIVATE_ENDPOINT = "cloud_cluster_private_endpoint";
+
+    public static final String PUBLIC_ENDPOINT = "public_endpoint";
+    public static final String PRIVATE_ENDPOINT = "private_endpoint";
+
+    public static final String COMPUTE_GROUP_NAME = "compute_group_name";
+
+    public static final String VALUE_DEFAULT_COMPUTE_GROUP_NAME = "default_compute_group";
+
+    public static final String WORKLOAD_GROUP = "workload_group";
+
     public static final ImmutableSet<String> RESERVED_TAG_TYPE = ImmutableSet.of(
             TYPE_ROLE, TYPE_FUNCTION, TYPE_LOCATION);
     public static final ImmutableSet<String> RESERVED_TAG_VALUES = ImmutableSet.of(
@@ -73,6 +90,7 @@ public class Tag implements Writable {
             VALUE_MIX, VALUE_DEFAULT_CLUSTER);
     private static final String TAG_TYPE_REGEX = "^[a-z][a-z0-9_]{0,32}$";
     private static final String TAG_VALUE_REGEX = "^[a-zA-Z][a-zA-Z0-9_]{0,32}$";
+    private static final String ENDPOINT_REGEX = "^[a-zA-Z0-9.-]+(:[0-9]+)?$";
 
 
     public static final Tag DEFAULT_BACKEND_TAG;
@@ -99,8 +117,17 @@ public class Tag implements Writable {
         if (!type.matches(TAG_TYPE_REGEX)) {
             throw new AnalysisException("Invalid tag type format: " + type);
         }
-        if (!value.matches(TAG_VALUE_REGEX)) {
+
+        // if type is an endpoint type, value must be a valid endpoint
+        if (type.equalsIgnoreCase(PUBLIC_ENDPOINT) || type.equalsIgnoreCase(PRIVATE_ENDPOINT)) {
+            if (!value.matches(ENDPOINT_REGEX)) {
+                throw new AnalysisException("Invalid " + type + " value format: " + value);
+            }
+        } else if (!value.matches(TAG_VALUE_REGEX)) {
             throw new AnalysisException("Invalid tag value format: " + value);
+        }
+        if (TYPE_ROLE.equals(type) && validNodeRoleTag(value)) {
+            value = value.toLowerCase(Locale.ROOT);
         }
         return new Tag(type, value);
     }
@@ -111,7 +138,7 @@ public class Tag implements Writable {
 
     // only support be and cn node role tag for be.
     public static boolean validNodeRoleTag(String value) {
-        return value != null && (value.equals(VALUE_MIX) || value.equals(VALUE_COMPUTATION));
+        return value != null && (VALUE_MIX.equalsIgnoreCase(value) || VALUE_COMPUTATION.equalsIgnoreCase(value));
     }
 
     public String toKey() {

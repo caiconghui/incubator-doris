@@ -19,20 +19,24 @@ package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.qe.SessionVariable;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 /**
  * struct literal
  */
 public class StructLiteral extends Literal {
+    public static final String COL_PREFIX = "col";
 
     private final List<Literal> fields;
 
@@ -42,8 +46,20 @@ public class StructLiteral extends Literal {
     }
 
     public StructLiteral(List<Literal> fields) {
-        super(computeDataType(fields));
-        this.fields = ImmutableList.copyOf(fields);
+        this(fields, computeDataType(fields));
+    }
+
+    /**
+     * create Struct Literal with fields and datatype
+     */
+    public StructLiteral(List<Literal> fields, DataType dataType) {
+        super(dataType);
+        this.fields = ImmutableList.copyOf(Objects.requireNonNull(fields, "fields should not be null"));
+        Preconditions.checkArgument(dataType instanceof StructType,
+                "dataType should be StructType, but we meet %s", dataType);
+        Preconditions.checkArgument(fields.size() == ((StructType) dataType).getFields().size(),
+                "fields size is not same with dataType size. %s vs %s",
+                fields.size(), ((StructType) dataType).getFields().size());
     }
 
     @Override
@@ -52,9 +68,35 @@ public class StructLiteral extends Literal {
     }
 
     @Override
+    protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
+        return uncheckedCastTo(targetType, SessionVariable.enableStrictCast());
+    }
+
+    @Override
+    protected Expression uncheckedCastTo(DataType targetType, boolean strictCast) throws AnalysisException {
+        if (this.dataType.equals(targetType)) {
+            return this;
+        } else if (targetType instanceof StructType) {
+            // we should pass dataType to constructor because arguments maybe empty
+            if (((StructType) targetType).getFields().size() != this.fields.size()) {
+                return super.uncheckedCastTo(targetType);
+            }
+            ImmutableList.Builder<Literal> newLiterals = ImmutableList.builder();
+            for (int i = 0; i < fields.size(); i++) {
+                newLiterals.add((Literal) fields.get(i)
+                        .checkedCastWithStrictChecking(
+                                ((StructType) targetType).getFields().get(i).getDataType(), strictCast));
+            }
+            return new StructLiteral(newLiterals.build(), targetType);
+        } else {
+            return super.uncheckedCastTo(targetType);
+        }
+    }
+
+    @Override
     public LiteralExpr toLegacyLiteral() {
         try {
-            return new org.apache.doris.analysis.StructLiteral(
+            return new org.apache.doris.analysis.StructLiteral(dataType.toCatalogDataType(),
                     fields.stream().map(Literal::toLegacyLiteral).toArray(LiteralExpr[]::new)
             );
         } catch (Exception e) {
@@ -78,8 +120,8 @@ public class StructLiteral extends Literal {
     }
 
     @Override
-    public int hashCode() {
-        return Objects.hash(super.hashCode(), fields);
+    protected int computeHashCode() {
+        return Objects.hash(super.computeHashCode(), fields);
     }
 
     @Override
@@ -88,8 +130,19 @@ public class StructLiteral extends Literal {
     }
 
     @Override
-    public String toSql() {
-        return "{" + fields.stream().map(Literal::toSql).collect(Collectors.joining(",")) + "}";
+    public String computeToSql() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("STRUCT(");
+        for (int i = 0; i < fields.size(); i++) {
+            if (i != 0) {
+                sb.append(",");
+            }
+            sb.append("'").append(((StructType) dataType).getFields().get(i).getName()).append("'");
+            sb.append(":");
+            sb.append(fields.get(i).toSql());
+        }
+        sb.append(")");
+        return sb.toString();
     }
 
     @Override
@@ -97,11 +150,31 @@ public class StructLiteral extends Literal {
         return visitor.visitStructLiteral(this, context);
     }
 
-    private static StructType computeDataType(List<Literal> fields) {
+    public static StructType constructStructType(List<DataType> fieldTypes) {
         ImmutableList.Builder<StructField> structFields = ImmutableList.builder();
-        for (int i = 0; i < fields.size(); i++) {
-            structFields.add(new StructField(String.valueOf(i + 1), fields.get(i).getDataType(), true, ""));
+        for (int i = 0; i < fieldTypes.size(); i++) {
+            structFields.add(new StructField(COL_PREFIX + (i + 1), fieldTypes.get(i), true, ""));
         }
         return new StructType(structFields.build());
+    }
+
+    /**
+     * Infer a struct type from its field expressions.
+     */
+    public static StructType computeDataType(List<? extends Expression> fields) {
+        ImmutableList.Builder<StructField> structFields = ImmutableList.builder();
+        for (int i = 0; i < fields.size(); i++) {
+            Expression field = fields.get(i);
+            structFields.add(new StructField(COL_PREFIX + (i + 1), field.getDataType(),
+                    computeFieldNullable(field), ""));
+        }
+        return new StructType(structFields.build());
+    }
+
+    /** Infer field nullability for struct constructors. */
+    public static boolean computeFieldNullable(Expression field) {
+        // Strict cast changes failure behavior, not the physical result column. Preserve the cast's
+        // nullable type so FunctionStruct never inserts ColumnNullable into a required child column.
+        return field.nullable();
     }
 }

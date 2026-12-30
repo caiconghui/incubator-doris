@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions;
 
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.UnaryNode;
+import org.apache.doris.nereids.trees.expressions.typecoercion.TypeCheckResult;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 
@@ -46,32 +47,41 @@ public class WindowExpression extends Expression {
 
     private final Optional<WindowFrame> windowFrame;
 
+    // this isSkew flag is used in LogicalWindowToPhysicalWindow,
+    // In LogicalWindowToPhysicalWindow, this information is passed to DistributedSpecHash
+    // After this, the isSkew in WindowExpression becomes useless
+    private final boolean isSkew;
+
     /** constructor of Window*/
     public WindowExpression(Expression function, List<Expression> partitionKeys, List<OrderExpression> orderKeys) {
-        super(new ImmutableList.Builder<Expression>()
-                .add(function)
-                .addAll(partitionKeys)
-                .addAll(orderKeys)
-                .build());
-        this.function = function;
-        this.partitionKeys = ImmutableList.copyOf(partitionKeys);
-        this.orderKeys = ImmutableList.copyOf(orderKeys);
-        this.windowFrame = Optional.empty();
+        this(function, partitionKeys, orderKeys, null);
     }
 
     /** constructor of Window*/
     public WindowExpression(Expression function, List<Expression> partitionKeys, List<OrderExpression> orderKeys,
-                            WindowFrame windowFrame) {
+            WindowFrame windowFrame) {
+        this(function, partitionKeys, orderKeys, windowFrame, false);
+    }
+
+    /** constructor of Window*/
+    public WindowExpression(Expression function, List<Expression> partitionKeys, List<OrderExpression> orderKeys,
+            boolean isSkew) {
+        this(function, partitionKeys, orderKeys, null, isSkew);
+    }
+
+    /** constructor of Window*/
+    public WindowExpression(Expression function, List<Expression> partitionKeys, List<OrderExpression> orderKeys,
+                            WindowFrame windowFrame, boolean isSkew) {
         super(new ImmutableList.Builder<Expression>()
                 .add(function)
                 .addAll(partitionKeys)
                 .addAll(orderKeys)
-                .add(windowFrame)
                 .build());
         this.function = function;
         this.partitionKeys = ImmutableList.copyOf(partitionKeys);
         this.orderKeys = ImmutableList.copyOf(orderKeys);
-        this.windowFrame = Optional.of(Objects.requireNonNull(windowFrame));
+        this.windowFrame = Optional.ofNullable(windowFrame);
+        this.isSkew = isSkew;
     }
 
     public Expression getFunction() {
@@ -84,7 +94,7 @@ public class WindowExpression extends Expression {
      */
     public List<Expression> getExpressionsInWindowSpec() {
         List<Expression> expressions = Lists.newArrayList();
-        expressions.addAll(function.children());
+        expressions.addAll(SessionVarGuardExpr.getSessionVarGuardChild(function).children());
         expressions.addAll(partitionKeys);
         expressions.addAll(orderKeys.stream()
                 .map(UnaryNode::child)
@@ -105,23 +115,29 @@ public class WindowExpression extends Expression {
     }
 
     public WindowExpression withWindowFrame(WindowFrame windowFrame) {
-        return new WindowExpression(function, partitionKeys, orderKeys, windowFrame);
+        return new WindowExpression(function, partitionKeys, orderKeys, windowFrame, isSkew);
     }
 
     public WindowExpression withOrderKeys(List<OrderExpression> orderKeys) {
-        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame))
-                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys));
+        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame, isSkew))
+                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys, isSkew));
     }
 
     public WindowExpression withPartitionKeysOrderKeys(
             List<Expression> partitionKeys, List<OrderExpression> orderKeys) {
-        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame))
-                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys));
+        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame, isSkew))
+                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys, isSkew));
     }
 
     public WindowExpression withFunction(Expression function) {
-        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame))
-                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys));
+        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame, isSkew))
+                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys, isSkew));
+    }
+
+    public WindowExpression withFunctionPartitionKeysOrderKeys(Expression function,
+            List<Expression> partitionKeys, List<OrderExpression> orderKeys) {
+        return windowFrame.map(frame -> new WindowExpression(function, partitionKeys, orderKeys, frame, isSkew))
+                .orElseGet(() -> new WindowExpression(function, partitionKeys, orderKeys, isSkew));
     }
 
     @Override
@@ -131,7 +147,7 @@ public class WindowExpression extends Expression {
 
     @Override
     public WindowExpression withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() >= 1);
+        Preconditions.checkArgument(!children.isEmpty());
         int index = 0;
         Expression func = children.get(index);
         index += 1;
@@ -145,9 +161,12 @@ public class WindowExpression extends Expression {
         index += this.orderKeys.size();
 
         if (index < children.size()) {
-            return new WindowExpression(func, partitionKeys, orderKeys, (WindowFrame) children.get(index));
+            return new WindowExpression(func, partitionKeys, orderKeys, (WindowFrame) children.get(index), isSkew);
         }
-        return new WindowExpression(func, partitionKeys, orderKeys);
+        if (windowFrame.isPresent()) {
+            return new WindowExpression(func, partitionKeys, orderKeys, windowFrame.get(), isSkew);
+        }
+        return new WindowExpression(func, partitionKeys, orderKeys, isSkew);
     }
 
     @Override
@@ -162,16 +181,17 @@ public class WindowExpression extends Expression {
         return Objects.equals(function, window.function)
             && Objects.equals(partitionKeys, window.partitionKeys)
             && Objects.equals(orderKeys, window.orderKeys)
-            && Objects.equals(windowFrame, window.windowFrame);
+            && Objects.equals(windowFrame, window.windowFrame)
+            && isSkew == window.isSkew;
     }
 
     @Override
-    public int hashCode() {
+    public int computeHashCode() {
         return Objects.hash(function, partitionKeys, orderKeys, windowFrame);
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         StringBuilder sb = new StringBuilder();
         sb.append(function.toSql()).append(" OVER(");
         if (!partitionKeys.isEmpty()) {
@@ -189,9 +209,27 @@ public class WindowExpression extends Expression {
     }
 
     @Override
+    public String shapeInfo() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(function.shapeInfo()).append(" OVER(");
+        if (!partitionKeys.isEmpty()) {
+            sb.append("PARTITION BY ").append(partitionKeys.stream()
+                    .map(Expression::shapeInfo)
+                    .collect(Collectors.joining(", ", "", " ")));
+        }
+        if (!orderKeys.isEmpty()) {
+            sb.append("ORDER BY ").append(orderKeys.stream()
+                    .map(OrderExpression::shapeInfo)
+                    .collect(Collectors.joining(", ", "", " ")));
+        }
+        windowFrame.ifPresent(wf -> sb.append(wf.toSql()));
+        return sb.toString().trim() + ")";
+    }
+
+    @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();
-        sb.append(function).append(" WindowSpec(");
+        sb.append("WindowExpression(").append(function).append(" spec(");
         if (!partitionKeys.isEmpty()) {
             sb.append("PARTITION BY ").append(partitionKeys.stream()
                     .map(Expression::toString)
@@ -203,6 +241,26 @@ public class WindowExpression extends Expression {
                     .collect(Collectors.joining(", ", "", " ")));
         }
         windowFrame.ifPresent(wf -> sb.append(wf.toSql()));
+        sb.append("))");
+        sb.append(isSkew ? " skew" : "");
+        return sb.toString().trim();
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(function.toDigest()).append(" OVER (");
+        if (!partitionKeys.isEmpty()) {
+            sb.append("PARTITION BY ").append(partitionKeys.stream()
+                    .map(Expression::toDigest)
+                    .collect(Collectors.joining(", ", "", " ")));
+        }
+        if (!orderKeys.isEmpty()) {
+            sb.append("ORDER BY ").append(orderKeys.stream()
+                    .map(OrderExpression::toDigest)
+                    .collect(Collectors.joining(", ", "", " ")));
+        }
+        windowFrame.ifPresent(wf -> sb.append(" ").append(wf.toDigest()));
         return sb.toString().trim() + ")";
     }
 
@@ -214,5 +272,21 @@ public class WindowExpression extends Expression {
     @Override
     public DataType getDataType() throws UnboundException {
         return function.getDataType();
+    }
+
+    @Override
+    protected TypeCheckResult checkInputDataTypesInternal() {
+        for (Expression key : partitionKeys) {
+            DataType type = key.getDataType();
+            if (!type.allowsKeyUse(DataType.KeyUse.GROUP_EQUALITY)) {
+                return new TypeCheckResult(false,
+                        "window PARTITION BY does not support type " + type.toSql());
+            }
+        }
+        return TypeCheckResult.SUCCESS;
+    }
+
+    public boolean isSkew() {
+        return isSkew;
     }
 }

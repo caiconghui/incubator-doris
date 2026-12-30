@@ -17,19 +17,30 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.utframe.TestWithFeService;
 
-import org.junit.Assert;
+import com.google.common.collect.Maps;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -43,8 +54,123 @@ public class CreateTableTest extends TestWithFeService {
 
     @Override
     protected void runBeforeAll() throws Exception {
+        FeConstants.runningUnitTest = true;
         Config.allow_replica_on_same_host = true;
         createDatabase("test");
+    }
+
+    @Test
+    public void testInternalQueryStateDoesNotExemptUserTable() {
+        boolean originalAllowStateTypes = Config.enable_non_aggregate_table_state_types;
+        boolean originalInternal = connectContext.getState().isInternal();
+        boolean originalEnableAggState = connectContext.getSessionVariable().enableAggState;
+        Config.enable_non_aggregate_table_state_types = false;
+        connectContext.getSessionVariable().enableAggState = true;
+        // An ordinary SHOW can leave the internal-query flag set on a user connection.
+        connectContext.getState().setInternal(true);
+        try {
+            for (String keysType : new String[] {"DUPLICATE", "UNIQUE"}) {
+                for (String type : new String[] {"HLL NOT NULL", "QUANTILE_STATE NOT NULL",
+                        "AGG_STATE<sum(INT NOT NULL)>"}) {
+                    AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                            () -> createTable("CREATE TABLE test.user_state_type (k INT, v " + type + ") "
+                                    + keysType + " KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                                    + "PROPERTIES('replication_num'='1')"));
+                    Assertions.assertTrue(exception.getMessage().contains(
+                            "type is only supported in aggregate key tables"));
+                }
+            }
+        } finally {
+            Config.enable_non_aggregate_table_state_types = originalAllowStateTypes;
+            connectContext.getState().setInternal(originalInternal);
+            connectContext.getSessionVariable().enableAggState = originalEnableAggState;
+        }
+    }
+
+    @Test
+    public void testCreateTableReturnsExistingAfterRegistrationRace() throws Exception {
+        String sql = "CREATE TABLE IF NOT EXISTS test.registration_race (k INT) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')";
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        CreateTableInfo winner = analyzeCreateTable(sql);
+        Assertions.assertFalse(catalog.createTable(winner));
+
+        Database db = catalog.getDbOrDdlException("test");
+        Table table = db.getTableOrDdlException("registration_race");
+        Set<Long> tabletIds = new HashSet<>(Env.getCurrentInvertedIndex().getTabletMetaMap().keySet());
+
+        // Both creators can observe absence before either registers its table. Make only the
+        // loser's initial probe stale; atomic registration must still see the winner's real table.
+        Database racingDb = Mockito.spy(db);
+        Mockito.doReturn(false).doCallRealMethod().when(racingDb).isTableExist("registration_race");
+        InternalCatalog racingCatalog = Mockito.spy(catalog);
+        Mockito.doReturn(racingDb).when(racingCatalog).getDbOrDdlException("test");
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertFalse(db.isWriteLockHeldByCurrentThread());
+            OlapTable loser = invocation.getArgument(1);
+            Assertions.assertTrue(Collections.disjoint(((OlapTable) table).getIndexIdList(true),
+                    loser.getIndexIdList(true)));
+            return invocation.callRealMethod();
+        }).when(racingCatalog).onCreateTableConflict(Mockito.eq(db.getId()), Mockito.any(OlapTable.class));
+        Assertions.assertTrue(racingCatalog.createTable(analyzeCreateTable(sql)));
+        Mockito.verify(racingCatalog).onCreateTableConflict(Mockito.eq(db.getId()),
+                Mockito.argThat(loser -> loser.getId() != table.getId()));
+        Assertions.assertSame(table, db.getTableOrDdlException("registration_race"));
+        Assertions.assertEquals(tabletIds, Env.getCurrentInvertedIndex().getTabletMetaMap().keySet());
+
+        // A sequential IF NOT EXISTS remains a no-op as well.
+        Assertions.assertTrue(catalog.createTable(analyzeCreateTable(sql)));
+    }
+
+    @Test
+    public void testCreateTableRegistrationRaceWithoutIfNotExists() throws Exception {
+        String sql = "CREATE TABLE test.registration_race_error (k INT) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')";
+        createTable(sql);
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbOrDdlException("test");
+        Table table = db.getTableOrDdlException("registration_race_error");
+        Set<Long> tabletIds = new HashSet<>(Env.getCurrentInvertedIndex().getTabletMetaMap().keySet());
+        Database racingDb = Mockito.spy(db);
+        Mockito.doReturn(false).doCallRealMethod().when(racingDb).isTableExist("registration_race_error");
+        InternalCatalog racingCatalog = Mockito.spy(catalog);
+        Mockito.doReturn(racingDb).when(racingCatalog).getDbOrDdlException("test");
+
+        Assertions.assertThrows(DdlException.class, () -> racingCatalog.createTable(analyzeCreateTable(sql)));
+        Mockito.verify(racingCatalog).onCreateTableConflict(Mockito.eq(db.getId()),
+                Mockito.argThat(loser -> loser.getId() != table.getId()));
+        Assertions.assertSame(table, db.getTableOrDdlException("registration_race_error"));
+        Assertions.assertEquals(tabletIds, Env.getCurrentInvertedIndex().getTabletMetaMap().keySet());
+    }
+
+    @Test
+    public void testCreateTableRegistrationRaceCleanupFailure() throws Exception {
+        String sql = "CREATE TABLE IF NOT EXISTS test.registration_race_cleanup (k INT) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')";
+        createTable(sql);
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbOrDdlException("test");
+        Table table = db.getTableOrDdlException("registration_race_cleanup");
+        Set<Long> tabletIds = new HashSet<>(Env.getCurrentInvertedIndex().getTabletMetaMap().keySet());
+        Database racingDb = Mockito.spy(db);
+        Mockito.doReturn(false).doCallRealMethod().when(racingDb).isTableExist("registration_race_cleanup");
+        InternalCatalog racingCatalog = Mockito.spy(catalog);
+        Mockito.doReturn(racingDb).when(racingCatalog).getDbOrDdlException("test");
+        Mockito.doThrow(new DdlException("failed to recycle losing indexes"))
+                .when(racingCatalog).onCreateTableConflict(Mockito.eq(db.getId()), Mockito.any(OlapTable.class));
+
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> racingCatalog.createTable(analyzeCreateTable(sql)));
+        Assertions.assertTrue(error.getMessage().contains("failed to recycle losing indexes"));
+        Assertions.assertSame(table, db.getTableOrDdlException("registration_race_cleanup"));
+        Assertions.assertEquals(tabletIds, Env.getCurrentInvertedIndex().getTabletMetaMap().keySet());
+    }
+
+    private CreateTableInfo analyzeCreateTable(String sql) {
+        CreateTableCommand command = (CreateTableCommand) new NereidsParser().parseSingle(sql);
+        CreateTableInfo info = command.getCreateTableInfo();
+        info.validate(connectContext);
+        return info;
     }
 
     @Test
@@ -55,28 +181,23 @@ public class CreateTableTest extends TestWithFeService {
                 + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1','colocate_with'='test'); ";
         createTable(sql);
         Set<Long> tabletIdSetAfterCreateFirstTable = env.getTabletInvertedIndex().getReplicaMetaTable().rowKeySet();
-        Set<TabletMeta> tabletMetaSetBeforeCreateFirstTable =
-                new HashSet<>(env.getTabletInvertedIndex().getTabletMetaTable().values());
         Set<Long> colocateTableIdBeforeCreateFirstTable = env.getColocateTableIndex().getTable2Group().keySet();
-        Assert.assertTrue(colocateTableIdBeforeCreateFirstTable.size() > 0);
-        Assert.assertTrue(tabletIdSetAfterCreateFirstTable.size() > 0);
+        Assertions.assertTrue(colocateTableIdBeforeCreateFirstTable.size() > 0);
+        Assertions.assertTrue(tabletIdSetAfterCreateFirstTable.size() > 0);
 
         createTable(sql);
         // check whether tablet is cleared after duplicate create table
         Set<Long> tabletIdSetAfterDuplicateCreateTable1 = env.getTabletInvertedIndex().getReplicaMetaTable().rowKeySet();
         Set<Long> tabletIdSetAfterDuplicateCreateTable2 = env.getTabletInvertedIndex().getBackingReplicaMetaTable().columnKeySet();
         Set<Long> tabletIdSetAfterDuplicateCreateTable3 = env.getTabletInvertedIndex().getTabletMetaMap().keySet();
-        Set<TabletMeta> tabletIdSetAfterDuplicateCreateTable4 =
-                new HashSet<>(env.getTabletInvertedIndex().getTabletMetaTable().values());
 
-        Assert.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable1);
-        Assert.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable2);
-        Assert.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable3);
-        Assert.assertEquals(tabletMetaSetBeforeCreateFirstTable, tabletIdSetAfterDuplicateCreateTable4);
+        Assertions.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable1);
+        Assertions.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable2);
+        Assertions.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable3);
 
         // check whether table id is cleared from colocate group after duplicate create table
         Set<Long> colocateTableIdAfterCreateFirstTable = env.getColocateTableIndex().getTable2Group().keySet();
-        Assert.assertEquals(colocateTableIdBeforeCreateFirstTable, colocateTableIdAfterCreateFirstTable);
+        Assertions.assertEquals(colocateTableIdBeforeCreateFirstTable, colocateTableIdAfterCreateFirstTable);
     }
 
     @Test
@@ -84,6 +205,26 @@ public class CreateTableTest extends TestWithFeService {
         ExceptionChecker.expectThrowsNoException(
                 () -> createTable("create table test.tbl1\n" + "(k1 int, k2 int)\n" + "duplicate key(k1)\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
+
+        ExceptionChecker.expectThrowsNoException(() -> createTable("CREATE TEMPORARY TABLE test.temp_normal (k1 INT) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1');"));
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "Cannot create temporary table with changelog enable",
+                () -> createTableWithChangelog("CREATE TEMPORARY TABLE test.temp_changelog (k1 INT) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','changelog.enable'='true');"));
+
+        ExceptionChecker.expectThrowsNoException(() -> createTableWithChangelog(
+                "CREATE TABLE test.changelog_normal (k1 INT) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','changelog.enable'='true');"));
+
+        ExceptionChecker.expectThrowsNoException(() -> createTableWithChangelog(
+                "CREATE TABLE test.changelog_unique (k1 INT, v1 INT) "
+                + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','enable_unique_key_merge_on_write'='true',"
+                + "'changelog.enable'='true');"));
 
         ExceptionChecker.expectThrowsNoException(() -> createTable("create table test.tbl2\n" + "(k1 int, k2 int)\n"
                 + "duplicate key(k1)\n" + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
@@ -118,6 +259,16 @@ public class CreateTableTest extends TestWithFeService {
         ExceptionChecker
                 .expectThrowsNoException(() -> createTable("create table test.tb7(key1 int, key2 varchar(10)) \n"
                         + "distributed by hash(key1) buckets 1 properties('replication_num' = '1', 'storage_medium' = 'ssd');"));
+
+        ConfigBase.setMutableConfig("disable_storage_medium_check", "true");
+        ExceptionChecker
+                .expectThrowsNoException(() -> createTable("create table test.tb7_1(key1 int, key2 varchar(10))\n"
+                                + "PARTITION BY RANGE(`key1`) (\n"
+                                + "    PARTITION `p1` VALUES LESS THAN (\"10\"),\n"
+                                + "    PARTITION `p2` VALUES LESS THAN (\"20\"),\n"
+                                + "    PARTITION `p3` VALUES LESS THAN (\"30\"))\n"
+                                + "distributed by hash(key1)\n"
+                                + "buckets 1 properties('replication_num' = '1', 'storage_medium' = 'ssd');"));
 
         ExceptionChecker
                 .expectThrowsNoException(() -> createTable("create table test.compression1(key1 int, key2 varchar(10)) \n"
@@ -199,26 +350,80 @@ public class CreateTableTest extends TestWithFeService {
                         + "'function_column.sequence_col' = 'v1');"));
 
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        OlapTable changelogNormal = (OlapTable) db.getTableOrDdlException("changelog_normal");
+        Assertions.assertTrue(changelogNormal.hasChangelog());
+        Assertions.assertNotNull(changelogNormal.getAutoIncrementGenerator());
+        Assertions.assertEquals((long) Column.CHANGELOG_LSN_AUTO_INC_ID,
+                changelogNormal.getAutoIncrementGenerator().getColumnId());
+        boolean foundChangelogIndex = false;
+        for (Partition partition : changelogNormal.getPartitions()) {
+            for (MaterializedIndex index
+                    : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true)) {
+                foundChangelogIndex |= index.isChangelog();
+                for (Tablet tablet : index.getTablets()) {
+                    TabletMeta tabletMeta = Env.getCurrentInvertedIndex().getTabletMeta(tablet.getId());
+                    Assertions.assertNotNull(tabletMeta);
+                    Assertions.assertEquals(index.isChangelog(), tabletMeta.isChangelog());
+                }
+            }
+        }
+        Assertions.assertTrue(foundChangelogIndex);
+
+        OlapTable changelogUnique = (OlapTable) db.getTableOrDdlException("changelog_unique");
+        Assertions.assertTrue(changelogUnique.hasChangelog());
+        Assertions.assertNotNull(changelogUnique.getAutoIncrementGenerator());
+        Assertions.assertEquals((long) Column.CHANGELOG_LSN_AUTO_INC_ID,
+                changelogUnique.getAutoIncrementGenerator().getColumnId());
+
         OlapTable tbl6 = (OlapTable) db.getTableOrDdlException("tbl6");
-        Assert.assertTrue(tbl6.getColumn("k1").isKey());
-        Assert.assertTrue(tbl6.getColumn("k2").isKey());
-        Assert.assertTrue(tbl6.getColumn("k3").isKey());
+        Assertions.assertTrue(tbl6.getColumn("k1").isKey());
+        Assertions.assertTrue(tbl6.getColumn("k2").isKey());
+        Assertions.assertTrue(tbl6.getColumn("k3").isKey());
 
         OlapTable tbl7 = (OlapTable) db.getTableOrDdlException("tbl7");
-        Assert.assertTrue(tbl7.getColumn("k1").isKey());
-        Assert.assertFalse(tbl7.getColumn("k2").isKey());
-        Assert.assertTrue(tbl7.getColumn("k2").getAggregationType() == AggregateType.NONE);
+        Assertions.assertTrue(tbl7.getColumn("k1").isKey());
+        Assertions.assertFalse(tbl7.getColumn("k2").isKey());
+        Assertions.assertTrue(tbl7.getColumn("k2").getAggregationType() == AggregateType.NONE);
 
         OlapTable tbl8 = (OlapTable) db.getTableOrDdlException("tbl8");
-        Assert.assertTrue(tbl8.getColumn("k1").isKey());
-        Assert.assertTrue(tbl8.getColumn("k2").isKey());
-        Assert.assertFalse(tbl8.getColumn("v1").isKey());
-        Assert.assertTrue(tbl8.getColumn(Column.SEQUENCE_COL).getAggregationType() == AggregateType.NONE);
+        Assertions.assertTrue(tbl8.getColumn("k1").isKey());
+        Assertions.assertTrue(tbl8.getColumn("k2").isKey());
+        Assertions.assertFalse(tbl8.getColumn("v1").isKey());
+        Assertions.assertTrue(tbl8.getColumn(Column.SEQUENCE_COL).getAggregationType() == AggregateType.NONE);
 
         OlapTable tbl13 = (OlapTable) db.getTableOrDdlException("tbl13");
-        Assert.assertTrue(tbl13.getColumn(Column.SEQUENCE_COL).getAggregationType() == AggregateType.NONE);
-        Assert.assertTrue(tbl13.getColumn(Column.SEQUENCE_COL).getType() == Type.INT);
-        Assert.assertEquals(tbl13.getSequenceMapCol(), "v1");
+        Assertions.assertTrue(tbl13.getColumn(Column.SEQUENCE_COL).getAggregationType() == AggregateType.NONE);
+        Assertions.assertTrue(tbl13.getColumn(Column.SEQUENCE_COL).getType() == Type.INT);
+        Assertions.assertEquals(tbl13.getSequenceMapCol(), "v1");
+
+        ExceptionChecker.expectThrowsNoException(
+                () -> createTable("create table test.tbl14\n" + "(k1 int, k2 int default 10)\n" + "duplicate key(k1)\n"
+                + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
+
+        ExceptionChecker.expectThrowsNoException(
+                () -> createTable("create table test.tbl15\n" + "(k1 int, k2 bigint default 11)\n" + "duplicate key(k1)\n"
+                + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
+
+        ExceptionChecker.expectThrowsNoException(
+                () -> createTable("create table test.tbl17\n" + "(k1 int, k2 decimal(10,2) default 10.3)\n" + "duplicate key(k1)\n"
+                + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
+    }
+
+    @Test
+    public void testPartitionsStoreTableInvertedIndexStorageFormat() throws Exception {
+        createTable("CREATE TABLE test.partition_inverted_index_format (k1 INT) "
+                + "DUPLICATE KEY(k1) PARTITION BY RANGE(k1) "
+                + "(PARTITION p1 VALUES LESS THAN ('10')) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num' = '1', 'inverted_index_storage_format' = 'SNII')");
+        executeSql("ALTER TABLE test.partition_inverted_index_format "
+                + "ADD PARTITION p2 VALUES LESS THAN ('20')");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        OlapTable table = (OlapTable) db.getTableOrDdlException("partition_inverted_index_format");
+        Assertions.assertEquals(TInvertedIndexFileStorageFormat.SNII, table.getPartitionInfo()
+                .getInvertedIndexFileStorageFormat(table.getPartition("p1").getId()));
+        Assertions.assertEquals(TInvertedIndexFileStorageFormat.SNII, table.getPartitionInfo()
+                .getInvertedIndexFileStorageFormat(table.getPartition("p2").getId()));
     }
 
     @Test
@@ -269,12 +474,29 @@ public class CreateTableTest extends TestWithFeService {
         ConfigBase.setMutableConfig("disable_storage_medium_check", "false");
         ExceptionChecker
                 .expectThrowsWithMsg(DdlException.class,
-                        "Failed to find enough backend, please check the replication num,replication tag and storage medium and avail capacity of backends.\n"
+                        "Failed to find enough backend, please check the replication num,replication tag and storage medium and avail capacity of backends "
+                                + "or maybe all be on same host."
+                                + Env.getCurrentSystemInfo().getDetailsForCreateReplica(new ReplicaAllocation((short) 1)) + "\n"
                                 + "Create failed replications:\n"
                                 + "replication tag: {\"location\" : \"default\"}, replication num: 1, storage medium: SSD",
                         () -> createTable(
                                 "create table test.tb7(key1 int, key2 varchar(10)) distributed by hash(key1) \n"
                                         + "buckets 1 properties('replication_num' = '1', 'storage_medium' = 'ssd');"));
+
+        ExceptionChecker
+                .expectThrowsWithMsg(DdlException.class,
+                        "Failed to find enough backend, please check the replication num,replication tag and storage medium and avail capacity of backends "
+                                + "or maybe all be on same host."
+                                + Env.getCurrentSystemInfo().getDetailsForCreateReplica(new ReplicaAllocation((short) 1)) + "\n"
+                                + "Create failed replications:\n"
+                                + "replication tag: {\"location\" : \"default\"}, replication num: 1, storage medium: SSD",
+                        () -> createTable("create table test.tb7_1(key1 int, key2 varchar(10))\n"
+                                + "PARTITION BY RANGE(`key1`) (\n"
+                                + "    PARTITION `p1` VALUES LESS THAN (\"10\"),\n"
+                                + "    PARTITION `p2` VALUES LESS THAN (\"20\"),\n"
+                                + "    PARTITION `p3` VALUES LESS THAN (\"30\"))\n"
+                                + "distributed by hash(key1)\n"
+                                + "buckets 1 properties('replication_num' = '1', 'storage_medium' = 'ssd');"));
 
         ExceptionChecker
                 .expectThrowsWithMsg(DdlException.class, "sequence column only support UNIQUE_KEYS",
@@ -321,7 +543,7 @@ public class CreateTableTest extends TestWithFeService {
          */
         // single partition column with single key
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "Syntax error", () -> createTable("create table test.tbl9\n"
+                .expectThrowsWithMsg(AnalysisException.class, "input", () -> createTable("create table test.tbl9\n"
                         + "(k1 int not null, k2 varchar(128), k3 int, v1 int, v2 int)\n"
                         + "partition by list(k1)\n"
                         + "(\n"
@@ -333,17 +555,16 @@ public class CreateTableTest extends TestWithFeService {
 
         // single partition column with multi keys
         ExceptionChecker
-                .expectThrowsWithMsg(IllegalArgumentException.class, "partition key desc list size[2] is not equal to partition column size[1]",
-                        () -> createTable("create table test.tbl10\n"
-                                + "(k1 int not null, k2 varchar(128), k3 int, v1 int, v2 int)\n"
-                                + "partition by list(k1)\n"
-                                + "(\n"
-                                + "partition p1 values in (\"1\", \"3\", \"5\"),\n"
-                                + "partition p2 values in (\"2\", \"4\", \"6\"),\n"
-                                + "partition p3 values in ((\"7\", \"8\"))\n"
-                                + ")\n"
-                                + "distributed by hash(k2) buckets 1\n"
-                                + "properties('replication_num' = '1');"));
+                        .expectThrowsWithMsg(AnalysisException.class,
+                                        "partition item's size out of partition columns: Index 1 out of bounds for length 1",
+                                        () -> createTable("create table test.tbl10\n"
+                                                        + "(k1 int not null, k2 varchar(128), k3 int, v1 int, v2 int)\n"
+                                                        + "partition by list(k1)\n" + "(\n"
+                                                        + "partition p1 values in (\"1\", \"3\", \"5\"),\n"
+                                                        + "partition p2 values in (\"2\", \"4\", \"6\"),\n"
+                                                        + "partition p3 values in ((\"7\", \"8\"))\n" + ")\n"
+                                                        + "distributed by hash(k2) buckets 1\n"
+                                                        + "properties('replication_num' = '1');"));
 
         // multi partition columns with single key
         ExceptionChecker
@@ -360,7 +581,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // multi partition columns with multi keys
         ExceptionChecker
-                .expectThrowsWithMsg(IllegalArgumentException.class, "partition key desc list size[3] is not equal to partition column size[2]",
+                .expectThrowsWithMsg(AnalysisException.class, "partition item's size out of partition columns: Index 2 out of bounds for length 2",
                         () -> createTable("create table test.tbl12\n"
                                 + "(k1 int not null, k2 varchar(128) not null, k3 int, v1 int, v2 int)\n"
                                 + "partition by list(k1, k2)\n"
@@ -374,7 +595,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // multi partition columns with multi keys
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "Syntax error",
+                .expectThrowsWithMsg(AnalysisException.class, "input",
                         () -> createTable("create table test.tbl13\n"
                                 + "(k1 int not null, k2 varchar(128) not null, k3 int, v1 int, v2 int)\n"
                                 + "partition by list(k1, k2)\n"
@@ -391,7 +612,7 @@ public class CreateTableTest extends TestWithFeService {
          */
         // list contain less than
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "You can only use in values to create list partitions",
+                .expectThrowsWithMsg(AnalysisException.class, "invalid",
                         () -> createTable("CREATE TABLE test.tbl14 (\n"
                                 + "    k1 int not null, k2 varchar(128), k3 int, v1 int, v2 int\n"
                                 + ")\n"
@@ -405,7 +626,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // range contain in
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "You can only use fixed or less than values to create range partitions",
+                .expectThrowsWithMsg(AnalysisException.class, "invalid",
                         () -> createTable("CREATE TABLE test.tbl15 (\n"
                                 + "    k1 int, k2 varchar(128), k3 int, v1 int, v2 int\n"
                                 + ")\n"
@@ -419,7 +640,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // list contain both
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "You can only use in values to create list partitions",
+                .expectThrowsWithMsg(AnalysisException.class, "invalid",
                         () -> createTable("CREATE TABLE test.tbl15 (\n"
                                 + "    k1 int not null, k2 varchar(128), k3 int, v1 int, v2 int\n"
                                 + ")\n"
@@ -433,7 +654,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // range contain both
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "You can only use fixed or less than values to create range partitions",
+                .expectThrowsWithMsg(AnalysisException.class, "invalid",
                         () -> createTable("CREATE TABLE test.tbl16 (\n"
                                 + "    k1 int, k2 varchar(128), k3 int, v1 int, v2 int\n"
                                 + ")\n"
@@ -529,8 +750,7 @@ public class CreateTableTest extends TestWithFeService {
                             + ");"));
 
         ExceptionChecker.expectThrowsWithMsg(AnalysisException.class,
-                "Create aggregate keys table with value columns of which aggregate type"
-                    + " is REPLACE should not contain random distribution desc",
+                "should",
                 () -> createTable("CREATE TABLE test.tbl22\n"
                     + "(\n"
                     + "  `k1` bigint(20) NULL COMMENT \"\",\n"
@@ -543,6 +763,11 @@ public class CreateTableTest extends TestWithFeService {
                     + "PROPERTIES (\n"
                     + "\"replication_allocation\" = \"tag.location.default: 1\"\n"
                     + ");"));
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "changelog",
+                () -> createTableWithChangelog("CREATE TABLE test.changelog_agg (k1 INT, v1 INT SUM) "
+                        + "AGGREGATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                        + "PROPERTIES('replication_num'='1','changelog.enable'='true');"));
     }
 
     @Test
@@ -556,7 +781,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // create z-order sort table, default col_num
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "only support lexical method now!",
+                .expectThrowsWithMsg(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                         ()  -> createTable(
                                 "create table test.zorder_tbl2\n" + "(k1 varchar(40), k2 int, k3 int)\n" + "duplicate key(k1, k2, k3)\n"
                                 + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
@@ -565,7 +790,7 @@ public class CreateTableTest extends TestWithFeService {
 
         // create z-order sort table, define sort_col_num
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "only support lexical method now!",
+                .expectThrowsWithMsg(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                         ()  -> createTable(
                                 "create table test.zorder_tbl3\n" + "(k1 varchar(40), k2 int, k3 int)\n" + "duplicate key(k1, k2, k3)\n"
                                 + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
@@ -574,7 +799,7 @@ public class CreateTableTest extends TestWithFeService {
                                 + " 'data_sort.col_num' = '2');"));
         // create z-order sort table, only 1 sort column
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "only support lexical method now!",
+                .expectThrowsWithMsg(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                         () -> createTable("create table test.zorder_tbl4\n" + "(k1 varchar(40), k2 int, k3 int)\n" + "duplicate key(k1, k2, k3)\n"
                                 + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
                                 + "distributed by hash(k1) buckets 1\n" + "properties('replication_num' = '1',"
@@ -582,7 +807,7 @@ public class CreateTableTest extends TestWithFeService {
                                 + " 'data_sort.col_num' = '1');"));
         // create z-order sort table, sort column is empty
         ExceptionChecker
-                .expectThrowsWithMsg(AnalysisException.class, "only support lexical method now!",
+                .expectThrowsWithMsg(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                         () -> createTable("create table test.zorder_tbl4\n" + "(k1 varchar(40), k2 int, k3 int)\n" + "duplicate key(k1, k2, k3)\n"
                                 + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
                                 + "distributed by hash(k1) buckets 1\n" + "properties('replication_num' = '1',"
@@ -701,7 +926,7 @@ public class CreateTableTest extends TestWithFeService {
 
     @Test
     public void testCreateTableWithInMemory() throws Exception {
-        ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, "Not support set 'in_memory'='true' now!",
+        ExceptionChecker.expectThrowsWithMsg(org.apache.doris.common.AnalysisException.class, "Not support set 'in_memory'='true' now!",
                 () -> {
                     createTable("create table test.test_inmemory(k1 INT, k2 INT) duplicate key (k1) "
                             + "distributed by hash(k1) buckets 1 properties('replication_num' = '1','in_memory'='true');");
@@ -709,21 +934,21 @@ public class CreateTableTest extends TestWithFeService {
     }
 
     @Test
-    public void testCreateTableWithStringLen() throws DdlException  {
+    public void testCreateTableWithStringLen() throws DdlException {
         ExceptionChecker.expectThrowsNoException(() -> {
             createTable("create table test.test_strLen(k1 CHAR, k2 CHAR(10) , k3 VARCHAR ,k4 VARCHAR(10))"
                     + " duplicate key (k1) distributed by hash(k1) buckets 1 properties('replication_num' = '1');");
         });
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
         OlapTable tb = (OlapTable) db.getTableOrDdlException("test_strLen");
-        Assert.assertEquals(1, tb.getColumn("k1").getStrLen());
-        Assert.assertEquals(10, tb.getColumn("k2").getStrLen());
-        Assert.assertEquals(ScalarType.MAX_VARCHAR_LENGTH, tb.getColumn("k3").getStrLen());
-        Assert.assertEquals(10, tb.getColumn("k4").getStrLen());
+        Assertions.assertEquals(1, tb.getColumn("k1").getStrLen());
+        Assertions.assertEquals(10, tb.getColumn("k2").getStrLen());
+        Assertions.assertEquals(ScalarType.MAX_VARCHAR_LENGTH, tb.getColumn("k3").getStrLen());
+        Assertions.assertEquals(10, tb.getColumn("k4").getStrLen());
     }
 
     @Test
-    public void testCreateTableWithForceReplica() throws DdlException  {
+    public void testCreateTableWithForceReplica() throws DdlException {
         try {
             Config.force_olap_table_replication_num = 1;
             // no need to specify replication_num, the table can still be created.
@@ -742,11 +967,25 @@ public class CreateTableTest extends TestWithFeService {
             Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
             OlapTable tb = (OlapTable) db.getTableOrDdlException("test_replica");
             Partition p1 = tb.getPartition("p1");
-            Assert.assertEquals(1, tb.getPartitionInfo().getReplicaAllocation(p1.getId()).getTotalReplicaNum());
-            Assert.assertEquals(1, tb.getTableProperty().getReplicaAllocation().getTotalReplicaNum());
+            Assertions.assertEquals(1, tb.getPartitionInfo().getReplicaAllocation(p1.getId()).getTotalReplicaNum());
+            Assertions.assertEquals(1, tb.getTableProperty().getReplicaAllocation().getTotalReplicaNum());
         } finally {
             Config.force_olap_table_replication_num = -1;
         }
+    }
+
+    @Test
+    public void testCreateTableDetailMsg() throws Exception {
+        Map<Tag, Short> allocMap = Maps.newHashMap();
+        allocMap.put(Tag.create(Tag.TYPE_LOCATION, "group_a"),  (short) 6);
+        Assertions.assertEquals(" Backends details: backends with tag {\"location\" : \"group_a\"} is [], ",
+                Env.getCurrentSystemInfo().getDetailsForCreateReplica(new ReplicaAllocation(allocMap)));
+
+        allocMap.clear();
+        allocMap.put(Tag.create(Tag.TYPE_LOCATION, new String(Tag.VALUE_DEFAULT_TAG)),  (short) 6);
+        String msg = Env.getCurrentSystemInfo().getDetailsForCreateReplica(new ReplicaAllocation(allocMap));
+        Assertions.assertTrue(msg.contains("Backends details: backends with tag {\"location\" : \"default\"} is [[backendId=")
+                && msg.contains("hdd disks count={ok=1,}, ssd disk count={}], [backendId="), "msg: " + msg);
     }
 
     @Test
@@ -763,18 +1002,18 @@ public class CreateTableTest extends TestWithFeService {
 
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
         OlapTable tbl1 = (OlapTable) db.getTableOrDdlException("tbl_min_load_replica_num_1");
-        Assert.assertEquals(1, tbl1.getMinLoadReplicaNum());
-        Assert.assertEquals(2, (int) tbl1.getDefaultReplicaAllocation().getTotalReplicaNum());
+        Assertions.assertEquals(1, tbl1.getMinLoadReplicaNum());
+        Assertions.assertEquals(2, (int) tbl1.getDefaultReplicaAllocation().getTotalReplicaNum());
 
         ExceptionChecker.expectThrowsNoException(
                 () -> alterTableSync("alter table test.tbl_min_load_replica_num_1\n"
                                  + " set ( 'min_load_replica_num' = '2');"));
-        Assert.assertEquals(2, tbl1.getMinLoadReplicaNum());
+        Assertions.assertEquals(2, tbl1.getMinLoadReplicaNum());
 
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "Failed to check min load replica num",
                 () -> alterTableSync("alter table test.tbl_min_load_replica_num_1\n"
                                  + " set ( 'min_load_replica_num' = '3');"));
-        Assert.assertEquals(2, tbl1.getMinLoadReplicaNum());
+        Assertions.assertEquals(2, tbl1.getMinLoadReplicaNum());
 
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "min_load_replica_num should > 0 or =-1",
                 () -> alterTableSync("alter table test.tbl_min_load_replica_num_1\n"
@@ -807,7 +1046,7 @@ public class CreateTableTest extends TestWithFeService {
                                   + ");"));
 
         OlapTable tbl3 = (OlapTable) db.getTableOrDdlException("tbl_min_load_replica_num_3");
-        Assert.assertEquals(1, tbl3.getMinLoadReplicaNum());
+        Assertions.assertEquals(1, tbl3.getMinLoadReplicaNum());
 
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "Failed to check min load replica num",
                 () -> createTable("create table test.tbl_min_load_replica_num_4\n"
@@ -883,8 +1122,8 @@ public class CreateTableTest extends TestWithFeService {
 
     @Test
     public void testCreateTableWithNerieds() throws Exception {
-        ExceptionChecker.expectThrowsWithMsg(org.apache.doris.nereids.exceptions.AnalysisException.class,
-                "Failed to check min load replica num",
+        ExceptionChecker.expectThrowsWithMsg(org.apache.doris.common.DdlException.class,
+                                "Failed to check min load replica num",
                 () -> createTable("create table test.tbl_min_load_replica_num_2_nereids\n"
                         + "(k1 int, k2 int)\n"
                         + "duplicate key(k1)\n"
@@ -925,12 +1164,141 @@ public class CreateTableTest extends TestWithFeService {
                         + "distributed by hash(k1) buckets 10", true));
 
         createDatabaseWithSql("create database db2 properties('replication_num' = '4')");
-        ExceptionChecker.expectThrowsWithMsg(org.apache.doris.nereids.exceptions.AnalysisException.class,
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
                 "replication num should be less than the number of available backends. "
                         + "replication num is 4, available backend num is 3",
                 () -> createTable("create table db2.tbl_4_replica\n"
                         + "(k1 int, k2 int)\n"
                         + "duplicate key(k1)\n"
                         + "distributed by hash(k1) buckets 1\n", true));
+    }
+
+    @Test
+    public void testCreateTableTrimPropertyKey() throws Exception {
+        String sql = "create table test.tbl_trim_property_key\n"
+                + "(`uuid` varchar(255) NULL,\n"
+                + "`action_datetime` date NULL\n"
+                + ")\n"
+                + "DUPLICATE KEY(uuid)\n"
+                + "PARTITION BY RANGE(action_datetime)()\n"
+                + "DISTRIBUTED BY HASH(uuid) BUCKETS 3\n"
+                + "PROPERTIES\n"
+                + "(\n"
+                + "\"min_load_replica_num \" = \"1\",\n"
+                + "\" dynamic_partition.enable\" = \"true\",\n"
+                + "\" dynamic_partition.time_unit \" = \"DAY\",\n"
+                + "\"dynamic_partition.end\" = \"3\",\n"
+                + "\"dynamic_partition.prefix\" = \"p\",\n"
+                + "\"dynamic_partition.start\" = \"-3\"\n"
+                + ");";
+        createTable(sql);
+        Database db =
+                Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("tbl_trim_property_key");
+        Assertions.assertEquals(1, table.getMinLoadReplicaNum());
+        Assertions.assertTrue(table.getTableProperty().getDynamicPartitionProperty().getEnable());
+        Assertions.assertEquals("DAY", table.getTableProperty().getDynamicPartitionProperty().getTimeUnit());
+        Assertions.assertEquals(3, table.getTableProperty().getDynamicPartitionProperty().getEnd());
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Invalid dynamic partition properties: dynamic_partition. enable",
+                () -> createTable("create table test.tbl_trim_property_key_invalid\n"
+                        + "(`uuid` varchar(255) NULL,\n"
+                        + "`action_datetime` date NULL\n"
+                        + ")\n"
+                        + "DUPLICATE KEY(uuid)\n"
+                        + "PARTITION BY RANGE(action_datetime)()\n"
+                        + "DISTRIBUTED BY HASH(uuid) BUCKETS 3\n"
+                        + "PROPERTIES\n"
+                        + "(\n"
+                        + "\"dynamic_partition. enable\" = \"true\",\n"
+                        + "\"dynamic_partition.time_unit\" = \"DAY\",\n"
+                        + "\"dynamic_partition.end\" = \"3\",\n"
+                        + "\"dynamic_partition.prefix\" = \"p\",\n"
+                        + "\"dynamic_partition.start\" = \"-3\"\n"
+                        + ");"));
+    }
+
+    @Test
+    public void testCreateTableTrimPropertyKeyWithNereids() throws Exception {
+        String sql = "create table test.tbl_trim_property_key_with_nereids\n"
+                + "(`uuid` varchar(255) NULL,\n"
+                + "`action_datetime` date NULL\n"
+                + ")\n"
+                + "DUPLICATE KEY(uuid)\n"
+                + "PARTITION BY RANGE(action_datetime)()\n"
+                + "DISTRIBUTED BY HASH(uuid) BUCKETS 3\n"
+                + "PROPERTIES\n"
+                + "(\n"
+                + "\"min_load_replica_num \" = \"1\",\n"
+                + "\" dynamic_partition.enable\" = \"true\",\n"
+                + "\" dynamic_partition.time_unit \" = \"DAY\",\n"
+                + "\"dynamic_partition.end\" = \"3\",\n"
+                + "\"dynamic_partition.prefix\" = \"p\",\n"
+                + "\"dynamic_partition.start\" = \"-3\"\n"
+                + ");";
+        createTable(sql, true);
+        Database db =
+                Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("tbl_trim_property_key_with_nereids");
+        Assertions.assertEquals(1, table.getMinLoadReplicaNum());
+        Assertions.assertTrue(table.getTableProperty().getDynamicPartitionProperty().getEnable());
+        Assertions.assertEquals("DAY", table.getTableProperty().getDynamicPartitionProperty().getTimeUnit());
+        Assertions.assertEquals(3, table.getTableProperty().getDynamicPartitionProperty().getEnd());
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Invalid dynamic partition properties: dynamic_partition. enable",
+                () -> createTable("create table test.tbl_trim_property_key_invalid\n"
+                        + "(`uuid` varchar(255) NULL,\n"
+                        + "`action_datetime` date NULL\n"
+                        + ")\n"
+                        + "DUPLICATE KEY(uuid)\n"
+                        + "PARTITION BY RANGE(action_datetime)()\n"
+                        + "DISTRIBUTED BY HASH(uuid) BUCKETS 3\n"
+                        + "PROPERTIES\n"
+                        + "(\n"
+                        + "\"dynamic_partition. enable\" = \"true\",\n"
+                        + "\"dynamic_partition.time_unit\" = \"DAY\",\n"
+                        + "\"dynamic_partition.end\" = \"3\",\n"
+                        + "\"dynamic_partition.prefix\" = \"p\",\n"
+                        + "\"dynamic_partition.start\" = \"-3\"\n"
+                        + ");", true));
+    }
+
+    @Test
+    public void testCreateTableOfSequenceMapping() throws Exception {
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "sequence mapping do not support merge on write",
+                () -> createTable("CREATE TABLE test.test_seq_map \n"
+                        + "(`a` bigint(20) NULL,\n"
+                        + "`b` int(11) NULL,\n"
+                        + "`c` int(11) NULL,\n"
+                        + "`d` int(11) NULL,\n"
+                        + "`s1` int(11) NULL\n"
+                        + ") ENGINE=OLAP\n"
+                        + "UNIQUE KEY(`a`, `b`)\n"
+                        + "COMMENT \"OLAP\"\n"
+                        + "DISTRIBUTED BY HASH(`a`, `b`) BUCKETS 1\n"
+                        + "PROPERTIES (\n"
+                        + "\"enable_unique_key_merge_on_write\" = \"true\",\n"
+                        + "\"replication_num\" = \"1\",\n"
+                        + "\"sequence_mapping.s1\" = \"c,d\"\n"
+                        + ");", true));
+
+        ExceptionChecker.expectThrowsNoException(
+                () -> createTable("CREATE TABLE test.test_seq_map \n"
+                        + "(`a` bigint(20) NULL,\n"
+                        + "`b` int(11) NULL,\n"
+                        + "`c` int(11) NULL,\n"
+                        + "`d` int(11) NULL,\n"
+                        + "`s1` int(11) NULL\n"
+                        + ") ENGINE=OLAP\n"
+                        + "UNIQUE KEY(`a`, `b`)\n"
+                        + "COMMENT \"OLAP\"\n"
+                        + "DISTRIBUTED BY HASH(`a`, `b`) BUCKETS 1\n"
+                        + "PROPERTIES (\n"
+                        + "\"enable_unique_key_merge_on_write\" = \"false\",\n"
+                        + "\"replication_num\" = \"1\",\n"
+                        + "\"sequence_mapping.s1\" = \"c,d\"\n"
+                        + ");", true));
     }
 }

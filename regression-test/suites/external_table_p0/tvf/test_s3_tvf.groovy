@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_s3_tvf", "p0") {
+suite("test_s3_tvf", "p0,external") {
     // open nereids
     sql """ set enable_nereids_planner=true """
     sql """ set enable_fallback_to_original_planner=false """
@@ -79,7 +79,7 @@ suite("test_s3_tvf", "p0") {
     // 1. normal
     try {
         order_qt_select_1 """ SELECT * FROM S3 (
-                            "uri" = "http://${s3_endpoint}${outfile_url.substring(4, outfile_url.length() - 1)}0.orc",
+                            "uri" = "http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.orc",
                             "ACCESS_KEY"= "${ak}",
                             "SECRET_KEY" = "${sk}",
                             "format" = "orc",
@@ -107,11 +107,11 @@ suite("test_s3_tvf", "p0") {
     // 3.test use_path_style
     try {
         order_qt_select_3 """ SELECT * FROM S3 (
-                            "uri" = "http://${s3_endpoint}${outfile_url.substring(4, outfile_url.length() - 1)}0.orc",
+                            "uri" = "http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.orc",
                             "s3.access_key"= "${ak}",
                             "s3.secret_key" = "${sk}",
                             "format" = "orc",
-                            "use_path_style" = "true",
+                            "use_path_style" = "false", -- aliyun does not support path_style
                             "region" = "${region}"
                         );
                         """
@@ -124,7 +124,6 @@ suite("test_s3_tvf", "p0") {
                             "s3.access_key"= "${ak}",
                             "s3.secret_key" = "${sk}",
                             "format" = "hive_text",
-                            "use_path_style" = "true",
                             "region" = "${region}"
                         ) order by c1,c2,c3;
                         """
@@ -137,7 +136,6 @@ suite("test_s3_tvf", "p0") {
                             "s3.access_key"= "${ak}",
                             "s3.secret_key" = "${sk}",
                             "format" = "hive_text",
-                            "use_path_style" = "true",
                             "region" = "${region}",
                             "csv_schema"="k1:int;k2:string;k3:double"
                         ) order by k1,k2,k3;
@@ -151,7 +149,6 @@ suite("test_s3_tvf", "p0") {
                             "s3.access_key"= "${ak}",
                             "s3.secret_key" = "${sk}",
                             "format" = "hive_text",
-                            "use_path_style" = "true",
                             "region" = "${region}",
                             "csv_schema"="k1:int;k2:string;k3:double"
                         )  where k3 > 1.5  order by k3,k2,k1;
@@ -165,7 +162,6 @@ suite("test_s3_tvf", "p0") {
                             "s3.access_key"= "${ak}",
                             "s3.secret_key" = "${sk}",
                             "format" = "hive_text",
-                            "use_path_style" = "true",
                             "region" = "${region}",
                             "csv_schema"="k1:int;k2:string;k3:double"
                         )  where k1 > 100  order by k3,k2,k1;
@@ -173,4 +169,46 @@ suite("test_s3_tvf", "p0") {
     } finally {
     }
 
+    // Exercise schema conversion with both readers, including failed casts, source NULLs and
+    // multiple batches. The BIGINT seed must be listed before the STRING file for TVF inference.
+    String castPrefix = "s3://${getS3BucketName()}/regression/parquet_invalid_string_cast/${UUID.randomUUID()}"
+    String castStorageProperties = """
+        "s3.endpoint" = "${s3_endpoint}",
+        "s3.region" = "${region}",
+        "s3.access_key" = "${ak}",
+        "s3.secret_key" = "${sk}"
+    """
+    sql """SELECT CAST(1 AS BIGINT) AS id, CAST('seed' AS STRING) AS name
+           INTO OUTFILE "${castPrefix}/00_seed/part_" FORMAT AS parquet
+           PROPERTIES (${castStorageProperties})"""
+    sql """SELECT CAST(CASE number % 4
+                          WHEN 0 THEN 'xx'
+                          WHEN 1 THEN '5'
+                          WHEN 2 THEN NULL
+                          ELSE '9' END AS STRING) AS id,
+                  CAST(number AS STRING) AS name
+           FROM numbers("number" = "4096")
+           INTO OUTFILE "${castPrefix}/01_strings/part_" FORMAT AS parquet
+           PROPERTIES (${castStorageProperties})"""
+
+    def previousCastSettings = sql "SELECT @@enable_file_scanner_v2, @@batch_size, @@enable_strict_cast"
+    try {
+        sql "SET batch_size=1024"
+        sql "SET enable_strict_cast=false"
+        // Materialize every value; COUNT(*) could use footer statistics and skip conversion.
+        // Compare the actual reader outputs rather than hardcoding expected rows in Groovy.
+        def castResults = [false, true].collect { scannerV2 ->
+            sql "SET enable_file_scanner_v2=${scannerV2}"
+            sql """SELECT id, name FROM S3(
+                       "uri" = "${castPrefix}/{00_seed,01_strings}/*.parquet",
+                       "format" = "parquet",
+                       ${castStorageProperties}) ORDER BY name"""
+        }
+        assertEquals(castResults[0], castResults[1],
+                "V1 and V2 must preserve the same values and NULLs across mixed-schema batches")
+    } finally {
+        sql "SET enable_file_scanner_v2=${previousCastSettings[0][0]}"
+        sql "SET batch_size=${previousCastSettings[0][1]}"
+        sql "SET enable_strict_cast=${previousCastSettings[0][2]}"
+    }
 }

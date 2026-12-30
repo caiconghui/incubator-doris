@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.properties;
 
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 
 import java.util.Objects;
 
@@ -78,6 +79,23 @@ public class OrderKey {
         return expr.toString() + (isAsc ? " asc" : " desc") + (nullFirst ? " null first" : "");
     }
 
+    /**
+     * generate digest for order by key
+     *
+     * @return String
+     */
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        if (expr instanceof Literal) {
+            sb.append(expr.toString());
+        } else {
+            sb.append(expr.toDigest());
+        }
+        sb.append(isAsc ? " ASC" : " DESC");
+        sb.append(nullFirst ? " NULLS FIRST" : "");
+        return sb.toString();
+    }
+
     @Override
     public int hashCode() {
         return Objects.hash(expr, isAsc, nullFirst);
@@ -93,5 +111,9 @@ public class OrderKey {
         }
         OrderKey that = (OrderKey) o;
         return isAsc == that.isAsc() && nullFirst == that.isNullFirst() && expr.equals(that.getExpr());
+    }
+
+    public String shapeInfo() {
+        return expr.shapeInfo() + (isAsc ? " asc" : " desc") + (nullFirst ? " null first" : "");
     }
 }

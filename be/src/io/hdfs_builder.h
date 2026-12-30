@@ -33,7 +33,9 @@ const std::string FS_KEY = "fs.defaultFS";
 const std::string USER = "hadoop.username";
 const std::string KERBEROS_PRINCIPAL = "hadoop.kerberos.principal";
 const std::string KERBEROS_KEYTAB = "hadoop.kerberos.keytab";
-const std::string TICKET_CACHE_PATH = "/tmp/krb5cc_doris_";
+const std::string HADOOP_SECURITY_AUTHENTICATION = "hadoop.security.authentication";
+const std::string FALLBACK_TO_SIMPLE_AUTH_ALLOWED = "ipc.client.fallback-to-simple-auth-allowed";
+const std::string TRUE_VALUE = "true";
 
 class HDFSCommonBuilder {
     friend Status create_hdfs_builder(const THdfsParams& hdfsParams, const std::string& fs_name,
@@ -43,27 +45,48 @@ class HDFSCommonBuilder {
 
 public:
     HDFSCommonBuilder() {}
+    // hdfsBuilderConnect() takes the builder over and frees it, so there is only something to
+    // free here on the paths that never reach it: create_hdfs_builder() allocates the builder
+    // first and can still fail afterwards - a catalog with a principal but no keytab does
+    // exactly that - and used to leak one hdfsBuilder per such query.
     ~HDFSCommonBuilder() {
-#ifdef USE_LIBHDFS3
-        // for hadoop hdfs, the hdfs_builder will be freed in hdfsConnect
         if (hdfs_builder != nullptr) {
             hdfsFreeBuilder(hdfs_builder);
         }
-#endif
     }
+
+    HDFSCommonBuilder(const HDFSCommonBuilder&) = delete;
+    HDFSCommonBuilder& operator=(const HDFSCommonBuilder&) = delete;
 
     // Must call this to init hdfs_builder first.
     Status init_hdfs_builder();
 
     hdfsBuilder* get() { return hdfs_builder; }
-    bool is_need_kinit() const { return need_kinit; }
-    Status run_kinit();
+    // Hands the builder to hdfsBuilderConnect(), which frees it. Call it at that one call site
+    // and nowhere else; anything else that took the pointer out of get() would double-free.
+    hdfsBuilder* release() {
+        hdfsBuilder* released = hdfs_builder;
+        hdfs_builder = nullptr;
+        return released;
+    }
+    bool is_kerberos() const { return kerberos_login; }
+    Status check_krb_params();
+
+    void set_hdfs_conf(const std::string& key, const std::string& val);
+    std::string get_hdfs_conf_value(const std::string& key, const std::string& default_val) const;
+    void set_hdfs_conf_to_hdfs_builder();
 
 private:
     hdfsBuilder* hdfs_builder = nullptr;
-    bool need_kinit {false};
+    bool kerberos_login {false};
+
+    // We should save these info from thrift,
+    // so that the lifecycle of these will same as hdfs_builder
+    std::string fs_name;
+    std::string hadoop_user;
     std::string hdfs_kerberos_keytab;
     std::string hdfs_kerberos_principal;
+    std::unordered_map<std::string, std::string> hdfs_conf;
 };
 
 THdfsParams parse_properties(const std::map<std::string, std::string>& properties);

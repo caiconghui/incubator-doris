@@ -5,80 +5,84 @@
 #pragma once
 
 #include <fmt/format.h>
-#include <gen_cpp/Status_types.h> // for TStatus
-#include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
-#include <stdint.h>
 
+#include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
+#include "common/check.h"         // IWYU pragma: export
 #include "common/compiler_util.h" // IWYU pragma: keep
-#ifdef ENABLE_STACKTRACE
-#include "util/stack_util.h"
-#endif
-
+#include "common/config.h"
 #include "common/expected.h"
+#include "util/stack_util.h"
 
 namespace doris {
 
+class Status;
+
 class PStatus;
+class TStatus;
 
 namespace ErrorCode {
 
-// E thrift_error_name, print_stacktrace
-#define APPLY_FOR_THRIFT_ERROR_CODES(TStatusError)       \
-    TStatusError(PUBLISH_TIMEOUT, false);                \
-    TStatusError(MEM_ALLOC_FAILED, true);                \
-    TStatusError(BUFFER_ALLOCATION_FAILED, true);        \
-    TStatusError(INVALID_ARGUMENT, false);               \
-    TStatusError(MINIMUM_RESERVATION_UNAVAILABLE, true); \
-    TStatusError(CORRUPTION, true);                      \
-    TStatusError(IO_ERROR, true);                        \
-    TStatusError(NOT_FOUND, true);                       \
-    TStatusError(ALREADY_EXIST, true);                   \
-    TStatusError(NOT_IMPLEMENTED_ERROR, true);           \
-    TStatusError(END_OF_FILE, false);                    \
-    TStatusError(INTERNAL_ERROR, true);                  \
-    TStatusError(RUNTIME_ERROR, true);                   \
-    TStatusError(CANCELLED, false);                      \
-    TStatusError(MEM_LIMIT_EXCEEDED, false);             \
-    TStatusError(THRIFT_RPC_ERROR, true);                \
-    TStatusError(TIMEOUT, true);                         \
-    TStatusError(TOO_MANY_TASKS, true);                  \
-    TStatusError(UNINITIALIZED, false);                  \
-    TStatusError(ABORTED, true);                         \
-    TStatusError(DATA_QUALITY_ERROR, false);             \
-    TStatusError(LABEL_ALREADY_EXISTS, true);            \
-    TStatusError(NOT_AUTHORIZED, true);                  \
-    TStatusError(HTTP_ERROR, true);
+// E thrift_error_name, thrift_error_code (must match Status.thrift; the pairing
+// is enforced by static_asserts in status.cpp), print_stacktrace
+#define APPLY_FOR_THRIFT_ERROR_CODES(TStatusError)            \
+    TStatusError(PUBLISH_TIMEOUT, 14, false);                 \
+    TStatusError(MEM_ALLOC_FAILED, 11, true);                 \
+    TStatusError(BUFFER_ALLOCATION_FAILED, 12, true);         \
+    TStatusError(INVALID_ARGUMENT, 33, false);                \
+    TStatusError(INVALID_JSON_PATH, 47, false);               \
+    TStatusError(MINIMUM_RESERVATION_UNAVAILABLE, 13, true);  \
+    TStatusError(CORRUPTION, 32, true);                       \
+    TStatusError(IO_ERROR, 34, true);                         \
+    TStatusError(NOT_FOUND, 31, true);                        \
+    TStatusError(ALREADY_EXIST, 35, true);                    \
+    TStatusError(DIRECTORY_NOT_EMPTY, 40, true);              \
+    TStatusError(NOT_IMPLEMENTED_ERROR, 3, false);            \
+    TStatusError(END_OF_FILE, 30, false);                     \
+    TStatusError(INTERNAL_ERROR, 6, true);                    \
+    TStatusError(RUNTIME_ERROR, 4, true);                     \
+    TStatusError(JNI_ERROR, 48, true);                        \
+    TStatusError(CANCELLED, 1, false);                        \
+    TStatusError(ANALYSIS_ERROR, 2, false);                   \
+    TStatusError(MEM_LIMIT_EXCEEDED, 5, false);               \
+    TStatusError(THRIFT_RPC_ERROR, 7, true);                  \
+    TStatusError(TIMEOUT, 8, true);                           \
+    TStatusError(LIMIT_REACH, 9, false);                      \
+    TStatusError(TOO_MANY_TASKS, 16, true);                   \
+    TStatusError(UNINITIALIZED, 42, false);                   \
+    TStatusError(INCOMPLETE, 44, false);                      \
+    TStatusError(OLAP_ERR_VERSION_ALREADY_MERGED, 45, false); \
+    TStatusError(ABORTED, 39, false);                         \
+    TStatusError(DATA_QUALITY_ERROR, 46, false);              \
+    TStatusError(LABEL_ALREADY_EXISTS, 15, true);             \
+    TStatusError(NOT_AUTHORIZED, 38, true);                   \
+    TStatusError(BINLOG_DISABLE, 60, false);                  \
+    TStatusError(BINLOG_TOO_OLD_COMMIT_SEQ, 61, false);       \
+    TStatusError(BINLOG_TOO_NEW_COMMIT_SEQ, 62, false);       \
+    TStatusError(BINLOG_NOT_FOUND_DB, 63, false);             \
+    TStatusError(BINLOG_NOT_FOUND_TABLE, 64, false);          \
+    TStatusError(NETWORK_ERROR, 36, false);                   \
+    TStatusError(ILLEGAL_STATE, 37, false);                   \
+    TStatusError(SNAPSHOT_NOT_EXIST, 70, true);               \
+    TStatusError(HTTP_ERROR, 71, true);                       \
+    TStatusError(TABLET_MISSING, 72, true);                   \
+    TStatusError(NOT_MASTER, 73, true);                       \
+    TStatusError(OBTAIN_LOCK_FAILED, 74, false);              \
+    TStatusError(SNAPSHOT_EXPIRED, 75, false);                \
+    TStatusError(DELETE_BITMAP_LOCK_ERROR, 100, false);       \
+    TStatusError(SC_COMPACTION_CONFLICT, 101, false);         \
+    TStatusError(FINISHED, 76, false);
 // E error_name, error_code, print_stacktrace
 #define APPLY_FOR_OLAP_ERROR_CODES(E)                        \
     E(OK, 0, false);                                         \
-    E(OS_ERROR, -100, true);                                 \
-    E(DIR_NOT_EXIST, -101, true);                            \
-    E(FILE_NOT_EXIST, -102, true);                           \
-    E(CREATE_FILE_ERROR, -103, true);                        \
-    E(STL_ERROR, -105, true);                                \
-    E(MUTEX_ERROR, -107, true);                              \
-    E(PTHREAD_ERROR, -108, true);                            \
-    E(NETWORK_ERROR, -109, true);                            \
-    E(UB_FUNC_ERROR, -110, true);                            \
-    E(COMPRESS_ERROR, -111, true);                           \
-    E(DECOMPRESS_ERROR, -112, true);                         \
-    E(UNKNOWN_COMPRESSION_TYPE, -113, true);                 \
-    E(MMAP_ERROR, -114, true);                               \
-    E(CANNOT_CREATE_DIR, -117, true);                        \
-    E(UB_NETWORK_ERROR, -118, true);                         \
-    E(FILE_FORMAT_ERROR, -119, true);                        \
-    E(EVAL_CONJUNCTS_ERROR, -120, true);                     \
-    E(COPY_FILE_ERROR, -121, true);                          \
-    E(FILE_ALREADY_EXIST, -122, true);                       \
-    E(BAD_CAST, -123, true);                                 \
-    E(ARITHMETIC_OVERFLOW_ERRROR, -124, false);              \
     E(CALL_SEQUENCE_ERROR, -202, true);                      \
     E(BUFFER_OVERFLOW, -204, true);                          \
     E(CONFIG_ERROR, -205, true);                             \
@@ -93,7 +97,8 @@ namespace ErrorCode {
     E(VERSION_NOT_EXIST, -214, false);                       \
     E(TABLE_NOT_FOUND, -215, true);                          \
     E(TRY_LOCK_FAILED, -216, false);                         \
-    E(OUT_OF_BOUND, -218, true);                             \
+    E(EXCEEDED_LIMIT, -217, false);                          \
+    E(OUT_OF_BOUND, -218, false);                            \
     E(INVALID_ROOT_PATH, -222, true);                        \
     E(NO_AVAILABLE_ROOT_PATH, -223, true);                   \
     E(CHECK_LINES_ERROR, -224, true);                        \
@@ -114,6 +119,24 @@ namespace ErrorCode {
     E(ALREADY_CLOSED, -239, false);                          \
     E(SERVICE_UNAVAILABLE, -240, true);                      \
     E(NEED_SEND_AGAIN, -241, false);                         \
+    E(OS_ERROR, -242, true);                                 \
+    E(DIR_NOT_EXIST, -243, true);                            \
+    E(CREATE_FILE_ERROR, -245, true);                        \
+    E(STL_ERROR, -246, true);                                \
+    E(MUTEX_ERROR, -247, true);                              \
+    E(PTHREAD_ERROR, -248, true);                            \
+    E(UB_FUNC_ERROR, -250, true);                            \
+    E(COMPRESS_ERROR, -251, true);                           \
+    E(DECOMPRESS_ERROR, -252, true);                         \
+    E(FILE_ALREADY_EXIST, -253, true);                       \
+    E(BAD_CAST, -254, true);                                 \
+    E(ARITHMETIC_OVERFLOW_ERRROR, -255, false);              \
+    E(PERMISSION_DENIED, -256, false);                       \
+    E(QUERY_MEMORY_EXCEEDED, -257, false);                   \
+    E(WORKLOAD_GROUP_MEMORY_EXCEEDED, -258, false);          \
+    E(PROCESS_MEMORY_EXCEEDED, -259, false);                 \
+    E(INVALID_INPUT_SYNTAX, -260, false);                    \
+    E(SPLIT_PRUNED, -261, false);                            \
     E(CE_CMD_PARAMS_ERROR, -300, true);                      \
     E(CE_BUFFER_TOO_SMALL, -301, true);                      \
     E(CE_CMD_NOT_VALID, -302, true);                         \
@@ -159,7 +182,6 @@ namespace ErrorCode {
     E(BE_INVALID_NEED_MERGED_VERSIONS, -810, true);          \
     E(BE_ERROR_DELETE_ACTION, -811, true);                   \
     E(BE_SEGMENTS_OVERLAPPING, -812, true);                  \
-    E(BE_CLONE_OCCURRED, -813, true);                        \
     E(PUSH_INIT_ERROR, -900, true);                          \
     E(PUSH_VERSION_INCORRECT, -902, true);                   \
     E(PUSH_SCHEMA_MISMATCH, -903, true);                     \
@@ -227,9 +249,9 @@ namespace ErrorCode {
     E(CUMULATIVE_INVALID_NEED_MERGED_VERSIONS, -2004, true); \
     E(CUMULATIVE_ERROR_DELETE_ACTION, -2005, true);          \
     E(CUMULATIVE_MISS_VERSION, -2006, true);                 \
-    E(CUMULATIVE_CLONE_OCCURRED, -2007, true);               \
     E(FULL_NO_SUITABLE_VERSION, -2008, false);               \
     E(FULL_MISS_VERSION, -2009, true);                       \
+    E(CUMULATIVE_MEET_DELETE_VERSION, -2010, false);         \
     E(META_INVALID_ARGUMENT, -3000, true);                   \
     E(META_OPEN_DB_ERROR, -3001, true);                      \
     E(META_KEY_NOT_FOUND, -3002, false);                     \
@@ -256,11 +278,9 @@ namespace ErrorCode {
     E(SEGCOMPACTION_INIT_READER, -3117, false);              \
     E(SEGCOMPACTION_INIT_WRITER, -3118, false);              \
     E(SEGCOMPACTION_FAILED, -3119, false);                   \
-    E(PIP_WAIT_FOR_RF, -3120, false);                        \
-    E(PIP_WAIT_FOR_SC, -3121, false);                        \
     E(ROWSET_ADD_TO_BINLOG_FAILED, -3122, true);             \
     E(ROWSET_BINLOG_NOT_ONLY_ONE_VERSION, -3123, true);      \
-    E(INVERTED_INDEX_INVALID_PARAMETERS, -6000, false);      \
+    E(INDEX_INVALID_PARAMETERS, -6000, false);               \
     E(INVERTED_INDEX_NOT_SUPPORTED, -6001, false);           \
     E(INVERTED_INDEX_CLUCENE_ERROR, -6002, false);           \
     E(INVERTED_INDEX_FILE_NOT_FOUND, -6003, false);          \
@@ -270,16 +290,25 @@ namespace ErrorCode {
     E(INVERTED_INDEX_EVALUATE_SKIPPED, -6007, false);        \
     E(INVERTED_INDEX_BUILD_WAITTING, -6008, false);          \
     E(INVERTED_INDEX_NOT_IMPLEMENTED, -6009, false);         \
+    E(INVERTED_INDEX_COMPACTION_ERROR, -6010, false);        \
+    E(INVERTED_INDEX_ANALYZER_ERROR, -6011, false);          \
+    E(INVERTED_INDEX_FILE_CORRUPTED, -6012, false);          \
+    E(INVERTED_INDEX_SNII_NOT_FOUND, -6013, false);          \
     E(KEY_NOT_FOUND, -7000, false);                          \
     E(KEY_ALREADY_EXISTS, -7001, false);                     \
-    E(ENTRY_NOT_FOUND, -7002, false);
+    E(ENTRY_NOT_FOUND, -7002, false);                        \
+    E(NEW_ROWS_IN_PARTIAL_UPDATE, -7003, false);             \
+    E(INVALID_TABLET_STATE, -7211, false);                   \
+    E(ROWSETS_EXPIRED, -7311, false);                        \
+    E(CGROUP_ERROR, -7411, false);                           \
+    E(FATAL_ERROR, -7412, true);
 
 // Define constexpr int error_code_name = error_code_value
 #define M(NAME, ERRORCODE, ENABLESTACKTRACE) constexpr int NAME = ERRORCODE;
 APPLY_FOR_OLAP_ERROR_CODES(M)
 #undef M
 
-#define MM(name, ENABLESTACKTRACE) constexpr int name = TStatusCode::name;
+#define MM(name, value, ENABLESTACKTRACE) constexpr int name = (value);
 APPLY_FOR_THRIFT_ERROR_CODES(MM)
 #undef MM
 
@@ -295,15 +324,41 @@ extern ErrorCodeState error_states[MAX_ERROR_CODE_DEFINE_NUM];
 
 class ErrorCodeInitializer {
 public:
-    ErrorCodeInitializer() {
-#define M(NAME, ENABLESTACKTRACE) error_states[TStatusCode::NAME].stacktrace = ENABLESTACKTRACE;
+    ErrorCodeInitializer(int temp) : signal_value(temp) {
+        for (auto& error_state : error_states) {
+            error_state.error_code = 0;
+        }
+#define M(NAME, VALUE, ENABLESTACKTRACE)              \
+    error_states[NAME].stacktrace = ENABLESTACKTRACE; \
+    error_states[NAME].description = #NAME;           \
+    error_states[NAME].error_code = NAME;
         APPLY_FOR_THRIFT_ERROR_CODES(M)
 #undef M
-#define M(NAME, ERRORCODE, ENABLESTACKTRACE) \
-    error_states[abs(ERRORCODE)].stacktrace = ENABLESTACKTRACE;
+// In status.h, if error code > 0, then it means it will be used in TStatusCode and will
+// also be used in FE.
+// Other error codes that with error code < 0, will only be used in BE.
+// We use abs(error code) as the index in error_states, so that these two kinds of error
+// codes MUST not have overlap.
+// Add an assert here to make sure the code in TStatusCode and other error code are not
+// overlapped.
+#define M(NAME, ERRORCODE, ENABLESTACKTRACE)                    \
+    assert(error_states[abs(ERRORCODE)].error_code == 0);       \
+    error_states[abs(ERRORCODE)].stacktrace = ENABLESTACKTRACE; \
+    error_states[abs(ERRORCODE)].error_code = ERRORCODE;
         APPLY_FOR_OLAP_ERROR_CODES(M)
 #undef M
     }
+
+    void check_init() const {
+        //the signal value is 0, it means the global error states not inited, it's logical error
+        // DO NOT use dcheck here, because dcheck depend on glog, and glog maybe not inited at this time.
+        if (signal_value == 0) {
+            exit(-1);
+        }
+    }
+
+private:
+    int signal_value = 0;
 };
 
 extern ErrorCodeInitializer error_code_init;
@@ -312,6 +367,15 @@ extern ErrorCodeInitializer error_code_init;
 class [[nodiscard]] Status {
 public:
     Status() : _code(ErrorCode::OK), _err_msg(nullptr) {}
+
+    // used to convert Exception to Status
+    Status(int code, std::string msg, std::string stack = "") : _code(code) {
+        _err_msg = std::make_unique<ErrMsg>();
+        _err_msg->_msg = std::move(msg);
+        if (config::enable_stacktrace) {
+            _err_msg->_stack = std::move(stack);
+        }
+    }
 
     // copy c'tor makes copy of error detail so Status can be returned by value
     Status(const Status& rhs) { *this = rhs; }
@@ -324,6 +388,11 @@ public:
         _code = rhs._code;
         if (rhs._err_msg) {
             _err_msg = std::make_unique<ErrMsg>(*rhs._err_msg);
+        } else {
+            // If rhs error msg is empty, then should also clear current error msg
+            // For example, if rhs is OK and current status is error, then copy to current
+            // status, should clear current error message.
+            _err_msg.reset();
         }
         return *this;
     }
@@ -333,23 +402,19 @@ public:
         _code = rhs._code;
         if (rhs._err_msg) {
             _err_msg = std::move(rhs._err_msg);
+        } else {
+            _err_msg.reset();
         }
         return *this;
     }
 
+    // Defined in status.cpp (explicitly instantiated for stacktrace = true/false)
+    // so this header does not need the thrift/protobuf generated headers.
     template <bool stacktrace = true>
-    Status static create(const TStatus& status) {
-        return Error<stacktrace>(
-                status.status_code,
-                "TStatus: " + (status.error_msgs.empty() ? "" : status.error_msgs[0]));
-    }
+    Status static create(const TStatus& status);
 
     template <bool stacktrace = true>
-    Status static create(const PStatus& pstatus) {
-        return Error<stacktrace>(
-                pstatus.status_code(),
-                "PStatus: " + (pstatus.error_msgs_size() == 0 ? "" : pstatus.error_msgs(0)));
-    }
+    Status static create(const PStatus& pstatus);
 
     template <int code, bool stacktrace = true, typename... Args>
     Status static Error(std::string_view msg, Args&&... args) {
@@ -361,13 +426,12 @@ public:
         } else {
             status._err_msg->_msg = fmt::format(msg, std::forward<Args>(args)...);
         }
-#ifdef ENABLE_STACKTRACE
-        if (stacktrace && ErrorCode::error_states[abs(code)].stacktrace) {
+        if (stacktrace && ErrorCode::error_states[abs(code)].stacktrace &&
+            config::enable_stacktrace) {
             // Delete the first one frame pointers, which are inside the status.h
             status._err_msg->_stack = get_stack_trace(1);
             LOG(WARNING) << "meet error status: " << status; // may print too many stacks.
         }
-#endif
         return status;
     }
 
@@ -381,19 +445,41 @@ public:
         } else {
             status._err_msg->_msg = fmt::format(msg, std::forward<Args>(args)...);
         }
-#ifdef ENABLE_STACKTRACE
-        if (stacktrace && ErrorCode::error_states[abs(code)].stacktrace) {
+        if (stacktrace && ErrorCode::error_states[abs(code)].stacktrace &&
+            config::enable_stacktrace) {
             status._err_msg->_stack = get_stack_trace(1);
             LOG(WARNING) << "meet error status: " << status; // may print too many stacks.
         }
-#endif
         return status;
     }
 
-    static Status OK() { return Status(); }
+    static Status OK() { return {}; }
 
+    // Pruning is a normal prepare_split outcome. Propagate it without allocating an error message.
+    static Status SplitPruned() {
+        Status status;
+        status._code = ErrorCode::SPLIT_PRUNED;
+        return status;
+    }
+
+    template <bool stacktrace = true, typename... Args>
+    static Status FatalError(std::string_view msg, Args&&... args) {
+#ifndef NDEBUG
+        LOG(FATAL) << fmt::format(msg, std::forward<Args>(args)...);
+#endif
+        return Error<ErrorCode::FATAL_ERROR, stacktrace>(msg, std::forward<Args>(args)...);
+    }
+
+// default have stacktrace. could disable manually.
 #define ERROR_CTOR(name, code)                                                       \
     template <bool stacktrace = true, typename... Args>                              \
+    static Status name(std::string_view msg, Args&&... args) {                       \
+        return Error<ErrorCode::code, stacktrace>(msg, std::forward<Args>(args)...); \
+    }
+
+// default have no stacktrace. could enable manually.
+#define ERROR_CTOR_NOSTACK(name, code)                                               \
+    template <bool stacktrace = false, typename... Args>                             \
     static Status name(std::string_view msg, Args&&... args) {                       \
         return Error<ErrorCode::code, stacktrace>(msg, std::forward<Args>(args)...); \
     }
@@ -401,29 +487,33 @@ public:
     ERROR_CTOR(PublishTimeout, PUBLISH_TIMEOUT)
     ERROR_CTOR(MemoryAllocFailed, MEM_ALLOC_FAILED)
     ERROR_CTOR(BufferAllocFailed, BUFFER_ALLOCATION_FAILED)
-    ERROR_CTOR(InvalidArgument, INVALID_ARGUMENT)
+    ERROR_CTOR_NOSTACK(InvalidArgument, INVALID_ARGUMENT)
+    ERROR_CTOR_NOSTACK(InvalidJsonPath, INVALID_JSON_PATH)
     ERROR_CTOR(MinimumReservationUnavailable, MINIMUM_RESERVATION_UNAVAILABLE)
     ERROR_CTOR(Corruption, CORRUPTION)
     ERROR_CTOR(IOError, IO_ERROR)
     ERROR_CTOR(NotFound, NOT_FOUND)
-    ERROR_CTOR(AlreadyExist, ALREADY_EXIST)
+    ERROR_CTOR_NOSTACK(AlreadyExist, ALREADY_EXIST)
+    ERROR_CTOR_NOSTACK(DirectoryNotEmpty, DIRECTORY_NOT_EMPTY)
     ERROR_CTOR(NotSupported, NOT_IMPLEMENTED_ERROR)
-    ERROR_CTOR(EndOfFile, END_OF_FILE)
+    ERROR_CTOR_NOSTACK(EndOfFile, END_OF_FILE)
     ERROR_CTOR(InternalError, INTERNAL_ERROR)
-    ERROR_CTOR(WaitForRf, PIP_WAIT_FOR_RF)
-    ERROR_CTOR(WaitForScannerContext, PIP_WAIT_FOR_SC)
     ERROR_CTOR(RuntimeError, RUNTIME_ERROR)
-    ERROR_CTOR(Cancelled, CANCELLED)
+    ERROR_CTOR(JniError, JNI_ERROR)
+    ERROR_CTOR_NOSTACK(Cancelled, CANCELLED)
     ERROR_CTOR(MemoryLimitExceeded, MEM_LIMIT_EXCEEDED)
     ERROR_CTOR(RpcError, THRIFT_RPC_ERROR)
-    ERROR_CTOR(TimedOut, TIMEOUT)
-    ERROR_CTOR(TooManyTasks, TOO_MANY_TASKS)
+    ERROR_CTOR_NOSTACK(TimedOut, TIMEOUT)
+    ERROR_CTOR_NOSTACK(TooManyTasks, TOO_MANY_TASKS)
     ERROR_CTOR(Uninitialized, UNINITIALIZED)
     ERROR_CTOR(Aborted, ABORTED)
-    ERROR_CTOR(DataQualityError, DATA_QUALITY_ERROR)
-    ERROR_CTOR(NotAuthorized, NOT_AUTHORIZED)
+    ERROR_CTOR_NOSTACK(DataQualityError, DATA_QUALITY_ERROR)
+    ERROR_CTOR_NOSTACK(NotAuthorized, NOT_AUTHORIZED)
     ERROR_CTOR(HttpError, HTTP_ERROR)
-    ERROR_CTOR(NeedSendAgain, NEED_SEND_AGAIN)
+    ERROR_CTOR_NOSTACK(NeedSendAgain, NEED_SEND_AGAIN)
+    ERROR_CTOR_NOSTACK(CgroupError, CGROUP_ERROR)
+    ERROR_CTOR_NOSTACK(ObtainLockFailed, OBTAIN_LOCK_FAILED)
+    ERROR_CTOR_NOSTACK(NetworkError, NETWORK_ERROR)
 #undef ERROR_CTOR
 
     template <int code>
@@ -434,14 +524,6 @@ public:
     void set_code(int code) { _code = code; }
 
     bool ok() const { return _code == ErrorCode::OK; }
-
-    // Convert into TStatus. Call this if 'status_container' contains an optional
-    // TStatus field named 'status'. This also sets __isset.status.
-    template <typename T>
-    void set_t_status(T* status_container) const {
-        to_thrift(&status_container->status);
-        status_container->__isset.status = true;
-    }
 
     // Convert into TStatus.
     void to_thrift(TStatus* status) const;
@@ -487,32 +569,90 @@ public:
 
     friend std::ostream& operator<<(std::ostream& ostr, const Status& status);
 
-    std::string msg() const { return _err_msg ? _err_msg->_msg : ""; }
+    std::string_view msg() const { return _err_msg ? _err_msg->_msg : std::string_view(""); }
 
 private:
     int _code;
     struct ErrMsg {
         std::string _msg;
-#ifdef ENABLE_STACKTRACE
         std::string _stack;
-#endif
     };
     std::unique_ptr<ErrMsg> _err_msg;
 
-    std::string code_as_string() const {
-        return (int)_code >= 0 ? doris::to_string(static_cast<TStatusCode::type>(_code))
-                               : fmt::format("E{}", (int16_t)_code);
+    std::string code_as_string() const;
+};
+
+// There are many thread using status to indicate the cancel state, one thread may update it and
+// the other thread will read it. Status is not thread safe, for example, if one thread is update it
+// and another thread is call to_string method, it may core, because the _err_msg is an unique ptr and
+// it is deconstructed during copy method.
+// And also we could not use lock, because we need get status frequently to check if it is cancelled.
+// The default value is ok.
+class AtomicStatus {
+public:
+    AtomicStatus() : error_st_(Status::OK()) {}
+
+    bool ok() const { return error_code_.load(std::memory_order_acquire) == 0; }
+
+    bool update(const Status& new_status) {
+        // If new status is normal, or the old status is abnormal, then not need update
+        if (new_status.ok() || error_code_.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        std::lock_guard l(mutex_);
+        if (error_code_.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        error_st_ = new_status;
+        error_code_.store(static_cast<int16_t>(new_status.code()), std::memory_order_release);
+        return true;
     }
+
+    // Check condition(current, incoming) and replace the full status under the same lock.
+    // Unlike update(), this permits replacing an error with another error or OK, e.g.
+    // a successful compaction clears the previous memory-limit error.
+    // The condition must not call methods that lock this AtomicStatus or retain its arguments.
+    bool update_if(const Status& new_status,
+                   const std::function<bool(const Status&, const Status&)>& condition) {
+        std::lock_guard lock(mutex_);
+        if (!condition(error_st_, new_status)) {
+            return false;
+        }
+        error_st_ = new_status;
+        error_code_.store(static_cast<int16_t>(new_status.code()), std::memory_order_release);
+        return true;
+    }
+
+    void reset() {
+        std::lock_guard l(mutex_);
+        error_st_ = Status::OK();
+        error_code_ = 0;
+    }
+
+    // Return a synchronized snapshot, including OK. If update_if() or reset() can run
+    // concurrently, an earlier ok() check does not guarantee this snapshot's error code.
+    Status status() const {
+        std::lock_guard l(mutex_);
+        return error_st_;
+    }
+
+    AtomicStatus(const AtomicStatus&) = delete;
+    void operator=(const AtomicStatus&) = delete;
+
+private:
+    std::atomic_int16_t error_code_ = 0;
+    Status error_st_;
+    // mutex's lock is not a const method, but we will use this mutex in
+    // some const method, so that it should be mutable.
+    mutable std::mutex mutex_;
 };
 
 inline std::ostream& operator<<(std::ostream& ostr, const Status& status) {
     ostr << '[' << status.code_as_string() << ']';
     ostr << status.msg();
-#ifdef ENABLE_STACKTRACE
-    if (status._err_msg && !status._err_msg->_stack.empty()) {
+    if (status._err_msg && !status._err_msg->_stack.empty() && config::enable_stacktrace) {
         ostr << '\n' << status._err_msg->_stack;
     }
-#endif
     return ostr;
 }
 
@@ -523,10 +663,7 @@ inline std::string Status::to_string() const {
 }
 
 inline std::string Status::to_string_no_stack() const {
-    std::stringstream ss;
-    ss << '[' << code_as_string() << ']';
-    ss << msg();
-    return ss.str();
+    return fmt::format("[{}]{}", code_as_string(), msg());
 }
 
 // some generally useful macros
@@ -538,6 +675,13 @@ inline std::string Status::to_string_no_stack() const {
         }                               \
     } while (false)
 
+#define PROPAGATE_FALSE(stmt)                     \
+    do {                                          \
+        if (UNLIKELY(!static_cast<bool>(stmt))) { \
+            return false;                         \
+        }                                         \
+    } while (false)
+
 #define THROW_IF_ERROR(stmt)            \
     do {                                \
         Status _status_ = (stmt);       \
@@ -545,9 +689,6 @@ inline std::string Status::to_string_no_stack() const {
             throw Exception(_status_);  \
         }                               \
     } while (false)
-
-#define RETURN_ERROR_IF_NON_VEC \
-    return Status::NotSupported("Non-vectorized engine is not supported since Doris 2.0.");
 
 #define RETURN_IF_STATUS_ERROR(status, stmt) \
     do {                                     \
@@ -564,6 +705,14 @@ inline std::string Status::to_string_no_stack() const {
             LOG(ERROR) << _status_;     \
             exit(1);                    \
         }                               \
+    } while (false)
+
+#define RETURN_FALSE_IF_ERROR(stmt)   \
+    do {                              \
+        Status status = (stmt);       \
+        if (UNLIKELY(!status.ok())) { \
+            return false;             \
+        }                             \
     } while (false)
 
 /// @brief Emit a warning if @c to_call returns a bad status.
@@ -597,15 +746,35 @@ using ResultError = unexpected<Status>;
         }                                           \
     } while (false)
 
-#define DORIS_TRY(stmt)                          \
-    ({                                           \
-        auto&& res = (stmt);                     \
-        using T = std::decay_t<decltype(res)>;   \
-        if (!res.has_value()) [[unlikely]] {     \
-            return std::forward<T>(res).error(); \
-        }                                        \
-        std::forward<T>(res).value();            \
+#define DORIS_TRY(stmt)                              \
+    ({                                               \
+        auto&& try_res = (stmt);                     \
+        using T = std::decay_t<decltype(try_res)>;   \
+        if (!try_res.has_value()) [[unlikely]] {     \
+            return std::forward<T>(try_res).error(); \
+        }                                            \
+        std::forward<T>(try_res).value();            \
     });
+
+#define TEST_TRY(stmt)                                                                          \
+    ({                                                                                          \
+        auto&& res = (stmt);                                                                    \
+        using T = std::decay_t<decltype(res)>;                                                  \
+        if (!res.has_value()) [[unlikely]] {                                                    \
+            ASSERT_TRUE(res.has_value()) << "Expected success, but got error: " << res.error(); \
+        }                                                                                       \
+        std::forward<T>(res).value();                                                           \
+    })
+
+#define TEST_RESULT_ERROR(stmt)                                                                   \
+    ({                                                                                            \
+        auto&& _result_ = (stmt);                                                                 \
+        using _result_t = std::decay_t<decltype(_result_)>;                                       \
+        if (_result_.has_value()) [[unlikely]] {                                                  \
+            ASSERT_FALSE(_result_.has_value()) << "Expected ResultError, but got success result"; \
+        }                                                                                         \
+        std::forward<_result_t>(_result_).error();                                                \
+    })
 
 } // namespace doris
 

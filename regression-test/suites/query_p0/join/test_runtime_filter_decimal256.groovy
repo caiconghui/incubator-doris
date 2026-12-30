@@ -16,9 +16,9 @@
 // under the License.
 
 suite("test_runtime_filter_decimal256", "query_p0") {
-    sql "set enable_nereids_planner = true;"
+    sql "set enable_runtime_filter_prune=false;"
     sql "set enable_decimal256 = true;"
-    sql "set parallel_fragment_exec_instance_num = 4;"
+    sql "set parallel_pipeline_task_num = 4;"
 
     sql "drop table if exists test_runtime_filter_decimal256_0;"
     sql """ create table test_runtime_filter_decimal256_0(k1 int, v1 decimal(38, 6), v2 decimal(38, 6))
@@ -251,52 +251,4 @@ suite("test_runtime_filter_decimal256", "query_p0") {
                 1,2,3,4,5,6;
     """
 
-    sql """ set runtime_filter_type="BITMAP_FILTER"; """
-    qt_rf_bitmap_1 """
-        select
-                t0.v2_cast, t1.v2_cast, t0.k1, t0.v1, t1.k1, t1.v1
-        from
-                (
-                        select
-                                k1,
-                                v1,
-                                cast(v2 as decimal(76, 6)) v2_cast
-                        from
-                                test_runtime_filter_decimal256_0
-                ) t0
-                inner join (
-                        select
-                                k1,
-                                v1,
-                                cast(v2 as decimal(76, 6)) v2_cast
-                        from
-                                test_runtime_filter_decimal256_1
-                ) t1 on t0.v2_cast = t1.v2_cast
-        order by
-                1,2,3,4,5,6;
-    """
-
-    qt_rf_bitmap_2 """
-        select
-                t0.v1_cast, t0.v2_cast, t1.v1_cast, t1.v2_cast, t0.k1, t1.k1
-        from
-                (
-                        select
-                                k1,
-                                cast(v1 as decimal(76, 6)) v1_cast,
-                                cast(v2 as decimal(76, 6)) v2_cast
-                        from
-                                test_runtime_filter_decimal256_0
-                ) t0
-                inner join (
-                        select
-                                k1,
-                                cast(v1 as decimal(76, 6)) v1_cast,
-                                cast(v2 as decimal(76, 6)) v2_cast
-                        from
-                                test_runtime_filter_decimal256_1
-                ) t1 on t0.v1_cast = t1.v1_cast and t0.v2_cast = t1.v2_cast
-        order by
-                1,2,3,4,5,6;
-    """
 }

@@ -17,36 +17,56 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.rules.rewrite.NormalizeToSlot;
-import org.apache.doris.nereids.rules.rewrite.OneRewriteRuleFactory;
+import org.apache.doris.nereids.rules.rewrite.RewriteRuleFactory;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.OrderExpression;
+import org.apache.doris.nereids.trees.expressions.PreferPushDownProject;
+import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotNotFromChildren;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.PlanUtils.CollectNonWindowedAggFuncsWithSessionVar;
+import org.apache.doris.qe.SqlModeHelper;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * normalize aggregate's group keys and AggregateFunction's child to SlotReference
@@ -96,129 +116,385 @@ import java.util.stream.Collectors;
  * </pre>
  * More example could get from UT {NormalizeAggregateTest}
  */
-public class NormalizeAggregate extends OneRewriteRuleFactory implements NormalizeToSlot {
+public class NormalizeAggregate implements RewriteRuleFactory, NormalizeToSlot {
     @Override
-    public Rule build() {
-        return logicalAggregate().whenNot(LogicalAggregate::isNormalized).then(aggregate -> {
+    public List<Rule> buildRules() {
+        return ImmutableList.of(
+                logicalHaving(logicalAggregate()
+                        .whenNot(LogicalAggregate::isNormalized))
+                        .thenApply(ctx -> normalizeAgg(ctx.root.child(), Optional.of(ctx.root), ctx.cascadesContext))
+                        .toRule(RuleType.NORMALIZE_AGGREGATE),
+                logicalAggregate()
+                        .whenNot(LogicalAggregate::isNormalized)
+                        .thenApply(ctx -> normalizeAgg(ctx.root, Optional.empty(), ctx.cascadesContext))
+                        .toRule(RuleType.NORMALIZE_AGGREGATE));
+    }
 
-            List<NamedExpression> aggregateOutput = aggregate.getOutputExpressions();
-            Set<Alias> existsAlias = ExpressionUtils.mutableCollect(aggregateOutput, Alias.class::isInstance);
+    /**
+     * The LogicalAggregate node may contain window agg functions and usual agg functions
+     *         we call window agg functions as window-agg and usual agg functions as trivial-agg for short
+     *         This rule simplify LogicalAggregate node by:
+     *         1. Push down some exprs from old LogicalAggregate node to a new child LogicalProject Node,
+     *         2. create a new LogicalAggregate with normalized group by exprs and trivial-aggs
+     *         3. Pull up normalized old LogicalAggregate's output exprs to a new parent LogicalProject Node
+     *         Push down exprs:
+     *         1. all group by exprs
+     *         2. child contains subquery expr in trivial-agg
+     *         3. child contains window expr in trivial-agg
+     *         4. all input slots of trivial-agg
+     *         5. expr(including subquery) in distinct trivial-agg
+     *         Normalize LogicalAggregate's output.
+     *         1. normalize group by exprs by outputs of bottom LogicalProject
+     *         2. normalize trivial-aggs by outputs of bottom LogicalProject
+     *         3. build normalized agg outputs
+     *         Pull up exprs:
+     *         normalize all output exprs in old LogicalAggregate to build a parent project node, typically includes:
+     *         1. simple slots
+     *         2. aliases
+     *            a. alias with no aggs child
+     *            b. alias with trivial-agg child
+     *            c. alias with window-agg
+     */
+    @SuppressWarnings("checkstyle:UnusedLocalVariable")
+    private LogicalPlan normalizeAgg(LogicalAggregate<Plan> aggregate, Optional<LogicalHaving<?>> having,
+            CascadesContext ctx) {
+        // Push down exprs:
+        // collect group by exprs
+        // Keep first-occurrence order of group-by keys. IVM row-id is a hash over the group keys in
+        // order, so group-by order must be stable across parses; HashSet order depends on hashCode
+        // (ExprId) and is not stable across parses, while ImmutableSet only "typically" preserves
+        // insertion order and its iteration order is not contractual.
+        Set<Expression> groupingByExprs = new LinkedHashSet<>(aggregate.getGroupByExpressions());
 
-            List<AggregateFunction> aggFuncs = Lists.newArrayList();
-            aggregateOutput.forEach(o -> o.accept(CollectNonWindowedAggFuncs.INSTANCE, aggFuncs));
+        // collect all trivial-agg
+        List<NamedExpression> aggregateOutput = normalizeMultiColumnDistinctCount(
+                aggregate.getOutputExpressions());
+        Map<AggregateFunction, Map<String, String>> aggFuncs =
+                CollectNonWindowedAggFuncsWithSessionVar.collect(aggregateOutput);
 
-            // we need push down subquery exprs inside non-window and non-distinct agg functions
-            Set<SubqueryExpr> subqueryExprs = ExpressionUtils.mutableCollect(aggFuncs.stream()
-                    .filter(aggFunc -> !aggFunc.isDistinct()).collect(Collectors.toList()),
-                    SubqueryExpr.class::isInstance);
-            Set<Expression> groupingByExprs = ImmutableSet.copyOf(aggregate.getGroupByExpressions());
-            NormalizeToSlotContext bottomSlotContext =
-                    NormalizeToSlotContext.buildContext(existsAlias, Sets.union(groupingByExprs, subqueryExprs));
-            Set<NamedExpression> bottomOutputs =
-                    bottomSlotContext.pushDownToNamedExpression(Sets.union(groupingByExprs, subqueryExprs));
-
-            // use group by context to normalize agg functions to process
-            //   sql like: select sum(a + 1) from t group by a + 1
-            //
-            // before normalize:
-            // agg(output: sum(a[#0] + 1)[#2], group_by: alias(a + 1)[#1])
-            // +-- project(a[#0], (a[#0] + 1)[#1])
-            //
-            // after normalize:
-            // agg(output: sum(alias(a + 1)[#1])[#2], group_by: alias(a + 1)[#1])
-            // +-- project((a[#0] + 1)[#1])
-            List<AggregateFunction> normalizedAggFuncs = bottomSlotContext.normalizeToUseSlotRef(aggFuncs);
-            Set<NamedExpression> bottomProjects = Sets.newHashSet(bottomOutputs);
-            // TODO: if we have distinct agg, we must push down its children,
-            //   because need use it to generate distribution enforce
-            // step 1: split agg functions into 2 parts: distinct and not distinct
-            List<AggregateFunction> distinctAggFuncs = Lists.newArrayList();
-            List<AggregateFunction> nonDistinctAggFuncs = Lists.newArrayList();
-            for (AggregateFunction aggregateFunction : normalizedAggFuncs) {
-                if (aggregateFunction.isDistinct()) {
-                    distinctAggFuncs.add(aggregateFunction);
-                } else {
-                    nonDistinctAggFuncs.add(aggregateFunction);
+        // split agg child as two part
+        // TRUE part 1: need push down itself, if it contains subquery or window expression
+        // FALSE part 2: need push down its input slots, if it DOES NOT contain subquery or window expression
+        ImmutableSet.Builder<Expression> needPushDownSelfExprs = ImmutableSet.builder();
+        ImmutableSet.Builder<Expression> needPushDownInputs = ImmutableSet.builder();
+        for (AggregateFunction aggFunc : aggFuncs.keySet()) {
+            for (Expression child : aggFunc.children()) {
+                if (ExpressionUtils.hasNonWindowAggregateFunction(child)) {
+                    throw new AnalysisException(
+                            "aggregate function cannot contain aggregate parameters");
                 }
             }
-            // step 2: if we only have one distinct agg function, we do push down for it
-            if (!distinctAggFuncs.isEmpty()) {
-                // process distinct normalize and put it back to normalizedAggFuncs
-                List<AggregateFunction> newDistinctAggFuncs = Lists.newArrayList();
-                Map<Expression, Expression> replaceMap = Maps.newHashMap();
-                Map<Expression, NamedExpression> aliasCache = Maps.newHashMap();
-                for (AggregateFunction distinctAggFunc : distinctAggFuncs) {
-                    List<Expression> newChildren = Lists.newArrayList();
-                    for (Expression child : distinctAggFunc.children()) {
-                        if (child instanceof SlotReference || child instanceof Literal) {
-                            newChildren.add(child);
+            if (!aggFunc.isDistinct()) {
+                for (Expression arg : aggFunc.children()) {
+                    // should not push down literal under aggregate
+                    // e.g. group_concat(distinct xxx, ','), the ',' literal show stay in aggregate
+                    if (arg.isConstant()) {
+                        continue;
+                    }
+                    if (arg.containsType(SubqueryExpr.class, WindowExpression.class, Unnest.class,
+                            PreferPushDownProject.class)) {
+                        if (arg instanceof OrderExpression) {
+                            needPushDownSelfExprs.add(arg.child(0));
                         } else {
-                            NamedExpression alias;
-                            if (aliasCache.containsKey(child)) {
-                                alias = aliasCache.get(child);
-                            } else {
-                                alias = new Alias(child);
-                                aliasCache.put(child, alias);
-                            }
-                            bottomProjects.add(alias);
-                            newChildren.add(alias.toSlot());
+                            needPushDownSelfExprs.add(arg);
+                        }
+                    } else {
+                        needPushDownInputs.add(arg);
+                    }
+                }
+            } else {
+                for (Expression arg : aggFunc.children()) {
+                    // should not push down literal under aggregate
+                    // e.g. group_concat(distinct xxx, ','), the ',' literal show stay in aggregate
+                    if (arg.isConstant()) {
+                        continue;
+                    }
+
+                    Collection<? extends Expression> inputSlots = arg instanceof OrderExpression
+                            ? ImmutableList.of(((OrderExpression) arg).child()) : ImmutableList.of(arg);
+                    for (Expression input : inputSlots) {
+                        if (input instanceof SlotReference) {
+                            needPushDownInputs.add(input);
+                        } else {
+                            needPushDownSelfExprs.add(input);
                         }
                     }
-                    AggregateFunction newDistinctAggFunc = distinctAggFunc.withChildren(newChildren);
-                    replaceMap.put(distinctAggFunc, newDistinctAggFunc);
-                    newDistinctAggFuncs.add(newDistinctAggFunc);
                 }
-                aggregateOutput = aggregateOutput.stream()
-                        .map(e -> ExpressionUtils.replace(e, replaceMap))
-                        .map(NamedExpression.class::cast)
-                        .collect(Collectors.toList());
-                distinctAggFuncs = newDistinctAggFuncs;
             }
-            normalizedAggFuncs = Lists.newArrayList(nonDistinctAggFuncs);
-            normalizedAggFuncs.addAll(distinctAggFuncs);
-            // TODO: process redundant expressions in aggregate functions children
-            // build normalized agg output
-            NormalizeToSlotContext normalizedAggFuncsToSlotContext =
-                    NormalizeToSlotContext.buildContext(existsAlias, normalizedAggFuncs);
-            // agg output include 2 part, normalized group by slots and normalized agg functions
-            List<NamedExpression> normalizedAggOutput = ImmutableList.<NamedExpression>builder()
-                    .addAll(bottomOutputs.stream().map(NamedExpression::toSlot).iterator())
-                    .addAll(normalizedAggFuncsToSlotContext.pushDownToNamedExpression(normalizedAggFuncs))
-                    .build();
-            // add normalized agg's input slots to bottom projects
-            Set<Slot> bottomProjectSlots = bottomProjects.stream()
-                    .map(NamedExpression::toSlot)
-                    .collect(Collectors.toSet());
-            Set<NamedExpression> aggInputSlots = normalizedAggFuncs.stream()
-                    .map(Expression::getInputSlots)
-                    .flatMap(Set::stream)
-                    .filter(e -> !bottomProjectSlots.contains(e))
-                    .collect(Collectors.toSet());
-            bottomProjects.addAll(aggInputSlots);
-            // build group by exprs
-            List<Expression> normalizedGroupExprs = bottomSlotContext.normalizeToUseSlotRef(groupingByExprs);
+        }
 
-            Plan bottomPlan;
-            if (!bottomProjects.isEmpty()) {
-                bottomPlan = new LogicalProject<>(ImmutableList.copyOf(bottomProjects), aggregate.child());
+        Set<Expression> needPushSelf = needPushDownSelfExprs.build();
+        Set<Slot> needPushInputSlots = ExpressionUtils.getInputSlotSet(needPushDownInputs.build());
+
+        Set<Alias> existsAlias =
+                ExpressionUtils.mutableCollect(aggregateOutput, Alias.class::isInstance);
+
+        // push down 3 kinds of exprs, these pushed exprs will be used to normalize agg output later
+        // 1. group by exprs
+        // 2. trivialAgg children
+        // 3. trivialAgg input slots
+        // We need to distinguish between expressions in aggregate function arguments and group by expressions.
+        NormalizeToSlotContext groupByExprContext = NormalizeToSlotContext.buildContext(existsAlias, groupingByExprs);
+        Set<Alias> existsAliasAndGroupByAlias = getExistsAlias(existsAlias, groupByExprContext.getNormalizeToSlotMap());
+        Set<Expression> argsOfAggFuncNeedPushDown = Sets.union(needPushSelf, needPushInputSlots);
+        NormalizeToSlotContext argsOfAggFuncNeedPushDownContext = NormalizeToSlotContext
+                .buildContext(existsAliasAndGroupByAlias, argsOfAggFuncNeedPushDown);
+        NormalizeToSlotContext bottomSlotContext = argsOfAggFuncNeedPushDownContext.mergeContext(groupByExprContext);
+
+        Set<NamedExpression> pushedGroupByExprs =
+                bottomSlotContext.pushDownToNamedExpression(groupingByExprs);
+        Set<NamedExpression> pushedTrivialAggChildren =
+                bottomSlotContext.pushDownToNamedExpression(needPushSelf);
+        Set<NamedExpression> pushedTrivialAggInputSlots =
+                bottomSlotContext.pushDownToNamedExpression(needPushInputSlots);
+        Set<NamedExpression> bottomProjects = Sets.union(pushedGroupByExprs,
+                Sets.union(pushedTrivialAggChildren, pushedTrivialAggInputSlots));
+
+        // use group by context to normalize agg functions to process
+        //   sql like: select sum(a + 1) from t group by a + 1
+        //
+        // before normalize:
+        // agg(output: sum(a[#0] + 1)[#2], group_by: alias(a + 1)[#1])
+        // +-- project(a[#0], (a[#0] + 1)[#1])
+        //
+        // after normalize:
+        // agg(output: sum(alias(a + 1)[#1])[#2], group_by: alias(a + 1)[#1])
+        // +-- project((a[#0] + 1)[#1])
+
+        // normalize group by exprs by bottomProjects
+        List<Expression> normalizedGroupExprs =
+                bottomSlotContext.normalizeToUseSlotRef(groupingByExprs);
+
+        // normalize trivial-aggs by bottomProjects
+        List<Expression> normalizedAggFuncs =
+                bottomSlotContext.normalizeToUseSlotRef(SessionVarGuardExpr.getExprWithGuard(aggFuncs));
+
+        // build normalized agg output
+        NormalizeToSlotContext normalizedAggFuncsToSlotContext =
+                NormalizeToSlotContext.buildContext(existsAlias, normalizedAggFuncs);
+
+        // agg output include 2 parts
+        // pushedGroupByExprs and normalized agg functions
+
+        ImmutableList.Builder<NamedExpression> normalizedAggOutputBuilder
+                = ImmutableList.builderWithExpectedSize(groupingByExprs.size() + normalizedAggFuncs.size());
+        for (NamedExpression pushedGroupByExpr : pushedGroupByExprs) {
+            normalizedAggOutputBuilder.add(pushedGroupByExpr.toSlot());
+        }
+        normalizedAggOutputBuilder.addAll(
+                normalizedAggFuncsToSlotContext.pushDownToNamedExpression(normalizedAggFuncs)
+        );
+        // create new agg node
+        ImmutableList<NamedExpression> normalizedAggOutput = normalizedAggOutputBuilder.build();
+
+        // create upper projects by normalize all output exprs in old LogicalAggregate
+        // In aggregateOutput, the expressions inside the agg function can be rewritten
+        // with expressions in aggregate function arguments and group by expressions,
+        // but the ones outside the agg function can only be rewritten with group by expressions.
+        // After the above two rewrites are completed, use aggregate output agg functions to rewrite.
+        List<NamedExpression> upperProjects = normalizeOutput(aggregateOutput,
+                groupByExprContext, argsOfAggFuncNeedPushDownContext, normalizedAggFuncsToSlotContext);
+
+        // verify project used slots are all coming from agg's output
+        List<Slot> slotsUsedInUpperProject = collectAllUsedSlots(upperProjects);
+        if (!slotsUsedInUpperProject.isEmpty()) {
+            Set<ExprId> aggOutputExprIds = new HashSet<>(slotsUsedInUpperProject.size());
+            for (NamedExpression expression : normalizedAggOutput) {
+                aggOutputExprIds.add(expression.getExprId());
+            }
+            // Keep insertion order: missing slots append to the group-by/output in a stable order,
+            // which IVM relies on for row-id (hash of group keys).
+            Set<Slot> missingSlotsInAggregate = new LinkedHashSet<>(slotsUsedInUpperProject.size());
+            for (Slot slot : slotsUsedInUpperProject) {
+                if (!aggOutputExprIds.contains(slot.getExprId()) && !(slot instanceof SlotNotFromChildren)) {
+                    missingSlotsInAggregate.add(slot);
+                }
+            }
+            if (!missingSlotsInAggregate.isEmpty()) {
+                // Under only_full_group_by, a non-grouped, non-aggregated output column that is constant for
+                // every input row (uniform and not null) is valid (MySQL functional dependency), e.g.
+                //   SELECT a AS b, b AS c FROM (SELECT 1 AS a, 2 AS b) t GROUP BY b, c
+                // where 'a' is a constant column of the derived table. We add such a column to the group-by
+                // keys rather than wrapping it in any_value(): grouping by a constant does not change the
+                // grouping, makes the column a valid output, and changes no exprId, so references in ancestors
+                // (e.g. the result sink) stay valid -- any_value() would need a new exprId that this rule
+                // cannot propagate upward. The redundant uniform key is later removed by
+                // EliminateGroupByKeyByUniform. Only done when the aggregate already has group-by keys; for a
+                // global aggregate adding a key would change empty-input semantics. isUniformAndNotNull (not
+                // isUniform) excludes the nullable side of an outer join, which holds the uniform value on
+                // matched rows but NULL on unmatched rows of the same group.
+                // Same order-stability requirement as missingSlotsInAggregate: constant keys append
+                // to the group-by in first-occurrence order.
+                Set<Slot> constantMissingSlots = new LinkedHashSet<>();
+                if (SqlModeHelper.hasOnlyFullGroupBy() && !normalizedGroupExprs.isEmpty()) {
+                    DataTrait childTrait = aggregate.child().getLogicalProperties().getTrait();
+                    for (Slot slot : missingSlotsInAggregate) {
+                        if (childTrait.isUniformAndNotNull(slot)) {
+                            constantMissingSlots.add(slot);
+                        }
+                    }
+                }
+                if (!constantMissingSlots.isEmpty()) {
+                    bottomProjects = Sets.union(bottomProjects, constantMissingSlots);
+                    normalizedGroupExprs = ImmutableList.<Expression>builder()
+                            .addAll(normalizedGroupExprs).addAll(constantMissingSlots).build();
+                    for (Slot slot : constantMissingSlots) {
+                        normalizedAggOutputBuilder.add(slot);
+                    }
+                    missingSlotsInAggregate.removeAll(constantMissingSlots);
+                }
+                if (!missingSlotsInAggregate.isEmpty()) {
+                    if (SqlModeHelper.hasOnlyFullGroupBy()) {
+                        List<String> invalidSlotNames = new ArrayList<>();
+                        for (Slot slot : missingSlotsInAggregate) {
+                            invalidSlotNames.add("'" + slot.getName() + "'");
+                        }
+                        throw new AnalysisException(String.format("PROJECT expression %s must appear in the GROUP BY"
+                                + " clause or be used in an aggregate function", String.join(", ", invalidSlotNames)));
+                    }
+                    // only_full_group_by disabled: for the remaining missing slots add an any_value(slot) into
+                    // the aggregate's output and the slot itself into the bottom project's output.
+                    bottomProjects = Sets.union(bottomProjects, missingSlotsInAggregate);
+                    Map<Expression, Expression> replaceMap = Maps.newHashMap();
+                    Map<String, Alias> normalizedAggExistingAlias = Maps.newHashMap();
+                    for (NamedExpression output : normalizedAggOutputBuilder.build()) {
+                        if (output instanceof Alias) {
+                            normalizedAggExistingAlias.put(output.getName(), (Alias) output);
+                        }
+                    }
+                    for (Slot slot : missingSlotsInAggregate) {
+                        AnyValue anyValue = new AnyValue(false, normalizedGroupExprs.isEmpty(), slot);
+                        Alias exisitingAlias = normalizedAggExistingAlias.get(slot.getName());
+                        if (exisitingAlias != null && anyValue.equals(exisitingAlias.child())) {
+                            replaceMap.put(slot, exisitingAlias.toSlot());
+                        } else {
+                            Alias anyValueAlias = new Alias(anyValue, slot.getName());
+                            replaceMap.put(slot, anyValueAlias.toSlot());
+                            normalizedAggOutputBuilder.add(anyValueAlias);
+                        }
+                    }
+                    upperProjects = upperProjects.stream()
+                            .map(e -> (NamedExpression) ExpressionUtils.replace(e, replaceMap))
+                            .collect(ImmutableList.toImmutableList());
+                }
+            }
+        }
+        // create normalized plan
+        Plan bottomPlan;
+        if (!bottomProjects.isEmpty()) {
+            bottomPlan = new LogicalProject<>(ImmutableList.copyOf(bottomProjects), aggregate.child());
+        } else {
+            bottomPlan = aggregate.child();
+        }
+        // NOTICE: we must call normalizedAggOutputBuilder.build() here, normalizedAggOutputBuilder could be updated
+        // if we need to process non-standard aggregate: SELECT c1, c2 FROM t GROUP BY c1
+        LogicalAggregate<?> newAggregate =
+                aggregate.withNormalized(normalizedGroupExprs, normalizedAggOutputBuilder.build(), bottomPlan);
+        ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(ctx);
+        // Use the current aggregate output (newAggregate already contains the constant group-key slots added
+        // for missing slots above), not the stale normalizedAggOutput snapshot, so constant group-key
+        // elimination keeps those outputs and does not leave dangling references in upperProjects.
+        LogicalProject<Plan> project = eliminateGroupByConstant(groupByExprContext, rewriteContext,
+                normalizedGroupExprs, newAggregate.getOutputExpressions(), bottomProjects, aggregate,
+                upperProjects, newAggregate);
+
+        if (!having.isPresent()) {
+            return project;
+        }
+
+        Set<Slot> havingUsedSlots = having.get().getInputSlots();
+        Set<Slot> aggOutputExprIds = newAggregate.getOutputSet();
+        if (aggOutputExprIds.containsAll(havingUsedSlots)) {
+            // when having just use output slots from agg, we push down having as parent of agg
+            return project.withChildren(ImmutableList.of(
+                    new LogicalHaving<>(
+                            ExpressionUtils.replace(having.get().getConjuncts(), project.getAliasToProducer()),
+                            project.child()
+                    )));
+        }
+
+        // after build logical plan, it will not extract window expression from the SELECT lists,
+        // so aggregate may contains window expression.
+        // after we extract the window expression from the aggregate, we need to put them above the having node.
+        // because having run after window.
+        Map<Slot, Expression> windowExpressions = Maps.newHashMap();
+        for (NamedExpression expression : project.getProjects()) {
+            if (expression instanceof Alias && expression.containsType(WindowExpression.class)) {
+                Expression windowExpr = (Expression) ExpressionUtils.collect(
+                        ImmutableList.of(expression), WindowExpression.class::isInstance).iterator().next();
+                windowExpressions.put(expression.toSlot(), windowExpr);
+            }
+        }
+        if (windowExpressions.isEmpty()) {
+            return (LogicalPlan) having.get().withChildren(project);
+        }
+
+        ImmutableList.Builder<NamedExpression> bottomProjectsBuilder = ImmutableList.builderWithExpectedSize(
+                project.getProjects().size() - windowExpressions.size());
+        ImmutableList.Builder<NamedExpression> topProjectsBuilder = ImmutableList.builderWithExpectedSize(
+                project.getProjects().size());
+        Set<Slot> windowExprInputSlots = Sets.newLinkedHashSet();
+        Set<Slot> bottomProjectOutputSlots = Sets.newHashSet();
+        for (NamedExpression expression : project.getProjects()) {
+            if (expression.containsType(WindowExpression.class)) {
+                topProjectsBuilder.add(expression);
+                windowExprInputSlots.addAll(expression.getInputSlots());
             } else {
-                bottomPlan = aggregate.child();
+                Slot slot = expression.toSlot();
+                bottomProjectsBuilder.add(expression);
+                topProjectsBuilder.add(slot);
+                bottomProjectOutputSlots.add(slot);
             }
+        }
+        for (Slot slot : windowExprInputSlots) {
+            // make sure the top project can calculate the window expression
+            if (bottomProjectOutputSlots.add(slot)) {
+                bottomProjectsBuilder.add(slot);
+            }
+        }
 
-            List<NamedExpression> upperProjects = normalizeOutput(aggregateOutput,
-                    bottomSlotContext, normalizedAggFuncsToSlotContext);
+        return new LogicalProject<>(topProjectsBuilder.build(),
+                having.get().withChildren(new LogicalProject<>(bottomProjectsBuilder.build(), newAggregate)));
+    }
 
-            return new LogicalProject<>(upperProjects,
-                    aggregate.withNormalized(normalizedGroupExprs, normalizedAggOutput, bottomPlan));
-        }).toRule(RuleType.NORMALIZE_AGGREGATE);
+    private List<NamedExpression> normalizeMultiColumnDistinctCount(List<NamedExpression> aggregateOutput) {
+        // Multi-column distinct counts treat arguments as a set: remove duplicates and canonicalize
+        // equivalent counts to the first-occurrence source order so the structural equality below can
+        // share one aggregate result. The order matters for IVM, since these arguments become internal
+        // group-by keys for row-id; the map key stays an ImmutableSet (set semantics, lookup only).
+        Map<ImmutableSet<Expression>, Count> distinctArgumentsToCount = new HashMap<>();
+        return ExpressionUtils.rewriteDownShortCircuit(aggregateOutput, expression -> {
+            if (!(expression instanceof Count)) {
+                return expression;
+            }
+            Count count = (Count) expression;
+            if (!count.isDistinct() || count.arity() <= 1) {
+                return count;
+            }
+            ImmutableSet<Expression> distinctArguments = ImmutableSet.copyOf(count.getDistinctArguments());
+            Count normalizedCount = distinctArgumentsToCount.get(distinctArguments);
+            if (normalizedCount == null) {
+                normalizedCount = count.withDistinctAndChildren(true,
+                        ImmutableList.copyOf(new LinkedHashSet<>(count.getDistinctArguments())));
+                distinctArgumentsToCount.put(distinctArguments, normalizedCount);
+            }
+            return count.withDistinctAndChildren(true, normalizedCount.children());
+        });
     }
 
     private List<NamedExpression> normalizeOutput(List<NamedExpression> aggregateOutput,
-            NormalizeToSlotContext groupByToSlotContext, NormalizeToSlotContext normalizedAggFuncsToSlotContext) {
+            NormalizeToSlotContext groupByToSlotContext, NormalizeToSlotContext argsOfAggFuncNeedPushDownContext,
+            NormalizeToSlotContext normalizedAggFuncsToSlotContext) {
         // build upper project, use two context to do pop up, because agg output maybe contain two part:
-        //   group by keys and agg expressions
-        List<NamedExpression> upperProjects = groupByToSlotContext
-                .normalizeToUseSlotRefWithoutWindowFunction(aggregateOutput);
+        // group by keys and agg expressions
+        List<NamedExpression> upperProjects = new ArrayList<>();
+        for (Expression expr : aggregateOutput) {
+            Expression rewrittenExpr = expr.rewriteDownShortCircuit(
+                    e -> normalizeAggFuncChildren(
+                            argsOfAggFuncNeedPushDownContext, e));
+            upperProjects.add((NamedExpression) rewrittenExpr);
+        }
+        upperProjects = groupByToSlotContext.normalizeToUseSlotRefWithoutWindowFunction(upperProjects);
         upperProjects = normalizedAggFuncsToSlotContext.normalizeToUseSlotRefWithoutWindowFunction(upperProjects);
 
         Builder<NamedExpression> builder = new ImmutableList.Builder<>();
@@ -240,22 +516,129 @@ public class NormalizeAggregate extends OneRewriteRuleFactory implements Normali
         return builder.build();
     }
 
-    private static class CollectNonWindowedAggFuncs extends DefaultExpressionVisitor<Void, List<AggregateFunction>> {
+    private List<Slot> collectAllUsedSlots(List<NamedExpression> expressions) {
+        Set<Slot> inputSlots = ExpressionUtils.getInputSlotSet(expressions);
+        List<SubqueryExpr> subqueries = ExpressionUtils.collectAll(expressions, SubqueryExpr.class::isInstance);
+        List<Slot> slots = new ArrayList<>(inputSlots.size() + subqueries.size());
+        for (SubqueryExpr subqueryExpr : subqueries) {
+            slots.addAll(subqueryExpr.getCorrelateSlots());
+        }
+        slots.addAll(ExpressionUtils.getInputSlotSet(expressions));
+        return slots;
+    }
 
-        private static final CollectNonWindowedAggFuncs INSTANCE = new CollectNonWindowedAggFuncs();
-
-        @Override
-        public Void visitWindow(WindowExpression windowExpression, List<AggregateFunction> context) {
-            for (Expression child : windowExpression.getExpressionsInWindowSpec()) {
-                child.accept(this, context);
+    private Set<Alias> getExistsAlias(Set<Alias> originAliases,
+            Map<Expression, NormalizeToSlotTriplet> groupingExprMap) {
+        Set<Alias> existsAlias = Sets.newHashSet();
+        existsAlias.addAll(originAliases);
+        for (NormalizeToSlotTriplet triplet : groupingExprMap.values()) {
+            if (triplet.pushedExpr instanceof Alias) {
+                Alias alias = (Alias) triplet.pushedExpr;
+                existsAlias.add(alias);
             }
-            return null;
+        }
+        return existsAlias;
+    }
+
+    private Expression normalizeAggFuncChildren(NormalizeToSlotContext context, Expression expr) {
+        if (expr instanceof AggregateFunction) {
+            AggregateFunction function = (AggregateFunction) expr;
+            List<Expression> normalizedRealExpressions = context.normalizeToUseSlotRef(function.getArguments());
+            function = function.withChildren(normalizedRealExpressions);
+            return function;
+        } else {
+            return expr;
+        }
+    }
+
+    private LogicalProject<Plan> eliminateGroupByConstant(NormalizeToSlotContext groupByExprContext,
+            ExpressionRewriteContext rewriteContext, List<Expression> normalizedGroupExprs,
+            List<NamedExpression> normalizedAggOutput, Set<NamedExpression> bottomProjects,
+            LogicalAggregate<Plan> aggregate, List<NamedExpression> upperProjects, LogicalAggregate<?> newAggregate) {
+        // 1. Find the expressions in group by that can be folded into constants and build a map(slot, literal)
+        Map<Expression, NormalizeToSlotTriplet> replaceMap = groupByExprContext.getNormalizeToSlotMap();
+        if (replaceMap.isEmpty()) {
+            return new LogicalProject<>(upperProjects, newAggregate);
+        }
+        Map<Slot, Expression> slotToLiteral = new HashMap<>();
+        for (Map.Entry<Expression, NormalizeToSlotTriplet> entry : replaceMap.entrySet()) {
+            Expression foldExpression = FoldConstantRuleOnFE.evaluate(entry.getKey(), rewriteContext);
+            if (foldExpression.isConstant()) {
+                slotToLiteral.put(entry.getValue().remainExpr, foldExpression);
+            }
+        }
+        if (slotToLiteral.isEmpty()) {
+            return new LogicalProject<>(upperProjects, newAggregate);
+        }
+        // 2. Regenerate a group by list without constant key
+        List<Expression> newNormalizedGroupExprs = new ArrayList<>();
+        for (Expression normalizedGroupExpr : normalizedGroupExprs) {
+            if (!slotToLiteral.containsKey((Slot) normalizedGroupExpr)) {
+                newNormalizedGroupExprs.add(normalizedGroupExpr);
+            }
+        }
+        if (newNormalizedGroupExprs.size() == normalizedGroupExprs.size()) {
+            return new LogicalProject<>(upperProjects, newAggregate);
+        }
+        if (newNormalizedGroupExprs.isEmpty()) {
+            Alias tinyInt = new Alias(new TinyIntLiteral((byte) 1));
+            // Append the tiny-int key last with a stable order: bottom-project column order feeds the
+            // final group-by/output layout, which IVM row-id depends on.
+            bottomProjects = new LinkedHashSet<>(bottomProjects);
+            bottomProjects.add(tinyInt);
+            normalizedAggOutput = new ArrayList<>(normalizedAggOutput);
+            Slot tinyIntSlot = tinyInt.toSlot();
+            normalizedAggOutput.add(tinyIntSlot);
+            newNormalizedGroupExprs.add(tinyIntSlot);
+        }
+        // 3. Replace the agg output expression and delete the constant group by key in the output
+        ImmutableList.Builder<NamedExpression> nonConstAggOutput = ImmutableList.builder();
+        for (NamedExpression ne : normalizedAggOutput) {
+            if (ne instanceof Alias) {
+                nonConstAggOutput.add(ExpressionUtils.replaceNameExpression(ne, slotToLiteral));
+                continue;
+            } else if (ne instanceof Slot) {
+                if (!slotToLiteral.containsKey(ne)) {
+                    nonConstAggOutput.add(ne);
+                }
+                continue;
+            }
+            nonConstAggOutput.add(ne);
         }
 
-        @Override
-        public Void visitAggregateFunction(AggregateFunction aggregateFunction, List<AggregateFunction> context) {
-            context.add(aggregateFunction);
-            return null;
+        // 4. The constant expression calculation in bottom projects needs to be deleted
+        // and put into upperProjects for calculation
+        Plan bottomPlan;
+        if (!bottomProjects.isEmpty()) {
+            ImmutableList.Builder<NamedExpression> builder = ImmutableList.builder();
+            for (NamedExpression bottomProject : bottomProjects) {
+                if (!slotToLiteral.containsKey(bottomProject.toSlot())) {
+                    builder.add(bottomProject);
+                }
+            }
+            bottomPlan = new LogicalProject<>(builder.build(), aggregate.child());
+        } else {
+            bottomPlan = aggregate.child();
         }
+        LogicalAggregate<Plan> newAggAfterEliminate = aggregate.withNormalized(newNormalizedGroupExprs,
+                nonConstAggOutput.build(), bottomPlan);
+        // 5. This upperProjects needs to add the constant key that was deleted in the group by key
+        // and change the reference to the constant key to a constant expression
+        ImmutableList.Builder<NamedExpression> newUpperProjects = ImmutableList.builder();
+        for (NamedExpression upperProject : upperProjects) {
+            if (upperProject instanceof Alias) {
+                newUpperProjects.add(ExpressionUtils.replaceNameExpression(upperProject, slotToLiteral));
+                continue;
+            } else if (upperProject instanceof Slot) {
+                if (slotToLiteral.containsKey(upperProject)) {
+                    Alias newLiteral = new Alias(upperProject.getExprId(), slotToLiteral.get(upperProject),
+                            upperProject.getName());
+                    newUpperProjects.add(newLiteral);
+                    continue;
+                }
+            }
+            newUpperProjects.add(upperProject);
+        }
+        return new LogicalProject<>(newUpperProjects.build(), newAggAfterEliminate);
     }
 }

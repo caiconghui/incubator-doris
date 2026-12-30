@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.coercion.AnyDataType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -38,7 +39,8 @@ public class EsQuery extends ScalarFunction
         implements BinaryExpression, ExplicitlyCastableSignature, PropagateNullable {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(BooleanType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
+            FunctionSignature.ret(BooleanType.INSTANCE).args(AnyDataType.INSTANCE_WITHOUT_INDEX,
+                    VarcharType.SYSTEM_DEFAULT)
     );
 
     /**
@@ -48,13 +50,18 @@ public class EsQuery extends ScalarFunction
         super("esquery", arg0, arg1);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private EsQuery(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     /**
      * withChildren.
      */
     @Override
     public EsQuery withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2);
-        return new EsQuery(children.get(0), children.get(1));
+        return new EsQuery(getFunctionParams(children));
     }
 
     @Override

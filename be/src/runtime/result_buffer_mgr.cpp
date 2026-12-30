@@ -20,21 +20,23 @@
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
-#include <stdint.h>
 
-#include <chrono>
-#include <thread>
+#include <cstdint>
+
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
 #include <memory>
 #include <ostream>
 #include <utility>
 
-#include "arrow/record_batch.h"
 #include "arrow/type_fwd.h"
-#include "runtime/buffer_control_block.h"
-#include "util/doris_metrics.h"
-#include "util/metrics.h"
+#include "common/config.h"
+#include "common/metrics/doris_metrics.h"
+#include "common/metrics/metrics.h"
+#include "common/status.h"
+#include "exec/sink/writer/varrow_flight_result_writer.h"
+#include "exec/sink/writer/vmysql_result_writer.h"
+#include "runtime/result_block_buffer.h"
 #include "util/thread.h"
 #include "util/uid_util.h"
 
@@ -43,8 +45,8 @@ namespace doris {
 DEFINE_GAUGE_METRIC_PROTOTYPE_2ARG(result_buffer_block_count, MetricUnit::NOUNIT);
 
 ResultBufferMgr::ResultBufferMgr() : _stop_background_threads_latch(1) {
-    // Each BufferControlBlock has a limited queue size of 1024, it's not needed to count the
-    // actual size of all BufferControlBlock.
+    // Each ResultBlockBufferBase has a limited queue size of 1024, it's not needed to count the
+    // actual size of all ResultBlockBufferBase.
     REGISTER_HOOK_METRIC(result_buffer_block_count, [this]() {
         // std::lock_guard<std::mutex> l(_buffer_map_lock);
         return _buffer_map.size();
@@ -66,116 +68,141 @@ Status ResultBufferMgr::init() {
     return Status::OK();
 }
 
-Status ResultBufferMgr::create_sender(const TUniqueId& query_id, int buffer_size,
-                                      std::shared_ptr<BufferControlBlock>* sender,
-                                      bool enable_pipeline, int exec_timout) {
-    *sender = find_control_block(query_id);
-    if (*sender != nullptr) {
-        LOG(WARNING) << "already have buffer control block for this instance " << query_id;
-        return Status::OK();
+Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_size,
+                                      std::shared_ptr<ResultBlockBufferBase>* sender,
+                                      RuntimeState* state, bool arrow_flight,
+                                      std::shared_ptr<arrow::Schema> schema) {
+    {
+        std::shared_lock<std::shared_mutex> rlock(_buffer_map_lock);
+        auto iter = _buffer_map.find(unique_id);
+
+        if (_buffer_map.end() != iter) {
+            return Status::InternalError("ResultBlockBuffer already exist, id={}",
+                                         print_id(unique_id));
+        }
     }
 
-    std::shared_ptr<BufferControlBlock> control_block = nullptr;
+    std::shared_ptr<ResultBlockBufferBase> control_block = nullptr;
 
-    if (enable_pipeline) {
-        control_block = std::make_shared<PipBufferControlBlock>(query_id, buffer_size);
+    if (arrow_flight) {
+        control_block = std::make_shared<ArrowFlightResultBlockBuffer>(unique_id, state, schema,
+                                                                       buffer_size);
     } else {
-        control_block = std::make_shared<BufferControlBlock>(query_id, buffer_size);
+        control_block = std::make_shared<MySQLResultBlockBuffer>(unique_id, state, buffer_size);
     }
 
     {
         std::unique_lock<std::shared_mutex> wlock(_buffer_map_lock);
-        _buffer_map.insert(std::make_pair(query_id, control_block));
-        // BufferControlBlock should destroy after max_timeout
+        _buffer_map.insert(std::make_pair(unique_id, control_block));
+        if (arrow_flight) {
+            _arrow_flight_query_buffers[state->query_id()].insert(unique_id);
+        }
+        // ResultBlockBufferBase should destroy after max_timeout
         // for exceed max_timeout FE will return timeout to client
         // otherwise in some case may block all fragment handle threads
         // details see issue https://github.com/apache/doris/issues/16203
         // add extra 5s for avoid corner case
-        int64_t max_timeout = time(nullptr) + exec_timout + 5;
-        static_cast<void>(cancel_at_time(max_timeout, query_id));
+        int64_t max_timeout = time(nullptr) + state->execution_timeout() + 5;
+        cancel_at_time(max_timeout, unique_id);
     }
     *sender = control_block;
     return Status::OK();
 }
 
-std::shared_ptr<BufferControlBlock> ResultBufferMgr::find_control_block(const TUniqueId& query_id) {
+template <typename ResultBlockBufferType>
+std::shared_ptr<ResultBlockBufferType> ResultBufferMgr::_find_control_block(
+        const TUniqueId& unique_id) {
     std::shared_lock<std::shared_mutex> rlock(_buffer_map_lock);
-    BufferMap::iterator iter = _buffer_map.find(query_id);
+    auto iter = _buffer_map.find(unique_id);
 
     if (_buffer_map.end() != iter) {
-        return iter->second;
+        return std::dynamic_pointer_cast<ResultBlockBufferType>(iter->second);
     }
 
-    return std::shared_ptr<BufferControlBlock>();
+    return {};
 }
 
-void ResultBufferMgr::register_arrow_schema(const TUniqueId& query_id,
-                                            const std::shared_ptr<arrow::Schema>& arrow_schema) {
-    std::unique_lock<std::shared_mutex> wlock(_arrow_schema_map_lock);
-    _arrow_schema_map.insert(std::make_pair(query_id, arrow_schema));
-}
-
-std::shared_ptr<arrow::Schema> ResultBufferMgr::find_arrow_schema(const TUniqueId& query_id) {
-    std::shared_lock<std::shared_mutex> rlock(_arrow_schema_map_lock);
-    auto iter = _arrow_schema_map.find(query_id);
-
-    if (_arrow_schema_map.end() != iter) {
-        return iter->second;
+template <typename ResultBlockBufferType>
+Status ResultBufferMgr::find_buffer(const TUniqueId& finst_id,
+                                    std::shared_ptr<ResultBlockBufferType>& buffer) {
+    buffer = _find_control_block<ResultBlockBufferType>(finst_id);
+    if (buffer == nullptr) {
+        // A failed fragment can be cancelled before the FE fetches its schema. The data buffer
+        // is already released, but this request must still receive the query's original error.
+        std::shared_lock<std::shared_mutex> rlock(_buffer_map_lock);
+        auto cancelled = _cancelled_arrow_flight_statuses.find(finst_id);
+        if (cancelled != _cancelled_arrow_flight_statuses.end()) {
+            return cancelled->second;
+        }
+        return Status::InternalError(
+                "no arrow schema for this query, maybe query has been "
+                "canceled, finst_id={}",
+                print_id(finst_id));
     }
-
-    return nullptr;
-}
-
-void ResultBufferMgr::fetch_data(const PUniqueId& finst_id, GetResultBatchCtx* ctx) {
-    TUniqueId tid;
-    tid.__set_hi(finst_id.hi());
-    tid.__set_lo(finst_id.lo());
-    std::shared_ptr<BufferControlBlock> cb = find_control_block(tid);
-    if (cb == nullptr) {
-        LOG(WARNING) << "no result for this query, id=" << print_id(tid);
-        ctx->on_failure(Status::InternalError("no result for this query"));
-        return;
-    }
-    cb->get_batch(ctx);
-}
-
-Status ResultBufferMgr::fetch_arrow_data(const TUniqueId& finst_id,
-                                         std::shared_ptr<arrow::RecordBatch>* result) {
-    std::shared_ptr<BufferControlBlock> cb = find_control_block(finst_id);
-    if (cb == nullptr) {
-        LOG(WARNING) << "no result for this query, id=" << print_id(finst_id);
-        return Status::InternalError("no result for this query");
-    }
-    RETURN_IF_ERROR(cb->get_arrow_batch(result));
     return Status::OK();
 }
 
-Status ResultBufferMgr::cancel(const TUniqueId& query_id) {
-    {
-        std::unique_lock<std::shared_mutex> wlock(_buffer_map_lock);
-        BufferMap::iterator iter = _buffer_map.find(query_id);
+bool ResultBufferMgr::cancel(const TUniqueId& unique_id, const Status& reason) {
+    std::unique_lock<std::shared_mutex> wlock(_buffer_map_lock);
+    _cancelled_arrow_flight_statuses.erase(unique_id);
+    auto iter = _buffer_map.find(unique_id);
 
-        if (_buffer_map.end() != iter) {
-            static_cast<void>(iter->second->cancel());
-            _buffer_map.erase(iter);
+    auto exist = _buffer_map.end() != iter;
+    if (exist) {
+        if (auto arrow_buffer =
+                    std::dynamic_pointer_cast<ArrowFlightResultBlockBuffer>(iter->second)) {
+            // create_sender and cancel_arrow_flight_buffers update both maps under this lock.
+            auto query = _arrow_flight_query_buffers.find(arrow_buffer->query_id());
+            DORIS_CHECK(query != _arrow_flight_query_buffers.end());
+            query->second.erase(unique_id);
+            if (query->second.empty()) {
+                _arrow_flight_query_buffers.erase(query);
+            }
         }
+        iter->second->cancel(reason);
+        _buffer_map.erase(iter);
     }
-
-    {
-        std::unique_lock<std::shared_mutex> wlock(_arrow_schema_map_lock);
-        auto arrow_schema_iter = _arrow_schema_map.find(query_id);
-
-        if (_arrow_schema_map.end() != arrow_schema_iter) {
-            _arrow_schema_map.erase(arrow_schema_iter);
-        }
-    }
-
-    return Status::OK();
+    return exist;
 }
 
-Status ResultBufferMgr::cancel_at_time(time_t cancel_time, const TUniqueId& query_id) {
+void ResultBufferMgr::cancel_arrow_flight_query(const TUniqueId& buffer_id, const Status& reason) {
+    std::shared_ptr<ArrowFlightResultBlockBuffer> buffer;
+    if (find_buffer(buffer_id, buffer).ok()) {
+        cancel_arrow_flight_buffers(buffer->query_id(), reason);
+    }
+}
+
+void ResultBufferMgr::cancel_arrow_flight_buffers(const TUniqueId& query_id, const Status& reason) {
+    std::vector<std::shared_ptr<ArrowFlightResultBlockBuffer>> buffers;
+    {
+        std::unique_lock<std::shared_mutex> lock(_buffer_map_lock);
+        auto query = _arrow_flight_query_buffers.find(query_id);
+        if (query == _arrow_flight_query_buffers.end()) {
+            return;
+        }
+        for (const auto& buffer_id : query->second) {
+            auto it = _buffer_map.find(buffer_id);
+            DORIS_CHECK(it != _buffer_map.end());
+            buffers.push_back(std::static_pointer_cast<ArrowFlightResultBlockBuffer>(it->second));
+            _cancelled_arrow_flight_statuses.emplace(buffer_id, reason);
+            // A failed sink's close can return before scheduling its usual deferred cleanup.
+            // Bound the lifetime of the saved error even when no client fetches the schema.
+            cancel_at_time(time(nullptr) + config::result_buffer_cancelled_interval_time,
+                           buffer_id);
+            _buffer_map.erase(it);
+        }
+        _arrow_flight_query_buffers.erase(query);
+    }
+    // Clear all sibling buffers even if their local query context has already expired.
+    // Never cancel a query while holding the result-buffer map lock.
+    for (const auto& buffer : buffers) {
+        buffer->cancel_query(reason);
+    }
+}
+
+void ResultBufferMgr::cancel_at_time(time_t cancel_time, const TUniqueId& unique_id) {
     std::lock_guard<std::mutex> l(_timeout_lock);
-    TimeoutMap::iterator iter = _timeout_map.find(cancel_time);
+    auto iter = _timeout_map.find(cancel_time);
 
     if (_timeout_map.end() == iter) {
         _timeout_map.insert(
@@ -183,8 +210,7 @@ Status ResultBufferMgr::cancel_at_time(time_t cancel_time, const TUniqueId& quer
         iter = _timeout_map.find(cancel_time);
     }
 
-    iter->second.push_back(query_id);
-    return Status::OK();
+    iter->second.push_back(unique_id);
 }
 
 void ResultBufferMgr::cancel_thread() {
@@ -196,11 +222,11 @@ void ResultBufferMgr::cancel_thread() {
         time_t now_time = time(nullptr);
         {
             std::lock_guard<std::mutex> l(_timeout_lock);
-            TimeoutMap::iterator end = _timeout_map.upper_bound(now_time + 1);
+            auto end = _timeout_map.upper_bound(now_time + 1);
 
-            for (TimeoutMap::iterator iter = _timeout_map.begin(); iter != end; ++iter) {
-                for (int i = 0; i < iter->second.size(); ++i) {
-                    query_to_cancel.push_back(iter->second[i]);
+            for (auto iter = _timeout_map.begin(); iter != end; ++iter) {
+                for (const auto& id : iter->second) {
+                    query_to_cancel.push_back(id);
                 }
             }
 
@@ -208,12 +234,19 @@ void ResultBufferMgr::cancel_thread() {
         }
 
         // cancel query
-        for (int i = 0; i < query_to_cancel.size(); ++i) {
-            static_cast<void>(cancel(query_to_cancel[i]));
+        for (const auto& id : query_to_cancel) {
+            cancel(id, Status::Cancelled("Clean up expired ResultBlockBuffer, queryId: {}",
+                                         print_id(id)));
         }
     } while (!_stop_background_threads_latch.wait_for(std::chrono::seconds(1)));
 
     LOG(INFO) << "result buffer manager cancel thread finish.";
 }
+
+template Status ResultBufferMgr::find_buffer(
+        const TUniqueId& finst_id, std::shared_ptr<doris::ArrowFlightResultBlockBuffer>& buffer);
+template Status ResultBufferMgr::find_buffer(
+        const TUniqueId& finst_id,
+        std::shared_ptr<doris::ResultBlockBuffer<doris::GetResultBatchCtx>>& buffer);
 
 } // namespace doris

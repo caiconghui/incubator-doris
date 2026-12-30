@@ -17,7 +17,6 @@
 
 package org.apache.doris.tablefunction;
 
-import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.job.common.JobType;
 import org.apache.doris.job.extensions.insert.InsertJob;
@@ -64,10 +63,6 @@ public class JobsTableValuedFunction extends MetadataTableValuedFunction {
             throw new AnalysisException("Invalid job metadata query");
         }
         this.jobType = jobType;
-        UserIdentity userIdentity = ConnectContext.get().getCurrentUserIdentity();
-        if (!userIdentity.isRootUser()) {
-            throw new AnalysisException("only root user can operate");
-        }
     }
 
     public static Integer getColumnIndexFromColumnName(String columnName, TMetadataTableRequestParams params)
@@ -96,12 +91,12 @@ public class JobsTableValuedFunction extends MetadataTableValuedFunction {
     }
 
     @Override
-    public TMetaScanRange getMetaScanRange() {
+    public TMetaScanRange getMetaScanRange(List<String> requiredFileds) {
         TMetaScanRange metaScanRange = new TMetaScanRange();
         metaScanRange.setMetadataType(TMetadataType.JOBS);
         TJobsMetadataParams jobParam = new TJobsMetadataParams();
         jobParam.setType(jobType.name());
-        jobParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentity().toThrift());
+        jobParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentityForRpc());
         metaScanRange.setJobsParams(jobParam);
         return metaScanRange;
     }
@@ -122,4 +117,3 @@ public class JobsTableValuedFunction extends MetadataTableValuedFunction {
         }
     }
 }
-

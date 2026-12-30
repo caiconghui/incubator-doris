@@ -20,6 +20,7 @@ package org.apache.doris.nereids.jobs.joinorder.hypergraph.bitmap;
 import org.apache.doris.nereids.trees.plans.RelationId;
 
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Set;
 
 /**
@@ -47,6 +48,14 @@ public class LongBitmap {
 
     public static long newBitmap() {
         return 0;
+    }
+
+    public static long newBitmap(Collection<Integer> values) {
+        long res = 0;
+        for (int v : values) {
+            res = LongBitmap.set(res, v);
+        }
+        return res;
     }
 
     public static long clone(long bitmap) {
@@ -146,6 +155,11 @@ public class LongBitmap {
         return SIZE - Long.numberOfLeadingZeros(newBitmap) - 1;
     }
 
+    // return true if bitmap1 contains all bits in bitmap2
+    public static boolean containAll(long bitmap1, long bitmap2) {
+        return (bitmap1 & bitmap2) == bitmap2;
+    }
+
     public static int lowestOneIndex(long bitmap) {
         return Long.numberOfTrailingZeros(bitmap);
     }
@@ -172,4 +186,3 @@ public class LongBitmap {
         return bitSet.toString();
     }
 }
-

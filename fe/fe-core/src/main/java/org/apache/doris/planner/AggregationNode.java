@@ -21,39 +21,41 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.AggregateInfo;
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.FunctionCallExpr;
-import org.apache.doris.analysis.SlotId;
-import org.apache.doris.analysis.TupleDescriptor;
-import org.apache.doris.common.NotImplementedException;
-import org.apache.doris.common.UserException;
-import org.apache.doris.statistics.StatisticalType;
-import org.apache.doris.statistics.StatsRecursiveDerive;
+import org.apache.doris.analysis.JoinOperator;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
+import org.apache.doris.planner.normalize.Normalizer;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TAggregationNode;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
+import org.apache.doris.thrift.TNormalizedAggregateNode;
+import org.apache.doris.thrift.TNormalizedPlanNode;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TSortInfo;
 
-import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
-    private static final Logger LOG = LogManager.getLogger(AggregationNode.class);
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -64,29 +66,20 @@ public class AggregationNode extends PlanNode {
     // If true, use streaming preaggregation algorithm. Not valid if this is a merge agg.
     private boolean useStreamingPreagg;
 
+    private SortInfo sortByGroupKey;
+
+    private boolean queryCacheCandidate;
+
     /**
      * Create an agg node that is not an intermediate node.
      * isIntermediate is true if it is a slave node in a 2-part agg plan.
      */
     public AggregationNode(PlanNodeId id, PlanNode input, AggregateInfo aggInfo) {
-        super(id, aggInfo.getOutputTupleId().asList(), "AGGREGATE", StatisticalType.AGG_NODE);
+        super(id, aggInfo.getOutputTupleId().asList(), "AGGREGATE");
         this.aggInfo = aggInfo;
         this.children.add(input);
         this.needsFinalize = true;
         updateplanNodeName();
-    }
-
-    /**
-     * Copy c'tor used in clone().
-     */
-    private AggregationNode(PlanNodeId id, AggregationNode src) {
-        super(id, src, "AGGREGATE", StatisticalType.AGG_NODE);
-        aggInfo = src.aggInfo;
-        needsFinalize = src.needsFinalize;
-    }
-
-    public AggregateInfo getAggInfo() {
-        return aggInfo;
     }
 
     // Unsets this node as requiring finalize. Only valid to call this if it is
@@ -97,133 +90,13 @@ public class AggregationNode extends PlanNode {
         updateplanNodeName();
     }
 
-    /**
-     * Sets this node as a preaggregation. Only valid to call this if it is not marked
-     * as a preaggregation
-     */
-    public void setIsPreagg(PlannerContext ctx) {
-        useStreamingPreagg =  ctx.getQueryOptions().isSetDisableStreamPreaggregations()
-                && !ctx.getQueryOptions().disable_stream_preaggregations
-                && aggInfo.getGroupingExprs().size() > 0;
-    }
-
-    // Used by new optimizer
-    public void setNeedsFinalize(boolean needsFinalize) {
-        this.needsFinalize = needsFinalize;
+    public boolean isNeedsFinalize() {
+        return needsFinalize;
     }
 
     // Used by new optimizer
     public void setUseStreamingPreagg(boolean useStreamingPreagg) {
         this.useStreamingPreagg = useStreamingPreagg;
-    }
-
-    @Override
-    public void setCompactData(boolean on) {
-        this.compactData = on;
-    }
-
-    /**
-     * Have this node materialize the aggregation's intermediate tuple instead of
-     * the output tuple.
-     */
-    public void setIntermediateTuple() {
-        Preconditions.checkState(!tupleIds.isEmpty());
-        Preconditions.checkState(tupleIds.get(0).equals(aggInfo.getOutputTupleId()));
-        tupleIds.clear();
-        tupleIds.add(aggInfo.getIntermediateTupleId());
-    }
-
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        // Assign predicates to the top-most agg in the single-node plan that can evaluate
-        // them, as follows: For non-distinct aggs place them in the 1st phase agg node. For
-        // distinct aggs place them in the 2nd phase agg node. The conjuncts are
-        // transferred to the proper place in the multi-node plan via transferConjuncts().
-        if (tupleIds.get(0).equals(aggInfo.getResultTupleId()) && !aggInfo.isMerge()) {
-            // Ignore predicates bound by a grouping slot produced by a SlotRef grouping expr.
-            // Those predicates are already evaluated below this agg node (e.g., in a scan),
-            // because the grouping slot must be in the same equivalence class as another slot
-            // below this agg node. We must not ignore other grouping slots in order to retain
-            // conjuncts bound by those grouping slots in createEquivConjuncts() (IMPALA-2089).
-            // Those conjuncts cannot be redundant because our equivalence classes do not
-            // capture dependencies with non-SlotRef exprs.
-            // Set<SlotId> groupBySlots = Sets.newHashSet();
-            // for (int i = 0; i < aggInfo.getGroupingExprs().size(); ++i) {
-            //    if (aggInfo.getGroupingExprs().get(i).unwrapSlotRef(true) == null) continue;
-            //    groupBySlots.add(aggInfo.getOutputTupleDesc().getSlots().get(i).getId());
-            // }
-            // ArrayList<Expr> bindingPredicates =
-            //         analyzer.getBoundPredicates(tupleIds.get(0), groupBySlots, true);
-            ArrayList<Expr> bindingPredicates = Lists.newArrayList();
-            conjuncts.addAll(bindingPredicates);
-
-            // also add remaining unassigned conjuncts_
-            assignConjuncts(analyzer);
-
-            // TODO(zc)
-            // analyzer.createEquivConjuncts(tupleIds_.get(0), conjuncts_, groupBySlots);
-        }
-        // TODO(zc)
-        // conjuncts_ = orderConjunctsByCost(conjuncts_);
-
-        // Compute the mem layout for both tuples here for simplicity.
-        aggInfo.getOutputTupleDesc().computeStatAndMemLayout();
-        aggInfo.getIntermediateTupleDesc().computeStatAndMemLayout();
-
-        // do this at the end so it can take all conjuncts into account
-        computeStats(analyzer);
-
-        // don't call createDefaultSMap(), it would point our conjuncts (= Having clause)
-        // to our input; our conjuncts don't get substituted because they already
-        // refer to our output
-        outputSmap = getCombinedChildSmap();
-        if (aggInfo.isMerge()) {
-            aggInfo.substitute(aggInfo.getIntermediateSmap(), analyzer);
-        }
-        aggInfo.substitute(outputSmap, analyzer);
-
-        // assert consistent aggregate expr and slot materialization
-        // aggInfo.checkConsistency();
-    }
-
-    @Override
-    public void computeStats(Analyzer analyzer) throws UserException {
-        super.computeStats(analyzer);
-        if (!analyzer.safeIsEnableJoinReorderBasedCost()) {
-            return;
-        }
-
-        StatsRecursiveDerive.getStatsRecursiveDerive().statsRecursiveDerive(this);
-        cardinality = (long) statsDeriveResult.getRowCount();
-    }
-
-    @Override
-    protected void computeOldCardinality() {
-        List<Expr> groupingExprs = aggInfo.getGroupingExprs();
-        cardinality = 1;
-        // cardinality: product of # of distinct values produced by grouping exprs
-        for (Expr groupingExpr : groupingExprs) {
-            long numDistinct = groupingExpr.getNumDistinctValues();
-            // TODO: remove these before 1.0
-            LOG.debug("grouping expr: " + groupingExpr.toSql() + " #distinct=" + Long.toString(
-                    numDistinct));
-            if (numDistinct == -1) {
-                cardinality = -1;
-                break;
-            }
-            cardinality *= numDistinct;
-        }
-        // take HAVING predicate into account
-        LOG.debug("Agg: cardinality=" + Long.toString(cardinality));
-        if (cardinality > 0) {
-            cardinality = Math.round((double) cardinality * computeOldSelectivity());
-            LOG.debug("sel=" + Double.toString(computeOldSelectivity()));
-        }
-        // if we ended up with an overflow, the estimate is certain to be wrong
-        if (cardinality < 0) {
-            cardinality = -1;
-        }
-        LOG.debug("stats Agg: cardinality=" + Long.toString(cardinality));
     }
 
     private void updateplanNodeName() {
@@ -245,12 +118,6 @@ public class AggregationNode extends PlanNode {
     }
 
     @Override
-    protected String debugString() {
-        return MoreObjects.toStringHelper(this).add("aggInfo", aggInfo.debugString()).addValue(
-          super.debugString()).toString();
-    }
-
-    @Override
     protected void toThrift(TPlanNode msg) {
         aggInfo.updateMaterializedSlots();
         msg.node_type = TPlanNodeType.AGGREGATION_NODE;
@@ -258,13 +125,13 @@ public class AggregationNode extends PlanNode {
         List<TSortInfo> aggSortInfos = Lists.newArrayList();
         // only serialize agg exprs that are being materialized
         for (FunctionCallExpr e : aggInfo.getMaterializedAggregateExprs()) {
-            aggregateFunctions.add(e.treeToThrift());
+            aggregateFunctions.add(ExprToThriftVisitor.treeToThrift(e));
             List<TExpr> orderingExpr = Lists.newArrayList();
             List<Boolean> isAscs = Lists.newArrayList();
             List<Boolean> nullFirsts = Lists.newArrayList();
 
             e.getOrderByElements().forEach(o -> {
-                orderingExpr.add(o.getExpr().treeToThrift());
+                orderingExpr.add(ExprToThriftVisitor.treeToThrift(o.getExpr()));
                 isAscs.add(o.getIsAsc());
                 nullFirsts.add(o.getNullsFirstParam());
             });
@@ -273,32 +140,83 @@ public class AggregationNode extends PlanNode {
 
         msg.agg_node = new TAggregationNode(
                 aggregateFunctions,
-                aggInfo.getIntermediateTupleId().asInt(),
+                aggInfo.getOutputTupleId().asInt(),
                 aggInfo.getOutputTupleId().asInt(), needsFinalize);
         msg.agg_node.setAggSortInfos(aggSortInfos);
         msg.agg_node.setUseStreamingPreaggregation(useStreamingPreagg);
         msg.agg_node.setIsFirstPhase(aggInfo.isFirstPhase());
         msg.agg_node.setIsColocate(isColocate);
+        if (sortByGroupKey != null) {
+            msg.agg_node.setAggSortInfoByGroupKey(sortByGroupKey.toThrift());
+        }
         List<Expr> groupingExprs = aggInfo.getGroupingExprs();
         if (groupingExprs != null) {
-            msg.agg_node.setGroupingExprs(Expr.treesToThrift(groupingExprs));
+            msg.agg_node.setGroupingExprs(ExprToThriftVisitor.treesToThrift(groupingExprs));
         }
     }
 
-    protected String getDisplayLabelDetail() {
-        if (useStreamingPreagg) {
-            return "STREAMING";
+    @Override
+    public void normalize(TNormalizedPlanNode normalizedPlan, Normalizer normalizer) {
+        TNormalizedAggregateNode normalizedAggregateNode = new TNormalizedAggregateNode();
+
+        // if (aggInfo.getGroupingExprs().size() > 3) {
+        //     throw new IllegalStateException("Too many grouping expressions, not use query cache");
+        // }
+
+        normalizedAggregateNode.setOutputTupleId(
+                normalizer.normalizeTupleId(aggInfo.getOutputTupleId().asInt()));
+        normalizedAggregateNode.setGroupingExprs(normalizeExprs(aggInfo.getGroupingExprs(), normalizer));
+        normalizedAggregateNode.setAggregateFunctions(normalizeExprs(aggInfo.getAggregateExprs(), normalizer));
+        normalizedAggregateNode.setIsFinalize(needsFinalize);
+        normalizedAggregateNode.setUseStreamingPreaggregation(useStreamingPreagg);
+
+        normalizeAggOutputProjects(normalizedAggregateNode, normalizer);
+
+        normalizedPlan.setNodeType(TPlanNodeType.AGGREGATION_NODE);
+        normalizedPlan.setAggregationNode(normalizedAggregateNode);
+        if (sortByGroupKey != null) {
+            normalizedAggregateNode.setSortInfo(sortByGroupKey.toThrift());
         }
-        return null;
+    }
+
+    @Override
+    protected void normalizeProjects(TNormalizedPlanNode normalizedPlanNode, Normalizer normalizer) {
+        List<SlotDescriptor> outputSlots =
+                getOutputTupleIds()
+                        .stream()
+                        .flatMap(tupleId -> normalizer.getDescriptorTable().getTupleDesc(tupleId).getSlots().stream())
+                        .collect(Collectors.toList());
+
+        List<Expr> projectList = this.projectList;
+        if (projectList == null) {
+            projectList = this.aggInfo.getOutputTupleDesc()
+                    .getSlots()
+                    .stream()
+                    .map(SlotRef::new)
+                    .collect(Collectors.toList());
+        }
+
+        List<TExpr> projectThrift = normalizeProjects(outputSlots, projectList, normalizer);
+        normalizedPlanNode.setProjects(projectThrift);
+    }
+
+    private void normalizeAggOutputProjects(TNormalizedAggregateNode aggregateNode, Normalizer normalizer) {
+        List<Expr> projectToIntermediateTuple = ImmutableList.<Expr>builder()
+                .addAll(aggInfo.getGroupingExprs())
+                .addAll(aggInfo.getAggregateExprs())
+                .build();
+
+        List<SlotDescriptor> intermediateSlots = aggInfo.getOutputTupleDesc().getSlots();
+        List<TExpr> projects = normalizeProjects(intermediateSlots, projectToIntermediateTuple, normalizer);
+        aggregateNode.setProjectToAggOutputTuple(projects);
     }
 
     @Override
     public String getNodeExplainString(String detailPrefix, TExplainLevel detailLevel) {
         aggInfo.updateMaterializedSlots();
         StringBuilder output = new StringBuilder();
-        String nameDetail = getDisplayLabelDetail();
-        if (nameDetail != null) {
-            output.append(detailPrefix).append(nameDetail).append("\n");
+        if (useStreamingPreagg) {
+            output.append(detailPrefix).append("STREAMING").append("\n");
         }
 
         if (detailLevel == TExplainLevel.BRIEF) {
@@ -324,61 +242,266 @@ public class AggregationNode extends PlanNode {
         if (!conjuncts.isEmpty()) {
             output.append(detailPrefix).append("having: ").append(getExplainString(conjuncts)).append("\n");
         }
+        output.append(detailPrefix).append("sortByGroupKey:").append(sortByGroupKey != null).append("\n");
         output.append(detailPrefix).append(String.format(
                 "cardinality=%,d", cardinality)).append("\n");
         return output.toString();
     }
 
+    // If `GroupingExprs` is empty and agg need to finalize, the result must be output by single instance
     @Override
-    public void getMaterializedIds(Analyzer analyzer, List<SlotId> ids) {
-        super.getMaterializedIds(analyzer, ids);
-
-        // we indirectly reference all grouping slots (because we write them)
-        // so they're all materialized.
-        aggInfo.getRefdSlots(ids);
-    }
-
-    @Override
-    public Set<SlotId> computeInputSlotIds(Analyzer analyzer) throws NotImplementedException {
-        Set<SlotId> result = Sets.newHashSet();
-        // compute group by slot
-        ArrayList<Expr> groupingExprs = aggInfo.getGroupingExprs();
-        List<SlotId> groupingSlotIds = Lists.newArrayList();
-        Expr.getIds(groupingExprs, null, groupingSlotIds);
-        result.addAll(groupingSlotIds);
-
-        // compute agg function slot
-        ArrayList<FunctionCallExpr> aggregateExprs = aggInfo.getAggregateExprs();
-        List<SlotId> aggregateSlotIds = Lists.newArrayList();
-        Expr.getIds(aggregateExprs, null, aggregateSlotIds);
-        result.addAll(aggregateSlotIds);
-
-        // case: select count(*) from test
-        // result is empty
-        // Actually need to take a column as the input column of the agg operator
-        if (result.isEmpty()) {
-            TupleDescriptor tupleDesc = analyzer.getTupleDesc(getChild(0).getOutputTupleIds().get(0));
-            // If the query result is empty set such as: select count(*) from table where 1=2
-            // then the materialized slot will be empty
-            // So the result should be empty also.
-            if (!tupleDesc.getMaterializedSlots().isEmpty()) {
-                result.add(tupleDesc.getMaterializedSlots().get(0).getId());
-            }
-        }
-        return result;
-    }
-
-    @Override
-    public void finalize(Analyzer analyzer) throws UserException {
-        super.finalize(analyzer);
-        List<Expr> groupingExprs = aggInfo.getGroupingExprs();
-        for (int i = 0; i < groupingExprs.size(); i++) {
-            aggInfo.getOutputTupleDesc().getSlots().get(i).setIsNullable(groupingExprs.get(i).isNullable());
-            aggInfo.getOutputTupleDesc().computeMemLayout();
-        }
+    public boolean isSerialNode() {
+        return aggInfo.getGroupingExprs().isEmpty() && needsFinalize;
     }
 
     public void setColocate(boolean colocate) {
         isColocate = colocate;
+    }
+
+    public boolean isColocate() {
+        return isColocate;
+    }
+
+    public void setSortByGroupKey(SortInfo sortByGroupKey) {
+        this.sortByGroupKey = sortByGroupKey;
+    }
+
+    public boolean isQueryCacheCandidate() {
+        return queryCacheCandidate;
+    }
+
+    public void setQueryCacheCandidate(boolean queryCacheCandidate) {
+        this.queryCacheCandidate = queryCacheCandidate;
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+
+        ConnectContext connectContext = translatorContext.getConnectContext();
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        // PR #62438: when false, a LOCAL-phase agg falls back to BE base class while its child
+        // keeps the local key distribution (PR #63766).
+        boolean enableLeBeforeAgg = sessionVariable.enableLocalExchangeBeforeAgg;
+        boolean hasKeys = !aggInfo.getGroupingExprs().isEmpty();
+        boolean selfOrInheritedShuffled = translatorContext.hasShuffleForCorrectnessAncestor(this)
+                || requiresShuffleForCorrectness();
+
+        // Each branch mirrors the corresponding BE operator's required_data_distribution()
+        // check order 1:1. The helper baseClassRequire() expands BE's base class behavior.
+        LocalExchangeTypeRequire requireChild;
+        if (canUseDistinctStreamingAgg(sessionVariable)) {
+            // DistinctStreamingAggOperatorX.  Two flavors share this operator class:
+            //   - streaming preagg (useStreamingPreagg=true): performance-only,
+            //     flag controls while the child keeps the key distribution; after a
+            //     child that breaks it, the force-passthrough rule below applies
+            //   - non-streaming dedup (useStreamingPreagg=false): correctness-required,
+            //     always HASH regardless of flag
+            // Diverges from BE: BE's `!_needs_finalize && !enable_local_exchange_before_agg`
+            // early return catches non-streaming dedup too, causing the same family of
+            // wrong-result bug as AggSink (DORIS-25413).
+            if (needsFinalize && !hasKeys) {
+                requireChild = LocalExchangeTypeRequire.noRequire();
+            } else if (!needsFinalize && useStreamingPreagg && !enableLeBeforeAgg
+                    && !childBreaksLocalKeyDistribution(connectContext)) {
+                requireChild = baseClassRequire(connectContext);
+            } else if (needsFinalize || (hasKeys && !useStreamingPreagg)) {
+                requireChild = AddLocalExchange.isColocated(this)
+                        ? LocalExchangeTypeRequire.requireHash()
+                        : parentRequire.autoRequireHash();
+            } else if (sessionVariable.enableDistinctStreamingAggForcePassthrough) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
+            } else {
+                requireChild = baseClassRequire(connectContext);
+            }
+        } else if (useStreamingPreagg) {
+            // StreamingAggOperatorX
+            if (children.get(0) instanceof HashJoinNode
+                    && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
+            } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
+                    && !childBreaksLocalKeyDistribution(connectContext)) {
+                // PR #66222: keep the inherited distribution by default, but still reshuffle
+                // after a child that breaks the grouping-key distribution.
+                requireChild = baseClassRequire(connectContext);
+            } else if (!hasKeys) {
+                requireChild = needsFinalize
+                        ? LocalExchangeTypeRequire.noRequire()
+                        : baseClassRequire(connectContext);
+            } else {
+                requireChild = LocalExchangeTypeRequire.requireHash();
+            }
+        } else {
+            // AggSinkOperatorX — covers finalize phase AND non-finalize phases (LOCAL
+            // preagg / FIRST_MERGE dedup). Streaming preagg goes through the StreamingAgg
+            // branch above, not here.
+            //
+            // Phase semantics for !needsFinalize:
+            //   - FIRST / SECOND (LOCAL phase, !isMerge): performance-only, flag controls
+            //     while the child keeps the key distribution
+            //   - FIRST_MERGE (correctness-required): always HASH regardless of flag
+            //
+            // Diverges from BE here: BE's `!_needs_finalize && !enable_local_exchange_before_agg`
+            // early return also catches FIRST_MERGE, dropping the HASH requirement and
+            // causing wrong-result (e.g. PASSTHROUGH over serial child breaks the
+            // group-by-key invariant — DORIS-25413).
+            if (!hasPartitionRequirement(selfOrInheritedShuffled)) {
+                // No effective partition key (no group keys, and no child distribute
+                // exprs set for a DISTINCT / followed-by-shuffle agg): the input
+                // distribution is irrelevant. A finalize agg with an effective key
+                // emits per-instance scalar values (sum0(multi_distinct_count(...))
+                // above) that the parent sums, so same-key rows must stay in a single
+                // instance — this mirrors BE's `_partition_exprs` exactly, and keeps
+                // a directly called multi_distinct_count(col) (no distribute exprs)
+                // on the no-requirement path instead of collapsing it onto a zero-key
+                // HASH exchange.
+                requireChild = needsFinalize
+                        ? LocalExchangeTypeRequire.noRequire()
+                        : baseClassRequire(connectContext);
+            } else if (!needsFinalize && !aggInfo.isMerge() && !enableLeBeforeAgg
+                    && !childBreaksLocalKeyDistribution(connectContext)) {
+                // LOCAL phase (FIRST preagg / SECOND distinct local) + user opted out
+                // of pre-agg LE → base class decides. A serial child breaks the key
+                // distribution, so only a non-serial child gets here → NOOP (no LE);
+                // otherwise the next branch still requires HASH, as BE does.
+                requireChild = baseClassRequire(connectContext);
+            } else if (!needsFinalize || AddLocalExchange.isColocated(this)) {
+                // FIRST_MERGE (correctness) or finalize+colocate → HASH.
+                requireChild = parentRequire.autoRequireHash();
+            } else if (hasPartitionExprs(parentRequire)) {
+                // finalize non-colocate with a parent hash requirement → inherit the
+                // parent's specific hash type.
+                requireChild = parentRequire.autoRequireHash();
+            } else {
+                // finalize non-colocate without a parent hash requirement: the input
+                // must still be key-aligned (group/distinct key), so require HASH
+                // explicitly instead of trusting the child's distribution. When the
+                // child already provides hash distribution, satisfy() passes and no
+                // LE is inserted, so this is safe and free in the common case.
+                requireChild = LocalExchangeTypeRequire.requireHash();
+            }
+        }
+
+        Pair<PlanNode, LocalExchangeType> enforceResult
+                = enforceRequire(translatorContext, children.get(0), 0, requireChild);
+        children = Lists.newArrayList(enforceResult.first);
+        return Pair.of(this, enforceResult.second);
+    }
+
+    /** BE base class required_data_distribution: serial child → PASSTHROUGH, else → NOOP. */
+    private LocalExchangeTypeRequire baseClassRequire(ConnectContext connectContext) {
+        return children.get(0).isSerialOperatorOnBe(connectContext)
+                ? LocalExchangeTypeRequire.requirePassthrough()
+                : LocalExchangeTypeRequire.noRequire();
+    }
+
+    /**
+     * Mirrors BE OperatorBase::child_breaks_local_key_distribution(): rows reach this node
+     * without any key distribution when the child is serial on BE, or when the child's own
+     * BE required_data_distribution() is a non-hash local exchange.
+     */
+    private boolean childBreaksLocalKeyDistribution(ConnectContext connectContext) {
+        PlanNode child = children.get(0);
+        if (child.isSerialOperatorOnBe(connectContext)) {
+            return true;
+        }
+        if (child instanceof NestedLoopJoinNode) {
+            // NestedLoopJoinProbeOperatorX: ADAPTIVE_PASSTHROUGH, except null-aware left anti
+            // join and the right outer / semi / anti and full outer joins (the serial ones).
+            return ((NestedLoopJoinNode) child).getJoinOp() != JoinOperator.NULL_AWARE_LEFT_ANTI_JOIN
+                    && !child.isSerialNode();
+        }
+        if (child instanceof HashJoinNode) {
+            // HashJoinProbeOperatorX: PASSTHROUGH for a broadcast join when it is forced or the
+            // probe child is serial.
+            HashJoinNode join = (HashJoinNode) child;
+            return join.getJoinOp() != JoinOperator.NULL_AWARE_LEFT_ANTI_JOIN
+                    && join.getDistributionMode() == DistributionMode.BROADCAST
+                    && (connectContext.getSessionVariable().enableBroadcastJoinForcePassthrough
+                            || join.getChild(0).isSerialOperatorOnBe(connectContext));
+        }
+        // TableFunctionOperatorX and AssertNumRowsOperatorX always require PASSTHROUGH. The base
+        // class asks for PASSTHROUGH over a serial child, but SelectNode and RepeatNode take
+        // their child's serial flag, so the serial check above already covers them.
+        return child instanceof TableFunctionNode || child instanceof AssertNumRowsNode;
+    }
+
+    /**
+     * Whether this agg needs key-aligned (hash-partitioned) input from its child.
+     * Mirrors BE AggSinkOperatorX::update_operator's `_partition_exprs` exactly:
+     * non-empty grouping exprs, or the child distribute exprs when the plan set
+     * them for a DISTINCT (or followed-by-shuffle) agg. The test is on the
+     * *effective* key, not the function name: a directly called
+     * multi_distinct_count(col) has neither distribute exprs nor grouping exprs,
+     * so it stays on the no-requirement path — a zero-key HASH exchange would
+     * collapse the whole input onto one task per BE. A finalize agg with an
+     * effective key emits per-instance scalar values (the
+     * sum0(multi_distinct_count(...)) above) that the parent sums, so same-key
+     * rows must stay in a single instance.
+     */
+    private boolean hasPartitionRequirement(boolean followedByShuffled) {
+        return !getLocalExchangeDistributeExprs(0, followedByShuffled).isEmpty();
+    }
+
+    private boolean hasDistinctAggregate() {
+        // Multi-distinct aggregates are detected by function name. Nereids rewrites
+        // count/sum/group_concat(distinct ...) into dedicated MultiDistinct* functions
+        // constructed with distinct=false, so by this legacy FunctionCallExpr layer
+        // isDistinct() is already false and the function name is the only signal.
+        return aggInfo.getAggregateExprs().stream()
+                .map(FunctionCallExpr::getFnName)
+                .map(name -> name.getFunction())
+                .anyMatch(name -> name.startsWith("multi_distinct_"));
+    }
+
+    @Override
+    protected List<Expr> getSemanticPartitionExprs() {
+        return aggInfo.getGroupingExprs();
+    }
+
+    @Override
+    protected List<Expr> getLocalExchangeDistributeExprs(int childIndex, boolean followedByShuffled) {
+        // Mirror BE AggSinkOperatorX::update_operator / StreamingAggOperatorX::update_operator:
+        //   _partition_exprs = (distribute_expr_lists set && (followed_by_shuffled || has_distinct))
+        //                      ? distribute_expr_lists[0] : grouping_exprs
+        // The HASH LocalExchange must partition by _partition_exprs so a streaming partial preagg
+        // locally collapses same-key rows.  Using child distribution (default) for a non-shuffled
+        // chain scatters same-group rows across N instances, leaving partial_preagg essentially a
+        // no-op and breaking row-arrival order at downstream merge-finalize (e.g. group_concat).
+        List<Expr> childDist = getChildDistributeExprList(childIndex);
+        if (childDist != null && !childDist.isEmpty() && (followedByShuffled || hasDistinctAggregate())) {
+            return childDist;
+        }
+        return Lists.newArrayList(aggInfo.getGroupingExprs());
+    }
+
+    @Override
+    public boolean requiresShuffleForCorrectness() {
+        // Mirrors BE's AggSinkOperatorX::is_shuffled_operator() exactly:
+        //   finalize agg with partition exprs (group keys, or child distribute
+        //   exprs set for a DISTINCT aggregate) needs hash-distributed input for
+        //   correctness. The effective-key test is the node's own requirement
+        //   (followedByShuffled=false); inherited shuffle state is added by the
+        //   caller via selfOrInheritedShuffled.
+        // GLOBAL dedup (!needsFinalize) is intentionally NOT included here — if a
+        // GLOBAL dedup exists, a finalize agg always sits above it (e.g. DISTINCT_GLOBAL
+        // above DISTINCT_LOCAL/GLOBAL_DEDUP), and the finalize agg propagates the flag
+        // down via inheritedShuffled. A solo finalize agg satisfies hash distribution
+        // through its own child requirement.
+        return needsFinalize && !getLocalExchangeDistributeExprs(0, false).isEmpty();
+    }
+
+    private boolean canUseDistinctStreamingAgg(SessionVariable sessionVariable) {
+        return aggInfo.getAggregateExprs().isEmpty() && sortByGroupKey == null
+                && sessionVariable.enableDistinctStreamingAggregation;
+    }
+
+    @Override
+    protected boolean shouldResetSerialFlagForChild(int childIndex) {
+        // Non-streaming AGG is a pipeline breaker: child is in AGG_Sink pipeline,
+        // parent is in AGG_Source pipeline. Reset inherited serial flag from parent
+        // (different pipeline), but enforceRequire still adds this node's own
+        // isSerialNode() so the child sees AGG_Sink's serial status correctly.
+        return !useStreamingPreagg;
     }
 }

@@ -18,7 +18,7 @@
 suite("test_dump_image", "nonConcurrent") {
     httpTest {
         endpoint context.config.feHttpAddress
-        uri "/dump"
+        opsUri "/dump", context.config.jdbcUser, context.config.jdbcPassword
         op "get"
         check { code, body ->
             logger.debug("code:${code} body:${body}");

@@ -18,9 +18,11 @@
 #pragma once
 
 #include <brpc/stream.h>
-#include <gen_cpp/internal_service.pb.h>
+#include <gen_cpp/olap_common.pb.h>
+#include <gen_cpp/types.pb.h>
 
 #include <queue>
+#include <unordered_set>
 
 #include "io/fs/file_writer.h"
 #include "util/uid_util.h"
@@ -33,32 +35,31 @@ struct RowsetId;
 struct SegmentStatistics;
 
 namespace io {
-class StreamSinkFileWriter : public FileWriter {
+struct FileCacheAllocatorBuilder;
+class StreamSinkFileWriter final : public FileWriter {
 public:
-    StreamSinkFileWriter(std::vector<std::shared_ptr<LoadStreamStub>>& streams)
-            : _streams(streams) {}
+    StreamSinkFileWriter(std::vector<std::shared_ptr<LoadStreamStub>> streams)
+            : _streams(std::move(streams)) {}
 
     void init(PUniqueId load_id, int64_t partition_id, int64_t index_id, int64_t tablet_id,
-              int32_t segment_id);
+              int32_t segment_id, FileType file_type = FileType::SEGMENT_FILE);
 
     Status appendv(const Slice* data, size_t data_cnt) override;
 
-    Status finalize() override;
+    size_t bytes_appended() const override { return _bytes_appended; }
 
-    Status close() override;
+    State state() const override { return _state; }
 
-    Status abort() override {
-        return Status::NotSupported("StreamSinkFileWriter::abort() is not supported");
+    // FIXME(plat1ko): Maybe it's an inappropriate abstraction?
+    const Path& path() const override {
+        static Path dummy;
+        return dummy;
     }
-
-    Status write_at(size_t offset, const Slice& data) override {
-        return Status::NotSupported("StreamSinkFileWriter::write_at() is not supported");
-    }
+    Status close(bool non_block = false) override;
 
 private:
-    template <bool eos>
-    Status _flush();
-
+    Status _finalize();
+    std::unordered_set<int64_t> _get_fault_injection_failed_dst_ids() const;
     std::vector<std::shared_ptr<LoadStreamStub>> _streams;
 
     PUniqueId _load_id;
@@ -66,6 +67,9 @@ private:
     int64_t _index_id;
     int64_t _tablet_id;
     int32_t _segment_id;
+    size_t _bytes_appended = 0;
+    State _state {State::OPENED};
+    FileType _file_type {FileType::SEGMENT_FILE};
 };
 
 } // namespace io

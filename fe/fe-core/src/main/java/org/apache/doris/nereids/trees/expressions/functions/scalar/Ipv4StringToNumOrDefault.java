@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.NullToNonNullFunction;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
@@ -33,26 +34,31 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 
 /**
- * scalar function Ipv4StringToNumOrDefault
+ * scalar function ipv4_string_to_num_or_default
  */
 public class Ipv4StringToNumOrDefault extends ScalarFunction
-        implements BinaryExpression, ExplicitlyCastableSignature, AlwaysNotNullable {
+        implements BinaryExpression, ExplicitlyCastableSignature, AlwaysNotNullable, NullToNonNullFunction {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(BigIntType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT),
             FunctionSignature.ret(BigIntType.INSTANCE).args(StringType.INSTANCE));
 
     public Ipv4StringToNumOrDefault(Expression arg0) {
-        super("ipv4stringtonumordefault", arg0);
+        super("ipv4_string_to_num_or_default", arg0);
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private Ipv4StringToNumOrDefault(ScalarFunctionParams functionParams) {
+        super(functionParams);
     }
 
     @Override
     public Ipv4StringToNumOrDefault withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1,
-                "ipv4stringtonumordefault accept 1 args, but got %s (%s)",
+                "ipv4_string_to_num_or_default accept 1 args, but got %s (%s)",
                 children.size(),
                 children);
-        return new Ipv4StringToNumOrDefault(children.get(0));
+        return new Ipv4StringToNumOrDefault(getFunctionParams(children));
     }
 
     @Override

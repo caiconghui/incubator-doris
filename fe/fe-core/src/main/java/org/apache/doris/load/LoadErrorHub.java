@@ -19,10 +19,11 @@ package org.apache.doris.load;
 
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
-import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.common.util.DatasourcePrintableMap;
+import org.apache.doris.persist.gson.GsonUtils;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
+import com.google.gson.annotations.SerializedName;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -31,12 +32,18 @@ import java.util.Map;
 
 public abstract class LoadErrorHub {
 
-    public static class MysqlParam implements Writable {
+    public static class MysqlParam {
+        @SerializedName("h")
         private String host;
+        @SerializedName("p")
         private int port;
+        @SerializedName("u")
         private String user;
+        @SerializedName("pwd")
         private String passwd;
+        @SerializedName("db")
         private String db;
+        @SerializedName("tb")
         private String table;
 
         public MysqlParam() {
@@ -65,33 +72,18 @@ public abstract class LoadErrorHub {
             briefMap.put("password", passwd);
             briefMap.put("database", db);
             briefMap.put("table", table);
-            PrintableMap<String, String> printableMap = new PrintableMap<>(briefMap, "=", true, false, true);
+            DatasourcePrintableMap<String, String> printableMap =
+                    new DatasourcePrintableMap<>(briefMap, "=", true, false, true);
             return printableMap.toString();
-        }
-
-        @Override
-        public void write(DataOutput out) throws IOException {
-            Text.writeString(out, host);
-            out.writeInt(port);
-            Text.writeString(out, user);
-            Text.writeString(out, passwd);
-            Text.writeString(out, db);
-            Text.writeString(out, table);
-        }
-
-        public void readFields(DataInput in) throws IOException {
-            host = Text.readString(in);
-            port = in.readInt();
-            user = Text.readString(in);
-            passwd = Text.readString(in);
-            db = Text.readString(in);
-            table = Text.readString(in);
         }
     }
 
-    public static class BrokerParam implements Writable {
+    public static class BrokerParam {
+        @SerializedName("b")
         private String brokerName;
+        @SerializedName("pa")
         private String path;
+        @SerializedName("pr")
         private Map<String, String> prop = Maps.newHashMap();
 
         // for persist
@@ -102,28 +94,6 @@ public abstract class LoadErrorHub {
             this.brokerName = brokerName;
             this.path = path;
             this.prop = prop;
-        }
-
-        @Override
-        public void write(DataOutput out) throws IOException {
-            Text.writeString(out, brokerName);
-            Text.writeString(out, path);
-            out.writeInt(prop.size());
-            for (Map.Entry<String, String> entry : prop.entrySet()) {
-                Text.writeString(out, entry.getKey());
-                Text.writeString(out, entry.getValue());
-            }
-        }
-
-        public void readFields(DataInput in) throws IOException {
-            brokerName = Text.readString(in);
-            path = Text.readString(in);
-            int size = in.readInt();
-            for (int i = 0; i < size; i++) {
-                String key = Text.readString(in);
-                String val = Text.readString(in);
-                prop.put(key, val);
-            }
         }
     }
 
@@ -137,8 +107,11 @@ public abstract class LoadErrorHub {
     }
 
     public static class Param implements Writable {
+        @SerializedName(value = "t")
         private HubType type;
+        @SerializedName(value = "m")
         private MysqlParam mysqlParam;
+        @SerializedName(value = "b")
         private BrokerParam brokerParam;
 
         // for replay
@@ -148,37 +121,11 @@ public abstract class LoadErrorHub {
 
         @Override
         public void write(DataOutput out) throws IOException {
-            Text.writeString(out, type.name());
-            switch (type) {
-                case MYSQL_TYPE:
-                    mysqlParam.write(out);
-                    break;
-                case BROKER_TYPE:
-                    brokerParam.write(out);
-                    break;
-                case NULL_TYPE:
-                    break;
-                default:
-                    Preconditions.checkState(false, "unknown hub type");
-            }
+            Text.writeString(out, GsonUtils.GSON.toJson(this));
         }
 
-        public void readFields(DataInput in) throws IOException {
-            type = HubType.valueOf(Text.readString(in));
-            switch (type) {
-                case MYSQL_TYPE:
-                    mysqlParam = new MysqlParam();
-                    mysqlParam.readFields(in);
-                    break;
-                case BROKER_TYPE:
-                    brokerParam = new BrokerParam();
-                    brokerParam.readFields(in);
-                    break;
-                case NULL_TYPE:
-                    break;
-                default:
-                    Preconditions.checkState(false, "unknown hub type");
-            }
+        public static Param read(DataInput in) throws IOException {
+            return GsonUtils.GSON.fromJson(Text.readString(in), Param.class);
         }
     }
 }

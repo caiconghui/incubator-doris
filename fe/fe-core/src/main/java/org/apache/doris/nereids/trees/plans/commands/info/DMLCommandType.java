@@ -27,10 +27,14 @@ public enum DMLCommandType {
     NONE,
     // for INSERT INTO or INSERT INTO SELECT
     INSERT,
+    // for group_commit tvf
+    GROUP_COMMIT,
     // for UPDATE
     UPDATE,
     // for DELETE
     DELETE,
+    // for MERGE INTO
+    MERGE,
     // for all other load jobs, including Stream Load, Broker Load, S3 Load
     // Routine Load etc.
     LOAD

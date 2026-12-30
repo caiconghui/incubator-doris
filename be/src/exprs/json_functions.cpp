@@ -24,17 +24,20 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 #include <re2/re2.h>
+#include <simdjson/error.h>
 #include <simdjson/simdjson.h> // IWYU pragma: keep
 #include <stdlib.h>
 
 #include <boost/iterator/iterator_facade.hpp>
 #include <boost/token_functions.hpp>
 #include <boost/tokenizer.hpp>
+#include <charconv>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
+#include "common/exception.h"
 #include "common/logging.h"
 
 namespace doris {
@@ -43,10 +46,9 @@ namespace doris {
 // json path cannot contains: ", [, ]
 static const re2::RE2 JSON_PATTERN("^([^\\\"\\[\\]]*)(?:\\[([0-9]+|\\*)\\])?");
 
-rapidjson::Value* JsonFunctions::match_value(const std::vector<JsonPath>& parsed_paths,
-                                             rapidjson::Value* document,
-                                             rapidjson::Document::AllocatorType& mem_allocator,
-                                             bool is_insert_null) {
+rapidjson::Value* NO_SANITIZE_UNDEFINED
+JsonFunctions::match_value(const std::vector<JsonPath>& parsed_paths, rapidjson::Value* document,
+                           rapidjson::Document::AllocatorType& mem_allocator, bool is_insert_null) {
     rapidjson::Value* root = document;
     rapidjson::Value* array_obj = nullptr;
     for (int i = 1; i < parsed_paths.size(); i++) {
@@ -152,7 +154,7 @@ rapidjson::Value* JsonFunctions::get_json_array_from_parsed_json(
     return get_json_array_from_parsed_json(vec, document, mem_allocator, wrap_explicitly);
 }
 
-rapidjson::Value* JsonFunctions::get_json_array_from_parsed_json(
+rapidjson::Value* NO_SANITIZE_UNDEFINED JsonFunctions::get_json_array_from_parsed_json(
         const std::vector<JsonPath>& parsed_paths, rapidjson::Value* document,
         rapidjson::Document::AllocatorType& mem_allocator, bool* wrap_explicitly) {
     *wrap_explicitly = false;
@@ -213,10 +215,14 @@ void JsonFunctions::parse_json_paths(const std::string& path_string,
     //    '$.text#abc.xyz'  ->  [$, text#abc, xyz]
     //    '$."text.abc".xyz'  ->  [$, text.abc, xyz]
     //    '$."text.abc"[1].xyz'  ->  [$, text.abc[1], xyz]
-    boost::tokenizer<boost::escaped_list_separator<char>> tok(
-            path_string, boost::escaped_list_separator<char>("\\", ".", "\""));
-    std::vector<std::string> paths(tok.begin(), tok.end());
-    get_parsed_paths(paths, parsed_paths);
+    try {
+        boost::tokenizer<boost::escaped_list_separator<char>> tok(
+                path_string, boost::escaped_list_separator<char>("\\", ".", "\""));
+        std::vector<std::string> paths(tok.begin(), tok.end());
+        get_parsed_paths(paths, parsed_paths);
+    } catch (const boost::escaped_list_error& err) {
+        throw doris::Exception(ErrorCode::INVALID_JSON_PATH, "meet error {}", err.what());
+    }
 }
 
 void JsonFunctions::get_parsed_paths(const std::vector<std::string>& path_exprs,
@@ -242,7 +248,12 @@ void JsonFunctions::get_parsed_paths(const std::vector<std::string>& path_exprs,
                 if (index == "*") {
                     idx = -2;
                 } else {
-                    idx = atoi(index.c_str());
+                    // Parse before storing the index. For example, 4294967296 must not select element 0.
+                    auto result = std::from_chars(index.data(), index.data() + index.size(), idx);
+                    if (result.ec != std::errc()) {
+                        throw Exception(ErrorCode::INVALID_JSON_PATH,
+                                        "Array index is outside the INT range: {}", index);
+                    }
                 }
             }
             parsed_paths->emplace_back(std::move(col), idx, true);
@@ -254,14 +265,19 @@ Status JsonFunctions::extract_from_object(simdjson::ondemand::object& obj,
                                           const std::vector<JsonPath>& jsonpath,
                                           simdjson::ondemand::value* value) noexcept {
 // Return DataQualityError when it's a malformed json.
-// Otherwise the path was not found, due to array out of bound or not exist
+// Otherwise the path was not found, due to
+// 1. array out of bound
+// 2. not exist such field in object
+// 3. the input type is not object but could be null or other types and lead to simdjson::INCORRECT_TYPE
+// Construct msg only on error because call sites use fmt::format and most lookups succeed.
 #define HANDLE_SIMDJSON_ERROR(err, msg)                                                     \
     do {                                                                                    \
         const simdjson::error_code& _err = err;                                             \
-        const std::string& _msg = msg;                                                      \
         if (UNLIKELY(_err)) {                                                               \
-            if (_err == simdjson::NO_SUCH_FIELD || _err == simdjson::INDEX_OUT_OF_BOUNDS) { \
-                return Status::DataQualityError(                                            \
+            const std::string _msg = msg;                                                   \
+            if (_err == simdjson::NO_SUCH_FIELD || _err == simdjson::INDEX_OUT_OF_BOUNDS || \
+                _err == simdjson::INCORRECT_TYPE) {                                         \
+                return Status::NotFound<false>(                                             \
                         fmt::format("Not found target filed, err: {}, msg: {}",             \
                                     simdjson::error_message(_err), _msg));                  \
             }                                                                               \
@@ -330,10 +346,12 @@ void JsonFunctions::merge_objects(rapidjson::Value& dst_object, rapidjson::Value
     if (!src_object.IsObject()) {
         return;
     }
+    VLOG_DEBUG << "merge from src: " << print_json_value(src_object)
+               << ", to: " << print_json_value(dst_object);
     for (auto src_it = src_object.MemberBegin(); src_it != src_object.MemberEnd(); ++src_it) {
         auto dst_it = dst_object.FindMember(src_it->name);
         if (dst_it != dst_object.MemberEnd()) {
-            if (src_it->value.IsObject()) {
+            if (src_it->value.IsObject() && dst_it->value.IsObject()) {
                 merge_objects(dst_it->value, src_it->value, allocator);
             } else {
                 if (dst_it->value.IsNull()) {
@@ -344,6 +362,11 @@ void JsonFunctions::merge_objects(rapidjson::Value& dst_object, rapidjson::Value
             dst_object.AddMember(src_it->name, src_it->value, allocator);
         }
     }
+}
+
+// root path "$."
+bool JsonFunctions::is_root_path(const std::vector<JsonPath>& json_path) {
+    return json_path.size() == 2 && json_path[0].key == "$" && json_path[1].key.empty();
 }
 
 } // namespace doris

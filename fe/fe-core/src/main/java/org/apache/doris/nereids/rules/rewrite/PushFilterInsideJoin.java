@@ -21,12 +21,18 @@ import org.apache.doris.nereids.annotation.DependsRules;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.PlanUtils;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * Push the predicate in the LogicalFilter to the join children.
@@ -39,17 +45,34 @@ public class PushFilterInsideJoin extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
         return logicalFilter(logicalJoin())
-                .whenNot(filter -> filter.child().isMarkJoin())
                 // TODO: current just handle cross/inner join.
-                .when(filter -> filter.child().getJoinType().isCrossJoin()
-                        || filter.child().getJoinType().isInnerJoin())
+                .when(filter -> filter.child().getJoinType().isInnerOrCrossJoin())
                 .then(filter -> {
-                    List<Expression> otherConditions = Lists.newArrayList(filter.getConjuncts());
                     LogicalJoin<Plan, Plan> join = filter.child();
+                    Set<Slot> childOutput = join.getOutputSet();
+                    if (ExpressionUtils.getInputSlotSet(filter.getConjuncts()).stream()
+                            .filter(MarkJoinSlotReference.class::isInstance)
+                            .anyMatch(slot -> childOutput.contains(slot))) {
+                        return null;
+                    }
+                    Set<Expression> remainConditions = Sets.newLinkedHashSet();
+                    List<Expression> otherConditions = Lists.newArrayListWithExpectedSize(
+                            filter.getConjuncts().size() + join.getOtherJoinConjuncts().size());
+                    for (Expression expr : filter.getConjuncts()) {
+                        if (expr.containsVolatileOrNoneMovableExpression()) {
+                            remainConditions.add(expr);
+                        } else {
+                            otherConditions.add(expr);
+                        }
+                    }
+                    if (otherConditions.isEmpty()) {
+                        return null;
+                    }
                     otherConditions.addAll(join.getOtherJoinConjuncts());
-                    return new LogicalJoin<>(join.getJoinType(), join.getHashJoinConjuncts(),
-                            otherConditions, join.getHint(), join.getMarkJoinSlotReference(),
-                            join.children());
+                    return PlanUtils.filterOrSelf(remainConditions, new LogicalJoin<>(
+                            join.getJoinType(), join.getHashJoinConjuncts(),
+                            otherConditions, join.getDistributeHint(), join.getMarkJoinSlotReference(),
+                            join.children(), join.getJoinReorderContext()));
                 }).toRule(RuleType.PUSH_FILTER_INSIDE_JOIN);
     }
 }

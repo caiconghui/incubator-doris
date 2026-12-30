@@ -49,7 +49,7 @@ public final class ProcService {
         root.register("trash", new TrashProcDir());
         root.register("monitor", new MonitorProcDir());
         root.register("current_queries", new CurrentQueryStatisticsProcDir());
-        root.register("current_query_stmts", new CurrentQueryStatementsProcNode());
+        root.register("current_query_stmts", new CurrentQueryStatisticsProcDir());
         root.register("current_backend_instances", new CurrentQueryBackendInstanceProcDir());
         root.register("cluster_balance", new ClusterBalanceProcDir());
         root.register("cluster_health", new ClusterHealthProcDir());
@@ -58,6 +58,8 @@ public final class ProcService {
         root.register("colocation_group", new ColocationGroupProcDir());
         root.register("bdbje", new BDBJEProcDir());
         root.register("diagnose", new DiagnoseProcDir());
+        root.register("binlog", new BinlogProcDir());
+        root.register("mtmv_cache", new MTMVCacheProcDir());
     }
 
     // 通过指定的路径获得对应的PROC Node

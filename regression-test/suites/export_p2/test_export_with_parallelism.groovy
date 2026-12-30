@@ -87,26 +87,25 @@ suite("test_export_with_parallelism", "p2") {
         }
     }
 
-    def outFilePath = """${bucket}/export/exp_"""
-    // def outFilePath = """${bucket}/mac/test_job_scheduel/stu/exp_"""
-
-    def test_export = {format, file_suffix, isDelete, parallelism ->
+    def test_export = {format, file_suffix, isDelete, parallelism, whereExpr ->
         def uuid = UUID.randomUUID().toString()
+        def outFilePath = """${bucket}/export/${table_export_name}/${uuid}/exp_"""
         // exec export
         sql """
-            EXPORT TABLE ${table_export_name} TO "s3://${outFilePath}"
+            EXPORT TABLE ${table_export_name}  ${whereExpr}  TO "s3://${outFilePath}"
             PROPERTIES(
                 "label" = "${uuid}",
                 "format" = "${format}",
-                "column_separator" = ",",
                 "parallelism" = "${parallelism}",
+                "data_consistency" = "none",
                 "delete_existing_files"="${isDelete}"
             )
             WITH s3 (
                 "s3.endpoint" = "${s3_endpoint}",
                 "s3.region" = "${region}",
                 "s3.secret_key"="${sk}",
-                "s3.access_key" = "${ak}"
+                "s3.access_key" = "${ak}",
+                "provider" = "${getS3Provider()}"
             );
         """
 
@@ -126,14 +125,24 @@ suite("test_export_with_parallelism", "p2") {
 
         // because parallelism = min(parallelism, tablets_num)
         for (int j = 0; j < parallelism && j < 3; ++j) {
+            def csvSchemaProps = ""
+            if (format in ["csv", "csv_with_names", "csv_with_names_and_types"]) {
+                csvSchemaProps = """
+                        "column_separator" = "\t",
+                        "csv_schema" = "id:int;name:string;age:int",
+                """
+            }
             // check data correctness
             sql """ insert into ${table_load_name}
                         select * from s3(
-                        "uri" = "http://${s3_endpoint}${outfile_url_list.get(j).substring(4)}0.${file_suffix}",
+                        "uri" = "http://${bucket}.${s3_endpoint}${outfile_url_list.get(j).substring(5 + bucket.length())}.${file_suffix}",
                         "s3.access_key"= "${ak}",
                         "s3.secret_key" = "${sk}",
                         "format" = "${format}",
-                        "region" = "${region}"
+                        ${csvSchemaProps}
+                        "region" = "${region}",
+                        "provider" = "${getS3Provider()}",
+                        "use_path_style" = "false" -- aliyun does not support path_style
                 );
                 """
         }
@@ -142,24 +151,34 @@ suite("test_export_with_parallelism", "p2") {
     }
 
     // parallelism = 2
-    test_export('csv', 'csv', true, 2);
-    test_export('parquet', 'parquet', true, 2);
-    test_export('orc', 'orc', true, 2);
-    test_export('csv_with_names', 'csv', true, 2);
-    test_export('csv_with_names_and_types', 'csv', true, 2);
+    test_export('csv', 'csv', true, 2,"");
+    test_export('parquet', 'parquet', true, 2,"");
+    test_export('orc', 'orc', true, 2,"");
+    test_export('csv_with_names', 'csv', true, 2,"");
+    test_export('csv_with_names_and_types', 'csv', true, 2,"");
 
 
     // parallelism = 3
-    test_export('csv', 'csv', true, 3);
-    test_export('parquet', 'parquet', true, 3);
-    test_export('orc', 'orc', true, 3);
-    test_export('csv_with_names', 'csv', true, 3);
-    test_export('csv_with_names_and_types', 'csv', true, 3);
+    test_export('csv', 'csv', true, 3,"");
+    test_export('parquet', 'parquet', true, 3,"");
+    test_export('orc', 'orc', true, 3,"");
+    test_export('csv_with_names', 'csv', true, 3,"");
+    test_export('csv_with_names_and_types', 'csv', true, 3,"");
 
     // parallelism = 4
-    test_export('csv', 'csv', true, 4);
-    test_export('parquet', 'parquet', true, 4);
-    test_export('orc', 'orc', true, 4);
-    test_export('csv_with_names', 'csv', true, 4);
-    test_export('csv_with_names_and_types', 'csv', true, 4);
+    test_export('csv', 'csv', true, 4,"");
+    test_export('parquet', 'parquet', true, 4,"");
+    test_export('orc', 'orc', true, 4,"");
+    test_export('csv_with_names', 'csv', true, 4,"");
+    test_export('csv_with_names_and_types', 'csv', true, 4,"");
+
+
+    // where ...
+    test_export('parquet', 'parquet', true, 4, " where id > 10 ");
+    test_export('orc', 'orc', true, 5, " where age < 50");
+    test_export('parquet', 'parquet', true, 6,  """ where name != 'ftw-1'  """);
+    test_export('orc', 'orc', true, 7, " where age%2 = 0 ");
+    test_export('parquet', 'parquet', true, 9,  """ where age = 13 """);
+    test_export('orc', 'orc', true, 10, " where id = 13 ");
+
 }

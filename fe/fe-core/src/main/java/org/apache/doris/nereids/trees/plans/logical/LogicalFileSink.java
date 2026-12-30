@@ -20,10 +20,12 @@ package org.apache.doris.nereids.trees.plans.logical;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.PropagateFuncDeps;
 import org.apache.doris.nereids.trees.plans.algebra.Sink;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 
 import com.google.common.base.Preconditions;
@@ -38,7 +40,7 @@ import java.util.Optional;
  * logicalFileSink for select into outfile
  */
 public class LogicalFileSink<CHILD_TYPE extends Plan> extends LogicalSink<CHILD_TYPE>
-        implements Sink, PropagateFuncDeps {
+        implements NeedAuditEncryption, Sink, PropagateFuncDeps {
 
     private final String filePath;
     private final String format;
@@ -59,14 +61,16 @@ public class LogicalFileSink<CHILD_TYPE extends Plan> extends LogicalSink<CHILD_
         this.properties = ImmutableMap.copyOf(Objects.requireNonNull(properties));
     }
 
-    public Plan withOutputExprs(List<NamedExpression> outputExprs) {
-        return new LogicalFileSink<>(filePath, format, properties, outputExprs, child());
+    public LogicalFileSink<CHILD_TYPE> withOutputExprs(List<NamedExpression> outputExprs) {
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalFileSink<>(filePath, format, properties, outputExprs, child()));
     }
 
     @Override
     public Plan withChildren(List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new LogicalFileSink<>(filePath, format, properties, outputExprs, children.get(0));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalFileSink<>(filePath, format, properties, outputExprs, children.get(0)));
     }
 
     @Override
@@ -97,16 +101,18 @@ public class LogicalFileSink<CHILD_TYPE extends Plan> extends LogicalSink<CHILD_
 
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalFileSink<>(filePath, format, properties, outputExprs,
-                groupExpression, Optional.of(getLogicalProperties()), child());
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalFileSink<>(filePath, format, properties, outputExprs,
+                groupExpression, Optional.of(getLogicalProperties()), child()));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new LogicalFileSink<>(filePath, format, properties, outputExprs,
-                groupExpression, logicalProperties, children.get(0));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalFileSink<>(filePath, format, properties, outputExprs,
+                groupExpression, logicalProperties, children.get(0)));
     }
 
     public String getFilePath() {
@@ -119,5 +125,20 @@ public class LogicalFileSink<CHILD_TYPE extends Plan> extends LogicalSink<CHILD_
 
     public Map<String, String> getProperties() {
         return properties;
+    }
+
+    @Override
+    public boolean needAuditEncryption() {
+        return true;
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder(child().toDigest());
+        sb.append(" INTO OUTFILE '").append(" ? ").append(" FORMAT AS ").append(" ? ");
+        if (properties != null && !properties.isEmpty()) {
+            sb.append(" PROPERTIES(").append(" ? ").append(")");
+        }
+        return sb.toString();
     }
 }

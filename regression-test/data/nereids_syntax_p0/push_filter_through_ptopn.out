@@ -5,8 +5,8 @@
 
 -- !shape_1 --
 PhysicalResultSink
---PhysicalDistribute
-----filter((rn <= 2))
+--PhysicalDistribute[DistributionSpecGather]
+----filter((T.rn <= 2))
 ------PhysicalWindow
 --------PhysicalQuickSort[LOCAL_SORT]
 ----------PhysicalPartitionTopN
@@ -20,9 +20,9 @@ PhysicalResultSink
 
 -- !shape_2 --
 PhysicalResultSink
---PhysicalDistribute
+--PhysicalDistribute[DistributionSpecGather]
 ----PhysicalProject
-------filter((rn <= 2))
+------filter((T.rn <= 2))
 --------PhysicalWindow
 ----------PhysicalQuickSort[LOCAL_SORT]
 ------------PhysicalPartitionTopN
@@ -31,8 +31,8 @@ PhysicalResultSink
 
 -- !3 --
 PhysicalResultSink
---PhysicalDistribute
-----filter((T.b = 2) and (rn <= 2))
+--PhysicalDistribute[DistributionSpecGather]
+----filter((T.b = 2) and (T.rn <= 2))
 ------PhysicalWindow
 --------PhysicalQuickSort[LOCAL_SORT]
 ----------PhysicalPartitionTopN
@@ -40,12 +40,12 @@ PhysicalResultSink
 
 -- !4 --
 PhysicalResultSink
---PhysicalDistribute
+--PhysicalDistribute[DistributionSpecGather]
 ----PhysicalProject
-------filter((T.b = 2) and (rn <= 2))
+------filter((T.b = 2) and (T.rn <= 2))
 --------PhysicalWindow
-----------PhysicalPartitionTopN
-------------PhysicalDistribute
+----------PhysicalQuickSort[LOCAL_SORT]
+------------PhysicalDistribute[DistributionSpecHash]
 --------------PhysicalPartitionTopN
 ----------------PhysicalProject
 ------------------PhysicalOlapScan[push_filter_through_ptopn_tbl]

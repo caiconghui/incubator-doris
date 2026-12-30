@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.rules.expression;
 
 import org.apache.doris.nereids.rules.expression.rules.NormalizeBinaryPredicatesRule;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 
 import com.google.common.collect.ImmutableList;
@@ -29,14 +30,18 @@ import java.util.Optional;
  * Expression rewrite entry, which contains all rewrite rules.
  */
 public class ExpressionRuleExecutor {
-    private final List<ExpressionRewriteRule> rules;
+    private final List<ExpressionRewriteRule<ExpressionRewriteContext>> rules;
 
-    public ExpressionRuleExecutor(List<ExpressionRewriteRule> rules) {
+    public ExpressionRuleExecutor(List<ExpressionRewriteRule<ExpressionRewriteContext>> rules) {
         this.rules = rules;
     }
 
     public List<Expression> rewrite(List<Expression> exprs, ExpressionRewriteContext ctx) {
-        return exprs.stream().map(expr -> rewrite(expr, ctx)).collect(ImmutableList.toImmutableList());
+        ImmutableList.Builder<Expression> result = ImmutableList.builderWithExpectedSize(exprs.size());
+        for (Expression expr : exprs) {
+            result.add(rewrite(expr, ctx));
+        }
+        return result.build();
     }
 
     /**
@@ -44,7 +49,7 @@ public class ExpressionRuleExecutor {
      */
     public Expression rewrite(Expression root, ExpressionRewriteContext ctx) {
         Expression result = root;
-        for (ExpressionRewriteRule rule : rules) {
+        for (ExpressionRewriteRule<ExpressionRewriteContext> rule : rules) {
             result = applyRule(result, rule, ctx);
         }
         return result;
@@ -57,12 +62,20 @@ public class ExpressionRuleExecutor {
         return root.map(r -> this.rewrite(r, ctx));
     }
 
-    private Expression applyRule(Expression expr, ExpressionRewriteRule rule, ExpressionRewriteContext ctx) {
+    private Expression applyRule(
+            Expression expr, ExpressionRewriteRule<ExpressionRewriteContext> rule, ExpressionRewriteContext ctx) {
         return rule.rewrite(expr, ctx);
     }
 
+    /** normalize */
     public static Expression normalize(Expression expression) {
-        return NormalizeBinaryPredicatesRule.INSTANCE.rewrite(expression, null);
+        return expression.rewriteUp(expr -> {
+            if (expr instanceof ComparisonPredicate) {
+                return NormalizeBinaryPredicatesRule.normalize((ComparisonPredicate) expression);
+            } else {
+                return expr;
+            }
+        });
     }
 
 }

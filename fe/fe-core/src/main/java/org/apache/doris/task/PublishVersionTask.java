@@ -20,52 +20,98 @@ package org.apache.doris.task;
 import org.apache.doris.thrift.TPartitionVersionInfo;
 import org.apache.doris.thrift.TPublishVersionRequest;
 import org.apache.doris.thrift.TTaskType;
+import org.apache.doris.transaction.ChangelogWriteMapping;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class PublishVersionTask extends AgentTask {
     private static final Logger LOG = LogManager.getLogger(PublishVersionTask.class);
 
+    /** Partitions reported by one backend for one actual write transaction (including a child). */
+    public static final class RepublishInfo {
+        private final Set<TPartitionVersionInfo> partitions = new LinkedHashSet<>();
+        private final Map<Long, ChangelogWriteMapping> mappings;
+
+        public RepublishInfo(Map<Long, ChangelogWriteMapping> mappings) {
+            this.mappings = ImmutableMap.copyOf(mappings);
+        }
+
+        public void addPartition(TPartitionVersionInfo partition) {
+            partitions.add(partition);
+        }
+
+        public int partitionCount() {
+            return partitions.size();
+        }
+
+        public PublishVersionTask createTask(long backendId, long txnId, long dbId, long createTime) {
+            PublishVersionTask task = new PublishVersionTask(backendId, txnId, dbId, new ArrayList<>(partitions),
+                    createTime);
+            task.setChangelogWriteMappings(mappings);
+            return task;
+        }
+    }
+
+    private Map<Long, ChangelogWriteMapping> changelogWriteMappings = ImmutableMap.of();
     private long transactionId;
+    @Getter
     private List<TPartitionVersionInfo> partitionVersionInfos;
+
+    /**
+     * for delta rows statistics to exclude rollup tablets
+     */
+    private Set<Long> baseTabletsIds = Sets.newHashSet();
+
     private List<Long> errorTablets;
 
     // tabletId => version, current version = 0
-    private Map<Long, Long> succTablets;
+    // Initialized to an empty map (not null) so that getSuccTablets() never returns null
+    // even when the task is force-finished without a real BE response.
+    private Map<Long, Long> succTablets = Maps.newHashMap();
 
     /**
-     * To collect loaded rows for each table from each BE
+     * To collect loaded rows for each tablet from each BE
      */
-    private final Map<Long, Long> tableIdToDeltaNumRows = Maps.newHashMap();
+    private final Map<Long, Map<Long, Long>> tableIdToTabletDeltaRows = Maps.newHashMap();
 
     public PublishVersionTask(long backendId, long transactionId, long dbId,
             List<TPartitionVersionInfo> partitionVersionInfos, long createTime) {
         super(null, backendId, TTaskType.PUBLISH_VERSION, dbId, -1L, -1L, -1L, -1L, transactionId, createTime);
         this.transactionId = transactionId;
         this.partitionVersionInfos = partitionVersionInfos;
-        this.succTablets = null;
-        this.errorTablets = new ArrayList<Long>();
+        this.errorTablets = new ArrayList<>();
         this.isFinished = false;
     }
 
     public TPublishVersionRequest toThrift() {
         TPublishVersionRequest publishVersionRequest = new TPublishVersionRequest(transactionId,
                 partitionVersionInfos);
+        publishVersionRequest.setBaseTabletIds(baseTabletsIds);
+        publishVersionRequest.setChangelogColumnMappings(ChangelogWriteMapping.toThrift(changelogWriteMappings));
         return publishVersionRequest;
+    }
+
+    public void setChangelogWriteMappings(Map<Long, ChangelogWriteMapping> mappings) {
+        changelogWriteMappings = ImmutableMap.copyOf(mappings);
+    }
+
+    public void setBaseTabletsIds(Set<Long> rollupTabletIds) {
+        this.baseTabletsIds = rollupTabletIds;
     }
 
     public long getTransactionId() {
         return transactionId;
-    }
-
-    public List<TPartitionVersionInfo> getPartitionVersionInfos() {
-        return partitionVersionInfos;
     }
 
     public Map<Long, Long> getSuccTablets() {
@@ -73,7 +119,7 @@ public class PublishVersionTask extends AgentTask {
     }
 
     public void setSuccTablets(Map<Long, Long> succTablets) {
-        this.succTablets = succTablets;
+        this.succTablets = (succTablets == null) ? Maps.newHashMap() : succTablets;
     }
 
     public synchronized List<Long> getErrorTablets() {
@@ -88,11 +134,16 @@ public class PublishVersionTask extends AgentTask {
         this.errorTablets.addAll(errorTablets);
     }
 
-    public void setTableIdToDeltaNumRows(Map<Long, Long> tabletIdToDeltaNumRows) {
-        this.tableIdToDeltaNumRows.putAll(tabletIdToDeltaNumRows);
+    public void setTableIdTabletsDeltaRows(Map<Long, Map<Long, Long>> tableIdToTabletDeltaRows) {
+        this.tableIdToTabletDeltaRows.putAll(tableIdToTabletDeltaRows);
     }
 
-    public Map<Long, Long> getTableIdToDeltaNumRows() {
-        return tableIdToDeltaNumRows;
+    public Map<Long, Map<Long, Long>> getTableIdToTabletDeltaRows() {
+        return tableIdToTabletDeltaRows;
+    }
+
+    @Override
+    public String toString() {
+        return super.toString() + ", txnId=" + transactionId;
     }
 }

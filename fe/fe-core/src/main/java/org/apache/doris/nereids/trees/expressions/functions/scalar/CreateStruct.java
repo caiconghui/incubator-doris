@@ -18,13 +18,14 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.ExpressionTrait;
+import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 
 import com.google.common.collect.ImmutableList;
@@ -48,12 +49,29 @@ public class CreateStruct extends ScalarFunction
         super("struct", varArgs);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private CreateStruct(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        if (arity() == 0) {
+            throw new AnalysisException("struct requires at least one argument, like: struct(1)");
+        }
+        children.forEach(argument -> {
+            if (argument.getDataType().isJsonType()) {
+                throw new AnalysisException("struct does not support jsonb type");
+            }
+        });
+    }
+
     /**
      * withChildren.
      */
     @Override
     public CreateStruct withChildren(List<Expression> children) {
-        return new CreateStruct(children.toArray(new Expression[0]));
+        return new CreateStruct(getFunctionParams(children));
     }
 
     @Override
@@ -66,11 +84,7 @@ public class CreateStruct extends ScalarFunction
         if (arity() == 0) {
             return SIGNATURES;
         } else {
-            ImmutableList.Builder<StructField> structFields = ImmutableList.builder();
-            for (int i = 0; i < arity(); i++) {
-                structFields.add(new StructField(String.valueOf(i + 1), children.get(i).getDataType(), true, ""));
-            }
-            return ImmutableList.of(FunctionSignature.ret(new StructType(structFields.build()))
+            return ImmutableList.of(FunctionSignature.ret(StructLiteral.computeDataType(children))
                     .args(children.stream().map(ExpressionTrait::getDataType).toArray(DataType[]::new)));
         }
     }

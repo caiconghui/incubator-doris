@@ -17,18 +17,28 @@
 
 package org.apache.doris.nereids.trees;
 
+import org.apache.doris.nereids.parser.Origin;
+import org.apache.doris.nereids.util.MutableState;
+import org.apache.doris.nereids.util.MutableState.EmptyMutableState;
+import org.apache.doris.nereids.util.Utils;
+
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Deque;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * interface for all node in Nereids, include plan node and expression.
@@ -42,10 +52,49 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
 
     NODE_TYPE child(int index);
 
+    default Optional<Origin> getOrigin() {
+        return Optional.empty();
+    }
+
     int arity();
 
+    <T> Optional<T> getMutableState(String key);
+
+    default MutableState getMutableStates() {
+        return EmptyMutableState.INSTANCE;
+    }
+
+    /** getOrInitMutableState */
+    default <T> T getOrInitMutableState(String key, Supplier<T> initState) {
+        Optional<T> mutableState = getMutableState(key);
+        if (!mutableState.isPresent()) {
+            T state = initState.get();
+            setMutableState(key, state);
+            return state;
+        }
+        return mutableState.get();
+    }
+
+    void setMutableState(String key, Object value);
+
+    /** getAllChildrenTypes */
+    default BitSet getAllChildrenTypes() {
+        BitSet bitSet = new BitSet();
+        for (TreeNode<?> child : children()) {
+            bitSet.or(child.getAllChildrenTypes());
+        }
+        bitSet.or(getSuperClassTypes());
+        return bitSet;
+    }
+
+    default BitSet getSuperClassTypes() {
+        BitSet bitSet = new BitSet();
+        SuperClassId.getSuperClassIds(getClass());
+        return bitSet;
+    }
+
     default NODE_TYPE withChildren(NODE_TYPE... children) {
-        return withChildren(ImmutableList.copyOf(children));
+        return withChildren(Utils.fastToImmutableList(children));
     }
 
     NODE_TYPE withChildren(List<NODE_TYPE> children);
@@ -101,22 +150,23 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
 
     /**
      * similar to rewriteDownShortCircuit, except that only subtrees, whose root satisfies
-     * border predicate are rewritten.
+     * border predicate are rewritten, and if a node not match predicate, then its descendant will not rewrite.
      */
     default NODE_TYPE rewriteDownShortCircuitDown(Function<NODE_TYPE, NODE_TYPE> rewriteFunction,
-            Predicate border, boolean aboveBorder) {
+            Predicate predicate, boolean stopWhenNotMatched) {
         NODE_TYPE currentNode = (NODE_TYPE) this;
-        if (border.test(this)) {
-            aboveBorder = false;
+        boolean matched = predicate.test(this);
+        if (stopWhenNotMatched && !matched) {
+            return currentNode;
         }
-        if (!aboveBorder) {
-            currentNode = rewriteFunction.apply((NODE_TYPE) this);
+        if (matched) {
+            currentNode = rewriteFunction.apply(currentNode);
         }
         if (currentNode == this) {
             Builder<NODE_TYPE> newChildren = ImmutableList.builderWithExpectedSize(arity());
             boolean changed = false;
             for (NODE_TYPE child : children()) {
-                NODE_TYPE newChild = child.rewriteDownShortCircuitDown(rewriteFunction, border, aboveBorder);
+                NODE_TYPE newChild = child.rewriteDownShortCircuitDown(rewriteFunction, predicate, stopWhenNotMatched);
                 if (child != newChild) {
                     changed = true;
                 }
@@ -140,14 +190,25 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
         boolean changed = false;
         for (NODE_TYPE child : children()) {
             NODE_TYPE newChild = child.rewriteUp(rewriteFunction);
-            if (child != newChild) {
-                changed = true;
-            }
+            changed |= child != newChild;
             newChildren.add(newChild);
         }
 
         NODE_TYPE rewrittenChildren = changed ? withChildren(newChildren.build()) : (NODE_TYPE) this;
         return rewriteFunction.apply(rewrittenChildren);
+    }
+
+    /**
+     * Foreach treeNode. Top-down traverse implicitly, stop traverse if satisfy test.
+     * @param func foreach function
+     */
+    default void foreach(Predicate<TreeNode<NODE_TYPE>> func) {
+        boolean valid = func.test(this);
+        if (!valid) {
+            for (NODE_TYPE child : children()) {
+                child.foreach(func);
+            }
+        }
     }
 
     /**
@@ -161,9 +222,35 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
         }
     }
 
-    default void foreachUp(Consumer<TreeNode<NODE_TYPE>> func) {
+    /**
+     * Foreach treeNode. Top-down traverse implicitly.
+     * @param func foreach function
+     */
+    default void foreachWithTest(Consumer<TreeNode<NODE_TYPE>> func, Predicate<TreeNode<NODE_TYPE>> predicate) {
+        if (!predicate.test(this)) {
+            return;
+        }
+        func.accept(this);
         for (NODE_TYPE child : children()) {
             child.foreach(func);
+        }
+    }
+
+    /** foreachBreath */
+    default void foreachBreath(Predicate<TreeNode<NODE_TYPE>> func) {
+        LinkedList<TreeNode<NODE_TYPE>> queue = new LinkedList<>();
+        queue.add(this);
+        while (!queue.isEmpty()) {
+            TreeNode<NODE_TYPE> current = queue.pollFirst();
+            if (!func.test(current)) {
+                queue.addAll(current.children());
+            }
+        }
+    }
+
+    default void foreachUp(Consumer<TreeNode<NODE_TYPE>> func) {
+        for (NODE_TYPE child : children()) {
+            child.foreachUp(func);
         }
         func.accept(this);
     }
@@ -186,33 +273,46 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
     }
 
     /**
-     * iterate top down and test predicate if any matched. Top-down traverse implicitly.
+     * iterate top down and test predicate if all matched. Top-down traverse implicitly.
      * @param predicate predicate
-     * @return the first node which match the predicate
+     * @return true if all predicate return true
      */
-    default TreeNode<NODE_TYPE> firstMatch(Predicate<TreeNode<NODE_TYPE>> predicate) {
-        if (predicate.test(this)) {
-            return this;
+    default boolean allMatch(Predicate<TreeNode<NODE_TYPE>> predicate) {
+        if (!predicate.test(this)) {
+            return false;
         }
         for (NODE_TYPE child : children()) {
-            if (child.anyMatch(predicate)) {
-                return child;
+            if (!child.allMatch(predicate)) {
+                return false;
             }
         }
-        return this;
+        return true;
     }
 
     /**
      * Collect the nodes that satisfied the predicate.
      */
-    default <T> T collect(Predicate<TreeNode<NODE_TYPE>> predicate) {
+    default <T> Set<T> collect(Predicate<TreeNode<NODE_TYPE>> predicate) {
         ImmutableSet.Builder<TreeNode<NODE_TYPE>> result = ImmutableSet.builder();
         foreach(node -> {
             if (predicate.test(node)) {
                 result.add(node);
             }
         });
-        return (T) result.build();
+        return (Set<T>) result.build();
+    }
+
+    /**
+     * Collect the nodes that satisfied the predicate.
+     */
+    default <T> Set<T> collectWithTest(Predicate<TreeNode<NODE_TYPE>> predicate, Predicate<TreeNode<NODE_TYPE>> test) {
+        ImmutableSet.Builder<TreeNode<NODE_TYPE>> result = ImmutableSet.builder();
+        foreachWithTest(node -> {
+            if (predicate.test(node)) {
+                result.add(node);
+            }
+        }, test);
+        return (Set<T>) result.build();
     }
 
     /**
@@ -242,19 +342,33 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
     }
 
     /**
+     * Collect the nodes that satisfied the predicate firstly.
+     */
+    default <T> Optional<T> collectFirst(Predicate<TreeNode<NODE_TYPE>> predicate) {
+        List<TreeNode<NODE_TYPE>> result = new ArrayList<>();
+        foreach(node -> {
+            if (result.isEmpty() && predicate.test(node)) {
+                result.add(node);
+            }
+            return !result.isEmpty();
+        });
+        return result.isEmpty() ? Optional.empty() : Optional.of((T) result.get(0));
+    }
+
+    /**
      * iterate top down and test predicate if contains any instance of the classes
      * @param types classes array
      * @return true if it has any instance of the types
      */
     default boolean containsType(Class... types) {
-        return anyMatch(node -> {
-            for (Class type : types) {
-                if (type.isInstance(node)) {
-                    return true;
-                }
+        BitSet allChildrenTypes = getAllChildrenTypes();
+        for (Class type : types) {
+            int classId = SuperClassId.getClassId(type);
+            if (allChildrenTypes.get(classId)) {
+                return true;
             }
-            return false;
-        });
+        }
+        return false;
     }
 
     /**
@@ -263,6 +377,9 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
      * @return true if all the tree is equals
      */
     default boolean deepEquals(TreeNode<?> that) {
+        if (this == that) {
+            return true;
+        }
         Deque<TreeNode<?>> thisDeque = new ArrayDeque<>();
         Deque<TreeNode<?>> thatDeque = new ArrayDeque<>();
 
@@ -298,5 +415,9 @@ public interface TreeNode<NODE_TYPE extends TreeNode<NODE_TYPE>> {
 
         // If the "that" tree hasn't been fully traversed, return false.
         return thatDeque.isEmpty();
+    }
+
+    default String toDigest() {
+        return "";
     }
 }

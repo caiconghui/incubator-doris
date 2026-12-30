@@ -17,14 +17,16 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
-import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
-import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
+import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
+import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.util.DateUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -33,12 +35,19 @@ import java.util.List;
 /**
  * SimplifyInPredicate
  */
-public class SimplifyInPredicate extends AbstractExpressionRewriteRule {
-
+public class SimplifyInPredicate implements ExpressionPatternRuleFactory {
     public static final SimplifyInPredicate INSTANCE = new SimplifyInPredicate();
 
     @Override
-    public Expression visitInPredicate(InPredicate expr, ExpressionRewriteContext context) {
+    public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
+        return ImmutableList.of(
+                matchesType(InPredicate.class).then(SimplifyInPredicate::simplify)
+                        .toRule(ExpressionRuleType.SIMPLIFY_IN_PREDICATE)
+        );
+    }
+
+    /** simplify */
+    public static Expression simplify(InPredicate expr) {
         if (expr.children().size() > 1) {
             if (expr.getCompareExpr() instanceof Cast) {
                 Cast cast = (Cast) expr.getCompareExpr();
@@ -55,10 +64,12 @@ public class SimplifyInPredicate extends AbstractExpressionRewriteRule {
                 } else if (cast.child().getDataType().isDateTimeV2Type()
                         && expr.child(1) instanceof DateTimeV2Literal) {
                     List<Expression> literals = expr.children().subList(1, expr.children().size());
+                    DateTimeV2Type castType = (DateTimeV2Type) cast.getDataType();
                     DateTimeV2Type compareType = (DateTimeV2Type) cast.child().getDataType();
-                    if (literals.stream().allMatch(literal -> literal instanceof DateTimeV2Literal
-                            && canLosslessConvertToLowScaleLiteral(
-                                    (DateTimeV2Literal) literal, compareType.getScale()))) {
+                    if (castType.getScale() >= compareType.getScale()
+                            && literals.stream().allMatch(literal -> literal instanceof DateTimeV2Literal
+                                    && canLosslessConvertToLowScaleLiteral(
+                                            (DateTimeV2Literal) literal, compareType.getScale()))) {
                         ImmutableList.Builder<Expression> children = ImmutableList.builder();
                         children.add(cast.child());
                         literals.forEach(l -> children.add(new DateTimeV2Literal(compareType,
@@ -83,14 +94,15 @@ public class SimplifyInPredicate extends AbstractExpressionRewriteRule {
     */
     private static boolean canLosslessConvertToDateV2Literal(DateTimeV2Literal literal) {
         return (literal.getHour() | literal.getMinute() | literal.getSecond()
-                | literal.getMicroSecond()) == 0L;
+                | literal.getNanoSecond()) == 0L;
     }
 
-    private DateV2Literal convertToDateV2Literal(DateTimeV2Literal literal) {
+    private static DateV2Literal convertToDateV2Literal(DateTimeV2Literal literal) {
         return new DateV2Literal(literal.getYear(), literal.getMonth(), literal.getDay());
     }
 
     private static boolean canLosslessConvertToLowScaleLiteral(DateTimeV2Literal literal, int targetScale) {
-        return literal.getMicroSecond() % (1L << (DateTimeV2Type.MAX_SCALE - targetScale)) == 0;
+        long scaleFactor = (long) Math.pow(10, DateUtils.NANOSECOND_SCALE - targetScale);
+        return literal.getNanoSecond() % scaleFactor == 0;
     }
 }

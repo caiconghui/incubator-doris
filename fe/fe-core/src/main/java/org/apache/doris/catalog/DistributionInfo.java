@@ -18,18 +18,13 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.analysis.DistributionDesc;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
 
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.lang3.NotImplementedException;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.Objects;
 
-public abstract class DistributionInfo implements Writable {
+public abstract class DistributionInfo {
 
     public enum DistributionInfoType {
         HASH,
@@ -69,30 +64,31 @@ public abstract class DistributionInfo implements Writable {
     }
 
     public int getBucketNum() {
-        // should override in sub class
-        throw new NotImplementedException("not implemented");
+        return bucketNum;
     }
 
     public void setBucketNum(int bucketNum) {
-        // should override in sub class
-        throw new NotImplementedException("not implemented");
+        this.bucketNum = bucketNum;
     }
 
     public void markAutoBucket() {
         autoBucket = true;
     }
 
+    public void setAutoBucket(boolean autoBucket) {
+        this.autoBucket = autoBucket;
+    }
+
     public DistributionDesc toDistributionDesc() {
         throw new NotImplementedException("toDistributionDesc not implemented");
     }
 
-    @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, type.name());
+    public boolean getAutoBucket() {
+        return autoBucket;
     }
 
-    public void readFields(DataInput in) throws IOException {
-        type = DistributionInfoType.valueOf(Text.readString(in));
+    public String getColumnsName() {
+        throw new NotImplementedException("getColumnsName not implemented");
     }
 
     public String toSql(boolean forSync) {

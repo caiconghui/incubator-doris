@@ -18,9 +18,11 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
@@ -45,12 +47,30 @@ public class Char extends ScalarFunction
         super("char", varArgs);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private Char(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        Expression charsetArgument = getArgument(0);
+        if (!(charsetArgument instanceof StringLikeLiteral)) {
+            throw new AnalysisException("char charset name must be a constant: " + charsetArgument.toSql());
+        }
+        StringLikeLiteral stringLiteral = (StringLikeLiteral) charsetArgument;
+        if (!"utf8".equalsIgnoreCase(stringLiteral.getStringValue())) {
+            throw new AnalysisException(
+                    "char function currently only support charset name 'utf8': " + charsetArgument.toSql());
+        }
+    }
+
     /**
      * withChildren.
      */
     @Override
     public Char withChildren(List<Expression> children) {
-        return new Char(children);
+        return new Char(getFunctionParams(children));
     }
 
     @Override

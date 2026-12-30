@@ -26,6 +26,7 @@ import org.apache.doris.system.Frontend;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.sleepycat.bind.tuple.TupleBinding;
 import com.sleepycat.je.Database;
 import com.sleepycat.je.DatabaseEntry;
 import com.sleepycat.je.Durability;
@@ -33,37 +34,89 @@ import com.sleepycat.je.LockMode;
 import com.sleepycat.je.OperationStatus;
 import com.sleepycat.je.rep.InsufficientAcksException;
 import com.sleepycat.je.rep.ReplicatedEnvironment;
+import com.sleepycat.je.rep.ReplicationBasicConfig;
+import com.sleepycat.je.rep.ReplicationConfig;
 import com.sleepycat.je.rep.impl.RepImpl;
+import com.sleepycat.je.rep.net.DataChannel;
+import com.sleepycat.je.rep.net.DataChannelFactory;
+import com.sleepycat.je.rep.net.InstanceParams;
 import com.sleepycat.je.rep.util.ReplicationGroupAdmin;
-import mockit.Expectations;
-import mockit.Mock;
-import mockit.MockUp;
 import org.apache.commons.io.FileUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.RepeatedTest;
-// import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.SocketException;
+import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 public class BDBEnvironmentTest {
     private static final Logger LOG = LogManager.getLogger(BDBEnvironmentTest.class);
     private static List<String> tmpDirs = new ArrayList<>();
+
+    public static class TestDataChannelFactory implements DataChannelFactory {
+        public TestDataChannelFactory(InstanceParams params) {
+        }
+
+        @Override
+        public DataChannel acceptChannel(SocketChannel socketChannel) {
+            return null;
+        }
+
+        @Override
+        public DataChannel connect(InetSocketAddress addr, InetSocketAddress localAddr,
+                ConnectOptions connectOptions) {
+            return null;
+        }
+    }
+
+    @Test
+    public void testReplicationGroupAdminReusesConfiguredNetworkFactory() {
+        ReplicationBasicConfig networkConfig = new ReplicationBasicConfig();
+        networkConfig.setChannelFactoryClass(TestDataChannelFactory.class.getName());
+        ReplicationConfig replicationConfig = new ReplicationConfig();
+        replicationConfig.setRepNetConfig(networkConfig);
+
+        BDBEnvironment bdbEnvironment = new BDBEnvironment(true, false);
+        Deencapsulation.setField(bdbEnvironment, "replicationConfig", replicationConfig);
+
+        Env mockEnv = Mockito.mock(Env.class);
+        Frontend frontend = new Frontend(FrontendNodeType.FOLLOWER,
+                "test-fe", "127.0.0.1", 9010);
+        frontend.setIsAlive(true);
+        Mockito.when(mockEnv.getFrontends(FrontendNodeType.FOLLOWER))
+                .thenReturn(Collections.singletonList(frontend));
+
+        try (MockedStatic<Env> mockedEnvStatic = Mockito.mockStatic(Env.class)) {
+            mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(mockEnv);
+
+            ReplicationGroupAdmin admin = bdbEnvironment.getReplicationGroupAdmin();
+
+            DataChannelFactory channelFactory = Deencapsulation.getField(admin, "channelFactory");
+            Assertions.assertInstanceOf(TestDataChannelFactory.class, channelFactory);
+        }
+    }
 
     public static String createTmpDir() throws Exception {
         String dorisHome = System.getenv("DORIS_HOME");
@@ -77,7 +130,9 @@ public class BDBEnvironmentTest {
         }
         UUID uuid = UUID.randomUUID();
         File dir = Files.createDirectories(Paths.get(dorisHome, "fe", "mocked", "BDBEnvironmentTest-" + uuid.toString())).toFile();
-        LOG.debug("createTmpDir path {}", dir.getAbsolutePath());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("createTmpDir path {}", dir.getAbsolutePath());
+        }
         tmpDirs.add(dir.getAbsolutePath());
         return dir.getAbsolutePath();
     }
@@ -90,7 +145,9 @@ public class BDBEnvironmentTest {
     @AfterAll
     public static void cleanUp() throws Exception {
         for (String dir : tmpDirs) {
-            LOG.debug("deleteTmpDir path {}", dir);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("deleteTmpDir path {}", dir);
+            }
             FileUtils.deleteDirectory(new File(dir));
         }
     }
@@ -121,13 +178,35 @@ public class BDBEnvironmentTest {
         return byteArray;
     }
 
+    private void assertDatabaseValueEventually(BDBEnvironment environment, String dbName,
+            DatabaseEntry key, DatabaseEntry expectedValue) {
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            Assertions.assertEquals(1, environment.getDatabaseNames().size());
+            Database database = environment.openDatabase(dbName);
+            Assertions.assertNotNull(database);
+            DatabaseEntry actualValue = new DatabaseEntry();
+            Assertions.assertEquals(OperationStatus.SUCCESS,
+                    database.get(null, key, actualValue, LockMode.DEFAULT));
+            Assertions.assertArrayEquals(expectedValue.getData(), actualValue.getData());
+        });
+    }
+
+    private static DatabaseEntry longToEntry(long value) {
+        DatabaseEntry key = new DatabaseEntry();
+        TupleBinding<Long> idBinding = TupleBinding.getPrimitiveBinding(Long.class);
+        idBinding.objectToEntry(value, key);
+        return key;
+    }
+
     // @Test
     @RepeatedTest(1)
     public void testSetup() throws Exception {
         int port = findValidPort();
         String selfNodeName = Env.genFeNodeName("127.0.0.1", port, false);
         String selfNodeHostPort = "127.0.0.1:" + port;
-        LOG.debug("selfNodeName:{}, selfNodeHostPort:{}", selfNodeName, selfNodeHostPort);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("selfNodeName:{}, selfNodeHostPort:{}", selfNodeName, selfNodeHostPort);
+        }
 
         BDBEnvironment bdbEnvironment = new BDBEnvironment(true, false);
         bdbEnvironment.setup(new File(createTmpDir()), selfNodeName, selfNodeHostPort, selfNodeHostPort);
@@ -140,7 +219,7 @@ public class BDBEnvironmentTest {
         Assertions.assertEquals(OperationStatus.SUCCESS, db.put(null, key, value));
 
         DatabaseEntry readValue = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, db.get(null, key, readValue, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, db.get(null, key, readValue, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
 
         // Remove database
@@ -153,36 +232,40 @@ public class BDBEnvironmentTest {
 
         String expectedMessage = "Database was closed.";
         String actualMessage = exception.getMessage();
-        LOG.debug("exception:", exception);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("exception:", exception);
+        }
         Assertions.assertTrue(actualMessage.contains(expectedMessage));
 
         Database epochDb = bdbEnvironment.getEpochDB();
         Assertions.assertEquals(OperationStatus.SUCCESS, epochDb.put(null, key, value));
         DatabaseEntry readValue2 = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, epochDb.get(null, key, readValue2, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, epochDb.get(null, key, readValue2, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue2.getData()));
 
-        new MockUp<Env>() {
-            int i = 0;
-            @Mock
-            public List<Frontend> getFrontends(FrontendNodeType nodeType) {
-                ArrayList<Frontend> frontends = new ArrayList<Frontend>();
-                if (i == 0) {
-                    i++;
-                    return frontends;
-                }
-                Frontend frontend = new Frontend(FrontendNodeType.FOLLOWER, selfNodeName,
-                        "127.0.0.1", port);
-                frontend.setIsAlive(true);
-                frontends.add(frontend);
+        Env mockEnv = Mockito.mock(Env.class);
+        java.util.concurrent.atomic.AtomicInteger callCounter = new java.util.concurrent.atomic.AtomicInteger(0);
+        Mockito.when(mockEnv.getFrontends(Mockito.any())).thenAnswer(inv -> {
+            ArrayList<Frontend> frontends = new ArrayList<Frontend>();
+            if (callCounter.getAndIncrement() == 0) {
                 return frontends;
             }
-        };
+            Frontend frontend = new Frontend(FrontendNodeType.FOLLOWER, selfNodeName,
+                    "127.0.0.1", port);
+            frontend.setIsAlive(true);
+            frontends.add(frontend);
+            return frontends;
+        });
 
-        ReplicationGroupAdmin replicationGroupAdmin = bdbEnvironment.getReplicationGroupAdmin();
-        Assertions.assertNull(replicationGroupAdmin);
-        replicationGroupAdmin = bdbEnvironment.getReplicationGroupAdmin();
-        Assertions.assertNotNull(replicationGroupAdmin);
+        try (MockedStatic<Env> mockedEnvStatic = Mockito.mockStatic(Env.class)) {
+            mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(mockEnv);
+            mockedEnvStatic.when(Env::getCurrentEnvJournalVersion).thenCallRealMethod();
+
+            ReplicationGroupAdmin replicationGroupAdmin = bdbEnvironment.getReplicationGroupAdmin();
+            Assertions.assertNull(replicationGroupAdmin);
+            replicationGroupAdmin = bdbEnvironment.getReplicationGroupAdmin();
+            Assertions.assertNotNull(replicationGroupAdmin);
+        }
 
         bdbEnvironment.close();
         exception = Assertions.assertThrows(IllegalStateException.class, () -> {
@@ -190,7 +273,9 @@ public class BDBEnvironmentTest {
         });
         expectedMessage = "Environment is closed.";
         actualMessage = exception.getMessage();
-        LOG.debug("exception:", exception);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("exception:", exception);
+        }
         Assertions.assertTrue(actualMessage.contains(expectedMessage));
     }
 
@@ -227,7 +312,7 @@ public class BDBEnvironmentTest {
         Assertions.assertEquals(OperationStatus.SUCCESS, db.put(null, key, value));
 
         DatabaseEntry readValue = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, db.get(null, key, readValue, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, db.get(null, key, readValue, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
         bdbEnvironment.close();
 
@@ -237,7 +322,7 @@ public class BDBEnvironmentTest {
         Database db2 = bdbEnvironment2.openDatabase(dbName);
 
         DatabaseEntry readValue2 = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, db2.get(null, key, readValue2, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, db2.get(null, key, readValue2, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue2.getData()));
         bdbEnvironment2.close();
     }
@@ -261,7 +346,7 @@ public class BDBEnvironmentTest {
         Assertions.assertEquals(OperationStatus.SUCCESS, db.put(null, key, value));
 
         DatabaseEntry readValue = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, db.get(null, key, readValue, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, db.get(null, key, readValue, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
         bdbEnvironment.close();
 
@@ -269,8 +354,66 @@ public class BDBEnvironmentTest {
         bdbEnvironment.openReplicatedEnvironment(homeFile);
         Database db2 = bdbEnvironment.openDatabase(dbName);
         DatabaseEntry readValue2 = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, db2.get(null, key, readValue2, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, db2.get(null, key, readValue2, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue2.getData()));
+        bdbEnvironment.close();
+    }
+
+    @RepeatedTest(1)
+    public void testTruncateJournalsGreaterThan() throws Exception {
+        int port = findValidPort();
+        String selfNodeName = Env.genFeNodeName("127.0.0.1", port, false);
+        String selfNodeHostPort = "127.0.0.1:" + port;
+
+        File homeFile = new File(createTmpDir());
+        BDBEnvironment bdbEnvironment = new BDBEnvironment(true, false);
+        bdbEnvironment.setup(homeFile, selfNodeName, selfNodeHostPort, selfNodeHostPort);
+
+        Database db1 = bdbEnvironment.openDatabase("1");
+        Database db11 = bdbEnvironment.openDatabase("11");
+        Database db21 = bdbEnvironment.openDatabase("21");
+        for (long i = 1; i <= 10; i++) {
+            Assertions.assertEquals(OperationStatus.SUCCESS, db1.put(null, longToEntry(i), new DatabaseEntry(randomBytes())));
+        }
+        for (long i = 11; i <= 20; i++) {
+            Assertions.assertEquals(OperationStatus.SUCCESS, db11.put(null, longToEntry(i), new DatabaseEntry(randomBytes())));
+        }
+        for (long i = 21; i <= 30; i++) {
+            Assertions.assertEquals(OperationStatus.SUCCESS, db21.put(null, longToEntry(i), new DatabaseEntry(randomBytes())));
+        }
+
+        bdbEnvironment.truncateJournalsGreaterThan(17);
+
+        List<Long> dbNames = bdbEnvironment.getDatabaseNames();
+        Assertions.assertEquals(2, dbNames.size());
+        Assertions.assertEquals(1L, dbNames.get(0));
+        Assertions.assertEquals(11L, dbNames.get(1));
+
+        Database db11AfterTruncate = bdbEnvironment.openDatabase("11");
+        Assertions.assertEquals(7, db11AfterTruncate.count());
+        Assertions.assertEquals(OperationStatus.NOTFOUND,
+                db11AfterTruncate.get(null, longToEntry(18), new DatabaseEntry(), LockMode.DEFAULT));
+        Assertions.assertEquals(OperationStatus.SUCCESS,
+                db11AfterTruncate.get(null, longToEntry(17), new DatabaseEntry(), LockMode.DEFAULT));
+        bdbEnvironment.close();
+    }
+
+    @RepeatedTest(1)
+    public void testTruncateJournalsGreaterThanInvalidBound() throws Exception {
+        int port = findValidPort();
+        String selfNodeName = Env.genFeNodeName("127.0.0.1", port, false);
+        String selfNodeHostPort = "127.0.0.1:" + port;
+
+        File homeFile = new File(createTmpDir());
+        BDBEnvironment bdbEnvironment = new BDBEnvironment(true, false);
+        bdbEnvironment.setup(homeFile, selfNodeName, selfNodeHostPort, selfNodeHostPort);
+
+        Database db1 = bdbEnvironment.openDatabase("1");
+        Assertions.assertEquals(OperationStatus.SUCCESS, db1.put(null, longToEntry(1), new DatabaseEntry(randomBytes())));
+
+        IllegalArgumentException exception = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> bdbEnvironment.truncateJournalsGreaterThan(0));
+        Assertions.assertTrue(exception.getMessage().contains("smaller than min journal id"));
         bdbEnvironment.close();
     }
 
@@ -284,7 +427,9 @@ public class BDBEnvironmentTest {
         int masterPort = findValidPort();
         String masterNodeName = Env.genFeNodeName("127.0.0.1", masterPort, false);
         String masterNodeHostPort = "127.0.0.1:" + masterPort;
-        LOG.debug("masterNodeName:{}, masterNodeHostPort:{}", masterNodeName, masterNodeHostPort);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("masterNodeName:{}, masterNodeHostPort:{}", masterNodeName, masterNodeHostPort);
+        }
 
         BDBEnvironment masterEnvironment = new BDBEnvironment(true, false);
         File masterDir = new File(createTmpDir());
@@ -296,7 +441,9 @@ public class BDBEnvironmentTest {
             int followerPort = findValidPort();
             String followerNodeName = Env.genFeNodeName("127.0.0.1", followerPort, false);
             String followerNodeHostPort = "127.0.0.1:" + followerPort;
-            LOG.debug("followerNodeName{}:{}, followerNodeHostPort{}:{}", i, i, followerNodeName, followerNodeHostPort);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("followerNodeName{}:{}, followerNodeHostPort{}:{}", i, i, followerNodeName, followerNodeHostPort);
+            }
 
             BDBEnvironment followerEnvironment = new BDBEnvironment(true, false);
             File followerDir = new File(createTmpDir());
@@ -308,7 +455,9 @@ public class BDBEnvironmentTest {
         int observerPort = findValidPort();
         String observerNodeName = Env.genFeNodeName("127.0.0.1", observerPort, false);
         String observerNodeHostPort = "127.0.0.1:" + observerPort;
-        LOG.debug("observerNodeName:{}, observerNodeHostPort:{}", observerNodeName, observerNodeHostPort);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("observerNodeName:{}, observerNodeHostPort:{}", observerNodeName, observerNodeHostPort);
+        }
 
         BDBEnvironment observerEnvironment = new BDBEnvironment(false, false);
         File observerDir = new File(createTmpDir());
@@ -324,14 +473,14 @@ public class BDBEnvironmentTest {
             Assertions.assertEquals(1, followerEnvironment.getDatabaseNames().size());
             Database followerDb = followerEnvironment.openDatabase(dbName);
             DatabaseEntry readValue = new DatabaseEntry();
-            Assertions.assertEquals(OperationStatus.SUCCESS, followerDb.get(null, key, readValue, LockMode.READ_COMMITTED));
+            Assertions.assertEquals(OperationStatus.SUCCESS, followerDb.get(null, key, readValue, LockMode.DEFAULT));
             Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
         }
 
         Assertions.assertEquals(1, observerEnvironment.getDatabaseNames().size());
         Database observerDb = observerEnvironment.openDatabase(dbName);
         DatabaseEntry readValue = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, observerDb.get(null, key, readValue, LockMode.READ_COMMITTED));
+        Assertions.assertEquals(OperationStatus.SUCCESS, observerDb.get(null, key, readValue, LockMode.DEFAULT));
         Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
 
         observerEnvironment.close();
@@ -420,124 +569,127 @@ public class BDBEnvironmentTest {
             followersInfo.add(Pair.of(followerEnvironment, new NodeInfo(nodeName, nodeHostPort, nodeDir)));
         }
 
-        Pair<BDBEnvironment, NodeInfo> masterPair = findMaster(followersInfo);
-        String beginDbName = String.valueOf(0L);
-        Database masterDb = masterPair.first.openDatabase(beginDbName);
-        DatabaseEntry key = new DatabaseEntry(randomBytes());
-        DatabaseEntry value = new DatabaseEntry(randomBytes());
-        Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, key, value));
-        Assertions.assertEquals(1, masterEnvironment.getDatabaseNames().size());
-        LOG.info("master is {} | {}", masterPair.second.name, masterPair.second.dir);
+        try {
+            Pair<BDBEnvironment, NodeInfo> masterPair = findMaster(followersInfo);
+            String beginDbName = String.valueOf(0L);
+            Database masterDb = masterPair.first.openDatabase(beginDbName);
+            DatabaseEntry key = new DatabaseEntry(randomBytes());
+            DatabaseEntry value = new DatabaseEntry(randomBytes());
+            Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, key, value));
+            Assertions.assertEquals(1, masterEnvironment.getDatabaseNames().size());
+            LOG.info("master is {} | {}", masterPair.second.name, masterPair.second.dir);
 
-        for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
-            if (entryPair.second.dir.equals(masterPair.second.dir)) {
-                LOG.info("skip {}", entryPair.second.name);
-                return;
-            }
-
-            Assertions.assertEquals(1, entryPair.first.getDatabaseNames().size());
-            Database followerDb = entryPair.first.openDatabase(beginDbName);
-            DatabaseEntry readValue = new DatabaseEntry();
-            Assertions.assertEquals(OperationStatus.SUCCESS, followerDb.get(null, key, readValue, LockMode.READ_COMMITTED));
-            Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
-            followerDb.close();
-        }
-
-        masterDb.close();
-        masterEnvironment.getEpochDB().close();
-
-        followersInfo.stream().forEach(entryPair -> {
-            entryPair.first.close();
-            LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
-        });
-
-        // all follower closed
-        for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
-            String followerCopyDir = entryPair.second.dir + "_copy";
-            LOG.info("Copy from {} to {}", entryPair.second.dir, followerCopyDir);
-            FileUtils.copyDirectory(new File(entryPair.second.dir), new File(followerCopyDir));
-        }
-
-        followersInfo.stream().forEach(entryPair -> {
-            entryPair.first.openReplicatedEnvironment(new File(entryPair.second.dir));
-            LOG.info("open {} | {}", entryPair.second.name, entryPair.second.dir);
-        });
-
-        masterPair = findMaster(followersInfo);
-
-        masterDb = masterPair.first.openDatabase(String.valueOf(1L));
-        for (int i = 0; i < 2 * Config.txn_rollback_limit + 10; i++) {
-            // for (int i = 0; i < 10; i++) {
-            OperationStatus status = masterDb.put(null, new DatabaseEntry(randomBytes()), new DatabaseEntry(randomBytes()));
-            Assertions.assertEquals(OperationStatus.SUCCESS, status);
-        }
-        Assertions.assertEquals(2, masterPair.first.getDatabaseNames().size());
-        Assertions.assertEquals(0, masterPair.first.getDatabaseNames().get(0));
-        Assertions.assertEquals(1, masterPair.first.getDatabaseNames().get(1));
-
-        followersInfo.stream().forEach(entryPair -> {
-            entryPair.first.close();
-            LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
-        });
-
-        // Restore follower's (not new master) bdbje dir
-        for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
-            if (entryPair.second.dir.equals(masterDir)) {
-                String masterCopyDir = entryPair.second.dir + "_copy";
-                FileUtils.deleteDirectory(new File(masterCopyDir));
-                continue;
-            }
-            LOG.info("Delete followerDir {} ", entryPair.second.dir);
-            FileUtils.deleteDirectory(new File(entryPair.second.dir));
-            // FileUtils.moveDirectory(new File(entryPair.second.dir), new File(entryPair.second.dir + "_copy2"));
-            String followerCopyDir = entryPair.second.dir + "_copy";
-            LOG.info("Move {} to {}", followerCopyDir, entryPair.second.dir);
-            FileUtils.moveDirectory(new File(followerCopyDir), new File(entryPair.second.dir));
-        }
-
-        Thread.sleep(1000);
-        for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
-            if (entryPair.second.dir.equals(masterPair.second.dir)) {
-                LOG.info("skip open {} | {}", entryPair.second.name, entryPair.second.dir);
-                continue;
-            }
-            entryPair.first.openReplicatedEnvironment(new File(entryPair.second.dir));
-            LOG.info("open {} | {}", entryPair.second.name, entryPair.second.dir);
-        }
-
-        BDBEnvironment newMasterEnvironment = null;
-        boolean found = false;
-        for (int i = 0; i < 300; i++) {
             for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
                 if (entryPair.second.dir.equals(masterPair.second.dir)) {
+                    LOG.info("skip {}", entryPair.second.name);
+                    return;
+                }
+
+                Assertions.assertEquals(1, entryPair.first.getDatabaseNames().size());
+                Database followerDb = entryPair.first.openDatabase(beginDbName);
+                DatabaseEntry readValue = new DatabaseEntry();
+                Assertions.assertEquals(OperationStatus.SUCCESS, followerDb.get(null, key, readValue, LockMode.DEFAULT));
+                Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
+                followerDb.close();
+            }
+
+            masterDb.close();
+            masterEnvironment.getEpochDB().close();
+
+            followersInfo.stream().forEach(entryPair -> {
+                entryPair.first.close();
+                LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
+            });
+
+            // all follower closed
+            for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
+                String followerCopyDir = entryPair.second.dir + "_copy";
+                LOG.info("Copy from {} to {}", entryPair.second.dir, followerCopyDir);
+                FileUtils.copyDirectory(new File(entryPair.second.dir), new File(followerCopyDir));
+            }
+
+            followersInfo.stream().forEach(entryPair -> {
+                entryPair.first.openReplicatedEnvironment(new File(entryPair.second.dir));
+                LOG.info("open {} | {}", entryPair.second.name, entryPair.second.dir);
+            });
+
+            masterPair = findMaster(followersInfo);
+
+            masterDb = masterPair.first.openDatabase(String.valueOf(1L));
+            for (int i = 0; i < 2 * Config.txn_rollback_limit + 10; i++) {
+                // for (int i = 0; i < 10; i++) {
+                OperationStatus status = masterDb.put(null, new DatabaseEntry(randomBytes()), new DatabaseEntry(randomBytes()));
+                Assertions.assertEquals(OperationStatus.SUCCESS, status);
+            }
+            Assertions.assertEquals(2, masterPair.first.getDatabaseNames().size());
+            Assertions.assertEquals(0, masterPair.first.getDatabaseNames().get(0));
+            Assertions.assertEquals(1, masterPair.first.getDatabaseNames().get(1));
+
+            followersInfo.stream().forEach(entryPair -> {
+                entryPair.first.close();
+                LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
+            });
+
+            // Restore follower's (not new master) bdbje dir
+            for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
+                if (entryPair.second.dir.equals(masterDir)) {
+                    String masterCopyDir = entryPair.second.dir + "_copy";
+                    FileUtils.deleteDirectory(new File(masterCopyDir));
                     continue;
                 }
+                LOG.info("Delete followerDir {} ", entryPair.second.dir);
+                FileUtils.deleteDirectory(new File(entryPair.second.dir));
+                // FileUtils.moveDirectory(new File(entryPair.second.dir), new File(entryPair.second.dir + "_copy2"));
+                String followerCopyDir = entryPair.second.dir + "_copy";
+                LOG.info("Move {} to {}", followerCopyDir, entryPair.second.dir);
+                FileUtils.moveDirectory(new File(followerCopyDir), new File(entryPair.second.dir));
+            }
 
-                LOG.info("name:{} state:{} dir:{}", entryPair.first.getReplicatedEnvironment().getNodeName(),
-                        entryPair.first.getReplicatedEnvironment().getState(),
-                        entryPair.second.dir);
-                if (entryPair.first.getReplicatedEnvironment().getState().equals(ReplicatedEnvironment.State.MASTER)) {
-                    newMasterEnvironment = entryPair.first;
-                    found = true;
+            Thread.sleep(1000);
+            for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
+                if (entryPair.second.dir.equals(masterPair.second.dir)) {
+                    LOG.info("skip open {} | {}", entryPair.second.name, entryPair.second.dir);
+                    continue;
+                }
+                entryPair.first.openReplicatedEnvironment(new File(entryPair.second.dir));
+                LOG.info("open {} | {}", entryPair.second.name, entryPair.second.dir);
+            }
+
+            BDBEnvironment newMasterEnvironment = null;
+            boolean found = false;
+            for (int i = 0; i < 300; i++) {
+                for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
+                    if (entryPair.second.dir.equals(masterPair.second.dir)) {
+                        continue;
+                    }
+
+                    LOG.info("name:{} state:{} dir:{}", entryPair.first.getReplicatedEnvironment().getNodeName(),
+                            entryPair.first.getReplicatedEnvironment().getState(),
+                            entryPair.second.dir);
+                    if (entryPair.first.getReplicatedEnvironment().getState().equals(ReplicatedEnvironment.State.MASTER)) {
+                        newMasterEnvironment = entryPair.first;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
                     break;
                 }
+                Thread.sleep(1000);
             }
-            if (found) {
-                break;
-            }
-            Thread.sleep(1000);
-        }
-        Assertions.assertNotNull(newMasterEnvironment);
+            Assertions.assertNotNull(newMasterEnvironment);
 
-        masterDb = newMasterEnvironment.openDatabase(beginDbName);
-        Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, new DatabaseEntry(randomBytes()), new DatabaseEntry(randomBytes())));
-        Assertions.assertEquals(1, newMasterEnvironment.getDatabaseNames().size());
-        // // old master
-        masterEnvironment.openReplicatedEnvironment(new File(masterDir));
-        followersInfo.stream().forEach(entryPair -> {
-            entryPair.first.close();
-            LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
-        });
+            masterDb = newMasterEnvironment.openDatabase(beginDbName);
+            Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, new DatabaseEntry(randomBytes()), new DatabaseEntry(randomBytes())));
+            Assertions.assertEquals(1, newMasterEnvironment.getDatabaseNames().size());
+            // // old master
+            masterEnvironment.openReplicatedEnvironment(new File(masterDir));
+        } finally {
+            followersInfo.stream().forEach(entryPair -> {
+                entryPair.first.close();
+                LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
+            });
+        }
         LOG.info("end");
     }
 
@@ -589,73 +741,83 @@ public class BDBEnvironmentTest {
             followersInfo.add(Pair.of(followerEnvironment, new NodeInfo(nodeName, nodeHostPort, nodeDir)));
         }
 
-        Pair<BDBEnvironment, NodeInfo> masterPair = findMaster(followersInfo);
-        String beginDbName = String.valueOf(0L);
-        Database masterDb = masterPair.first.openDatabase(beginDbName);
-        DatabaseEntry key = new DatabaseEntry(randomBytes());
-        DatabaseEntry value = new DatabaseEntry(randomBytes());
-        Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, key, value));
-        Assertions.assertEquals(1, masterEnvironment.getDatabaseNames().size());
-        LOG.info("master is {} | {}", masterPair.second.name, masterPair.second.dir);
+        try {
+            Pair<BDBEnvironment, NodeInfo> masterPair = findMaster(followersInfo);
+            String beginDbName = String.valueOf(0L);
+            Database masterDb = masterPair.first.openDatabase(beginDbName);
+            DatabaseEntry key = new DatabaseEntry(randomBytes());
+            DatabaseEntry value = new DatabaseEntry(randomBytes());
+            Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, key, value));
+            Assertions.assertEquals(1, masterEnvironment.getDatabaseNames().size());
+            LOG.info("master is {} | {}", masterPair.second.name, masterPair.second.dir);
 
-        for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
-            if (entryPair.second.dir.equals(masterPair.second.dir)) {
-                LOG.info("skip {}", entryPair.second.name);
-                continue;
+            for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
+                if (entryPair.second.dir.equals(masterPair.second.dir)) {
+                    LOG.info("skip {}", entryPair.second.name);
+                    continue;
+                }
+
+                assertDatabaseValueEventually(entryPair.first, beginDbName, key, value);
             }
 
-            Assertions.assertEquals(1, entryPair.first.getDatabaseNames().size());
-            Database followerDb = entryPair.first.openDatabase(beginDbName);
+            long count = masterDb.count();
+            DatabaseEntry localCommitKey = new DatabaseEntry(new byte[]{1, 2, 3});
+            DatabaseEntry localCommitValue = new DatabaseEntry(new byte[]{4, 5, 6});
+
+            ReplicatedEnvironment replicatedEnvironment = masterPair.first.getReplicatedEnvironment();
+            Field envImplField = ReplicatedEnvironment.class.getDeclaredField("repEnvironmentImpl");
+            envImplField.setAccessible(true);
+            RepImpl impl = (RepImpl) envImplField.get(replicatedEnvironment);
+            Assertions.assertNotNull(impl);
+
+            Field environmentImplField = com.sleepycat.je.Environment.class.getDeclaredField("environmentImpl");
+            environmentImplField.setAccessible(true);
+            RepImpl implSpy = Mockito.spy(impl);
+            Mockito.doThrow(new InsufficientAcksException("mocked"))
+                    .when(implSpy).postLogCommitHook(Mockito.any(), Mockito.any());
+
+            try {
+                envImplField.set(replicatedEnvironment, implSpy);
+                environmentImplField.set(replicatedEnvironment, implSpy);
+                final Database oldMasterDb = masterDb;
+                // Simulate an acknowledgement failure after the transaction is committed locally.
+                Assertions.assertThrows(InsufficientAcksException.class,
+                        () -> oldMasterDb.put(null, localCommitKey, localCommitValue));
+            } finally {
+                envImplField.set(replicatedEnvironment, impl);
+                environmentImplField.set(replicatedEnvironment, impl);
+            }
+
+            LOG.info("close old master {} | {}", masterPair.second.name, masterPair.second.dir);
+            masterDb.close();
+            masterEnvironment.getEpochDB().close();
+            masterEnvironment.close();
+
+            for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
+                if (entryPair.second.dir.equals(masterPair.second.dir)) {
+                    LOG.info("skip {}", entryPair.second.name);
+                    continue;
+                }
+                LOG.info("close follower {} | {}", entryPair.second.name, entryPair.second.dir);
+                entryPair.first.close();
+            }
+
+            masterPair.first.openReplicatedEnvironment(new File(masterPair.second.dir));
+            masterDb = masterPair.first.openDatabase(beginDbName);
+            LOG.info("open {} | {}", masterPair.second.name, masterPair.second.dir);
+
+            // The local commit txn is readable!!!
+            Assertions.assertEquals(count + 1, masterDb.count());
+
             DatabaseEntry readValue = new DatabaseEntry();
-            Assertions.assertEquals(OperationStatus.SUCCESS, followerDb.get(null, key, readValue, LockMode.READ_COMMITTED));
-            Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
+            Assertions.assertEquals(OperationStatus.SUCCESS,
+                    masterDb.get(null, localCommitKey, readValue, LockMode.DEFAULT));
+            Assertions.assertArrayEquals(localCommitValue.getData(), readValue.getData());
+        } finally {
+            followersInfo.stream().forEach(entryPair -> {
+                entryPair.first.close();
+                LOG.info("close {} | {}", entryPair.second.name, entryPair.second.dir);
+            });
         }
-
-        Field envImplField = ReplicatedEnvironment.class.getDeclaredField("repEnvironmentImpl");
-        envImplField.setAccessible(true);
-        RepImpl impl = (RepImpl) envImplField.get(masterPair.first.getReplicatedEnvironment());
-        Assertions.assertNotNull(impl);
-
-        new Expectations(impl) {{
-                // Below method will replicate log item to followers.
-                impl.registerVLSN(withNotNull());
-                // Below method will wait until the logs are replicated.
-                impl.postLogCommitHook(withNotNull(), withNotNull());
-                result = new InsufficientAcksException("mocked");
-            }};
-
-        long count = masterDb.count();
-        final Database oldMasterDb = masterDb;
-        Assertions.assertThrows(InsufficientAcksException.class, () -> {
-            // Since this key is not replicated to any replicas, it should not be read.
-            DatabaseEntry k = new DatabaseEntry(new byte[]{1, 2, 3});
-            DatabaseEntry v = new DatabaseEntry(new byte[]{4, 5, 6});
-            oldMasterDb.put(null, k, v);
-        });
-
-        LOG.info("close old master {} | {}", masterPair.second.name, masterPair.second.dir);
-        masterDb.close();
-        masterEnvironment.getEpochDB().close();
-        masterEnvironment.close();
-
-        for (Pair<BDBEnvironment, NodeInfo> entryPair : followersInfo) {
-            if (entryPair.second.dir.equals(masterPair.second.dir)) {
-                LOG.info("skip {}", entryPair.second.name);
-                continue;
-            }
-            LOG.info("close follower {} | {}", entryPair.second.name, entryPair.second.dir);
-            entryPair.first.close();
-        }
-
-        masterPair.first.openReplicatedEnvironment(new File(masterPair.second.dir));
-        masterDb = masterPair.first.openDatabase(beginDbName);
-        LOG.info("open {} | {}", masterPair.second.name, masterPair.second.dir);
-
-        // The local commit txn is readable!!!
-        Assertions.assertEquals(count + 1, masterDb.count());
-
-        key = new DatabaseEntry(new byte[]{1, 2, 3});
-        DatabaseEntry readValue = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.get(null, key, readValue, LockMode.READ_COMMITTED));
     }
 }

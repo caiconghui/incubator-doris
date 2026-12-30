@@ -18,31 +18,35 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.S3Resource;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.util.FileFormatConstants;
+import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.common.util.ParseUtil;
-import org.apache.doris.common.util.PrintableMap;
-import org.apache.doris.common.util.Util;
-import org.apache.doris.datasource.property.PropertyConverter;
-import org.apache.doris.datasource.property.constants.S3Properties;
+import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.datasource.storage.S3ResourceCompat;
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
-import org.apache.doris.thrift.TParquetCompressionType;
 import org.apache.doris.thrift.TParquetDataType;
 import org.apache.doris.thrift.TParquetRepetitionType;
 import org.apache.doris.thrift.TParquetSchema;
-import org.apache.doris.thrift.TParquetVersion;
 import org.apache.doris.thrift.TResultFileSinkOptions;
 
 import com.google.common.base.Preconditions;
@@ -50,42 +54,49 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-import org.apache.hadoop.fs.Path;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+import org.apache.commons.lang3.StringUtils;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.regex.Pattern;
 
 // For syntax select * from tbl INTO OUTFILE xxxx
 public class OutFileClause {
-    private static final Logger LOG = LogManager.getLogger(OutFileClause.class);
+
+    private static final Pattern SIMPLE_ORC_NAME = Pattern.compile("[a-zA-Z0-9_]+");
+    private static final Pattern QUOTED_ORC_NAME = Pattern.compile("`(?:[^`]++|``)++`");
+    private static final Pattern S3_RESOURCE_FILE_SUFFIX =
+            Pattern.compile("[\\p{L}\\p{N}_-]+(?:\\.[\\p{L}\\p{N}_-]+)*+");
 
     public static final List<String> RESULT_COL_NAMES = Lists.newArrayList();
     public static final List<Type> RESULT_COL_TYPES = Lists.newArrayList();
     public static final Map<String, TParquetRepetitionType> PARQUET_REPETITION_TYPE_MAP = Maps.newHashMap();
     public static final Map<String, TParquetDataType> PARQUET_DATA_TYPE_MAP = Maps.newHashMap();
-    public static final Map<String, TParquetCompressionType> PARQUET_COMPRESSION_TYPE_MAP = Maps.newHashMap();
-    public static final Map<String, TParquetVersion> PARQUET_VERSION_MAP = Maps.newHashMap();
     public static final Set<String> ORC_DATA_TYPE = Sets.newHashSet();
     public static final String FILE_NUMBER = "FileNumber";
     public static final String TOTAL_ROWS = "TotalRows";
     public static final String FILE_SIZE = "FileSize";
     public static final String URL = "URL";
+    public static final String WRITE_TIME_SEC = "WriteTimeSec";
+    public static final String WRITE_SPEED_KB = "WriteSpeedKB";
 
     static {
         RESULT_COL_NAMES.add(FILE_NUMBER);
         RESULT_COL_NAMES.add(TOTAL_ROWS);
         RESULT_COL_NAMES.add(FILE_SIZE);
         RESULT_COL_NAMES.add(URL);
+        RESULT_COL_NAMES.add(WRITE_TIME_SEC);
+        RESULT_COL_NAMES.add(WRITE_SPEED_KB);
 
         RESULT_COL_TYPES.add(ScalarType.createType(PrimitiveType.INT));
         RESULT_COL_TYPES.add(ScalarType.createType(PrimitiveType.BIGINT));
         RESULT_COL_TYPES.add(ScalarType.createType(PrimitiveType.BIGINT));
+        RESULT_COL_TYPES.add(ScalarType.createType(PrimitiveType.VARCHAR));
+        RESULT_COL_TYPES.add(ScalarType.createType(PrimitiveType.VARCHAR));
         RESULT_COL_TYPES.add(ScalarType.createType(PrimitiveType.VARCHAR));
 
         PARQUET_REPETITION_TYPE_MAP.put("required", TParquetRepetitionType.REQUIRED);
@@ -101,18 +112,6 @@ public class OutFileClause {
         PARQUET_DATA_TYPE_MAP.put("double", TParquetDataType.DOUBLE);
         PARQUET_DATA_TYPE_MAP.put("fixed_len_byte_array", TParquetDataType.FIXED_LEN_BYTE_ARRAY);
 
-        PARQUET_COMPRESSION_TYPE_MAP.put("snappy", TParquetCompressionType.SNAPPY);
-        PARQUET_COMPRESSION_TYPE_MAP.put("gzip", TParquetCompressionType.GZIP);
-        PARQUET_COMPRESSION_TYPE_MAP.put("brotli", TParquetCompressionType.BROTLI);
-        PARQUET_COMPRESSION_TYPE_MAP.put("zstd", TParquetCompressionType.ZSTD);
-        PARQUET_COMPRESSION_TYPE_MAP.put("lz4", TParquetCompressionType.LZ4);
-        PARQUET_COMPRESSION_TYPE_MAP.put("lzo", TParquetCompressionType.LZO);
-        PARQUET_COMPRESSION_TYPE_MAP.put("bz2", TParquetCompressionType.BZ2);
-        PARQUET_COMPRESSION_TYPE_MAP.put("default", TParquetCompressionType.UNCOMPRESSED);
-
-        PARQUET_VERSION_MAP.put("v1", TParquetVersion.PARQUET_1_0);
-        PARQUET_VERSION_MAP.put("latest", TParquetVersion.PARQUET_2_LATEST);
-
         ORC_DATA_TYPE.add("bigint");
         ORC_DATA_TYPE.add("boolean");
         ORC_DATA_TYPE.add("double");
@@ -123,42 +122,36 @@ public class OutFileClause {
         ORC_DATA_TYPE.add("tinyint");
     }
 
-    public static final String LOCAL_FILE_PREFIX = "file:///";
-    private static final String S3_FILE_PREFIX = "S3://";
     private static final String HDFS_FILE_PREFIX = "hdfs://";
-    private static final String HADOOP_FS_PROP_PREFIX = "dfs.";
-    private static final String HADOOP_PROP_PREFIX = "hadoop.";
     private static final String BROKER_PROP_PREFIX = "broker.";
-    private static final String PROP_BROKER_NAME = "broker.name";
+    private static final String PROP_S3_RESOURCE = "s3.resource";
+    public static final String PROP_BROKER_NAME = "broker.name";
     public static final String PROP_COLUMN_SEPARATOR = "column_separator";
     public static final String PROP_LINE_DELIMITER = "line_delimiter";
     public static final String PROP_MAX_FILE_SIZE = "max_file_size";
     private static final String PROP_SUCCESS_FILE_NAME = "success_file_name";
     public static final String PROP_DELETE_EXISTING_FILES = "delete_existing_files";
     public static final String PROP_FILE_SUFFIX = "file_suffix";
+    public static final String PROP_WITH_BOM = "with_bom";
+    public static final String PROP_FILE_NAME_PADDING = "file_name_padding";
 
-    private static final String PARQUET_PROP_PREFIX = "parquet.";
     private static final String SCHEMA = "schema";
 
     private static final long DEFAULT_MAX_FILE_SIZE_BYTES = 1 * 1024 * 1024 * 1024; // 1GB
     private static final long MIN_FILE_SIZE_BYTES = 5 * 1024 * 1024L; // 5MB
-    private static final long MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024L; // 2GB
+    // Upper bound on the zero-padding width for the per-file index in output file
+    // names. _file_idx on the BE is a 32-bit int, so 10 digits covers its full range.
+    private static final int MAX_FILE_NAME_PADDING = 10;
 
     private String filePath;
-    private String format;
     private Map<String, String> properties;
 
-    // set following members after analyzing
-    private String columnSeparator = "\t";
-    private String lineDelimiter = "\n";
-    private TFileFormatType fileFormatType;
     private long maxFileSizeBytes = DEFAULT_MAX_FILE_SIZE_BYTES;
     private boolean deleteExistingFiles = false;
     private String fileSuffix = "";
+    private boolean withBom = false;
+    private int fileNamePadding = 0;
     private BrokerDesc brokerDesc = null;
-    // True if result is written to local disk.
-    // If set to true, the brokerDesc must be null.
-    private boolean isLocalOutput = false;
     private String successFileName = "";
 
     private List<TParquetSchema> parquetSchemas = new ArrayList<>();
@@ -166,96 +159,69 @@ public class OutFileClause {
     private List<Pair<String, String>> orcSchemas = new ArrayList<>();
 
     private boolean isAnalyzed = false;
-    private String headerType = "";
 
-    private static final String PARQUET_COMPRESSION = "compression";
-    private TParquetCompressionType parquetCompressionType = TParquetCompressionType.UNCOMPRESSED;
-    private static final String PARQUET_DISABLE_DICTIONARY = "disable_dictionary";
-    private boolean parquetDisableDictionary = false;
-    private static final String PARQUET_VERSION = "version";
-    private static TParquetVersion parquetVersion = TParquetVersion.PARQUET_1_0;
+    private FileFormatProperties fileFormatProperties;
 
     public OutFileClause(String filePath, String format, Map<String, String> properties) {
         this.filePath = filePath;
-        this.format = Strings.isNullOrEmpty(format) ? "csv" : format.toLowerCase();
         this.properties = properties;
         this.isAnalyzed = false;
+        if (Strings.isNullOrEmpty(format)) {
+            fileFormatProperties = FileFormatProperties.createFileFormatProperties("csv");
+        } else {
+            fileFormatProperties = FileFormatProperties.createFileFormatProperties(format.toLowerCase());
+        }
     }
 
     public OutFileClause(OutFileClause other) {
         this.filePath = other.filePath;
-        this.format = other.format;
+        this.fileFormatProperties = other.fileFormatProperties;
         this.properties = other.properties == null ? null : Maps.newHashMap(other.properties);
         this.isAnalyzed = other.isAnalyzed;
     }
 
     public String getColumnSeparator() {
-        return columnSeparator;
+        return ((CsvFileFormatProperties) fileFormatProperties).getColumnSeparator();
     }
 
     public String getLineDelimiter() {
-        return lineDelimiter;
+        return ((CsvFileFormatProperties) fileFormatProperties).getLineDelimiter();
     }
 
     public String getHeaderType() {
-        return headerType;
+        return ((CsvFileFormatProperties) fileFormatProperties).getHeaderType();
     }
 
     public TFileFormatType getFileFormatType() {
-        return fileFormatType;
+        return fileFormatProperties.getFileFormatType();
     }
 
     public long getMaxFileSizeBytes() {
         return maxFileSizeBytes;
     }
 
+    public boolean shouldDeleteExistingFiles() {
+        return deleteExistingFiles;
+    }
+
     public BrokerDesc getBrokerDesc() {
         return brokerDesc;
     }
 
-    public List<TParquetSchema> getParquetSchemas() {
-        return parquetSchemas;
-    }
-
-    public void analyze(Analyzer analyzer, List<Expr> resultExprs, List<String> colLabels) throws UserException {
+    public void analyze(List<Expr> resultExprs, List<String> colLabels) throws UserException {
         if (isAnalyzed) {
             // If the query stmt is rewritten, the whole stmt will be analyzed again.
-            // But some of fields in this OutfileClause has been changed,
-            // such as `filePath`'s schema header has been removed.
+            // Some fields in this OutFileClause have already been normalized.
             // So OutfileClause does not support to be analyzed again.
             return;
         }
-        analyzeFilePath();
-
-        switch (this.format) {
-            case "csv":
-                fileFormatType = TFileFormatType.FORMAT_CSV_PLAIN;
-                break;
-            case "parquet":
-                fileFormatType = TFileFormatType.FORMAT_PARQUET;
-                break;
-            case "orc":
-                fileFormatType = TFileFormatType.FORMAT_ORC;
-                break;
-            case "csv_with_names":
-                headerType = FileFormatConstants.FORMAT_CSV_WITH_NAMES;
-                fileFormatType = TFileFormatType.FORMAT_CSV_PLAIN;
-                break;
-            case "csv_with_names_and_types":
-                headerType = FileFormatConstants.FORMAT_CSV_WITH_NAMES_AND_TYPES;
-                fileFormatType = TFileFormatType.FORMAT_CSV_PLAIN;
-                break;
-            default:
-                throw new AnalysisException("format:" + this.format + " is not supported.");
+        if (resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
+            throw new AnalysisException("OUTFILE does not support FILE");
         }
+        analyzeFilePath();
 
         analyzeProperties();
 
-        if (brokerDesc != null && isLocalOutput) {
-            throw new AnalysisException("No need to specify BROKER properties in OUTFILE clause for local file output");
-        } else if (brokerDesc == null && !isLocalOutput) {
-            throw new AnalysisException("Must specify BROKER properties or current local file path in OUTFILE clause");
-        }
         isAnalyzed = true;
 
         if (isParquetFormat()) {
@@ -277,6 +243,9 @@ public class OutFileClause {
     private String dorisTypeToOrcTypeMap(Type dorisType) throws AnalysisException {
         String orcType = "";
         switch (dorisType.getPrimitiveType()) {
+            case NULL_TYPE:
+                orcType = "tinyint";
+                break;
             case BOOLEAN:
             case TINYINT:
             case SMALLINT:
@@ -289,21 +258,35 @@ public class OutFileClause {
                 break;
             case HLL:
             case BITMAP:
-                if (!(ConnectContext.get() != null && ConnectContext.get()
-                        .getSessionVariable().isReturnObjectDataAsBinary())) {
-                    break;
-                }
-                orcType = "string";
+            case QUANTILE_STATE:
+            case VARBINARY:
+            case UUID:
+                orcType = "binary";
+                break;
+            case DATEV2:
+                orcType = "date";
                 break;
             case DATETIMEV2:
                 orcType = "timestamp";
                 break;
+            case TIMESTAMPTZ:
+                orcType = "timestamp with local time zone";
+                break;
+            case CHAR:
+                orcType = "char(" + dorisType.getLength() + ")";
+                break;
+            case VARCHAR:
+                orcType = "varchar(" + dorisType.getLength() + ")";
+                break;
+            case IPV4:
+                orcType = "int";
+                break;
             case LARGEINT:
             case DATE:
             case DATETIME:
-            case DATEV2:
-            case CHAR:
-            case VARCHAR:
+            case IPV6:
+            case VARIANT:
+            case JSONB:
                 orcType = "string";
                 break;
             case DECIMALV2:
@@ -333,7 +316,7 @@ public class OutFileClause {
                         sb.append(",");
                     }
                     StructField field = structType.getFields().get(i);
-                    sb.append(field.getName())
+                    sb.append(quoteOrcFieldName(field.getName()))
                             .append(":")
                             .append(dorisTypeToOrcTypeMap(field.getType()));
                 }
@@ -368,10 +351,19 @@ public class OutFileClause {
         return orcType;
     }
 
+    private static String quoteOrcFieldName(String name) {
+        // Keep the existing schema text for names the ORC parser accepts without quoting.
+        if (SIMPLE_ORC_NAME.matcher(name).matches()) {
+            return name;
+        }
+        return "`" + name.replace("`", "``") + "`";
+    }
+
     private String serializeOrcSchema() {
         StringBuilder sb = new StringBuilder();
         sb.append("struct<");
-        this.orcSchemas.forEach(pair -> sb.append(pair.first + ":" + pair.second + ","));
+        this.orcSchemas.forEach(pair ->
+                sb.append(quoteOrcFieldName(pair.first)).append(":").append(pair.second).append(","));
         if (!this.orcSchemas.isEmpty()) {
             return sb.substring(0, sb.length() - 1) + ">";
         } else {
@@ -392,6 +384,9 @@ public class OutFileClause {
             Pair<String, String> schema = this.orcSchemas.get(i);
             Type resultType = resultExprs.get(i).getType();
             switch (resultType.getPrimitiveType()) {
+                case NULL_TYPE:
+                    checkOrcType(schema.second, "tinyint", true, resultType.getPrimitiveType().toString());
+                    break;
                 case BOOLEAN:
                 case TINYINT:
                 case SMALLINT:
@@ -400,80 +395,78 @@ public class OutFileClause {
                 case FLOAT:
                 case DOUBLE:
                 case STRING:
-                    if (!schema.second.equals(resultType.getPrimitiveType().toString().toLowerCase())) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use " + resultType.getPrimitiveType().toString() + ","
-                                + " but the type of column " + i + " is " + schema.second);
-                    }
+                    checkOrcType(schema.second, resultType.getPrimitiveType().toString().toLowerCase(), true,
+                            resultType.getPrimitiveType().toString());
+                    break;
+                case DATEV2:
+                    checkOrcType(schema.second, "date", true, resultType.getPrimitiveType().toString());
                     break;
                 case DATETIMEV2:
-                    if (!schema.second.equals("timestamp")) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use timestamp, but the definition type of column " + i + " is "
-                                + schema.second);
-                    }
+                    checkOrcType(schema.second, "timestamp", true, resultType.getPrimitiveType().toString());
+                    break;
+                case TIMESTAMPTZ:
+                    checkOrcType(schema.second, "timestamp with local time zone", true,
+                            resultType.getPrimitiveType().toString());
+                    break;
+                case CHAR:
+                    checkOrcType(schema.second, "char", false, resultType.getPrimitiveType().toString());
+                    break;
+                case VARCHAR:
+                    checkOrcType(schema.second, "varchar", false, resultType.getPrimitiveType().toString());
+                    break;
+                case IPV4:
+                    checkOrcType(schema.second, "int", false, resultType.getPrimitiveType().toString());
                     break;
                 case LARGEINT:
                 case DATE:
                 case DATETIME:
-                case DATEV2:
-                case CHAR:
-                case VARCHAR:
-                    if (!schema.second.equals("string")) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use string, but the definition type of column " + i + " is "
-                                + schema.second);
-                    }
+                case IPV6:
+                case VARIANT:
+                case JSONB:
+                    checkOrcType(schema.second, "string", true, resultType.getPrimitiveType().toString());
                     break;
                 case DECIMAL32:
                 case DECIMAL64:
                 case DECIMAL128:
                 case DECIMALV2:
-                    if (!schema.second.startsWith("decimal")) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use string, but the definition type of column " + i + " is "
-                                + schema.second);
-                    }
+                    checkOrcType(schema.second, "decimal", false, resultType.getPrimitiveType().toString());
                     break;
                 case HLL:
                 case BITMAP:
-                    if (ConnectContext.get() != null && ConnectContext.get()
-                            .getSessionVariable().isReturnObjectDataAsBinary()) {
-                        if (!schema.second.equals("string")) {
-                            throw new AnalysisException("project field type is HLL/BITMAP, should use string, "
-                                    + "but the definition type of column " + i + " is " + schema.second);
-                        }
-                    } else {
-                        throw new AnalysisException("Orc format does not support column type: "
-                                + resultType.getPrimitiveType());
-                    }
+                case QUANTILE_STATE:
+                case VARBINARY:
+                case UUID:
+                    checkOrcType(schema.second, "binary", true, resultType.getPrimitiveType().toString());
                     break;
                 case STRUCT:
-                    if (!schema.second.startsWith("struct")) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use struct, but the definition type of column " + i + " is "
-                                + schema.second);
-                    }
+                    checkOrcType(schema.second, "struct", false, resultType.getPrimitiveType().toString());
                     break;
                 case MAP:
-                    if (!schema.second.startsWith("map")) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use map, but the definition type of column " + i + " is "
-                                + schema.second);
-                    }
+                    checkOrcType(schema.second, "map", false, resultType.getPrimitiveType().toString());
                     break;
                 case ARRAY:
-                    if (!schema.second.startsWith("array")) {
-                        throw new AnalysisException("project field type is " + resultType.getPrimitiveType().toString()
-                                + ", should use array, but the definition type of column " + i + " is "
-                                + schema.second);
-                    }
+                    checkOrcType(schema.second, "array", false, resultType.getPrimitiveType().toString());
                     break;
                 default:
                     throw new AnalysisException("Orc format does not support column type: "
                             + resultType.getPrimitiveType());
             }
         }
+    }
+
+    private void checkOrcType(String orcType, String expectType, boolean isEqual, String dorisType)
+            throws AnalysisException {
+        if (isEqual) {
+            if (orcType.equals(expectType)) {
+                return;
+            }
+        } else {
+            if (orcType.startsWith(expectType)) {
+                return;
+            }
+        }
+        throw new AnalysisException("project field type is " + dorisType
+                + ", should use " + expectType + ", but the definition type is " + orcType);
     }
 
     private void analyzeForParquetFormat(List<Expr> resultExprs, List<String> colLabels) throws AnalysisException {
@@ -498,18 +491,8 @@ public class OutFileClause {
         if (Strings.isNullOrEmpty(filePath)) {
             throw new AnalysisException("Must specify file in OUTFILE clause");
         }
+        BrokerDesc.checkExportDestinationPath(filePath);
 
-        if (filePath.startsWith(LOCAL_FILE_PREFIX)) {
-            if (!Config.enable_outfile_to_local) {
-                throw new AnalysisException("Exporting results to local disk is not allowed."
-                        + " To enable this feature, you need to add `enable_outfile_to_local=true`"
-                        + " in fe.conf and restart FE");
-            }
-            isLocalOutput = true;
-            filePath = filePath.substring(LOCAL_FILE_PREFIX.length() - 1); // leave last '/'
-        } else {
-            isLocalOutput = false;
-        }
         if (properties != null) {
             String namePrefix = properties.containsKey(PROP_BROKER_NAME)
                     ? BROKER_PROP_PREFIX + HdfsResource.DSF_NAMESERVICES : HdfsResource.DSF_NAMESERVICES;
@@ -518,6 +501,16 @@ public class OutFileClause {
                 filePath = filePath.replace(HDFS_FILE_PREFIX, HDFS_FILE_PREFIX + dfsNameServices);
             }
         }
+        if (properties != null && properties.keySet().stream().anyMatch(PROP_S3_RESOURCE::equalsIgnoreCase)) {
+            // The object store consumes a literal key. Check its segments in analyzeS3Resource.
+            return;
+        }
+        // delete repeated '/'
+        try {
+            filePath = new URI(filePath).normalize().toString();
+        } catch (URISyntaxException e) {
+            throw new AnalysisException("Can not normalize the URI, error: " + e.getMessage());
+        }
         if (Strings.isNullOrEmpty(filePath)) {
             throw new AnalysisException("Must specify file in OUTFILE clause");
         }
@@ -525,65 +518,155 @@ public class OutFileClause {
 
     private void analyzeProperties() throws UserException {
         if (properties == null || properties.isEmpty()) {
-            return;
+            throw new AnalysisException("OUTFILE requires remote storage properties");
+        }
+        // Copy the properties, because we will remove the key from properties.
+        Map<String, String> copiedProps = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        copiedProps.putAll(properties);
+
+        boolean useResource = copiedProps.containsKey(PROP_S3_RESOURCE);
+        if (!useResource) {
+            analyzeBrokerDesc(copiedProps);
         }
 
-        Set<String> processedPropKeys = Sets.newHashSet();
-        analyzeBrokerDesc(processedPropKeys);
+        fileFormatProperties.analyzeFileFormatProperties(copiedProps, true);
+        // check if compression type for csv is supported
+        if (fileFormatProperties instanceof CsvFileFormatProperties) {
+            CsvFileFormatProperties csvFileFormatProperties = (CsvFileFormatProperties) fileFormatProperties;
+            csvFileFormatProperties.checkSupportedCompressionType(true);
+        }
 
-        if (properties.containsKey(PROP_COLUMN_SEPARATOR)) {
-            if (!Util.isCsvFormat(fileFormatType)) {
-                throw new AnalysisException(PROP_COLUMN_SEPARATOR + " is only for CSV format");
+        if (copiedProps.containsKey(PROP_MAX_FILE_SIZE)) {
+            maxFileSizeBytes = ParseUtil.analyzeDataVolume(copiedProps.get(PROP_MAX_FILE_SIZE));
+            if (maxFileSizeBytes < MIN_FILE_SIZE_BYTES) {
+                throw new AnalysisException("max file size should larger than 5MB. Given: " + maxFileSizeBytes);
             }
-            columnSeparator = Separator.convertSeparator(properties.get(PROP_COLUMN_SEPARATOR));
-            processedPropKeys.add(PROP_COLUMN_SEPARATOR);
+            copiedProps.remove(PROP_MAX_FILE_SIZE);
         }
 
-        if (properties.containsKey(PROP_LINE_DELIMITER)) {
-            if (!Util.isCsvFormat(fileFormatType)) {
-                throw new AnalysisException(PROP_LINE_DELIMITER + " is only for CSV format");
+        if (copiedProps.containsKey(PROP_DELETE_EXISTING_FILES)) {
+            deleteExistingFiles = Boolean.parseBoolean(copiedProps.get(PROP_DELETE_EXISTING_FILES));
+            if (deleteExistingFiles && !Config.enable_delete_existing_files) {
+                throw new AnalysisException("Deleting existing files is not allowed."
+                        + " To enable this feature, you need to add `enable_delete_existing_files=true`"
+                        + " in fe.conf");
             }
-            lineDelimiter = Separator.convertSeparator(properties.get(PROP_LINE_DELIMITER));
-            processedPropKeys.add(PROP_LINE_DELIMITER);
+            copiedProps.remove(PROP_DELETE_EXISTING_FILES);
         }
 
-        if (properties.containsKey(PROP_MAX_FILE_SIZE)) {
-            maxFileSizeBytes = ParseUtil.analyzeDataVolumn(properties.get(PROP_MAX_FILE_SIZE));
-            if (maxFileSizeBytes > MAX_FILE_SIZE_BYTES || maxFileSizeBytes < MIN_FILE_SIZE_BYTES) {
-                throw new AnalysisException("max file size should between 5MB and 2GB. Given: " + maxFileSizeBytes);
+        if (copiedProps.containsKey(PROP_FILE_SUFFIX)) {
+            fileSuffix = copiedProps.get(PROP_FILE_SUFFIX);
+            copiedProps.remove(PROP_FILE_SUFFIX);
+        }
+
+        if (copiedProps.containsKey(PROP_WITH_BOM)) {
+            withBom = Boolean.valueOf(copiedProps.get(PROP_WITH_BOM)).booleanValue();
+            copiedProps.remove(PROP_WITH_BOM);
+        }
+
+        if (copiedProps.containsKey(PROP_FILE_NAME_PADDING)) {
+            try {
+                fileNamePadding = Integer.parseInt(copiedProps.get(PROP_FILE_NAME_PADDING));
+            } catch (NumberFormatException e) {
+                throw new AnalysisException(PROP_FILE_NAME_PADDING + " must be an integer. Given: "
+                        + copiedProps.get(PROP_FILE_NAME_PADDING));
             }
-            processedPropKeys.add(PROP_MAX_FILE_SIZE);
+            if (fileNamePadding < 0 || fileNamePadding > MAX_FILE_NAME_PADDING) {
+                throw new AnalysisException(PROP_FILE_NAME_PADDING + " must be between 0 and "
+                        + MAX_FILE_NAME_PADDING + ". Given: " + fileNamePadding);
+            }
+            copiedProps.remove(PROP_FILE_NAME_PADDING);
         }
 
-        if (properties.containsKey(PROP_DELETE_EXISTING_FILES)) {
-            deleteExistingFiles = Boolean.parseBoolean(properties.get(PROP_DELETE_EXISTING_FILES))
-                                    & Config.enable_delete_existing_files;
-            processedPropKeys.add(PROP_DELETE_EXISTING_FILES);
-        }
-
-        if (properties.containsKey(PROP_FILE_SUFFIX)) {
-            fileSuffix = properties.get(PROP_FILE_SUFFIX);
-            processedPropKeys.add(PROP_FILE_SUFFIX);
-        }
-
-        if (properties.containsKey(PROP_SUCCESS_FILE_NAME)) {
-            successFileName = properties.get(PROP_SUCCESS_FILE_NAME);
+        if (copiedProps.containsKey(PROP_SUCCESS_FILE_NAME)) {
+            successFileName = copiedProps.get(PROP_SUCCESS_FILE_NAME);
             FeNameFormat.checkOutfileSuccessFileName("file name", successFileName);
-            processedPropKeys.add(PROP_SUCCESS_FILE_NAME);
+            copiedProps.remove(PROP_SUCCESS_FILE_NAME);
         }
 
-        if (this.fileFormatType == TFileFormatType.FORMAT_PARQUET) {
-            getParquetProperties(processedPropKeys);
+        if (fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_PARQUET) {
+            getParquetProperties(copiedProps);
         }
 
-        if (this.fileFormatType == TFileFormatType.FORMAT_ORC) {
-            getOrcProperties(processedPropKeys);
+        if (fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_ORC) {
+            getOrcProperties(copiedProps);
         }
 
-        if (processedPropKeys.size() != properties.size()) {
-            LOG.debug("{} vs {}", processedPropKeys, properties);
-            throw new AnalysisException("Unknown properties: " + properties.keySet().stream()
-                    .filter(k -> !processedPropKeys.contains(k)).collect(Collectors.toList()));
+        if (useResource) {
+            // Format and OUTFILE options have been consumed. Never merge arbitrary SQL properties
+            // into a resource, even through legacy aliases for endpoints and credentials.
+            String name = copiedProps.remove(PROP_S3_RESOURCE);
+            if (isParquetFormat()) {
+                copiedProps.remove(ParquetFileFormatProperties.ENABLE_INT96_TIMESTAMPS);
+            }
+            if (!copiedProps.isEmpty()) {
+                throw new AnalysisException(copiedProps.keySet() + " cannot be combined with s3.resource");
+            }
+            analyzeS3Resource(name);
+        }
+    }
+
+    private void analyzeS3Resource(String name) throws UserException {
+        if (StringUtils.isBlank(name)) {
+            throw new AnalysisException("s3.resource requires a non-empty resource name");
+        }
+        Env env = Env.getCurrentEnv();
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx == null || !env.getAccessManager().checkResourcePriv(ctx, name, PrivPredicate.USAGE)) {
+            throw new AnalysisException(ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.USAGE.getPrivs().toString(), name));
+        }
+        Resource resource = env.getResourceMgr().getResource(name);
+        if (resource == null) {
+            throw new AnalysisException("Resource '" + name + "' does not exist");
+        }
+        if (!(resource instanceof S3Resource)) {
+            throw new AnalysisException("Resource '" + name + "' must be an S3 resource");
+        }
+
+        Map<String, String> storage;
+        resource.readLock();
+        try {
+            storage = resource.getCopiedProperties();
+        } finally {
+            resource.readUnlock();
+        }
+        StorageAdapter.canonicalizeS3ResourceProvider(storage);
+        brokerDesc = new BrokerDesc(null, storage);
+        if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {
+            throw new AnalysisException("Invalid S3 storage configuration for resource '" + name + "'");
+        }
+        if (!filePath.startsWith("s3://")) {
+            throw new AnalysisException("s3.resource requires an s3:// destination");
+        }
+        // The BE appends the suffix after FE cleanup. Reject path and URI delimiters before any files are deleted.
+        if (!Strings.isNullOrEmpty(fileSuffix) && !S3_RESOURCE_FILE_SUFFIX.matcher(fileSuffix).matches()) {
+            throw new AnalysisException("Invalid file_suffix for s3.resource. Use non-empty parts separated by dots, "
+                    + "each containing only letters, numbers, underscores or hyphens (for example, csv.gz)");
+        }
+        filePath = brokerDesc.getFileLocationForExport(filePath);
+        String bucket = storage.get(S3ResourceCompat.BUCKET);
+        String prefix = "s3://" + bucket + "/";
+        String root = StringUtils.stripStart(storage.get(S3ResourceCompat.ROOT_PATH), "/");
+        if (StringUtils.isNotEmpty(root)) {
+            root = StringUtils.appendIfMissing(root, "/");
+        }
+        String outside = "OUTFILE destination is outside the S3 resource '" + name + "'";
+        if (StringUtils.isBlank(bucket) || !filePath.startsWith(prefix)
+                || StringUtils.containsAny(filePath, '?', '#') || filePath.indexOf("://", prefix.length()) >= 0) {
+            throw new AnalysisException(outside);
+        }
+        // The BE AWS SDK drops empty path segments while FE cleanup uses a literal prefix.
+        // Reject ambiguous keys before either operation can target the wrong directory.
+        String key = filePath.substring(prefix.length());
+        if (key.startsWith("/") || key.contains("//") || StringUtils.contains(root, "//")) {
+            throw new AnalysisException("s3.resource does not support repeated slashes in S3 keys");
+        }
+        // Keep spaces and literal percent escapes distinct. Reject traversal without rewriting the key.
+        if ((!key.isEmpty() && Character.isWhitespace(key.charAt(0)))
+                || StringUtils.containsAny("/" + key + "/", "/./", "/../")
+                || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
+            throw new AnalysisException(outside);
         }
     }
 
@@ -592,83 +675,60 @@ public class OutFileClause {
      * 1. broker: with broker name
      * 2. s3: with s3 pattern path, without broker name
      */
-    private void analyzeBrokerDesc(Set<String> processedPropKeys) throws UserException {
-        String brokerName = properties.get(PROP_BROKER_NAME);
-        StorageBackend.StorageType storageType;
-        if (properties.containsKey(PROP_BROKER_NAME)) {
-            processedPropKeys.add(PROP_BROKER_NAME);
-            storageType = StorageBackend.StorageType.BROKER;
-        } else if (filePath.toUpperCase().startsWith(S3_FILE_PREFIX)) {
-            brokerName = StorageBackend.StorageType.S3.name();
-            storageType = StorageBackend.StorageType.S3;
-        } else if (filePath.toUpperCase().startsWith(HDFS_FILE_PREFIX.toUpperCase())) {
-            brokerName = StorageBackend.StorageType.HDFS.name();
-            storageType = StorageBackend.StorageType.HDFS;
-        } else {
-            return;
+    private void analyzeBrokerDesc(Map<String, String> copiedProps) throws UserException {
+        String brokerName = copiedProps.get(PROP_BROKER_NAME);
+        brokerDesc = new BrokerDesc(brokerName, copiedProps);
+        try {
+            filePath = brokerDesc.getFileLocationForExport(filePath);
+        } catch (RuntimeException e) {
+            throw new AnalysisException("Invalid outfile path: " + filePath + ", " + e.getMessage(), e);
         }
-
-        Map<String, String> brokerProps = Maps.newHashMap();
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            if (entry.getKey().startsWith(BROKER_PROP_PREFIX) && !entry.getKey().equals(PROP_BROKER_NAME)) {
-                brokerProps.put(entry.getKey().substring(BROKER_PROP_PREFIX.length()), entry.getValue());
-                processedPropKeys.add(entry.getKey());
-            } else if (entry.getKey().toLowerCase().startsWith(S3Properties.S3_PREFIX)
-                    || entry.getKey().toUpperCase().startsWith(S3Properties.Env.PROPERTIES_PREFIX)) {
-                brokerProps.put(entry.getKey(), entry.getValue());
-                processedPropKeys.add(entry.getKey());
-            } else if (entry.getKey().contains(HdfsResource.HADOOP_FS_NAME)
-                    && storageType == StorageBackend.StorageType.HDFS) {
-                brokerProps.put(entry.getKey(), entry.getValue());
-                processedPropKeys.add(entry.getKey());
-            } else if ((entry.getKey().startsWith(HADOOP_FS_PROP_PREFIX)
-                    || entry.getKey().startsWith(HADOOP_PROP_PREFIX))
-                    && storageType == StorageBackend.StorageType.HDFS) {
-                brokerProps.put(entry.getKey(), entry.getValue());
-                processedPropKeys.add(entry.getKey());
+        /*
+         * Note on HDFS export behavior and URI handling:
+         *
+         * 1. Currently, URI extraction from user input supports case-insensitive key matching
+         *    (e.g., "URI", "Uri", "uRI", etc.), to tolerate non-standard input from users.
+         *
+         * 2. In OUTFILE scenarios, if FE  fails to pass 'fs.defaultFS' to the BE ,
+         *    it may lead to data export failure *without* triggering an actual error (appears as success),
+         *    which is misleading and can cause silent data loss or inconsistencies.
+         *
+         * 3. As a temporary safeguard, the following logic forcibly extracts the default FS from the provided
+         *    file path and injects it into the broker descriptor config:
+         *
+         *      if (brokerDesc.getStorageType() == HDFS) {
+         *          extract default FS from file path
+         *          and put into BE config as 'fs.defaultFS'
+         *      }
+         *
+         * 4. Long-term solution: We should define and enforce a consistent parameter specification
+         *    across all user-facing entry points (including FE input validation, broker desc normalization, etc.),
+         *    to prevent missing critical configs like 'fs.defaultFS'.
+         *
+         * 5. Suggested improvements:
+         *    - Normalize all parameter keys (e.g., to lowercase)
+         *    - Centralize HDFS URI parsing logic
+         *    - Add validation in FE to reject incomplete or malformed configs
+         */
+        if (null != brokerDesc.getStorageType() && (brokerDesc.getStorageType()
+                .equals(StorageBackend.StorageType.HDFS)
+                || brokerDesc.getStorageType().equals(StorageBackend.StorageType.JFS))) {
+            String defaultFs = extractDefaultFsFromPath(filePath);
+            if (!Strings.isNullOrEmpty(defaultFs)) {
+                // getBackendConfigProperties() returns a defensive copy, so inject fs.defaultFS
+                // into the source properties and rebuild the descriptor.
+                // "fs.defaultFS" is the exact literal of the legacy HdfsProperties.HDFS_DEFAULT_FS_NAME.
+                copiedProps.put("fs.defaultFS", defaultFs);
+                brokerDesc = new BrokerDesc(brokerName, copiedProps);
             }
-        }
-        if (storageType == StorageBackend.StorageType.S3) {
-            if (properties.containsKey(PropertyConverter.USE_PATH_STYLE)) {
-                brokerProps.put(PropertyConverter.USE_PATH_STYLE, properties.get(PropertyConverter.USE_PATH_STYLE));
-                processedPropKeys.add(PropertyConverter.USE_PATH_STYLE);
-            }
-            S3Properties.requiredS3Properties(brokerProps);
-        } else if (storageType == StorageBackend.StorageType.HDFS) {
-            if (!brokerProps.containsKey(HdfsResource.HADOOP_FS_NAME)) {
-                brokerProps.put(HdfsResource.HADOOP_FS_NAME, getFsName(filePath));
-            }
-        }
-        brokerDesc = new BrokerDesc(brokerName, storageType, brokerProps);
-    }
-
-    public static String getFsName(String path) {
-        Path hdfsPath = new Path(path);
-        String fullPath = hdfsPath.toUri().toString();
-        String filePath = hdfsPath.toUri().getPath();
-        return fullPath.replace(filePath, "");
-    }
-
-    void setParquetCompressionType(String propertyValue) {
-        if (PARQUET_COMPRESSION_TYPE_MAP.containsKey(propertyValue)) {
-            this.parquetCompressionType = PARQUET_COMPRESSION_TYPE_MAP.get(propertyValue);
-        } else {
-            LOG.warn("not set parquet compression type or is invalid, set default to UNCOMPRESSED type.");
-        }
-    }
-
-    void setParquetVersion(String propertyValue) {
-        if (PARQUET_VERSION_MAP.containsKey(propertyValue)) {
-            this.parquetVersion = PARQUET_VERSION_MAP.get(propertyValue);
-        } else {
-            LOG.warn("not set parquet version type or is invalid, set default to PARQUET_1.0 version.");
         }
     }
 
     /**
      * example:
-     * SELECT citycode FROM table1 INTO OUTFILE "file:///root/doris/"
-     * FORMAT AS PARQUET PROPERTIES ("schema"="required,int32,siteid;", "parquet.compression"="snappy");
+     * SELECT citycode FROM table1 INTO OUTFILE "hdfs://namenode/results/"
+     * FORMAT AS PARQUET PROPERTIES ("hadoop.username"="doris",
+     * "schema"="required,int32,siteid;", "parquet.compression"="snappy");
      * <p>
      * schema: it defined the schema of parquet file, it consists of 3 field: competition type, data type, column name
      * multiple columns is split by `;`
@@ -676,26 +736,10 @@ public class OutFileClause {
      * prefix with 'parquet.' defines the properties of parquet file,
      * currently only supports: compression, disable_dictionary, version
      */
-    private void getParquetProperties(Set<String> processedPropKeys) throws AnalysisException {
-        // save all parquet prefix property
-        Iterator<Map.Entry<String, String>> iter = properties.entrySet().iterator();
-        while (iter.hasNext()) {
-            Map.Entry<String, String> entry = iter.next();
-            if (entry.getKey().startsWith(PARQUET_PROP_PREFIX)) {
-                processedPropKeys.add(entry.getKey());
-                if (entry.getKey().substring(PARQUET_PROP_PREFIX.length()).equals(PARQUET_COMPRESSION)) {
-                    setParquetCompressionType(entry.getValue());
-                } else if (entry.getKey().substring(PARQUET_PROP_PREFIX.length()).equals(PARQUET_DISABLE_DICTIONARY)) {
-                    this.parquetDisableDictionary = Boolean.valueOf(entry.getValue());
-                } else if (entry.getKey().substring(PARQUET_PROP_PREFIX.length()).equals(PARQUET_VERSION)) {
-                    setParquetVersion(entry.getValue());
-                }
-            }
-        }
-
+    private void getParquetProperties(Map<String, String> copiedProps) throws AnalysisException {
         // check schema. if schema is not set, Doris will gen schema by select items
         // Note: These codes are useless and outdated.
-        String schema = properties.get(SCHEMA);
+        String schema = copiedProps.get(SCHEMA);
         if (schema == null) {
             return;
         }
@@ -706,31 +750,31 @@ public class OutFileClause {
         schema = schema.toLowerCase();
         String[] schemas = schema.split(";");
         for (String item : schemas) {
-            String[] properties = item.split(",");
-            if (properties.length != 3) {
+            String[] fields = item.split(",");
+            if (fields.length != 3) {
                 throw new AnalysisException("must only contains repetition type/column type/column name");
             }
-            if (!PARQUET_REPETITION_TYPE_MAP.containsKey(properties[0])) {
+            if (!PARQUET_REPETITION_TYPE_MAP.containsKey(fields[0])) {
                 throw new AnalysisException("unknown repetition type");
             }
-            if (!properties[0].equalsIgnoreCase("required")) {
+            if (!fields[0].equalsIgnoreCase("required")) {
                 throw new AnalysisException("currently only support required type");
             }
-            if (!PARQUET_DATA_TYPE_MAP.containsKey(properties[1])) {
-                throw new AnalysisException("data type is not supported:" + properties[1]);
+            if (!PARQUET_DATA_TYPE_MAP.containsKey(fields[1])) {
+                throw new AnalysisException("data type is not supported:" + fields[1]);
             }
             TParquetSchema parquetSchema = new TParquetSchema();
-            parquetSchema.schema_repetition_type = PARQUET_REPETITION_TYPE_MAP.get(properties[0]);
-            parquetSchema.schema_data_type = PARQUET_DATA_TYPE_MAP.get(properties[1]);
-            parquetSchema.schema_column_name = properties[2];
+            parquetSchema.schema_repetition_type = PARQUET_REPETITION_TYPE_MAP.get(fields[0]);
+            parquetSchema.schema_data_type = PARQUET_DATA_TYPE_MAP.get(fields[1]);
+            parquetSchema.schema_column_name = fields[2];
             parquetSchemas.add(parquetSchema);
         }
-        processedPropKeys.add(SCHEMA);
+        copiedProps.remove(SCHEMA);
     }
 
-    private void getOrcProperties(Set<String> processedPropKeys) throws AnalysisException {
+    private void getOrcProperties(Map<String, String> copiedProps) throws AnalysisException {
         // check schema. if schema is not set, Doris will gen schema by select items
-        String schema = properties.get(SCHEMA);
+        String schema = copiedProps.get(SCHEMA);
         if (schema == null) {
             return;
         }
@@ -741,15 +785,15 @@ public class OutFileClause {
         schema = schema.toLowerCase();
         String[] schemas = schema.split(";");
         for (String item : schemas) {
-            String[] properties = item.split(",");
-            if (properties.length != 2) {
+            String[] fields = item.split(",");
+            if (fields.length != 2) {
                 throw new AnalysisException("must only contains type and column name");
             }
-            if (!ORC_DATA_TYPE.contains(properties[1]) && !properties[1].startsWith("decimal")) {
-                throw new AnalysisException("data type is not supported:" + properties[1]);
-            } else if (!ORC_DATA_TYPE.contains(properties[1]) && properties[1].startsWith("decimal")) {
+            if (!ORC_DATA_TYPE.contains(fields[1]) && !fields[1].startsWith("decimal")) {
+                throw new AnalysisException("data type is not supported:" + fields[1]);
+            } else if (!ORC_DATA_TYPE.contains(fields[1]) && fields[1].startsWith("decimal")) {
                 String errorMsg = "Format of decimal type must be decimal(%d,%d)";
-                String precisionAndScale = properties[1].substring(0, "decimal".length()).trim();
+                String precisionAndScale = fields[1].substring(0, "decimal".length()).trim();
                 if (!precisionAndScale.startsWith("(") || !precisionAndScale.endsWith(")")) {
                     throw new AnalysisException(errorMsg);
                 }
@@ -758,17 +802,35 @@ public class OutFileClause {
                     throw new AnalysisException(errorMsg);
                 }
             }
-            orcSchemas.add(Pair.of(properties[0], properties[1]));
+            // Only explicit schema names use ORC syntax. Re-quoting malformed identifiers would
+            // silently turn their delimiters into literal backticks in the file.
+            String name = fields[0];
+            boolean quoted = name.startsWith("`");
+            if (name.isEmpty() || (quoted && !QUOTED_ORC_NAME.matcher(name).matches())) {
+                throw new AnalysisException("Invalid ORC schema field name");
+            }
+            if (quoted) {
+                name = name.substring(1, name.length() - 1).replace("``", "`");
+            }
+            orcSchemas.add(Pair.of(name, fields[1]));
         }
-        processedPropKeys.add(SCHEMA);
+        copiedProps.remove(SCHEMA);
     }
 
     private boolean isParquetFormat() {
-        return fileFormatType == TFileFormatType.FORMAT_PARQUET;
+        return fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_PARQUET;
     }
 
     private boolean isOrcFormat() {
-        return fileFormatType == TFileFormatType.FORMAT_ORC;
+        return fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_ORC;
+    }
+
+    public String getFilePath() {
+        return filePath;
+    }
+
+    public String getSuccessFileName() {
+        return successFileName;
     }
 
     @Override
@@ -778,10 +840,11 @@ public class OutFileClause {
 
     public String toSql() {
         StringBuilder sb = new StringBuilder();
-        sb.append(" INTO OUTFILE '").append(filePath).append(" FORMAT AS ").append(format);
+        sb.append(" INTO OUTFILE '").append(filePath).append(" FORMAT AS ")
+                .append(fileFormatProperties.getFormatName());
         if (properties != null && !properties.isEmpty()) {
             sb.append(" PROPERTIES(");
-            sb.append(new PrintableMap<>(properties, " = ", true, false));
+            sb.append(new DatasourcePrintableMap<>(properties, " = ", true, false));
             sb.append(")");
         }
         return sb.toString();
@@ -797,32 +860,35 @@ public class OutFileClause {
     }
 
     public TResultFileSinkOptions toSinkOptions() {
-        TResultFileSinkOptions sinkOptions = new TResultFileSinkOptions(filePath, fileFormatType);
-        if (Util.isCsvFormat(fileFormatType)) {
-            sinkOptions.setColumnSeparator(columnSeparator);
-            sinkOptions.setLineDelimiter(lineDelimiter);
-        }
+        TResultFileSinkOptions sinkOptions = new TResultFileSinkOptions(filePath,
+                fileFormatProperties.getFileFormatType());
+        fileFormatProperties.fullTResultFileSinkOptions(sinkOptions);
+
         sinkOptions.setMaxFileSizeBytes(maxFileSizeBytes);
         sinkOptions.setDeleteExistingFiles(deleteExistingFiles);
         sinkOptions.setFileSuffix(fileSuffix);
+        sinkOptions.setWithBom(withBom);
+        sinkOptions.setFileNamePadding(fileNamePadding);
 
-        if (brokerDesc != null) {
-            sinkOptions.setBrokerProperties(brokerDesc.getProperties());
-            // broker_addresses of sinkOptions will be set in Coordinator.
-            // Because we need to choose the nearest broker with the result sink node.
-        }
+        sinkOptions.setBrokerProperties(brokerDesc.getBackendConfigProperties());
         if (!Strings.isNullOrEmpty(successFileName)) {
             sinkOptions.setSuccessFileName(successFileName);
         }
         if (isParquetFormat()) {
-            sinkOptions.setParquetCompressionType(parquetCompressionType);
-            sinkOptions.setParquetDisableDictionary(parquetDisableDictionary);
-            sinkOptions.setParquetVersion(parquetVersion);
             sinkOptions.setParquetSchemas(parquetSchemas);
         }
         if (isOrcFormat()) {
             sinkOptions.setOrcSchema(serializeOrcSchema());
         }
         return sinkOptions;
+    }
+
+    /** Direct copy of the legacy {@code HdfsPropertiesUtils.extractDefaultFsFromPath} pure function. */
+    private static String extractDefaultFsFromPath(String filePath) {
+        if (StringUtils.isBlank(filePath)) {
+            return null;
+        }
+        URI uri = URI.create(filePath);
+        return uri.getScheme() + "://" + uri.getAuthority();
     }
 }

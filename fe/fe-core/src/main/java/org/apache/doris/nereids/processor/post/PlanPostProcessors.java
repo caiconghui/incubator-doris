@@ -18,7 +18,9 @@
 package org.apache.doris.nereids.processor.post;
 
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.processor.post.materialize.LazyMaterializeTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TRuntimeFilterMode;
 
@@ -45,11 +47,13 @@ public class PlanPostProcessors {
      * @return physical plan
      */
     public PhysicalPlan process(PhysicalPlan physicalPlan) {
-        PhysicalPlan resultPlan = physicalPlan;
-        for (PlanPostProcessor processor : getProcessors()) {
-            resultPlan = (PhysicalPlan) processor.processRoot(resultPlan, cascadesContext);
-        }
-        return resultPlan;
+        return MoreFieldsThread.keepFunctionSignature(() -> {
+            PhysicalPlan resultPlan = physicalPlan;
+            for (PlanPostProcessor processor : getProcessors()) {
+                resultPlan = (PhysicalPlan) processor.processRoot(resultPlan, cascadesContext);
+            }
+            return resultPlan;
+        });
     }
 
     /**
@@ -59,16 +63,40 @@ public class PlanPostProcessors {
         // add processor if we need
         Builder<PlanPostProcessor> builder = ImmutableList.builder();
         builder.add(new PushDownFilterThroughProject());
-        builder.add(new MergeProjectPostProcessor());
+        builder.add(new PrunePartitionPredicate());
+        builder.add(new AddMonotonicFunctionPruningPredicates());
+        builder.add(new RemoveUselessProjectPostProcessor());
+        builder.add(new ShuffleKeyPruner());
         builder.add(new RecomputeLogicalPropertiesProcessor());
+        /*
+         1. LazyMaterializeTopN should be applied before MergeProjectPostProcessor
+         2. LazyMaterializeTopN should be applied after RecomputeLogicalPropertiesProcessor
+         PhysicalLazyMaterialize.materializedSlots should be subsequence of topN.getOutput().
+         3. LazyMaterializeTopN runs even when topn_lazy_materialization_threshold disables it for tables: for a
+         TopN over a search table function, the search's connector decides whether its columns are fetched late.
+         */
+        builder.add(new LazyMaterializeTopN());
+        builder.add(new MergeProjectPostProcessor());
+
+        if (cascadesContext.getConnectContext().getSessionVariable().enableAggregateCse) {
+            builder.add(new ProjectAggregateExpressionsForCse());
+        }
+        builder.add(new CommonSubExpressionOpt());
+        // DO NOT replace PLAN NODE from here
+        if (cascadesContext.getConnectContext().getSessionVariable().pushTopnToAgg) {
+            builder.add(new PushTopnToAgg());
+        }
         builder.add(new TopNScanOpt());
-        // after generate rf, DO NOT replace PLAN NODE
         builder.add(new FragmentProcessor());
         if (!cascadesContext.getConnectContext().getSessionVariable().getRuntimeFilterMode()
                         .toUpperCase().equals(TRuntimeFilterMode.OFF.name())) {
-            builder.add(new RuntimeFilterGenerator());
+            builder.add(new RegisterParent());
+            builder.add(new org.apache.doris.nereids.processor.post.RuntimeFilterGenerator());
             if (ConnectContext.get().getSessionVariable().enableRuntimeFilterPrune) {
                 builder.add(new RuntimeFilterPruner());
+                if (ConnectContext.get().getSessionVariable().runtimeFilterPruneForExternal) {
+                    builder.add(new RuntimeFilterPrunerForExternalTable());
+                }
             }
         }
         builder.add(new Validator());

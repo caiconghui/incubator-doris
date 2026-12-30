@@ -81,19 +81,15 @@ fi
 if [[ ${SCALE_FACTOR} -eq 1 ]]; then
     echo "Running tpcds sf 1 queries"
     TPCDS_QUERIES_DIR="${CURDIR}/../queries/sf1"
-    TPCDS_OPT_CONF="${CURDIR}/../conf/opt/opt_sf1.sql"
 elif [[ ${SCALE_FACTOR} -eq 100 ]]; then
     echo "Running tpcds sf 100 queries"
     TPCDS_QUERIES_DIR="${CURDIR}/../queries/sf100"
-    TPCDS_OPT_CONF="${CURDIR}/../conf/opt/opt_sf100.sql"
 elif [[ ${SCALE_FACTOR} -eq 1000 ]]; then
     echo "Running tpcds sf 1000 queries"
     TPCDS_QUERIES_DIR="${CURDIR}/../queries/sf1000"
-    TPCDS_OPT_CONF="${CURDIR}/../conf/opt/opt_sf1000.sql"
 elif [[ ${SCALE_FACTOR} -eq 10000 ]]; then
     echo "Running tpcds sf 10000 queries"
     TPCDS_QUERIES_DIR="${CURDIR}/../queries/sf10000"
-    TPCDS_OPT_CONF="${CURDIR}/../conf/opt/opt_sf10000.sql"
 else
     echo "${SCALE_FACTOR} scale is NOT support currently."
     exit 1
@@ -125,8 +121,6 @@ run_sql() {
 }
 
 echo '============================================'
-run_sql "source ${TPCDS_OPT_CONF};"
-echo '============================================'
 run_sql "show variables;"
 echo '============================================'
 run_sql "show table status;"
@@ -143,26 +137,50 @@ best_hot_run_sum=0
 # run part of queries, set their index to query_array
 # query_array=(59 17 29 25 47 40 54)
 query_array=$(seq 1 99)
-# shellcheck disable=SC2068
-for i in ${query_array[@]}; do
-    cold=0
-    hot1=0
-    hot2=0
-    echo -ne "query${i}\t" | tee -a result.csv
+
+# Function to run a single query file
+run_query() {
+    local query_file=$1
+    local query_name=$2
+    
+    if [[ ! -f "${query_file}" ]]; then
+        return
+    fi
+    
+    local cold=0
+    local hot1=0
+    local hot2=0
+    
+    echo -ne "${query_name}\t" | tee -a result.csv
     start=$(date +%s%3N)
-    mysql -h"${FE_HOST}" -u"${USER}" -P"${FE_QUERY_PORT}" -D"${DB}" --comments <"${TPCDS_QUERIES_DIR}"/query"${i}".sql >"${RESULT_DIR}"/result"${i}".out 2>"${RESULT_DIR}"/result"${i}".log
+    if ! output=$(mysql -h"${FE_HOST}" -u"${USER}" -P"${FE_QUERY_PORT}" -D"${DB}" --comments \
+        <"${query_file}" 2>&1); then
+        printf "Error: Failed to execute query %s (cold run). Output:\n%s\n" "${query_name}" "${output}" >&2
+        echo "" | tee -a result.csv
+        return
+    fi
     end=$(date +%s%3N)
     cold=$((end - start))
     echo -ne "${cold}\t" | tee -a result.csv
 
     start=$(date +%s%3N)
-    mysql -h"${FE_HOST}" -u"${USER}" -P"${FE_QUERY_PORT}" -D"${DB}" --comments <"${TPCDS_QUERIES_DIR}"/query"${i}".sql >"${RESULT_DIR}"/result"${i}".out 2>"${RESULT_DIR}"/result"${i}".log
+    if ! output=$(mysql -h"${FE_HOST}" -u"${USER}" -P"${FE_QUERY_PORT}" -D"${DB}" --comments \
+        <"${query_file}" 2>&1); then
+        printf "Error: Failed to execute query %s (hot run 1). Output:\n%s\n" "${query_name}" "${output}" >&2
+        echo "" | tee -a result.csv
+        return
+    fi
     end=$(date +%s%3N)
     hot1=$((end - start))
     echo -ne "${hot1}\t" | tee -a result.csv
 
     start=$(date +%s%3N)
-    mysql -h"${FE_HOST}" -u"${USER}" -P"${FE_QUERY_PORT}" -D"${DB}" --comments <"${TPCDS_QUERIES_DIR}"/query"${i}".sql >"${RESULT_DIR}"/result"${i}".out 2>"${RESULT_DIR}"/result"${i}".log
+    if ! output=$(mysql -h"${FE_HOST}" -u"${USER}" -P"${FE_QUERY_PORT}" -D"${DB}" --comments \
+        <"${query_file}" 2>&1); then
+        printf "Error: Failed to execute query %s (hot run 2). Output:\n%s\n" "${query_name}" "${output}" >&2
+        echo "" | tee -a result.csv
+        return
+    fi
     end=$(date +%s%3N)
     hot2=$((end - start))
     echo -ne "${hot2}\t" | tee -a result.csv
@@ -177,6 +195,15 @@ for i in ${query_array[@]}; do
         echo -ne "${hot2}" | tee -a result.csv
         echo "" | tee -a result.csv
     fi
+}
+
+# shellcheck disable=SC2068
+for i in ${query_array[@]}; do
+    # Run main query file
+    run_query "${TPCDS_QUERIES_DIR}/query${i}.sql" "query${i}"
+    
+    # Run variant query file if exists
+    run_query "${TPCDS_QUERIES_DIR}/query${i}_1.sql" "query${i}_1"
 done
 
 echo "Total cold run time: ${cold_run_sum} ms"

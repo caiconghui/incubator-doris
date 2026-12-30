@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
@@ -29,11 +30,11 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
+import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.collect.ImmutableList;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * PushdownTopNThroughWindow push down the TopN through the Window and generate the PartitionTopN.
@@ -53,12 +54,20 @@ public class PushDownTopNThroughWindow implements RewriteRuleFactory {
                 if (!checkTopNForPartitionLimitPushDown(topn, windowExprId)) {
                     return topn;
                 }
-                long partitionLimit = topn.getLimit() + topn.getOffset();
-                Optional<Plan> newWindow = window.pushPartitionLimitThroughWindow(partitionLimit, true);
-                if (!newWindow.isPresent()) {
+                // When limit + offset overflows the long range (e.g. LIMIT and OFFSET both
+                // BIGINT_MAX) the partition limit cannot reduce anything; skip the push-down.
+                if (Utils.addOverflows(topn.getLimit(), topn.getOffset())) {
                     return topn;
                 }
-                return topn.withChildren(newWindow.get());
+                long partitionLimit = topn.getLimit() + topn.getOffset();
+                Pair<WindowExpression, Long> windowFuncLongPair = window
+                        .getPushDownWindowFuncAndLimit(null, partitionLimit);
+                if (windowFuncLongPair == null) {
+                    return topn;
+                }
+                Plan newWindow = window.pushPartitionLimitThroughWindow(windowFuncLongPair.first,
+                        windowFuncLongPair.second, true);
+                return topn.withChildren(newWindow);
             }).toRule(RuleType.PUSH_DOWN_TOP_N_THROUGH_WINDOW),
 
             // topn -> projection -> window
@@ -73,12 +82,20 @@ public class PushDownTopNThroughWindow implements RewriteRuleFactory {
                 if (!checkTopNForPartitionLimitPushDown(topn, windowExprId)) {
                     return topn;
                 }
-                long partitionLimit = topn.getLimit() + topn.getOffset();
-                Optional<Plan> newWindow = window.pushPartitionLimitThroughWindow(partitionLimit, true);
-                if (!newWindow.isPresent()) {
+                // When limit + offset overflows the long range (e.g. LIMIT and OFFSET both
+                // BIGINT_MAX) the partition limit cannot reduce anything; skip the push-down.
+                if (Utils.addOverflows(topn.getLimit(), topn.getOffset())) {
                     return topn;
                 }
-                return topn.withChildren(project.withChildren(newWindow.get()));
+                long partitionLimit = topn.getLimit() + topn.getOffset();
+                Pair<WindowExpression, Long> windowFuncLongPair = window
+                        .getPushDownWindowFuncAndLimit(null, partitionLimit);
+                if (windowFuncLongPair == null) {
+                    return topn;
+                }
+                Plan newWindow = window.pushPartitionLimitThroughWindow(windowFuncLongPair.first,
+                        windowFuncLongPair.second, true);
+                return topn.withChildren(project.withChildren(newWindow));
             }).toRule(RuleType.PUSH_DOWN_TOP_N_THROUGH_PROJECT_WINDOW)
         );
     }

@@ -19,18 +19,35 @@ package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.NullToNonNullFunction;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
+import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
+
+import com.google.common.base.Preconditions;
+
+import java.util.List;
 
 /**
  * change nullable input col to non_nullable col
  */
-public class NonNullable extends ScalarFunction implements UnaryExpression, CustomSignature, AlwaysNotNullable {
+public class NonNullable extends ScalarFunction
+        implements UnaryExpression, CustomSignature, AlwaysNotNullable, NullToNonNullFunction {
 
     public NonNullable(Expression expr) {
         super("non_nullable", expr);
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private NonNullable(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    @Override
+    public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
+        return visitor.visitNonNullable(this, context);
     }
 
     @Override
@@ -39,4 +56,10 @@ public class NonNullable extends ScalarFunction implements UnaryExpression, Cust
         return FunctionSignature.ret(dataType).args(dataType);
     }
 
+    @Override
+    public Expression withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == 1,
+                "the child expression of NonNullable should be only one");
+        return new NonNullable(getFunctionParams(children));
+    }
 }

@@ -17,65 +17,205 @@
 
 package org.apache.doris.fs;
 
+import org.apache.doris.common.CacheFactory;
 import org.apache.doris.common.Config;
-import org.apache.doris.common.Pair;
-import org.apache.doris.common.util.CacheBulkLoader;
-import org.apache.doris.datasource.CacheException;
-import org.apache.doris.fs.remote.RemoteFileSystem;
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.FileSystem;
 
-import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.LoadingCache;
-import org.apache.hadoop.mapred.JobConf;
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
+import java.io.IOException;
 import java.util.Objects;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 public class FileSystemCache {
 
-    private LoadingCache<FileSystemCacheKey, RemoteFileSystem> fileSystemCache;
+    private static final Logger LOG = LogManager.getLogger(FileSystemCache.class);
 
-    public FileSystemCache(ExecutorService executor) {
-        fileSystemCache = CacheBuilder.newBuilder().maximumSize(Config.max_remote_file_system_cache_num)
-            .expireAfterAccess(Config.external_cache_expire_time_minutes_after_access, TimeUnit.MINUTES)
-            .build(new CacheBulkLoader<FileSystemCacheKey, RemoteFileSystem>() {
-                @Override
-                protected ExecutorService getExecutor() {
-                    return executor;
-                }
+    private final LoadingCache<FileSystemCacheKey, FileSystemHolder> fileSystemCache;
+    private final Function<FileSystemCacheKey, FileSystem> loader;
 
-                @Override
-                public RemoteFileSystem load(FileSystemCacheKey key) {
-                    return loadFileSystem(key);
-                }
-            });
+    public FileSystemCache() {
+        this(
+                Config.max_remote_file_system_cache_num,
+                OptionalLong.of(Config.external_cache_expire_time_seconds_after_access),
+                FileSystemCache::loadFileSystem);
     }
 
-    private RemoteFileSystem loadFileSystem(FileSystemCacheKey key) {
-        return FileSystemFactory.getRemoteFileSystem(key.type, key.conf, key.bindBrokerName);
+    @VisibleForTesting
+    FileSystemCache(long maxSize, OptionalLong expireAfterAccessSec, Function<FileSystemCacheKey, FileSystem> loader) {
+        this.loader = Objects.requireNonNull(loader, "loader");
+        if (maxSize == 0) {
+            fileSystemCache = null;
+            return;
+        }
+        // no need to set refreshAfterWrite, because the FileSystem is created once and never changed
+        CacheFactory fsCacheFactory = new CacheFactory(
+                expireAfterAccessSec,
+                OptionalLong.empty(),
+                maxSize,
+                false,
+                null);
+        fileSystemCache = fsCacheFactory.buildCacheWithSyncRemovalListener(
+                key -> new FileSystemHolder(key, loader.apply(key)), (key, holder, cause) -> {
+                    if (holder != null) {
+                        holder.markEvicted();
+                    }
+                });
     }
 
-    public RemoteFileSystem getRemoteFileSystem(FileSystemCacheKey key) {
+    private static FileSystem loadFileSystem(FileSystemCacheKey key) {
         try {
-            return fileSystemCache.get(key);
-        } catch (ExecutionException e) {
-            throw new CacheException("failed to get remote filesystem for type[%s]", e, key.type);
+            return FileSystemFactory.getFileSystem(key.properties);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to create filesystem for key: " + key, e);
+        }
+    }
+
+    public FileSystemLease getFileSystem(FileSystemCacheKey key) {
+        if (fileSystemCache == null) {
+            return new DirectFileSystemLease(key, loader.apply(key));
+        }
+        while (true) {
+            FileSystemHolder holder = fileSystemCache.get(key);
+            FileSystemLease lease = holder.acquire();
+            if (lease != null) {
+                return lease;
+            }
+            fileSystemCache.asMap().remove(key, holder);
+        }
+    }
+
+    @VisibleForTesting
+    void cleanUp() {
+        if (fileSystemCache != null) {
+            fileSystemCache.cleanUp();
+        }
+    }
+
+    private static final class FileSystemHolder {
+        private final FileSystemCacheKey key;
+        private final FileSystem fileSystem;
+        private int referenceCount = 0;
+        private boolean evicted = false;
+        private boolean closed = false;
+
+        private FileSystemHolder(FileSystemCacheKey key, FileSystem fileSystem) {
+            this.key = Objects.requireNonNull(key, "key");
+            this.fileSystem = Objects.requireNonNull(fileSystem, "fileSystem");
+        }
+
+        private synchronized FileSystemLease acquire() {
+            if (evicted || closed) {
+                return null;
+            }
+            referenceCount++;
+            return new CachedFileSystemLease(this);
+        }
+
+        private synchronized void release() {
+            Preconditions.checkState(referenceCount > 0, "FileSystem lease has been released more than once");
+            referenceCount--;
+            closeIfIdle();
+        }
+
+        private synchronized void markEvicted() {
+            evicted = true;
+            closeIfIdle();
+        }
+
+        private void closeIfIdle() {
+            if (!evicted || referenceCount != 0 || closed) {
+                return;
+            }
+            closed = true;
+            try {
+                fileSystem.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close evicted FileSystem for key: {}", key, e);
+            }
+        }
+
+        private FileSystem fileSystem() {
+            return fileSystem;
+        }
+    }
+
+    public interface FileSystemLease extends AutoCloseable {
+        FileSystem fileSystem();
+
+        @Override
+        void close();
+    }
+
+    private static final class CachedFileSystemLease implements FileSystemLease {
+        private final FileSystemHolder holder;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private CachedFileSystemLease(FileSystemHolder holder) {
+            this.holder = holder;
+        }
+
+        @Override
+        public FileSystem fileSystem() {
+            return holder.fileSystem();
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            holder.release();
+        }
+    }
+
+    private static final class DirectFileSystemLease implements FileSystemLease {
+        private final FileSystemCacheKey key;
+        private final FileSystem fileSystem;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private DirectFileSystemLease(FileSystemCacheKey key, FileSystem fileSystem) {
+            this.key = key;
+            this.fileSystem = fileSystem;
+        }
+
+        @Override
+        public FileSystem fileSystem() {
+            return fileSystem;
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                fileSystem.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close uncached FileSystem for key: {}", key, e);
+            }
         }
     }
 
     public static class FileSystemCacheKey {
-        private final FileSystemType type;
         // eg: hdfs://nameservices1
         private final String fsIdent;
-        private final JobConf conf;
-        private final String bindBrokerName;
+        private final StorageAdapter properties;
 
-        public FileSystemCacheKey(Pair<FileSystemType, String> fs, JobConf conf, String bindBrokerName) {
-            this.type = fs.first;
-            this.fsIdent = fs.second;
-            this.conf = conf;
-            this.bindBrokerName = bindBrokerName;
+        public FileSystemCacheKey(String fsIdent, StorageAdapter properties) {
+            this.fsIdent = fsIdent;
+            this.properties = properties;
+        }
+
+        public StorageAdapter getProperties() {
+            return properties;
         }
 
         @Override
@@ -86,21 +226,14 @@ public class FileSystemCache {
             if (!(obj instanceof FileSystemCacheKey)) {
                 return false;
             }
-            boolean equalsWithoutBroker = type.equals(((FileSystemCacheKey) obj).type)
-                    && fsIdent.equals(((FileSystemCacheKey) obj).fsIdent)
-                    && conf == ((FileSystemCacheKey) obj).conf;
-            if (bindBrokerName == null) {
-                return equalsWithoutBroker;
-            }
-            return equalsWithoutBroker && bindBrokerName.equals(((FileSystemCacheKey) obj).bindBrokerName);
+            FileSystemCacheKey o = (FileSystemCacheKey) obj;
+            return fsIdent.equals(o.fsIdent)
+                            && properties.equals(o.properties);
         }
 
         @Override
         public int hashCode() {
-            if (bindBrokerName == null) {
-                return Objects.hash(conf, fsIdent, type);
-            }
-            return Objects.hash(conf, fsIdent, type, bindBrokerName);
+            return Objects.hash(properties, fsIdent);
         }
     }
 }

@@ -19,269 +19,355 @@
 set -eo pipefail
 shopt -s nullglob
 
-# Obtain necessary and basic information to complete initialization
+# Constant Definition
+readonly DORIS_HOME="/opt/apache-doris"
+readonly MAX_RETRY_TIMES=60
+readonly RETRY_INTERVAL=1
+readonly MYSQL_PORT=9030
 
-# logging functions
-# usage: doris_[note|warn|error] $log_meg
-#    ie: doris_warn "task may be risky!"
-#   out: 2023-01-08T19:08:16+08:00 [Warn] [Entrypoint]: task may be risky!
-doris_log() {
-    local type="$1"
+# Log Function
+log_message() {
+    local level="$1"
     shift
-    # accept argument string or stdin
-    local text="$*"
-    if [ "$#" -eq 0 ]; then text="$(cat)"; fi
-    local dt="$(date -Iseconds)"
-    printf '%s [%s] [Entrypoint]: %s\n' "$dt" "$type" "$text"
+    local message="$*"
+    if [ "$#" -eq 0 ]; then 
+        message="$(cat)"
+    fi
+    local timestamp="$(date -Iseconds)"
+    printf '%s [%s] [Entrypoint]: %s\n' "${timestamp}" "${level}" "${message}"
 }
-doris_note() {
-    doris_log Note "$@"
+
+log_info() {
+    log_message "INFO" "$@"
 }
-doris_warn() {
-    doris_log Warn "$@" >&2
+
+log_warn() {
+    log_message "WARN" "$@" >&2
 }
-doris_error() {
-    doris_log ERROR "$@" >&2
+
+log_error() {
+    log_message "ERROR" "$@" >&2
     exit 1
 }
 
-# check to see if this file is being run or sourced from another script
-_is_sourced() {
-    [ "${#FUNCNAME[@]}" -ge 2 ] &&
-        [ "${FUNCNAME[0]}" = '_is_sourced' ] &&
-        [ "${FUNCNAME[1]}" = 'source' ]
-}
-
-docker_setup_env() {
-    declare -g DATABASE_ALREADY_EXISTS
-    if [ -d "${DORIS_HOME}/be/storage/data" ]; then
-        DATABASE_ALREADY_EXISTS='true'
+# MySQL reads the credentials from the option file without putting them on the command line.
+MYSQL_CLIENT_OPTIONS=(-uroot)
+if [[ -n "${DORIS_MYSQL_DEFAULTS_FILE:-}" ]]; then
+    if [[ ! -f "$DORIS_MYSQL_DEFAULTS_FILE" || ! -r "$DORIS_MYSQL_DEFAULTS_FILE" ]]; then
+        log_error "DORIS_MYSQL_DEFAULTS_FILE must name a readable MySQL option file"
     fi
+    MYSQL_CLIENT_OPTIONS=("--defaults-file=$DORIS_MYSQL_DEFAULTS_FILE")
+fi
+readonly -a MYSQL_CLIENT_OPTIONS
+
+# Check whether it is a source file call
+is_sourced() {
+    [ "${#FUNCNAME[@]}" -ge 2 ] && 
+    [ "${FUNCNAME[0]}" = 'is_sourced' ] && 
+    [ "${FUNCNAME[1]}" = 'source' ]
 }
 
-# Check the variables required for startup
-docker_required_variables_env() {
-  declare -g RUN_TYPE
-  if [ -n "$BUILD_TYPE" ]; then
-      RUN_TYPE="K8S"
-      if [[ $BUILD_TYPE =~ ^([kK]8[sS])$ ]]; then
-          doris_warn "BUILD_TYPE" $BUILD_TYPE
-      else
-          doris_error "BUILD_TYPE rule error！example: [k8s], Default Value: docker"
-      fi
-      export RUN_TYPE=${RUN_TYPE}
-      return
-  fi
-
-  if [[ -n "$FE_SERVERS" && -n "$BE_ADDR" ]]; then
-      RUN_TYPE="ELECTION"
-      if [[ $FE_SERVERS =~ ^.+:[1-2]{0,1}[0-9]{0,1}[0-9]{1}(\.[1-2]{0,1}[0-9]{0,1}[0-9]{1}){3}:[1-6]{0,1}[0-9]{1,4}(,.+:[1-2]{0,1}[0-9]{0,1}[0-9]{1}(\.[1-2]{0,1}[0-9]{0,1}[0-9]{1}){3}:[1-6]{0,1}[0-9]{1,4})*$ || $FE_SERVERS =~ ^.+:([0-9a-fA-F]{1,4}:){7,7}([0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,5}((:[0-9a-fA-F]{1,4}){1,2}|:)|([0-9a-fA-F]{1,4}:){1,4}((:[0-9a-fA-F]{1,4}){1,3}|:)|([0-9a-fA-F]{1,4}:){1,3}((:[0-9a-fA-F]{1,4}){1,4}|:)|([0-9a-fA-F]{1,4}:){1,2}((:[0-9a-fA-F]{1,4}){1,5}|:)|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6}|:)|:((:[0-9a-fA-F]{1,4}){1,7}|:)$ ]]; then
-          doris_warn "FE_SERVERS" $FE_SERVERS
-      else
-          doris_error "FE_SERVERS rule error！example: \$FE_NAME:\$FE_HOST_IP:\$FE_EDIT_LOG_PORT[,\$FE_NAME:\$FE_HOST_IP:\$FE_EDIT_LOG_PORT]..."
-      fi
-      if [[ $BE_ADDR =~ ^[1-2]{0,1}[0-9]{0,1}[0-9]{1}(\.[1-2]{0,1}[0-9]{0,1}[0-9]{1}){3}:[1-6]{0,1}[0-9]{1,4}$ || $BE_ADDR =~ ^([0-9a-fA-F]{1,4}:){7,7}([0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,5}((:[0-9a-fA-F]{1,4}){1,2}|:)|([0-9a-fA-F]{1,4}:){1,4}((:[0-9a-fA-F]{1,4}){1,3}|:)|([0-9a-fA-F]{1,4}:){1,3}((:[0-9a-fA-F]{1,4}){1,4}|:)|([0-9a-fA-F]{1,4}:){1,2}((:[0-9a-fA-F]{1,4}){1,5}|:)|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6}|:)|:((:[0-9a-fA-F]{1,4}){1,7}|:):[1-6]{0,1}[0-9]{1,4}$ ]]; then
-        doris_warn "BE_ADDR" $BE_ADDR
-      else
-        doris_error "BE_ADDR rule error！example: \$BE_IP:\$HEARTBEAT_SERVICE_PORT"
-      fi
-      export RUN_TYPE=${RUN_TYPE}
-      return
-  fi
-
-  if [[ -n "$FE_MASTER_IP"  && -n "$BE_IP" && -n "$BE_PORT" ]]; then
-      RUN_TYPE="ASSIGN"
-      if [[ $FE_MASTER_IP =~ ^[1-2]{0,1}[0-9]{0,1}[0-9]{1}(\.[1-2]{0,1}[0-9]{0,1}[0-9]{1}){3}$ || $FE_MASTER_IP =~ ^([0-9a-fA-F]{1,4}:){7,7}([0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,5}((:[0-9a-fA-F]{1,4}){1,2}|:)|([0-9a-fA-F]{1,4}:){1,4}((:[0-9a-fA-F]{1,4}){1,3}|:)|([0-9a-fA-F]{1,4}:){1,3}((:[0-9a-fA-F]{1,4}){1,4}|:)|([0-9a-fA-F]{1,4}:){1,2}((:[0-9a-fA-F]{1,4}){1,5}|:)|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6}|:)|:((:[0-9a-fA-F]{1,4}){1,7}|:)$ ]]; then
-          doris_warn "FE_MASTER_IP" $FE_MASTER_IP
-      else
-          doris_error "FE_MASTER_IP rule error！example: \$FE_MASTER_IP"
-      fi
-      if [[ $BE_IP =~ ^[1-2]{0,1}[0-9]{0,1}[0-9]{1}(\.[1-2]{0,1}[0-9]{0,1}[0-9]{1}){3}$ || $BE_IP =~ ^([0-9a-fA-F]{1,4}:){7,7}([0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,5}((:[0-9a-fA-F]{1,4}){1,2}|:)|([0-9a-fA-F]{1,4}:){1,4}((:[0-9a-fA-F]{1,4}){1,3}|:)|([0-9a-fA-F]{1,4}:){1,3}((:[0-9a-fA-F]{1,4}){1,4}|:)|([0-9a-fA-F]{1,4}:){1,2}((:[0-9a-fA-F]{1,4}){1,5}|:)|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6}|:)|:((:[0-9a-fA-F]{1,4}){1,7}|:)$ ]]; then
-          doris_warn "BE_IP" $BE_IP
-      else
-          doris_error "BE_IP rule error！example: \$BE_IP"
-      fi
-      if [[ $BE_PORT =~ ^[1-6]{0,1}[0-9]{1,4}$ ]]; then
-          doris_warn "BE_PORT" $BE_PORT
-      else
-          doris_error "BE_PORT rule error！example: \$BE_PORT."
-      fi
-      export RUN_TYPE=${RUN_TYPE}
-      return
-  fi
-
-
-  doris_error EOF "
-               Note that you did not configure the required parameters!
-               plan 1:
-               BUILD_TYPE
-               plan 2:
-               FE_SERVERS & BE_ADDR
-               plan 3:
-               FE_MASTER_IP & FE_MASTER_PORT & BE_IP & BE_PORT"
-              EOF
+# Verify IP address format
+validate_ip_address() {
+    local ip="$1"
+    local ipv4_regex="^[1-2]?[0-9]?[0-9](\.[1-2]?[0-9]?[0-9]){3}$"
+    local ipv6_regex="^([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)$"
+    
+    if [[ $ip =~ $ipv4_regex ]] || [[ $ip =~ $ipv6_regex ]]; then
+        return 0
+    fi
+    return 1
 }
 
-get_doris_args() {
-  declare -g MASTER_FE_IP CURRENT_BE_IP CURRENT_BE_PORT PRIORITY_NETWORKS
-  if [ $RUN_TYPE == "ELECTION" ]; then
-      local feServerArray=($(echo "${FE_SERVERS}" | awk '{gsub (/,/," "); print $0}'))
-      for i in "${feServerArray[@]}"; do
-        val=${i}
-        val=${val// /}
-        tmpFeName=$(echo "${val}" | awk -F ':' '{ sub(/fe/, ""); sub(/ /, ""); print$1}')
-        tmpFeIp=$(echo "${val}" | awk -F ':' '{ sub(/ /, ""); print$2}')
-        tmpFeEditLogPort=$(echo "${val}" | awk -F ':' '{ sub(/ /, ""); print$3}')
-        check_arg "TMP_FE_NAME" $tmpFeName
-        feIpArray[$tmpFeName]=${tmpFeIp}
-      done
-
-      FE_MASTER_IP=${feIpArray[1]}
-      check_arg "FE_MASTER_IP" $FE_MASTER_IP
-      BE_IP=$(echo "${BE_ADDR}" | awk -F ':' '{ sub(/ /, ""); print$1}')
-      check_arg "BE_IP" $BE_IP
-      BE_PORT=$(echo "${BE_ADDR}" | awk -F ':' '{ sub(/ /, ""); print$2}')
-      check_arg "BE_PORT" $BE_PORT
-
-  elif [ $RUN_TYPE == "ASSIGN" ]; then
-      check_arg "FE_MASTER_IP" $FE_MASTER_IP
-      check_arg "BE_IP" $BE_IP
-      check_arg "BE_PORT" $BE_PORT
-  fi
-
-  PRIORITY_NETWORKS=$(echo "${BE_IP}" | awk -F '.' '{print$1"."$2"."$3".0/24"}')
-  check_arg "PRIORITY_NETWORKS" $PRIORITY_NETWORKS
-
-  # export be args
-  export MASTER_FE_IP=${FE_MASTER_IP}
-  export CURRENT_BE_IP=${BE_IP}
-  export CURRENT_BE_PORT=${BE_PORT}
-  export PRIORITY_NETWORKS=${PRIORITY_NETWORKS}
-
-  doris_note "MASTER_FE_IP ${MASTER_FE_IP}"
-  doris_note "CURRENT_BE_IP ${CURRENT_BE_IP}"
-  doris_note "CURRENT_BE_PORT ${CURRENT_BE_PORT}"
-  doris_note "PRIORITY_NETWORKS ${PRIORITY_NETWORKS}"
-
-  check_be_status true
+# Verify host name format: dot-separated labels of letters, digits and hyphens. A host name needs
+# a letter, so that a malformed IPv4 address is not taken for one.
+validate_host_name() {
+    local host="$1"
+    local label="[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    [[ ${#host} -le 253 && $host =~ ^${label}(\.${label})*$ && $host =~ [A-Za-z] ]]
 }
 
-# Execute sql script, passed via stdin
-# usage: docker_process_sql [mysql-cli-args]
-#    ie: docker_process_sql --database=mydb <<<'INSERT ...'
-#    ie: docker_process_sql --database=mydb <my-file.sql
-docker_process_sql() {
-    set +e
-    mysql -uroot -P9030 -h${MASTER_FE_IP} --comments "$@" 2>&1
-}
-
-check_be_status() {
-  set +e
-  for i in {1..300}; do
-    if [[ $1 == true ]]; then
-      docker_process_sql <<<"show frontends" | grep "[[:space:]]${MASTER_FE_IP}[[:space:]]"
+# Print "ip" for an IP address and "fqdn" for a host name; fail for anything else
+address_kind() {
+    if validate_ip_address "$1"; then
+        echo "ip"
+    elif validate_host_name "$1"; then
+        echo "fqdn"
     else
-      docker_process_sql <<<"show backends" | grep "[[:space:]]${CURRENT_BE_IP}[[:space:]]" | grep "[[:space:]]${CURRENT_BE_PORT}[[:space:]]" | grep "[[:space:]]true[[:space:]]"
+        return 1
     fi
-    be_join_status=$?
-    if [[ "${be_join_status}" == 0 ]]; then
-      if [[ $1 == true ]]; then
-        doris_note "MASTER FE is started!"
-      else
-        doris_note "EntryPoint Check - Verify that BE is registered to FE successfully"
-        BE_ALREADY_EXISTS=true
-      fi
-      return
-    fi
-    if [[ $(( $i % 20 )) == 1 ]]; then
-      if [[ $1 == true ]]; then
-        doris_note "MASTER FE is not started. retry."
-      else
-        doris_note "BE is not register. retry."
-      fi
-    fi
-    sleep 1
-  done
 }
 
-# usage: docker_process_init_files [file [file [...]]]
-#    ie: docker_process_init_files /always-initdb.d/*
-# process initializer files, based on file extensions
-docker_process_init_files() {
-    local f
-    for f; do
-        case "$f" in
-        *.sh)
-            if [ -x "$f" ]; then
-                doris_note "$0: running $f"
-                "$f"
-            else
-                doris_note "$0: sourcing $f"
-                . "$f"
-            fi
-            ;;
-        *.sql)
-            doris_note "$0: running $f"
-            docker_process_sql <"$f"
-            echo
-            ;;
-        *.sql.bz2)
-            doris_note "$0: running $f"
-            bunzip2 -c "$f" | docker_process_sql
-            echo
-            ;;
-        *.sql.gz)
-            doris_note "$0: running $f"
-            gunzip -c "$f" | docker_process_sql
-            echo
-            ;;
-        *.sql.xz)
-            doris_note "$0: running $f"
-            xzcat "$f" | docker_process_sql
-            echo
-            ;;
-        *.sql.zst)
-            doris_note "$0: running $f"
-            zstd -dc "$f" | docker_process_sql
-            echo
-            ;;
-        *) doris_warn "$0: ignoring $f" ;;
-        esac
-        echo
+# Set address_mode from the node addresses given to this container. Host names mean the cluster
+# runs in FQDN mode (enable_fqdn_mode on the FEs): the BE is registered by its host name and keeps
+# its identity when its IP changes, for example when docker compose recreates its container. IP
+# addresses keep IP mode. The two cannot be mixed.
+set_address_mode() {
+    declare -g address_mode=""
+    local host kind
+    for host in "$@"; do
+        kind=$(address_kind "$host") || log_error "Invalid node address '${host}'. Expected an IP address or a host name"
+        if [ -z "$address_mode" ]; then
+            address_mode="$kind"
+        elif [ "$kind" != "$address_mode" ]; then
+            log_error "Node addresses mix IP addresses and host names ($*). Use host names for all nodes (FQDN mode) or IP addresses for all nodes"
+        fi
     done
 }
 
-# Check whether the passed parameters are empty to avoid subsequent task execution failures. At the same time,
-# enumeration checks can be added, such as checking whether a certain parameter appears repeatedly, etc.
-check_arg() {
-  if [ -z $2 ]; then
-    doris_error "$1 is null!"
-  fi
+# Verify port number
+validate_port() {
+    local port="$1"
+    if [[ $port =~ ^[1-6]?[0-9]{1,4}$ ]] && [ "$port" -le 65535 ]; then
+        return 0
+    fi
+    return 1
 }
 
-_main() {
-    docker_required_variables_env
-    # get init args
-    get_doris_args
-    docker_setup_env
-    # Start Doris BE
-    {
-        set +e
-        bash init_be.sh 2>/dev/null
-    } &
-    # check BE started status
-    check_be_status
-    if [ -z ${DATABASE_ALREADY_EXISTS} ]; then
-        # run script
-        sleep 15
-        docker_process_init_files /docker-entrypoint-initdb.d/*
+# Verify the necessary environment variables
+validate_environment() {
+    declare -g run_mode
+
+    # Election Mode Verification
+    if [[ -n "$FE_SERVERS" && -n "$BE_ADDR" ]]; then
+        validate_election_mode
+        return
     fi
 
-    # keep BE started status
-    wait
-    exec "$@"
+    # Specifying a schema for validation
+    if [[ -n "$FE_MASTER_IP" && -n "$BE_IP" && -n "$BE_PORT" ]]; then
+        validate_assign_mode
+        return
+    fi
+
+    log_error "Missing required parameters. Please check documentation."
 }
 
-if ! _is_sourced; then
-    _main "$@"
+# Verify election mode configuration
+validate_election_mode() {
+    run_mode="ELECTION"
+    
+    # Verify FE_SERVERS format: name:host:port[,name:host:port]..., where host is an IPv4
+    # address or a host name; keep the hosts in fe_hosts
+    declare -g -a fe_hosts=()
+    local fe_server_array node port
+    IFS=',' read -r -a fe_server_array <<< "$FE_SERVERS"
+    for node in "${fe_server_array[@]}"; do
+        if ! [[ $node =~ ^[^:]+:([^:]+):([0-9]+)$ ]]; then
+            log_error "Invalid FE_SERVERS format. Expected: name:host:port[,name:host:port]..."
+        fi
+        fe_hosts+=("${BASH_REMATCH[1]}")
+        port="${BASH_REMATCH[2]}"
+        if ! validate_port "$port"; then
+            log_error "Invalid FE_SERVERS format. Expected: name:host:port[,name:host:port]..."
+        fi
+    done
+
+    # Verify BE_ADDR format
+    if ! [[ $BE_ADDR =~ ^([^:]+):([0-9]+)$ ]]; then
+        log_error "Invalid BE_ADDR format. Expected: host:port"
+    fi
+    local be_host="${BASH_REMATCH[1]}" be_port="${BASH_REMATCH[2]}"
+    if ! address_kind "$be_host" >/dev/null || ! validate_port "$be_port"; then
+        log_error "Invalid BE_ADDR format. Expected: host:port"
+    fi
+    set_address_mode "${fe_hosts[@]}" "$be_host"
+    
+    log_info "Running in Election mode"
+}
+
+# Verify the specified mode configuration
+validate_assign_mode() {
+    run_mode="ASSIGN"
+    
+    # Verify the addresses: IP addresses, or host names for FQDN mode
+    if ! address_kind "$FE_MASTER_IP" >/dev/null; then
+        log_error "Invalid FE_MASTER_IP format"
+    fi
+    if ! address_kind "$BE_IP" >/dev/null; then
+        log_error "Invalid BE_IP format"
+    fi
+    set_address_mode "$FE_MASTER_IP" "$BE_IP"
+
+    # Verify port
+    if ! validate_port "$BE_PORT"; then
+        log_error "Invalid BE_PORT"
+    fi
+    
+    log_info "Running in Assign mode"
+}
+
+# Parsing configuration parameters
+parse_config() {
+    # The *_IP variables hold IP addresses in IP mode and host names in FQDN mode
+    declare -g MASTER_FE_IP CURRENT_BE_IP CURRENT_BE_PORT PRIORITY_NETWORKS ADDRESS_MODE FE_HOSTS
+
+    if [ "$run_mode" = "ELECTION" ]; then
+        # Analyze the main FE node information
+        MASTER_FE_IP=$(echo "$FE_SERVERS" | cut -d, -f1 | cut -d: -f2)
+        # Every FE, for the checks that any FE can answer
+        FE_HOSTS="${fe_hosts[*]}"
+        
+        # Parsing BE node information
+        CURRENT_BE_IP=$(echo "$BE_ADDR" | cut -d: -f1)
+        CURRENT_BE_PORT=$(echo "$BE_ADDR" | cut -d: -f2)
+    else
+        MASTER_FE_IP="$FE_MASTER_IP"
+        FE_HOSTS="$FE_MASTER_IP"
+        CURRENT_BE_IP="$BE_IP"
+        CURRENT_BE_PORT="$BE_PORT"
+    fi
+    ADDRESS_MODE="$address_mode"
+
+    # Set up a preferred network for a BE known by its IP
+    PRIORITY_NETWORKS=""
+    if [ "$ADDRESS_MODE" = "ip" ]; then
+        PRIORITY_NETWORKS=$(echo "$CURRENT_BE_IP" | awk -F. '{print $1"."$2"."$3".0/24"}')
+    fi
+
+    # Exporting environment variables
+    export MASTER_FE_IP CURRENT_BE_IP CURRENT_BE_PORT PRIORITY_NETWORKS ADDRESS_MODE FE_HOSTS
+}
+
+# In FQDN mode the FE tells the BE its host name in every heartbeat, and the BE accepts the name
+# only when it resolves to one of its own addresses. Check that before the name is registered.
+check_fqdn_identity() {
+    local retry_count=0 resolved="" address
+    while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
+        resolved=$(getent ahostsv4 "$CURRENT_BE_IP" | awk '{ print $1 }' | sort -u) || resolved=""
+        if [ -n "$resolved" ]; then
+            break
+        fi
+        retry_count=$((retry_count + 1))
+        if [ $((retry_count % 20)) -eq 1 ]; then
+            log_info "Waiting for ${CURRENT_BE_IP} to resolve... ($retry_count/$MAX_RETRY_TIMES)"
+        fi
+        sleep "$RETRY_INTERVAL"
+    done
+    if [ -z "$resolved" ]; then
+        log_error "The BE host name ${CURRENT_BE_IP} does not resolve"
+    fi
+
+    local own_addresses
+    read -r -a own_addresses <<< "$(hostname -I)"
+    for address in $resolved; do
+        if [[ " ${own_addresses[*]} " == *" ${address} "* ]]; then
+            return 0
+        fi
+    done
+    log_error "The BE host name ${CURRENT_BE_IP} resolves to ${resolved//$'\n'/ }, which is not an address of this container (${own_addresses[*]}). In FQDN mode a BE has to be registered by a name of its own"
+}
+
+# node_alive <FE host> <frontends|backends> <host> <port>: print the Alive column (true or false)
+# of the node with this host and port in SHOW FRONTENDS or SHOW BACKENDS, nothing when the node
+# is not listed; fail when the FE does not answer. Columns are found by name in the header line,
+# and the host is compared as a whole, so that be-1 does not match be-10.
+node_alive() {
+    local output port_column
+    case "$2" in
+        frontends) port_column="EditLogPort" ;;
+        backends) port_column="HeartbeatPort" ;;
+    esac
+    output=$(mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
+    awk -F'\t' -v host="$3" -v port="$4" -v port_column="$port_column" '
+        NR == 1 { for (i = 1; i <= NF; i++) column[$i] = i; next }
+        $column["Host"] == host && $column[port_column] == port { print $column["Alive"]; exit }' <<< "$output"
+}
+
+# check_be_status <pid of init_be.sh>: wait until an FE, any of FE_HOSTS, lists this BE as alive;
+# fail as soon as init_be.sh, which registers and runs the BE, has ended. In FQDN mode the wait
+# can take over two minutes: the FEs of Doris 4.1.6 and 4.2.0 send heartbeats to an address from
+# their own DNS cache, which they refresh 120 s after they start and then once a minute.
+check_be_status() {
+    local retry_count=0 max_retry_times=$MAX_RETRY_TIMES fe
+    if [ "$ADDRESS_MODE" = "fqdn" ]; then
+        max_retry_times=$((MAX_RETRY_TIMES * 3))
+    fi
+    while [ $retry_count -lt $max_retry_times ] && kill -0 "$1" 2>/dev/null; do
+        for fe in $FE_HOSTS; do
+            if [ "$(node_alive "$fe" backends "$CURRENT_BE_IP" "$CURRENT_BE_PORT")" = "true" ]; then
+                log_info "BE node is ready"
+                return 0
+            fi
+        done
+        
+        retry_count=$((retry_count + 1))
+        if [ $((retry_count % 20)) -eq 1 ]; then
+            log_info "Waiting for BE node... ($retry_count/$max_retry_times)"
+        fi
+        sleep "$RETRY_INTERVAL"
+    done
+    
+    return 1
+}
+
+# Processing initialization files
+process_init_files() {
+    local f
+    for f; do
+        case "$f" in
+            *.sh)
+                if [ -x "$f" ]; then
+                    log_info "Executing $f"
+                    "$f"
+                else
+                    log_info "Sourcing $f"
+                    . "$f"
+                fi
+                ;;
+            *.sql)    
+                log_info "Executing SQL file $f"
+                mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
+                ;;
+            *.sql.gz)  
+                log_info "Executing compressed SQL file $f"
+                gunzip -c "$f" | mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
+                ;;
+            *)         
+                log_warn "Ignoring $f"
+                ;;
+        esac
+    done
+}
+
+# Cleanup Function: this script is the first process of the container and gets the stop signal,
+# which init_be.sh in the background does not see, so it stops the BE itself
+cleanup() {
+    log_info "Stopping BE node"
+    ${DORIS_HOME}/be/bin/stop_be.sh
+}
+
+# Main Function
+main() {
+    validate_environment
+    parse_config
+    if [ "$ADDRESS_MODE" = "fqdn" ]; then
+        check_fqdn_identity
+    fi
+    trap cleanup SIGTERM SIGINT
+
+    # Start BE Node. Its warnings and errors, such as a failed registration, reach the container
+    # log; the BE writes its own stderr to be.out.
+    {
+        set +e
+        bash init_be.sh
+    } &
+
+    # Waiting for BE node to be ready
+    if ! check_be_status "$!"; then
+        log_error "BE node failed to start"
+    fi
+
+    # Processing initialization files
+    if [ -d "/docker-entrypoint-initdb.d" ]; then
+        sleep 15  # Wait for the system to fully boot up
+        process_init_files /docker-entrypoint-initdb.d/*
+    fi
+
+    # Waiting for BE process
+    wait
+}
+
+if ! is_sourced; then
+    main "$@"
 fi

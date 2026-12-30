@@ -17,29 +17,16 @@
 
 import org.codehaus.groovy.runtime.IOGroovyMethods
 
-suite("test_index_change_6") {
-    def timeout = 60000
+suite("test_index_change_6", "nonConcurrent") {
+    def timeout = 300000
     def delta_time = 1000
-    def alter_res = "null"
-    def useTime = 0
 
-    def wait_for_latest_op_on_table_finish = { table_name, OpTimeout ->
-        for(int t = delta_time; t <= OpTimeout; t += delta_time){
-            alter_res = sql """SHOW ALTER TABLE COLUMN WHERE TableName = "${table_name}" ORDER BY CreateTime DESC LIMIT 1;"""
-            alter_res = alter_res.toString()
-            if(alter_res.contains("FINISHED")) {
-                sleep(3000) // wait change table state to normal
-                logger.info(table_name + " latest alter job finished, detail: " + alter_res)
-                break
-            }
-            useTime = t
-            sleep(delta_time)
-        }
-        assertTrue(useTime <= OpTimeout, "wait_for_latest_op_on_table_finish timeout")
-    }
+    sql "set enable_add_index_for_new_data = true"
 
     def wait_for_build_index_on_partition_finish = { table_name, OpTimeout ->
-        for(int t = delta_time; t <= OpTimeout; t += delta_time){
+        def finished = false
+        def alter_res = []
+        for(int t = 0; t <= OpTimeout; t += delta_time){
             alter_res = sql """SHOW BUILD INDEX WHERE TableName = "${table_name}";"""
             def expected_finished_num = alter_res.size();
             def finished_num = 0;
@@ -51,14 +38,17 @@ suite("test_index_change_6") {
             }
             if (finished_num == expected_finished_num) {
                 logger.info(table_name + " all build index jobs finished, detail: " + alter_res)
+                finished = true
                 break
             }
-            useTime = t
+            if (t >= OpTimeout) {
+                break
+            }
             sleep(delta_time)
         }
-        assertTrue(useTime <= OpTimeout, "wait_for_latest_build_index_on_partition_finish timeout")
+        assertTrue(finished, "wait_for_build_index_on_partition_finish timeout, latest result: ${alter_res}")
     }
-    
+
     def tableName = "test_index_change_6"
 
     sql """ DROP TABLE IF EXISTS ${tableName} """
@@ -80,27 +70,27 @@ suite("test_index_change_6") {
     sql """ INSERT INTO ${tableName} VALUES
          (1, '2017-10-01', 'Beijing China', 10, 1, 'Software Developer')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (2, '2017-10-01', 'Beijing China', 10, 1, 'Communication Engineer')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (3, '2017-10-01', 'Shanghai China', 10, 1, 'electrical engineer')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (4, '2017-10-02', 'Beijing China', 10, 0, 'Both a teacher and a scientist')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (5, '2017-10-02', 'Shenzhen China', 10, 1, 'teacher')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (6, '2017-10-03', 'Hongkong China', 10, 1, 'Architectural designer')
         """
-    
+
     qt_select1 """ SELECT * FROM ${tableName} t ORDER BY user_id,date,city,age,sex; """
     qt_select2 """ SELECT * FROM ${tableName} t WHERE city MATCH 'beijing' ORDER BY user_id; """
     qt_select3 """ SELECT * FROM ${tableName} t WHERE city MATCH 'beijing' and sex = 1 ORDER BY user_id; """
@@ -110,20 +100,25 @@ suite("test_index_change_6") {
 
     // drop inverted index idx_user_id, idx_note
     sql """ DROP INDEX idx_user_id ON ${tableName} """
-    wait_for_latest_op_on_table_finish(tableName, timeout)
+    wait_for_build_index_on_partition_finish(tableName, timeout)
     sql """ DROP INDEX idx_note ON ${tableName} """
-    wait_for_latest_op_on_table_finish(tableName, timeout)
+    wait_for_build_index_on_partition_finish(tableName, timeout)
 
     // create inverted index
     sql """ CREATE INDEX idx_user_id ON ${tableName}(`user_id`) USING INVERTED """
-    wait_for_latest_op_on_table_finish(tableName, timeout)
+    build_index_on_table("idx_user_id", tableName)
+    wait_for_build_index_on_partition_finish(tableName, timeout)
+
     sql """ CREATE INDEX idx_note ON ${tableName}(`note`) USING INVERTED PROPERTIES("parser" = "english") """
-    wait_for_latest_op_on_table_finish(tableName, timeout)
+    if (isCloudMode()) {
+        wait_for_last_col_change_finish(tableName, timeout)
+    }
 
     // build inverted index
-    sql """ BUILD INDEX idx_user_id ON ${tableName} """
-    sql """ BUILD INDEX idx_note ON ${tableName} """
-    wait_for_build_index_on_partition_finish(tableName, timeout)
+    if (!isCloudMode()) {
+        build_index_on_table("idx_note", tableName)
+        wait_for_build_index_on_partition_finish(tableName, timeout)
+    }
 
     def show_result = sql "show index from ${tableName}"
     logger.info("show index from " + tableName + " result: " + show_result)

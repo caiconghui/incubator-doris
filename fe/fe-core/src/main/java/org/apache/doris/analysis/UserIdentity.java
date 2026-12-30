@@ -17,11 +17,9 @@
 
 package org.apache.doris.analysis;
 
-import org.apache.doris.catalog.Env;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.auth.certificate.SanEntryCodec;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.CaseSensibility;
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.PatternMatcherWrapper;
 import org.apache.doris.common.io.Text;
@@ -41,6 +39,10 @@ import org.apache.logging.log4j.Logger;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 // https://dev.mysql.com/doc/refman/8.0/en/account-names.html
 // user name must be literally matched.
@@ -57,6 +59,19 @@ public class UserIdentity implements Writable, GsonPostProcessable {
     private String host;
     @SerializedName(value = "isDomain")
     private boolean isDomain;
+
+    // TLS certificate authentication fields
+    @SerializedName(value = "san")
+    private String san;
+    @SerializedName(value = "issuer")
+    private String issuer;
+    @SerializedName(value = "cipher")
+    private String cipher;
+    @SerializedName(value = "subject")
+    private String subject;
+
+    // Request-scoped roles carried by trusted internal RPCs. Never persist these as account grants.
+    private transient Set<String> authenticatedRoles = Collections.emptySet();
 
     private boolean isAnalyzed = false;
 
@@ -101,14 +116,31 @@ public class UserIdentity implements Writable, GsonPostProcessable {
     }
 
     public static UserIdentity fromThrift(TUserIdentity tUserIdent) {
-        UserIdentity userIdentity = new UserIdentity(tUserIdent.getUsername(),
-                tUserIdent.getHost(), tUserIdent.is_domain);
+        return createAnalyzedUserIdentWithRoles(tUserIdent.getUsername(), tUserIdent.getHost(), tUserIdent.is_domain,
+                tUserIdent.isSetAuthenticatedRoles() ? tUserIdent.getAuthenticatedRoles() : Collections.emptySet());
+    }
+
+    /** Construct a request-scoped authorization identity without modifying the stored account. */
+    public static UserIdentity createAnalyzedUserIdentWithRoles(String user, String host, boolean isDomain,
+            Set<String> authenticatedRoles) {
+        UserIdentity userIdentity = new UserIdentity(user, host, isDomain);
         userIdentity.setIsAnalyzed();
+        if (!authenticatedRoles.isEmpty()) {
+            userIdentity.authenticatedRoles = Collections.unmodifiableSet(new HashSet<>(authenticatedRoles));
+        }
         return userIdentity;
+    }
+
+    public Set<String> getAuthenticatedRoles() {
+        return authenticatedRoles;
     }
 
     public String getQualifiedUser() {
         Preconditions.checkState(isAnalyzed);
+        return user;
+    }
+
+    public String getUser() {
         return user;
     }
 
@@ -118,6 +150,100 @@ public class UserIdentity implements Writable, GsonPostProcessable {
 
     public boolean isDomain() {
         return isDomain;
+    }
+
+    // TLS certificate authentication getters and setters
+    public String getSan() {
+        return san;
+    }
+
+    public void setSan(String san) {
+        this.san = san;
+    }
+
+    public List<String> getSanEntries() {
+        if (Strings.isNullOrEmpty(san)) {
+            return Collections.emptyList();
+        }
+        return SanEntryCodec.parseAndNormalize(san);
+    }
+
+    public boolean hasSanRequirement() {
+        return !Strings.isNullOrEmpty(san);
+    }
+
+    public String getSanRequirementSql() {
+        if (!hasSanRequirement()) {
+            return null;
+        }
+        try {
+            return SanEntryCodec.toSqlString(getSanEntries());
+        } catch (IllegalArgumentException e) {
+            LOG.warn("Failed to normalize stored SAN requirement for user {}", user, e);
+            return san;
+        }
+    }
+
+    public String getIssuer() {
+        return issuer;
+    }
+
+    public void setIssuer(String issuer) {
+        this.issuer = issuer;
+    }
+
+    public String getCipher() {
+        return cipher;
+    }
+
+    public void setCipher(String cipher) {
+        this.cipher = cipher;
+    }
+
+    public String getSubject() {
+        return subject;
+    }
+
+    public void setSubject(String subject) {
+        this.subject = subject;
+    }
+
+    /**
+     * Checks if this user has any TLS certificate requirements.
+     */
+    public boolean hasTlsRequirements() {
+        return hasSanRequirement() || issuer != null || cipher != null || subject != null;
+    }
+
+    /**
+     * Clears all TLS certificate requirements.
+     * Used when REQUIRE NONE is specified.
+     */
+    public void clearTlsRequirements() {
+        this.san = null;
+        this.issuer = null;
+        this.cipher = null;
+        this.subject = null;
+    }
+
+    /**
+     * Applies TLS options from a TlsOptions object.
+     * If tlsOptions is null or has no REQUIRE clause, no changes are made.
+     * If REQUIRE NONE is specified, all TLS requirements are cleared.
+     * Otherwise, the TLS fields are set from the TlsOptions.
+     */
+    public void applyTlsOptions(TlsOptions tlsOptions) {
+        if (tlsOptions == null || !tlsOptions.hasRequireClause()) {
+            return;
+        }
+        if (tlsOptions.isRequireNone()) {
+            clearTlsRequirements();
+        } else {
+            this.san = tlsOptions.getSan();
+            this.issuer = tlsOptions.getIssuer();
+            this.cipher = tlsOptions.getCipher();
+            this.subject = tlsOptions.getSubject();
+        }
     }
 
     public void setIsAnalyzed() {
@@ -178,26 +304,37 @@ public class UserIdentity implements Writable, GsonPostProcessable {
     }
 
     public boolean isRootUser() {
-        return user.equals(Auth.ROOT_USER);
+        return this.equals(ROOT);
     }
 
     public boolean isAdminUser() {
-        return user.equals(Auth.ADMIN_USER);
+        return this.equals(ADMIN);
+    }
+
+    public boolean isSystemUser() {
+        return isRootUser() || isAdminUser();
     }
 
     public TUserIdentity toThrift() {
+        return toThrift(authenticatedRoles);
+    }
+
+    public TUserIdentity toThrift(Set<String> sessionRoles) {
         Preconditions.checkState(isAnalyzed);
         TUserIdentity tUserIdent = new TUserIdentity();
         tUserIdent.setHost(host);
         tUserIdent.setUsername(user);
         tUserIdent.setIsDomain(isDomain);
+        if (!sessionRoles.isEmpty()) {
+            tUserIdent.setAuthenticatedRoles(new HashSet<>(sessionRoles));
+        }
         return tUserIdent;
     }
 
     // return default_role_rbac_username@host or default_role_rbac_username@[domain]
     public String toDefaultRoleName() {
         StringBuilder sb = new StringBuilder(
-                RoleManager.DEFAULT_ROLE_PREFIX + ClusterNamespace.getNameFromFullName(user) + "@");
+                RoleManager.DEFAULT_ROLE_PREFIX + user + "@");
         if (isDomain) {
             sb.append("[");
         }
@@ -208,23 +345,11 @@ public class UserIdentity implements Writable, GsonPostProcessable {
         return sb.toString();
     }
 
-    // should be remove after version 3.0
-    public void removeClusterPrefix() {
-        user = ClusterNamespace.getNameFromFullName(user);
-    }
-
     public static UserIdentity read(DataInput in) throws IOException {
-        // Use Gson in the VERSION_109
-        if (Env.getCurrentEnvJournalVersion() < FeMetaVersion.VERSION_109) {
-            UserIdentity userIdentity = new UserIdentity();
-            userIdentity.readFields(in);
-            return userIdentity;
-        } else {
-            String json = Text.readString(in);
-            UserIdentity userIdentity = GsonUtils.GSON.fromJson(json, UserIdentity.class);
-            userIdentity.setIsAnalyzed();
-            return userIdentity;
-        }
+        String json = Text.readString(in);
+        UserIdentity userIdentity = GsonUtils.GSON.fromJson(json, UserIdentity.class);
+        userIdentity.setIsAnalyzed();
+        return userIdentity;
     }
 
     @Override
@@ -271,17 +396,8 @@ public class UserIdentity implements Writable, GsonPostProcessable {
         Text.writeString(out, GsonUtils.GSON.toJson(this));
     }
 
-    @Deprecated
-    private void readFields(DataInput in) throws IOException {
-        user = Text.readString(in);
-        host = Text.readString(in);
-        isDomain = in.readBoolean();
-        isAnalyzed = true;
-    }
-
     @Override
     public void gsonPostProcess() throws IOException {
         isAnalyzed = true;
-        removeClusterPrefix();
     }
 }

@@ -17,19 +17,25 @@
 
 #pragma once
 
+#ifdef __AVX2__
+#include <immintrin.h>
+#elif defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
+#endif
 #include <unistd.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
+#include "core/string_ref.h"
 #include "util/simd/lower_upper_impl.h"
 #include "util/sse_util.hpp"
-#include "vec/common/string_ref.h"
 
 namespace doris {
 
-static constexpr std::array<uint8, 256> UTF8_BYTE_LENGTH = {
+static constexpr std::array<uint8_t, 256> UTF8_BYTE_LENGTH = {
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -44,6 +50,67 @@ inline uint8_t get_utf8_byte_length(uint8_t character) {
     return UTF8_BYTE_LENGTH[character];
 }
 
+// copy from https://github.com/lemire/fastvalidate-utf-8/blob/master/include/simdasciicheck.h
+// The function returns true (1) if all chars passed in src are
+// 7-bit values (0x00..0x7F). Otherwise, it returns false (0).
+inline bool validate_ascii_fast(const char* src, size_t len) {
+    size_t i = 0;
+    __m128i has_error = _mm_setzero_si128();
+    if (len >= 16) {
+        for (; i <= len - 16; i += 16) {
+            __m128i current_bytes = _mm_loadu_si128((const __m128i*)(src + i));
+            has_error = _mm_or_si128(has_error, current_bytes);
+        }
+    }
+    int error_mask = _mm_movemask_epi8(has_error);
+
+    char tail_has_error = 0;
+    for (; i < len; i++) {
+        tail_has_error |= src[i];
+    }
+    error_mask |= (tail_has_error & 0x80);
+
+    return !error_mask;
+}
+
+#ifdef __AVX2__
+// The function returns true (1) if all chars passed in src are
+// 7-bit values (0x00..0x7F). Otherwise, it returns false (0).
+inline bool validate_ascii_fast_avx(const char* src, size_t len) {
+    size_t i = 0;
+    __m256i has_error = _mm256_setzero_si256();
+    if (len >= 32) {
+        for (; i <= len - 32; i += 32) {
+            __m256i current_bytes = _mm256_loadu_si256((const __m256i*)(src + i));
+            has_error = _mm256_or_si256(has_error, current_bytes);
+        }
+    }
+    int error_mask = _mm256_movemask_epi8(has_error);
+
+    char tail_has_error = 0;
+    for (; i < len; i++) {
+        tail_has_error |= src[i];
+    }
+    error_mask |= (tail_has_error & 0x80);
+
+    return !error_mask;
+}
+#elif defined(__ARM_FEATURE_SVE)
+inline bool validate_ascii_fast_sve(const char* src, size_t len) {
+    for (size_t i = 0; i < len; i += svcntb()) {
+        svbool_t pg = svwhilelt_b8(i, len);
+        svuint8_t v = svld1_u8(pg, reinterpret_cast<const uint8_t*>(src + i));
+        // Check sign bit set => byte < 0 as int8 => non-ASCII
+        svbool_t neg = svcmplt_n_s8(pg, svreinterpret_s8(v), 0);
+        if (svptest_any(pg, neg)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+#endif
+
 namespace simd {
 
 class VStringFunctions {
@@ -52,194 +119,159 @@ public:
     /// n equals to 16 chars length
     static constexpr auto REGISTER_SIZE = sizeof(__m128i);
 #endif
-public:
-    static StringRef rtrim(const StringRef& str) {
-        if (str.size == 0) {
-            return str;
-        }
-        auto begin = 0;
-        int64_t end = str.size - 1;
-#if defined(__SSE2__) || defined(__aarch64__)
-        char blank = ' ';
-        const auto pattern = _mm_set1_epi8(blank);
-        while (end - begin + 1 >= REGISTER_SIZE) {
-            const auto v_haystack = _mm_loadu_si128(
-                    reinterpret_cast<const __m128i*>(str.data + end + 1 - REGISTER_SIZE));
-            const auto v_against_pattern = _mm_cmpeq_epi8(v_haystack, pattern);
-            const auto mask = _mm_movemask_epi8(v_against_pattern);
-            int offset = __builtin_clz(~(mask << REGISTER_SIZE));
-            /// means not found
-            if (offset == 0) {
-                return StringRef(str.data + begin, end - begin + 1);
-            } else {
-                end -= offset;
-            }
-        }
-#endif
-        while (end >= begin && str.data[end] == ' ') {
-            --end;
-        }
-        if (end < 0) {
-            return StringRef("");
-        }
-        return StringRef(str.data + begin, end - begin + 1);
-    }
 
-    static StringRef ltrim(const StringRef& str) {
-        if (str.size == 0) {
-            return str;
+    template <bool trim_single>
+    static inline const unsigned char* rtrim(const unsigned char* begin, const unsigned char* end,
+                                             const StringRef& remove_str) {
+        if (remove_str.size == 0) {
+            return end;
         }
-        auto begin = 0;
-        auto end = str.size - 1;
-#if defined(__SSE2__) || defined(__aarch64__)
-        char blank = ' ';
-        const auto pattern = _mm_set1_epi8(blank);
-        while (end - begin + 1 >= REGISTER_SIZE) {
-            const auto v_haystack =
-                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(str.data + begin));
-            const auto v_against_pattern = _mm_cmpeq_epi8(v_haystack, pattern);
-            const auto mask = _mm_movemask_epi8(v_against_pattern) ^ 0xffff;
-            /// zero means not found
-            if (mask == 0) {
-                begin += REGISTER_SIZE;
-            } else {
-                const auto offset = __builtin_ctz(mask);
-                begin += offset;
-                return StringRef(str.data + begin, end - begin + 1);
-            }
-        }
-#endif
-        while (begin <= end && str.data[begin] == ' ') {
-            ++begin;
-        }
-        return StringRef(str.data + begin, end - begin + 1);
-    }
+        const auto* p = end;
 
-    static StringRef trim(const StringRef& str) {
-        if (str.size == 0) {
-            return str;
-        }
-        return rtrim(ltrim(str));
-    }
-
-    static StringRef rtrim(const StringRef& str, const StringRef& rhs) {
-        if (str.size == 0 || rhs.size == 0) {
-            return str;
-        }
-        if (rhs.size == 1) {
-            auto begin = 0;
-            int64_t end = str.size - 1;
-            const char blank = rhs.data[0];
-#if defined(__SSE2__) || defined(__aarch64__)
-            const auto pattern = _mm_set1_epi8(blank);
-            while (end - begin + 1 >= REGISTER_SIZE) {
-                const auto v_haystack = _mm_loadu_si128(
-                        reinterpret_cast<const __m128i*>(str.data + end + 1 - REGISTER_SIZE));
-                const auto v_against_pattern = _mm_cmpeq_epi8(v_haystack, pattern);
-                const auto mask = _mm_movemask_epi8(v_against_pattern);
-                int offset = __builtin_clz(~(mask << REGISTER_SIZE));
-                /// means not found
-                if (offset == 0) {
-                    return StringRef(str.data + begin, end - begin + 1);
-                } else {
-                    end -= offset;
+        if constexpr (trim_single) {
+            const auto ch = remove_str.data[0];
+#if defined(__AVX2__)
+            constexpr auto AVX2_BYTES = sizeof(__m256i);
+            const auto size = end - begin;
+            const auto* const avx2_begin = end - size / AVX2_BYTES * AVX2_BYTES;
+            const auto spaces = _mm256_set1_epi8(ch);
+            for (p = end - AVX2_BYTES; p >= avx2_begin; p -= AVX2_BYTES) {
+                uint32_t masks = _mm256_movemask_epi8(
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256((__m256i*)p), spaces));
+                if ((~masks)) {
+                    break;
                 }
             }
+            p += AVX2_BYTES;
+#elif defined(__ARM_FEATURE_SVE)
+            const auto size = static_cast<size_t>(end - begin);
+            const size_t vl = svcntb();
+            if (size >= vl) {
+                const auto* const sve_begin = end - (size / vl) * vl;
+                svbool_t pg = svptrue_b8();
+                for (p = end - vl; p >= sve_begin; p -= vl) {
+                    svuint8_t v = svld1_u8(pg, p);
+                    svbool_t neq = svcmpne_n_u8(pg, v, static_cast<uint8_t>(ch));
+                    if (svptest_any(pg, neq)) {
+                        break;
+                    }
+                }
+                p += vl;
+            }
 #endif
-            while (end >= begin && str.data[end] == blank) {
-                --end;
+            for (; (p - 1) >= begin && *(p - 1) == static_cast<uint8_t>(ch); p--) {
             }
-            if (end < 0) {
-                return StringRef("");
-            }
-            return StringRef(str.data + begin, end - begin + 1);
+            return p;
         }
-        auto begin = 0;
-        auto end = str.size - 1;
-        const auto rhs_size = rhs.size;
-        while (end - begin + 1 >= rhs_size) {
-            if (memcmp(str.data + end - rhs_size + 1, rhs.data, rhs_size) == 0) {
-                end -= rhs.size;
+
+        const auto remove_size = remove_str.size;
+        const auto* const remove_data = remove_str.data;
+        while (p - begin >= remove_size) {
+            if (memcmp(p - remove_size, remove_data, remove_size) == 0) {
+                p -= remove_str.size;
             } else {
                 break;
             }
         }
-        return StringRef(str.data + begin, end - begin + 1);
+        return p;
     }
 
-    static StringRef ltrim(const StringRef& str, const StringRef& rhs) {
-        if (str.size == 0 || rhs.size == 0) {
-            return str;
+    template <bool trim_single>
+    static inline const unsigned char* ltrim(const unsigned char* begin, const unsigned char* end,
+                                             const StringRef& remove_str) {
+        if (remove_str.size == 0) {
+            return begin;
         }
-        if (str.size == 1) {
-            auto begin = 0;
-            auto end = str.size - 1;
-            const char blank = rhs.data[0];
-#if defined(__SSE2__) || defined(__aarch64__)
-            const auto pattern = _mm_set1_epi8(blank);
-            while (end - begin + 1 >= REGISTER_SIZE) {
-                const auto v_haystack =
-                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(str.data + begin));
-                const auto v_against_pattern = _mm_cmpeq_epi8(v_haystack, pattern);
-                const auto mask = _mm_movemask_epi8(v_against_pattern) ^ 0xffff;
-                /// zero means not found
-                if (mask == 0) {
-                    begin += REGISTER_SIZE;
-                } else {
-                    const auto offset = __builtin_ctz(mask);
-                    begin += offset;
-                    return StringRef(str.data + begin, end - begin + 1);
+        const auto* p = begin;
+
+        if constexpr (trim_single) {
+            const auto ch = remove_str.data[0];
+#if defined(__AVX2__)
+            constexpr auto AVX2_BYTES = sizeof(__m256i);
+            const auto size = end - begin;
+            const auto* const avx2_end = begin + size / AVX2_BYTES * AVX2_BYTES;
+            const auto spaces = _mm256_set1_epi8(ch);
+            for (; p < avx2_end; p += AVX2_BYTES) {
+                uint32_t masks = _mm256_movemask_epi8(
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256((__m256i*)p), spaces));
+                if ((~masks)) {
+                    break;
+                }
+            }
+#elif defined(__ARM_FEATURE_SVE)
+            const auto size = static_cast<size_t>(end - begin);
+            const size_t vl = svcntb();
+            if (size >= vl) {
+                const auto* const sve_end = begin + (size / vl) * vl;
+                svbool_t pg = svptrue_b8();
+                for (; p < sve_end; p += vl) {
+                    svuint8_t v = svld1_u8(pg, p);
+                    svbool_t eq = svcmpne_n_u8(pg, v, static_cast<uint8_t>(ch));
+                    if (svptest_any(pg, eq)) {
+                        break;
+                    }
                 }
             }
 #endif
-            while (begin <= end && str.data[begin] == blank) {
-                ++begin;
+            for (; p < end && *p == static_cast<uint8_t>(ch); ++p) {
             }
-            return StringRef(str.data + begin, end - begin + 1);
+            return p;
         }
-        auto begin = 0;
-        auto end = str.size - 1;
-        const auto rhs_size = rhs.size;
-        while (end - begin + 1 >= rhs_size) {
-            if (memcmp(str.data + begin, rhs.data, rhs_size) == 0) {
-                begin += rhs.size;
+
+        const auto remove_size = remove_str.size;
+        const auto* const remove_data = remove_str.data;
+        while (end - p >= remove_size) {
+            if (memcmp(p, remove_data, remove_size) == 0) {
+                p += remove_str.size;
             } else {
                 break;
             }
         }
-        return StringRef(str.data + begin, end - begin + 1);
+        return p;
     }
 
-    static StringRef trim(const StringRef& str, const StringRef& rhs) {
-        if (str.size == 0 || rhs.size == 0) {
-            return str;
+    // Iterate a UTF-8 string without exceeding a given length n.
+    // The function returns two values:
+    // the first represents the byte length traversed, and the second represents the char length traversed.
+    static inline std::pair<size_t, size_t> iterate_utf8_with_limit_length(const char* begin,
+                                                                           const char* end,
+                                                                           size_t n) {
+        const char* p = begin;
+        int char_size = 0;
+
+        size_t i = 0;
+        for (; i < n && p < end; ++i, p += char_size) {
+            char_size = UTF8_BYTE_LENGTH[static_cast<uint8_t>(*p)];
         }
-        return rtrim(ltrim(str, rhs), rhs);
+
+        return {p - begin, i};
     }
 
     // Gcc will do auto simd in this function
+    // if input empty, return true
     static bool is_ascii(const StringRef& str) {
-        char or_code = 0;
-        for (size_t i = 0; i < str.size; i++) {
-            or_code |= str.data[i];
-        }
-        return !(or_code & 0x80);
+#ifdef __AVX2__
+        return validate_ascii_fast_avx(str.data, str.size);
+#elif defined(__ARM_FEATURE_SVE)
+        return validate_ascii_fast_sve(str.data, str.size);
+#endif
+        return validate_ascii_fast(str.data, str.size);
     }
 
-    static void reverse(const StringRef& str, StringRef dst) {
+    static void reverse(const StringRef& str, std::string* dst) {
         if (is_ascii(str)) {
             int64_t begin = 0;
             int64_t end = str.size;
-            int64_t result_end = dst.size - 1;
+            int64_t result_end = dst->size() - 1;
 
             // auto SIMD here
-            auto* __restrict l = const_cast<char*>(dst.data);
+            auto* __restrict l = dst->data();
             auto* __restrict r = str.data;
             for (; begin < end; ++begin, --result_end) {
                 l[result_end] = r[begin];
             }
         } else {
-            char* dst_data = const_cast<char*>(dst.data);
+            char* dst_data = dst->data();
             for (size_t i = 0, char_size = 0; i < str.size; i += char_size) {
                 char_size = UTF8_BYTE_LENGTH[(unsigned char)(str.data)[i]];
                 // there exists occasion where the last character is an illegal UTF-8 one which returns
@@ -260,7 +292,7 @@ public:
         auto src_str_end = src_str + length;
 
 #if defined(__SSE2__) || defined(__aarch64__)
-        constexpr auto step = sizeof(uint64);
+        constexpr auto step = sizeof(uint64_t);
         if (src_str + step < src_str_end) {
             const auto hex_map = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hex_table));
             const auto mask_map = _mm_set1_epi8(0x0F);
@@ -314,6 +346,21 @@ public:
         return char_len;
     }
 
+    static inline void get_utf8_char_offsets(const StringRef& ref, std::vector<size_t>& offsets) {
+        offsets.clear();
+        offsets.reserve(ref.size);
+        get_char_len(ref.data, ref.size, offsets);
+    }
+
+    static inline bool utf8_char_equal(const StringRef& left, size_t left_off, size_t left_next,
+                                       const StringRef& right, size_t right_off,
+                                       size_t right_next) {
+        const size_t left_len = left_next - left_off;
+        const size_t right_len = right_next - right_off;
+        return left_len == right_len &&
+               std::memcmp(left.data + left_off, right.data + right_off, left_len) == 0;
+    }
+
     // utf8-encoding:
     // - 1-byte: 0xxx_xxxx;
     // - 2-byte: 110x_xxxx 10xx_xxxx;
@@ -323,8 +370,11 @@ public:
     // is to say, counting bytes which do not match 10xx_xxxx pattern.
     // All 0xxx_xxxx, 110x_xxxx, 1110_xxxx and 1111_0xxx are greater than 1011_1111 when use int8_t arithmetic,
     // so just count bytes greater than 1011_1111 in a byte string as the result of utf8_length.
-    static inline size_t get_char_len(const char* src, size_t len) {
-        size_t char_len = 0;
+    // get_char_len is used to return the UTF-8 length of a string.
+    // The return value will never exceed len.
+    template <typename T>
+    static inline T get_char_len(const char* src, T len) {
+        T char_len = 0;
         const char* p = src;
         const char* end = p + len;
 #if defined(__SSE2__) || defined(__aarch64__)

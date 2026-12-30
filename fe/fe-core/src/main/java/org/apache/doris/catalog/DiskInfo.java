@@ -18,20 +18,13 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.Config;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
-import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
-
-public class DiskInfo implements Writable {
+public class DiskInfo {
     private static final Logger LOG = LogManager.getLogger(DiskInfo.class);
 
     public enum DiskState {
@@ -151,6 +144,10 @@ public class DiskInfo implements Writable {
         return pathHash != 0;
     }
 
+    public boolean isAlive() {
+        return state == DiskState.ONLINE;
+    }
+
     public boolean isStorageMediumMatch(TStorageMedium storageMedium) {
         return this.storageMedium == storageMedium;
     }
@@ -169,8 +166,10 @@ public class DiskInfo implements Writable {
      *      floodStage threshold means a loosely limit, and we use 'AND' to give a more loosely limit.
      */
     public boolean exceedLimit(boolean floodStage) {
-        LOG.debug("flood stage: {}, diskAvailableCapacityB: {}, totalCapacityB: {}",
-                floodStage, diskAvailableCapacityB, totalCapacityB);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("flood stage: {}, diskAvailableCapacityB: {}, totalCapacityB: {}",
+                    floodStage, diskAvailableCapacityB, totalCapacityB);
+        }
         if (floodStage) {
             return diskAvailableCapacityB < Config.storage_flood_stage_left_capacity_bytes
                 && this.getUsedPct() > (Config.storage_flood_stage_usage_percent / 100.0);
@@ -186,16 +185,5 @@ public class DiskInfo implements Writable {
                 + ", dataUsedCapacityB=" + dataUsedCapacityB + ", trashUsedCapacityB=" + trashUsedCapacityB
                 + ", diskAvailableCapacityB=" + diskAvailableCapacityB + ", state=" + state
                 + ", medium: " + storageMedium + "]";
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        String json = GsonUtils.GSON.toJson(this);
-        Text.writeString(out, json);
-    }
-
-    public static DiskInfo read(DataInput in) throws IOException {
-        String json = Text.readString(in);
-        return GsonUtils.GSON.fromJson(json, DiskInfo.class);
     }
 }

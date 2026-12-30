@@ -22,9 +22,11 @@ import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTableSink;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.qe.ConnectContext;
@@ -36,7 +38,12 @@ public class AddDefaultLimit extends DefaultPlanRewriter<StatementContext> imple
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
-        return plan.accept(this, jobContext.getCascadesContext().getStatementContext());
+        StatementContext statementContext = jobContext.getCascadesContext().getStatementContext();
+        ConnectContext ctx = jobContext.getCascadesContext().getConnectContext();
+        if (ctx == null || !ctx.getState().isQuery() || statementContext.isShowQuery()) {
+            return plan;
+        }
+        return plan.accept(this, statementContext);
     }
 
     @Override
@@ -52,11 +59,21 @@ public class AddDefaultLimit extends DefaultPlanRewriter<StatementContext> imple
         return plan;
     }
 
+    @Override
+    public Plan visitLogicalTableSink(LogicalTableSink<? extends Plan> logicalTableSink, StatementContext context) {
+        return logicalTableSink;
+    }
+
     // should add limit under anchor to keep optimize opportunity
     @Override
     public Plan visitLogicalCTEAnchor(LogicalCTEAnchor<? extends Plan, ? extends Plan> cteAnchor,
             StatementContext context) {
-        return cteAnchor.withChildren(cteAnchor.child(0), cteAnchor.child(1));
+        return cteAnchor.withChildren(cteAnchor.child(0), cteAnchor.child(1).accept(this, context));
+    }
+
+    @Override
+    public Plan visitLogicalCTEProducer(LogicalCTEProducer<? extends Plan> cteProducer, StatementContext context) {
+        return super.visit(cteProducer, context);
     }
 
     // we should keep that sink node is the top node of the plan tree.

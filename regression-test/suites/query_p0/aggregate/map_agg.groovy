@@ -30,8 +30,7 @@ suite("map_agg") {
         "replication_allocation" = "tag.location.default: 1",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
      """
 
@@ -63,13 +62,12 @@ suite("map_agg") {
           ) ENGINE=OLAP
           DUPLICATE KEY(`id`)
           COMMENT 'OLAP'
-          DISTRIBUTED BY HASH(`id`) BUCKETS 2
+          DISTRIBUTED BY HASH(`id`) BUCKETS 10
           PROPERTIES (
           "replication_allocation" = "tag.location.default: 1",
           "storage_format" = "V2",
           "light_schema_change" = "true",
-          "disable_auto_compaction" = "false",
-          "enable_single_replica_compaction" = "false"
+          "disable_auto_compaction" = "false"
           );
      """
     sql """
@@ -105,8 +103,7 @@ suite("map_agg") {
         "replication_allocation" = "tag.location.default: 1",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
       """
 
@@ -143,8 +140,7 @@ suite("map_agg") {
          "replication_allocation" = "tag.location.default: 1",
          "storage_format" = "V2",
          "light_schema_change" = "true",
-         "disable_auto_compaction" = "false",
-         "enable_single_replica_compaction" = "false"
+         "disable_auto_compaction" = "false"
          );
     """
 
@@ -279,4 +275,139 @@ suite("map_agg") {
             select userid, map_agg(subject,score) as map from test_map_agg_score group by userid
         ) a order by userid;
     """
- }
+
+    sql "DROP TABLE IF EXISTS test_map_agg_multi;"
+    sql """
+        create table test_map_agg_multi (
+            data_time bigint,
+            mil int,
+            vin string,
+            car_type string,
+            month string,
+            day string
+        ) engine=olap
+        distributed by hash(data_time) buckets 10
+        properties("replication_num" = "1");
+    """
+    sql """
+        insert into test_map_agg_multi values (1, 1, 'abc', 'bc', '01', '01'), (2, 2, 'abc', 'bc', '01', '01');
+    """
+
+    qt_multi """
+        select
+            m1['1']
+            , m2['2']
+        from (
+            select
+                vin
+                , car_type
+                , map_agg(ts, mile) m1
+                , map_agg(mile, ts) m2
+            from (
+                 select
+                    vin
+                    , car_type
+                    , data_time as ts
+                    , mil as mile, month
+                    , day from test_map_agg_multi
+            )a
+            group by
+               car_type
+               , vin
+               , month
+               , day
+        ) t order by 1, 2;
+    """
+
+    sql "DROP TABLE IF EXISTS `test_map_agg_2`;"
+    sql """
+        CREATE TABLE `test_map_agg_2` (
+        `k1` int NULL,
+        `k2` int NULL,
+        `v1` text NULL,
+        `v2` text NULL
+        ) ENGINE=OLAP
+        DUPLICATE KEY(`k1`, `k2`)
+        DISTRIBUTED BY HASH(`k1`) BUCKETS 4
+        PROPERTIES ( 'replication_num' = '1');
+    """
+
+    sql """
+        insert into `test_map_agg_2` values
+            (    3 ,    1 , 'k'    , 'j'    ),
+            (    3 ,    2 , 'a'    , 'a3'   ),
+            (    5 ,    2 , 'a'    , 'a5'   ),
+            (    1 ,    1 , 'ee'   , 'nn'   ),
+            (    1 ,    1 , 'a'    , 'b'    ),
+            (    1 ,    2 , 'a'    , 'b'    ),
+            (    1 ,    3 , 'c'    , 'c'    ),
+            (    1 ,    3 , null   , '3'    ),
+            (    2 ,    1 , 'e'    , 'f'    ),
+            (    2 ,    2 , 'a'    , 'a2'   ),
+            (    4 ,    2 , 'b'    , 'bddd' ),
+            (    4 ,    2 , null   , '2'    ),
+            (    6 ,    6 , null   , null   );
+    """
+
+    sql "set experimental_ignore_storage_data_distribution = 0;"
+    qt_test_dumplicate "select k2, m['b'] from (select k2, map_agg(v1, v2) m from `test_map_agg_2` group  by k2) a order by k2;"
+
+    qt_test_null "select k2, m[null] from (select k2, map_agg(v1, v2) m from `test_map_agg_2` group  by k2) a order by k2;"
+
+    sql "DROP TABLE IF EXISTS `test_map_agg_datetime`;"
+    sql """
+        CREATE TABLE `test_map_agg_datetime` (
+        `k1` int NULL,
+        `v1` date NULL,
+        `v2` datetime NULL,
+        `v3` text NULL
+        ) ENGINE=OLAP
+        DUPLICATE KEY(`k1`)
+        DISTRIBUTED BY HASH(`k1`) BUCKETS 1
+        PROPERTIES ( 'replication_num' = '1');
+    """
+
+    sql """
+        insert into `test_map_agg_datetime` values
+            ( 1 , '2012-01-02'    , '2012-01-02 01:01:01'    , 'j'    ),
+            ( 1 , '2012-02-02'    , '2012-01-07 22:01:01'    , 'a3'   ),
+            ( 1 , '2012-03-02'    , '2012-03-02 01:01:01'    , 'a5'   ),
+            ( 2 , '2012-01-02'    , '2012-03-02 01:01:01'    , 'ee'   ),
+            ( 2 , null            , null                     , 'a'    ),
+            ( 2 , '2012-01-02'    , '2012-01-07 22:01:01'    , 'a'    ),
+            ( 3 , '2012-07-02'    , '2012-01-07 22:01:01'    , 'c'    ),
+            ( 3 , null            , '2012-03-02 01:01:01'    , '3'    ),
+            ( 3 , '2012-08-02'    , null                     , 'e'    ),
+            ( 4 , '2012-01-02'    , '2012-01-02 01:01:01'    , 'a'    ),
+            ( 4 , '2012-04-02'    , '2012-03-02 01:01:01'    , 'b'    ),
+            ( 4 , null            , '2012-03-04 01:01:01'    , '2'    ),
+            ( 4 , null            , '2012-01-07 22:01:01'    , null   );
+    """
+
+    qt_test_datetimev2 """
+        select
+            k1
+            , m1[cast('2012-01-02' as date)] v1
+            , m1[cast('2012-02-02' as date)] v2
+            , m1[cast('2012-04-02' as date)] v3
+            , m2[cast('2012-03-02 01:01:01' as datetime)] v4
+            , m2[cast('2012-03-02 01:01:01' as datetime)] v5
+            , m2[cast('2012-01-07 22:01:01' as datetime)] v6
+            , m3[time(cast('2012-03-02 01:01:01' as datetime))] v7
+            , m3[time(cast('2012-01-07 22:01:01' as datetime))] v8
+        from (
+            select
+                k1
+                , map_agg(`v1`, `v3`) m1
+                , map_agg(`v2`, `v3`) m2
+                , map_agg(time(`v2`), `v3`) m3
+            from `test_map_agg_datetime` 
+            group  by k1
+        ) a order by k1; 
+    """
+
+    test {
+        sql "select map_agg_v1(`v1`, `v3`) from `test_map_agg_datetime`"
+        exception "Can not found function 'map_agg_v1'"
+    }
+}

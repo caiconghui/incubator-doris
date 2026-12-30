@@ -20,25 +20,21 @@
 
 #include "util/os_util.h"
 
+#include <absl/strings/numbers.h>
+#include <absl/strings/str_split.h>
 #include <fcntl.h>
 #include <glog/logging.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
-#include <algorithm>
+#include <fstream>
 #include <string>
 #include <vector>
 
-#include "gutil/macros.h"
-#include "gutil/strings/numbers.h"
-#include "gutil/strings/split.h"
-#include "gutil/strings/substitute.h"
-#include "io/fs/local_file_system.h"
+#include "common/macros.h"
 
 using std::string;
 using std::vector;
-using strings::Split;
-using strings::Substitute;
 
 namespace doris {
 
@@ -76,20 +72,20 @@ Status parse_stat(const std::string& buffer, std::string* name, ThreadStats* sta
     }
     string extracted_name = buffer.substr(open_paren + 1, close_paren - (open_paren + 1));
     string rest = buffer.substr(close_paren + 2);
-    std::vector<string> splits = Split(rest, " ", strings::SkipEmpty());
+    std::vector<string> splits = absl::StrSplit(rest, " ", absl::SkipEmpty());
     if (splits.size() < kMaxOffset) {
         return Status::IOError("Unrecognised /proc format");
     }
 
     int64_t tmp;
-    if (safe_strto64(splits[kUserTicks], &tmp)) {
-        stats->user_ns = tmp * (1e9 / kTicksPerSec);
+    if (absl::SimpleAtoi(splits[kUserTicks], &tmp)) {
+        stats->user_ns = int64_t(tmp * (1e9 / kTicksPerSec));
     }
-    if (safe_strto64(splits[kKernelTicks], &tmp)) {
-        stats->kernel_ns = tmp * (1e9 / kTicksPerSec);
+    if (absl::SimpleAtoi(splits[kKernelTicks], &tmp)) {
+        stats->kernel_ns = int64_t(tmp * (1e9 / kTicksPerSec));
     }
-    if (safe_strto64(splits[kIoWait], &tmp)) {
-        stats->iowait_ns = tmp * (1e9 / kTicksPerSec);
+    if (absl::SimpleAtoi(splits[kIoWait], &tmp)) {
+        stats->iowait_ns = int64_t(tmp * (1e9 / kTicksPerSec));
     }
     if (name != nullptr) {
         *name = extracted_name;
@@ -103,8 +99,17 @@ Status get_thread_stats(int64_t tid, ThreadStats* stats) {
         return Status::NotSupported("ThreadStats not supported");
     }
     std::string buf;
-    RETURN_IF_ERROR(io::global_local_filesystem()->read_file_to_string(
-            strings::Substitute("/proc/self/task/$0/stat", tid), &buf));
+    auto path = fmt::format("/proc/self/task/{}/stat", tid);
+    std::ifstream file(path);
+    if (file.is_open()) {
+        std::ostringstream oss;
+        oss << file.rdbuf();
+        buf = oss.str();
+        file.close();
+    } else {
+        return Status::InternalError("failed to open {}: {}", path, std::strerror(errno));
+    }
+
     return parse_stat(buf, nullptr, stats);
 }
 void disable_core_dumps() {

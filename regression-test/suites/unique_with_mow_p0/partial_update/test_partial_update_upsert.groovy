@@ -24,7 +24,7 @@ suite("test_partial_update_upsert", "p0") {
     for (def use_row_store : [false, true]) {
         logger.info("current params: use_row_store: ${use_row_store}")
 
-        connect(user = context.config.jdbcUser, password = context.config.jdbcPassword, url = context.config.jdbcUrl) {
+        connect( context.config.jdbcUser, context.config.jdbcPassword, context.config.jdbcUrl) {
             sql "use ${db};"
 
             def tableName = "test_partial_update_upsert1"
@@ -45,7 +45,6 @@ suite("test_partial_update_upsert", "p0") {
                         "enable_unique_key_merge_on_write" = "true", 
                         "light_schema_change" = "true", 
                         "disable_auto_compaction" = "false", 
-                        "enable_single_replica_compaction" = "false",
                         "store_row_column" = "${use_row_store}"); """
             sql """insert into ${tableName} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
             qt_sql """select * from ${tableName} order by id;"""
@@ -78,13 +77,12 @@ suite("test_partial_update_upsert", "p0") {
                         `last_access_time` datetime NULL 
                     ) ENGINE = OLAP UNIQUE KEY(`id`) 
                     COMMENT 'OLAP' DISTRIBUTED BY HASH(`id`) 
-                    BUCKETS AUTO PROPERTIES ( 
+                    BUCKETS 1 PROPERTIES ( 
                         "replication_allocation" = "tag.location.default: 1", 
                         "storage_format" = "V2", 
                         "enable_unique_key_merge_on_write" = "true", 
                         "light_schema_change" = "true", 
                         "disable_auto_compaction" = "false", 
-                        "enable_single_replica_compaction" = "false",
                         "store_row_column" = "${use_row_store}"); """
             sql """insert into ${tableName2} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
             qt_sql """select * from ${tableName2} order by id;"""
@@ -95,7 +93,7 @@ suite("test_partial_update_upsert", "p0") {
                 set 'format', 'csv'
                 set 'partial_columns', 'true'
                 set 'columns', 'id,balance,last_access_time'
-                set 'strict_mode', 'true'
+                set 'partial_update_new_key_behavior', 'ERROR'
 
                 file 'upsert.csv'
                 time 10000 // limit inflight 10s
@@ -104,6 +102,7 @@ suite("test_partial_update_upsert", "p0") {
                     assertTrue(exception == null)
                     def json = parseJson(result)
                     assertEquals("fail", json.Status.toLowerCase())
+                    assertTrue(json.Message.toString().contains("[E-7003]Can't append new rows in partial update when partial_update_new_key_behavior is ERROR"))
                 }
             }
             sql "sync"

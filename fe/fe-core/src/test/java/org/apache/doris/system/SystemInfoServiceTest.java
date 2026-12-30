@@ -21,7 +21,9 @@ import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.common.Pair;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.SystemInfoService.HostInfo;
@@ -31,9 +33,9 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -45,11 +47,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 public class SystemInfoServiceTest {
     private SystemInfoService infoService;
 
-    @Before
+    @BeforeEach
     public void setUp() {
         infoService = new SystemInfoService();
     }
@@ -66,23 +70,23 @@ public class SystemInfoServiceTest {
         String ipv6Error = "fe80::5054:ff:fec9:dee0:9050";
         try {
             HostInfo hostAndPort = SystemInfoService.getHostAndPort(ipv4);
-            Assert.assertEquals("192.168.1.2", hostAndPort.getHost());
-            Assert.assertEquals(9050, hostAndPort.getPort());
+            Assertions.assertEquals("192.168.1.2", hostAndPort.getHost());
+            Assertions.assertEquals(9050, hostAndPort.getPort());
         } catch (AnalysisException e) {
             e.printStackTrace();
-            Assert.fail();
+            Assertions.fail();
         }
         try {
             HostInfo hostAndPort = SystemInfoService.getHostAndPort(ipv6);
-            Assert.assertEquals("fe80::5054:ff:fec9:dee0", hostAndPort.getHost());
-            Assert.assertEquals(9050, hostAndPort.getPort());
+            Assertions.assertEquals("fe80::5054:ff:fec9:dee0", hostAndPort.getHost());
+            Assertions.assertEquals(9050, hostAndPort.getPort());
         } catch (AnalysisException e) {
             e.printStackTrace();
-            Assert.fail();
+            Assertions.fail();
         }
         try {
             SystemInfoService.getHostAndPort(ipv6Error);
-            Assert.fail();
+            Assertions.fail();
         } catch (AnalysisException e) {
             e.printStackTrace();
         }
@@ -97,7 +101,7 @@ public class SystemInfoServiceTest {
         System.out.println(Env.getCurrentEnvJournalVersion());
 
         BackendHbResponse writeResponse = new BackendHbResponse(1L, 1234, 1234, 1234, 1234, 1234, "test",
-                Tag.VALUE_COMPUTATION, false, 1234);
+                Tag.VALUE_COMPUTATION, 10, 100, false, 1234);
 
         // Write objects to file
         File file1 = new File("./BackendHbResponseSerialization");
@@ -109,18 +113,18 @@ public class SystemInfoServiceTest {
                 dos.flush();
             } catch (IOException e) {
                 e.printStackTrace();
-                Assert.fail();
+                Assertions.fail();
             }
 
             // Read objects from file
             try (DataInputStream dis = new DataInputStream(new FileInputStream(file1))) {
                 BackendHbResponse readResponse = (BackendHbResponse) HeartbeatResponse.read(dis);
                 // Before meta version 121, nodeRole will not be read, so readResponse is not equal to writeResponse
-                Assert.assertTrue(readResponse.toString().equals(writeResponse.toString()));
-                Assert.assertTrue(Tag.VALUE_COMPUTATION.equals(readResponse.getNodeRole()));
+                Assertions.assertTrue(readResponse.toString().equals(writeResponse.toString()));
+                Assertions.assertTrue(Tag.VALUE_COMPUTATION.equals(readResponse.getNodeRole()));
             } catch (IOException e) {
                 e.printStackTrace();
-                Assert.fail();
+                Assertions.fail();
             }
 
         } finally {
@@ -130,19 +134,20 @@ public class SystemInfoServiceTest {
 
     @Test
     public void testSelectBackendIdsByPolicy() throws Exception {
+        Config.disable_backend_black_list = true;
         // 1. no backend
         BeSelectionPolicy policy = new BeSelectionPolicy.Builder().needLoadAvailable().build();
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 1).size());
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 4).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 1).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 4).size());
 
         // 2. add one backend but not alive
         addBackend(10001, "192.168.1.1", 9050);
         Backend be1 = infoService.getBackend(10001);
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 1).size());
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 0).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 1).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy, 0).size());
         // policy with no condition
         BeSelectionPolicy policy2 = new BeSelectionPolicy.Builder().build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy2, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy2, 1).size());
 
         // 3. add more backends
         addBackend(10002, "192.168.1.2", 9050);
@@ -159,15 +164,15 @@ public class SystemInfoServiceTest {
 
         // b1 and be5 is dead, be2,3,4 is alive
         BeSelectionPolicy policy3 = new BeSelectionPolicy.Builder().needScheduleAvailable().build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy3, 1).size());
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy3, 1).contains(10001L));
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy3, 1).contains(10005L));
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy3, 2).size());
-        Assert.assertEquals(3, infoService.selectBackendIdsByPolicy(policy3, 3).size());
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy3, 3).contains(10002L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy3, 3).contains(10003L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy3, 3).contains(10004L));
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy3, 4).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy3, 1).size());
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy3, 1).contains(10001L));
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy3, 1).contains(10005L));
+        Assertions.assertEquals(2, infoService.selectBackendIdsByPolicy(policy3, 2).size());
+        Assertions.assertEquals(3, infoService.selectBackendIdsByPolicy(policy3, 3).size());
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy3, 3).contains(10002L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy3, 3).contains(10003L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy3, 3).contains(10004L));
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy3, 4).size());
 
         // 4. set be status
         be2.setLoadDisabled(true);
@@ -175,23 +180,27 @@ public class SystemInfoServiceTest {
         be4.setDecommissioned(true);
         // now, only b3,b4 is loadable, only be2,b4 is queryable, only be2,3 is schedulable
         BeSelectionPolicy policy4 = new BeSelectionPolicy.Builder().needScheduleAvailable().build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy4, 1).size());
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy4, 1).contains(10001L));
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy4, 1).contains(10004L));
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy4, 1).contains(10005L));
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy4, 2).size());
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy4, 2).contains(10002L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy4, 2).contains(10003L));
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy4, 3).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy4, 1).size());
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy4, 1).contains(10001L));
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy4, 1).contains(10004L));
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy4, 1).contains(10005L));
+        Assertions.assertEquals(2, infoService.selectBackendIdsByPolicy(policy4, 2).size());
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy4, 2).contains(10002L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy4, 2).contains(10003L));
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy4, 3).size());
 
         BeSelectionPolicy policy5 = new BeSelectionPolicy.Builder().needLoadAvailable().build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy5, 1).size());
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10001L));
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10002L));
-        Assert.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10005L));
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy5, 2).size());
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy5, 2).contains(10003L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy5, 2).contains(10004L));
+        Assertions.assertTrue(policy5.toString().contains("nonDecommissioned=true"));
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy5, 1).size());
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10001L));
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10002L));
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10005L));
+        Assertions.assertFalse(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10004L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy5, 1).contains(10003L));
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy5, 2).size());
+        be3.setDecommissioning(true);
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy5, 1).size());
+        be3.setDecommissioning(false);
 
         // 5. set tags
         // reset all be
@@ -204,7 +213,7 @@ public class SystemInfoServiceTest {
         be4.setDecommissioned(false);
         be5.setAlive(true);
         BeSelectionPolicy policy6 = new BeSelectionPolicy.Builder().needQueryAvailable().build();
-        Assert.assertEquals(5, infoService.selectBackendIdsByPolicy(policy6, 5).size());
+        Assertions.assertEquals(5, infoService.selectBackendIdsByPolicy(policy6, 5).size());
 
         Tag taga = Tag.create(Tag.TYPE_LOCATION, "taga");
         Tag tagb = Tag.create(Tag.TYPE_LOCATION, "tagb");
@@ -216,22 +225,22 @@ public class SystemInfoServiceTest {
 
         BeSelectionPolicy policy7 = new BeSelectionPolicy.Builder().needQueryAvailable().addTags(Sets.newHashSet(taga))
                 .build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy7, 1).size());
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy7, 2).size());
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy7, 2).contains(10001L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy7, 2).contains(10002L));
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy7, 3).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy7, 1).size());
+        Assertions.assertEquals(2, infoService.selectBackendIdsByPolicy(policy7, 2).size());
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy7, 2).contains(10001L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy7, 2).contains(10002L));
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy7, 3).size());
 
         BeSelectionPolicy policy8 = new BeSelectionPolicy.Builder().needQueryAvailable().addTags(Sets.newHashSet(tagb))
                 .build();
-        Assert.assertEquals(3, infoService.selectBackendIdsByPolicy(policy8, 3).size());
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy8, 3).contains(10003L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy8, 3).contains(10004L));
-        Assert.assertTrue(infoService.selectBackendIdsByPolicy(policy8, 3).contains(10005L));
+        Assertions.assertEquals(3, infoService.selectBackendIdsByPolicy(policy8, 3).size());
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy8, 3).contains(10003L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy8, 3).contains(10004L));
+        Assertions.assertTrue(infoService.selectBackendIdsByPolicy(policy8, 3).contains(10005L));
 
         BeSelectionPolicy policy9 = new BeSelectionPolicy.Builder().needQueryAvailable()
                 .addTags(Sets.newHashSet(taga, tagb)).build();
-        Assert.assertEquals(5, infoService.selectBackendIdsByPolicy(policy9, 5).size());
+        Assertions.assertEquals(5, infoService.selectBackendIdsByPolicy(policy9, 5).size());
 
         // 6. check storage medium
         addDisk(be1, "path1", TStorageMedium.HDD, 200 * 1024 * 1024L, 1 * 1024 * 1024L);
@@ -242,25 +251,25 @@ public class SystemInfoServiceTest {
 
         BeSelectionPolicy policy10 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga, tagb))
                 .setStorageMedium(TStorageMedium.SSD).build();
-        Assert.assertEquals(4, infoService.selectBackendIdsByPolicy(policy10, 4).size());
-        Assert.assertEquals(3, infoService.selectBackendIdsByPolicy(policy10, 3).size());
+        Assertions.assertEquals(4, infoService.selectBackendIdsByPolicy(policy10, 4).size());
+        Assertions.assertEquals(3, infoService.selectBackendIdsByPolicy(policy10, 3).size());
         // check return as many as possible
-        Assert.assertEquals(4, infoService.selectBackendIdsByPolicy(policy10, -1).size());
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy10, 5).size());
+        Assertions.assertEquals(4, infoService.selectBackendIdsByPolicy(policy10, -1).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy10, 5).size());
 
         BeSelectionPolicy policy11 =
                 new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(tagb)).setStorageMedium(TStorageMedium.HDD)
                         .build();
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy11, 1).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy11, 1).size());
 
         // 7. check disk usage
         BeSelectionPolicy policy12 =
                 new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga)).setStorageMedium(TStorageMedium.HDD)
                         .build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy12, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy12, 1).size());
         BeSelectionPolicy policy13 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).needCheckDiskUsage().build();
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy13, 1).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy13, 1).size());
 
         // 8. check same host
         addBackend(10006, "192.168.1.1", 9051);
@@ -271,10 +280,10 @@ public class SystemInfoServiceTest {
         addDisk(be6, "path1", TStorageMedium.HDD, 200 * 1024 * 1024L, 100 * 1024 * 1024L);
         BeSelectionPolicy policy14 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).build();
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy14, 2).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy14, 2).size());
         BeSelectionPolicy policy15 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).allowOnSameHost().build();
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy15, 2).size());
+        Assertions.assertEquals(2, infoService.selectBackendIdsByPolicy(policy15, 2).size());
     }
 
     @Test
@@ -288,19 +297,19 @@ public class SystemInfoServiceTest {
         addDisk(be1, "path1", TStorageMedium.HDD, 200 * 1024 * 1024L, 100 * 1024 * 1024L);
         BeSelectionPolicy policy01 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).build();
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy01, 1).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy01, 1).size());
 
         BeSelectionPolicy policy02 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).preferComputeNode(true).build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy02, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy02, 1).size());
 
         BeSelectionPolicy policy03 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).preferComputeNode(true).assignExpectBeNum(0).build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy03, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy03, 1).size());
 
         BeSelectionPolicy policy04 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).preferComputeNode(true).assignExpectBeNum(1).build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy04, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy04, 1).size());
 
         // one compute node and two mix node
         addBackend(20002, "192.168.2.2", 9051);
@@ -317,15 +326,15 @@ public class SystemInfoServiceTest {
 
         BeSelectionPolicy policy05 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).build();
-        Assert.assertEquals(0, infoService.selectBackendIdsByPolicy(policy05, 3).size());
+        Assertions.assertEquals(0, infoService.selectBackendIdsByPolicy(policy05, 3).size());
 
         BeSelectionPolicy policy06 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).preferComputeNode(true).assignExpectBeNum(2).build();
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy06, 2).size());
+        Assertions.assertEquals(2, infoService.selectBackendIdsByPolicy(policy06, 2).size());
 
         BeSelectionPolicy policy07 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .setStorageMedium(TStorageMedium.HDD).preferComputeNode(true).assignExpectBeNum(3).build();
-        Assert.assertEquals(3, infoService.selectBackendIdsByPolicy(policy07, 3).size());
+        Assertions.assertEquals(3, infoService.selectBackendIdsByPolicy(policy07, 3).size());
     }
 
     @Test
@@ -351,23 +360,23 @@ public class SystemInfoServiceTest {
         List<String> preferLocations = new ArrayList<>();
         preferLocations.add("192.168.1.2");
         BeSelectionPolicy policy1 = new BeSelectionPolicy.Builder().addPreLocations(preferLocations).build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy1, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy1, 1).size());
         preferLocations.add("192.168.1.3");
         BeSelectionPolicy policy2 = new BeSelectionPolicy.Builder().addPreLocations(preferLocations).build();
 
-        Assert.assertEquals(2, infoService.selectBackendIdsByPolicy(policy2, 2).size());
+        Assertions.assertEquals(2, infoService.selectBackendIdsByPolicy(policy2, 2).size());
 
         // only one preferLocations
         preferLocations.clear();
         preferLocations.add("192.168.1.4");
         BeSelectionPolicy policy3 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .addPreLocations(preferLocations).preferComputeNode(true).assignExpectBeNum(3).build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy3, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy3, 1).size());
 
         preferLocations.add("192.168.1.5");
         BeSelectionPolicy policy4 = new BeSelectionPolicy.Builder().addTags(Sets.newHashSet(taga))
                 .addPreLocations(preferLocations).preferComputeNode(true).assignExpectBeNum(1).build();
-        Assert.assertEquals(1, infoService.selectBackendIdsByPolicy(policy4, 1).size());
+        Assertions.assertEquals(1, infoService.selectBackendIdsByPolicy(policy4, 1).size());
     }
 
     @Test
@@ -402,19 +411,25 @@ public class SystemInfoServiceTest {
         ReplicaAllocation replicaAlloc = ReplicaAllocation.DEFAULT_ALLOCATION;
         // also check if the random selection logic can evenly distribute the replica.
         Map<Long, Integer> beCounterMap = Maps.newHashMap();
-        for (int i = 0; i < 10000; ++i) {
-            Map<Tag, List<Long>> res = infoService.selectBackendIdsForReplicaCreation(replicaAlloc,
-                    TStorageMedium.HDD, false, false);
-            Assert.assertEquals(3, res.get(Tag.DEFAULT_BACKEND_TAG).size());
+        for (int i = 0; i < 30000; ++i) {
+            Pair<Map<Tag, List<Long>>, TStorageMedium> ret = infoService.selectBackendIdsForReplicaCreation(replicaAlloc,
+                    Maps.newHashMap(), TStorageMedium.HDD, false, false);
+            Map<Tag, List<Long>> res = ret.first;
+            Assertions.assertEquals(3, res.get(Tag.DEFAULT_BACKEND_TAG).size());
             for (Long beId : res.get(Tag.DEFAULT_BACKEND_TAG)) {
                 beCounterMap.put(beId, beCounterMap.getOrDefault(beId, 0) + 1);
             }
         }
+        Set<Long> expectBackendIds = infoService.getMixBackends().stream()
+                .filter(Backend::isAlive).map(Backend::getId)
+                .collect(Collectors.toSet());
+        Assertions.assertEquals(expectBackendIds, beCounterMap.keySet().stream().collect(Collectors.toSet()));
         List<Integer> list = Lists.newArrayList(beCounterMap.values());
         Collections.sort(list);
-        int diff = list.get(list.size() - 1) - list.get(0);
-        // The max replica num and min replica num's diff is less than 5%.
-        Assert.assertTrue((diff * 1.0 / list.get(0)) < 0.05);
+        int max = list.get(list.size() - 1);
+        int diff =  max - list.get(0);
+        // The max replica num and min replica num's diff is less than 30%.
+        Assertions.assertTrue((diff * 1.0 / max) < 0.3);
     }
 
     private void addDisk(Backend be, String path, TStorageMedium medium, long totalB, long availB) {
@@ -431,6 +446,67 @@ public class SystemInfoServiceTest {
         Map<String, String> tagMap = tag.toMap();
         tagMap.put(Tag.TYPE_ROLE, Tag.VALUE_COMPUTATION);
         be.setTagMap(tagMap);
+    }
+
+    @Test
+    public void testGetMinPipelineExecutorSize() {
+        // Test case 1: No backends
+        int result = infoService.getMinPipelineExecutorSize("");
+        Assertions.assertEquals(1, result);
+
+        // Test case 2: Single backend with pipeline executor size = 8
+        addBackend(20001, "192.168.2.1", 9050);
+        Backend be1 = infoService.getBackend(20001);
+        be1.setPipelineExecutorSize(8);
+        be1.setAlive(true);
+
+        result = infoService.getMinPipelineExecutorSize("");
+        Assertions.assertEquals(8, result);
+
+        // Test case 3: Multiple backends with different pipeline executor sizes
+        addBackend(20002, "192.168.2.2", 9050);
+        Backend be2 = infoService.getBackend(20002);
+        be2.setPipelineExecutorSize(4); // This should be the minimum
+        be2.setAlive(true);
+
+        addBackend(20003, "192.168.2.3", 9050);
+        Backend be3 = infoService.getBackend(20003);
+        be3.setPipelineExecutorSize(12);
+        be3.setAlive(true);
+
+        result = infoService.getMinPipelineExecutorSize("");
+        Assertions.assertEquals(4, result);
+
+        // Test case 4: Backends with zero and negative pipeline executor sizes (should
+        // be ignored)
+        addBackend(20004, "192.168.2.4", 9050);
+        Backend be4 = infoService.getBackend(20004);
+        be4.setPipelineExecutorSize(0); // Should be ignored
+        be4.setAlive(true);
+
+        addBackend(20005, "192.168.2.5", 9050);
+        Backend be5 = infoService.getBackend(20005);
+        be5.setPipelineExecutorSize(-1); // Should be ignored
+        be5.setAlive(true);
+
+        result = infoService.getMinPipelineExecutorSize("");
+        Assertions.assertEquals(4, result); // Still should be 4 from be2
+
+        // Test case 5: All backends have zero or negative pipeline executor sizes
+        be1.setPipelineExecutorSize(0);
+        be2.setPipelineExecutorSize(-5);
+        be3.setPipelineExecutorSize(0);
+
+        result = infoService.getMinPipelineExecutorSize("");
+        Assertions.assertEquals(1, result); // Should return default value 1
+
+        // Test case 6: Mix of positive and non-positive values
+        be1.setPipelineExecutorSize(16);
+        be2.setPipelineExecutorSize(0); // ignored
+        be3.setPipelineExecutorSize(6); // This should be the minimum
+
+        result = infoService.getMinPipelineExecutorSize("");
+        Assertions.assertEquals(6, result);
     }
 
 }

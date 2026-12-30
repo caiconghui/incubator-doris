@@ -60,7 +60,10 @@ suite("nereids_gen_fn") {
 		select id, e from fn_test lateral view explode_json_array_string('["1", "2", "3"]') lv as e order by id, e'''
 
 	qt_sql_explode_json_array_json_Varchar '''
-		select id, e from fn_test lateral view explode_json_array_json('[{"id":1,"name":"John"},{"id":2,"name":"Mary"},{"id":3,"name":"Bob"}]') lv as e order by id, e'''
+		select id, e from fn_test lateral view explode_json_array_json('[{"id":1,"name":"John"},{"id":2,"name":"Mary"},{"id":3,"name":"Bob"}]') lv as e order by id, json_extract_int(e, '\$.id')'''
+
+	qt_sql_explode_json_array_json_Json '''
+		select id, e from fn_test lateral view explode_json_array_json(cast('[{"id":1,"name":"John"},{"id":2,"name":"Mary"},{"id":3,"name":"Bob"}]' as json)) lv as e order by id, cast(e as string); '''
 
 	// explode
 	order_qt_sql_explode_Double "select id, e from fn_test lateral view explode(kadbl) lv as e order by id, e"
@@ -91,7 +94,9 @@ suite("nereids_gen_fn") {
 	order_qt_sql_explode_String_notnull "select id, e from fn_test_not_nullable lateral view explode(kastr) lv as e order by id, e"
 
 	order_qt_sql_explode_DatetimeV2 "select id, e from fn_test lateral view explode(kadtmv2) lv as e order by id, e"
+	order_qt_sql_explode_TimestampNs "select id, e from fn_test lateral view explode(katsns) lv as e order by id, e"
 	order_qt_sql_explode_DatetimeV2_notnull "select id, e from fn_test_not_nullable lateral view explode(kadtmv2) lv as e order by id, e"
+	order_qt_sql_explode_TimestampNs_notnull "select id, e from fn_test_not_nullable lateral view explode(katsns) lv as e order by id, e"
 	order_qt_sql_explode_DateV2 "select id, e from fn_test lateral view explode(kadtv2) lv as e order by id, e"
 	order_qt_sql_explode_DateV2_notnull "select id, e from fn_test_not_nullable lateral view explode(kadtv2) lv as e order by id, e"
 }

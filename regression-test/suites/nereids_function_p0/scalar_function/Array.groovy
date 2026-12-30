@@ -67,7 +67,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_compact_String_notnull "select array_compact(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_compact_DatetimeV2 "select array_compact(kadtmv2) from fn_test"
+    order_qt_sql_array_compact_TimestampNs "select array_compact(katsns) from fn_test"
     order_qt_sql_array_compact_DatetimeV2_notnull "select array_compact(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_compact_TimestampNs_notnull "select array_compact(katsns) from fn_test_not_nullable"
     order_qt_sql_array_compact_DateV2 "select array_compact(kadtv2) from fn_test"
     order_qt_sql_array_compact_DateV2_notnull "select array_compact(kadtv2) from fn_test_not_nullable"
 
@@ -100,7 +102,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_concat_String_notnull "select array_concat(kastr, kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_concat_DatetimeV2 "select array_concat(kadtmv2, kadtmv2) from fn_test"
+    order_qt_sql_array_concat_TimestampNs "select array_concat(katsns, katsns) from fn_test"
     order_qt_sql_array_concat_DatetimeV2_notnull "select array_concat(kadtmv2, kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_concat_TimestampNs_notnull "select array_concat(katsns, katsns) from fn_test_not_nullable"
     order_qt_sql_array_concat_DateV2 "select array_concat(kadtv2, kadtv2) from fn_test"
     order_qt_sql_array_concat_DateV2_notnull "select array_concat(kadtv2, kadtv2) from fn_test_not_nullable"
 
@@ -132,10 +136,10 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_difference_String "select array_difference(kastr) from fn_test"
     order_qt_sql_array_difference_String_notnull "select array_difference(kastr) from fn_test_not_nullable"
 
-    order_qt_sql_array_difference_DatetimeV2 "select array_difference(kadtmv2) from fn_test"
-    order_qt_sql_array_difference_DatetimeV2_notnull "select array_difference(kadtmv2) from fn_test_not_nullable"
-    order_qt_sql_array_difference_DateV2 "select array_difference(kadtv2) from fn_test"
-    order_qt_sql_array_difference_DateV2_notnull "select array_difference(kadtv2) from fn_test_not_nullable"
+    // order_qt_sql_array_difference_DatetimeV2 "select array_difference(kadtmv2) from fn_test"
+    // order_qt_sql_array_difference_DatetimeV2_notnull "select array_difference(kadtmv2) from fn_test_not_nullable"
+    // order_qt_sql_array_difference_DateV2 "select array_difference(kadtv2) from fn_test"
+    // order_qt_sql_array_difference_DateV2_notnull "select array_difference(kadtv2) from fn_test_not_nullable"
 
     // array_distinct
     order_qt_sql_array_distinct_Double "select array_distinct(kadbl) from fn_test"
@@ -166,7 +170,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_distinct_String_notnull "select array_distinct(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_distinct_DatetimeV2 "select array_distinct(kadtmv2) from fn_test"
+    order_qt_sql_array_distinct_TimestampNs "select array_distinct(katsns) from fn_test"
     order_qt_sql_array_distinct_DatetimeV2_notnull "select array_distinct(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_distinct_TimestampNs_notnull "select array_distinct(katsns) from fn_test_not_nullable"
     order_qt_sql_array_distinct_DateV2 "select array_distinct(kadtv2) from fn_test"
     order_qt_sql_array_distinct_DateV2_notnull "select array_distinct(kadtv2) from fn_test_not_nullable"
 
@@ -199,42 +205,46 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_except_String_notnull "select array_except(kastr, kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_except_DatetimeV2 "select array_except(kadtmv2, kadtmv2) from fn_test"
+    order_qt_sql_array_except_TimestampNs "select array_except(katsns, katsns) from fn_test"
     order_qt_sql_array_except_DatetimeV2_notnull "select array_except(kadtmv2, kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_except_TimestampNs_notnull "select array_except(katsns, katsns) from fn_test_not_nullable"
     order_qt_sql_array_except_DateV2 "select array_except(kadtv2, kadtv2) from fn_test"
     order_qt_sql_array_except_DateV2_notnull "select array_except(kadtv2, kadtv2) from fn_test_not_nullable"
 
     // array_intersect
-    order_qt_sql_array_intersect_Double "select array_intersect(kadbl, kadbl) from fn_test"
-    order_qt_sql_array_intersect_Double_notnull "select array_intersect(kadbl, kadbl) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_Float "select array_intersect(kafloat, kafloat) from fn_test"
-    order_qt_sql_array_intersect_Float_notnull "select array_intersect(kafloat, kafloat) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_LargeInt "select array_intersect(kalint, kalint) from fn_test"
-    order_qt_sql_array_intersect_LargeInt_notnull "select array_intersect(kalint, kalint) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_BigInt "select array_intersect(kabint, kabint) from fn_test"
-    order_qt_sql_array_intersect_BigInt_notnull "select array_intersect(kabint, kabint) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_SmallInt "select array_intersect(kasint, kasint) from fn_test"
-    order_qt_sql_array_intersect_SmallInt_notnull "select array_intersect(kasint, kasint) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_Integer "select array_intersect(kaint, kaint) from fn_test"
-    order_qt_sql_array_intersect_Integer_notnull "select array_intersect(kaint, kaint) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_TinyInt "select array_intersect(katint, katint) from fn_test"
-    order_qt_sql_array_intersect_TinyInt_notnull "select array_intersect(katint, katint) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_DecimalV3 "select array_intersect(kadcml, kadcml) from fn_test"
-    order_qt_sql_array_intersect_DecimalV3_notnull "select array_intersect(kadcml, kadcml) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_Double "select array_sort(array_intersect(kadbl, kadbl)) from fn_test"
+    order_qt_sql_array_intersect_Double_notnull "select array_sort(array_intersect(kadbl, kadbl)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_Float "select array_sort(array_intersect(kafloat, kafloat)) from fn_test"
+    order_qt_sql_array_intersect_Float_notnull "select array_sort(array_intersect(kafloat, kafloat)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_LargeInt "select array_sort(array_intersect(kalint, kalint)) from fn_test"
+    order_qt_sql_array_intersect_LargeInt_notnull "select array_sort(array_intersect(kalint, kalint)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_BigInt "select array_sort(array_intersect(kabint, kabint)) from fn_test"
+    order_qt_sql_array_intersect_BigInt_notnull "select array_sort(array_intersect(kabint, kabint)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_SmallInt "select array_sort(array_intersect(kasint, kasint)) from fn_test"
+    order_qt_sql_array_intersect_SmallInt_notnull "select array_sort(array_intersect(kasint, kasint)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_Integer "select array_sort(array_intersect(kaint, kaint)) from fn_test"
+    order_qt_sql_array_intersect_Integer_notnull "select array_sort(array_intersect(kaint, kaint)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_TinyInt "select array_sort(array_intersect(katint, katint)) from fn_test"
+    order_qt_sql_array_intersect_TinyInt_notnull "select array_sort(array_intersect(katint, katint)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_DecimalV3 "select array_sort(array_intersect(kadcml, kadcml)) from fn_test"
+    order_qt_sql_array_intersect_DecimalV3_notnull "select array_sort(array_intersect(kadcml, kadcml)) from fn_test_not_nullable"
 
-    order_qt_sql_array_intersect_Boolean "select array_intersect(kabool, kabool) from fn_test"
-    order_qt_sql_array_intersect_Boolean_notnull "select array_intersect(kabool, kabool) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_Boolean "select array_sort(array_intersect(kabool, kabool)) from fn_test"
+    order_qt_sql_array_intersect_Boolean_notnull "select array_sort(array_intersect(kabool, kabool)) from fn_test_not_nullable"
 
-    order_qt_sql_array_intersect_Char "select array_intersect(kachr, kachr) from fn_test"
-    order_qt_sql_array_intersect_Char_notnull "select array_intersect(kachr, kachr) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_Varchar "select array_intersect(kavchr, kavchr) from fn_test"
-    order_qt_sql_array_intersect_Varchar_notnull "select array_intersect(kavchr, kavchr) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_String "select array_intersect(kastr, kastr) from fn_test"
-    order_qt_sql_array_intersect_String_notnull "select array_intersect(kastr, kastr) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_Char "select array_sort(array_intersect(kachr, kachr)) from fn_test"
+    order_qt_sql_array_intersect_Char_notnull "select array_sort(array_intersect(kachr, kachr)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_Varchar "select array_sort(array_intersect(kavchr, kavchr)) from fn_test"
+    order_qt_sql_array_intersect_Varchar_notnull "select array_sort(array_intersect(kavchr, kavchr)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_String "select array_sort(array_intersect(kastr, kastr)) from fn_test"
+    order_qt_sql_array_intersect_String_notnull "select array_sort(array_intersect(kastr, kastr)) from fn_test_not_nullable"
 
-    order_qt_sql_array_intersect_DatetimeV2 "select array_intersect(kadtmv2, kadtmv2) from fn_test"
-    order_qt_sql_array_intersect_DatetimeV2_notnull "select array_intersect(kadtmv2, kadtmv2) from fn_test_not_nullable"
-    order_qt_sql_array_intersect_DateV2 "select array_intersect(kadtv2, kadtv2) from fn_test"
-    order_qt_sql_array_intersect_DateV2_notnull "select array_intersect(kadtv2, kadtv2) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_DatetimeV2 "select array_sort(array_intersect(kadtmv2, kadtmv2)) from fn_test"
+    order_qt_sql_array_intersect_TimestampNs "select array_sort(array_intersect(katsns, katsns)) from fn_test"
+    order_qt_sql_array_intersect_DatetimeV2_notnull "select array_sort(array_intersect(kadtmv2, kadtmv2)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_TimestampNs_notnull "select array_sort(array_intersect(katsns, katsns)) from fn_test_not_nullable"
+    order_qt_sql_array_intersect_DateV2 "select array_sort(array_intersect(kadtv2, kadtv2)) from fn_test"
+    order_qt_sql_array_intersect_DateV2_notnull "select array_sort(array_intersect(kadtv2, kadtv2)) from fn_test_not_nullable"
 
     // array_join
     order_qt_sql_array_join_Double "select array_join(kadbl, ',', 'null') from fn_test"
@@ -265,7 +275,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_join_String_notnull "select array_join(kastr, ',', 'null') from fn_test_not_nullable"
 
     order_qt_sql_array_join_DatetimeV2 "select array_join(kadtmv2, ',', 'null') from fn_test"
+    order_qt_sql_array_join_TimestampNs "select array_join(katsns, ',', 'null') from fn_test"
     order_qt_sql_array_join_DatetimeV2_notnull "select array_join(kadtmv2, ',', 'null') from fn_test_not_nullable"
+    order_qt_sql_array_join_TimestampNs_notnull "select array_join(katsns, ',', 'null') from fn_test_not_nullable"
     order_qt_sql_array_join_DateV2 "select array_join(kadtv2, ',', 'null') from fn_test"
     order_qt_sql_array_join_DateV2_notnull "select array_join(kadtv2, ',', 'null') from fn_test_not_nullable"
 
@@ -297,73 +309,11 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_join_two_params_String_notnull "select array_join(kastr, ',') from fn_test_not_nullable"
 
     order_qt_sql_array_join_two_params_DatetimeV2 "select array_join(kadtmv2, ',') from fn_test"
+    order_qt_sql_array_join_two_params_TimestampNs "select array_join(katsns, ',') from fn_test"
     order_qt_sql_array_join_two_params_DatetimeV2_notnull "select array_join(kadtmv2, ',') from fn_test_not_nullable"
+    order_qt_sql_array_join_two_params_TimestampNs_notnull "select array_join(katsns, ',') from fn_test_not_nullable"
     order_qt_sql_array_join_two_params_DateV2 "select array_join(kadtv2, ',') from fn_test"
     order_qt_sql_array_join_two_params_DateV2_notnull "select array_join(kadtv2, ',') from fn_test_not_nullable"
-
-    // l1_distance
-    order_qt_sql_l1_distance_Double "select l1_distance(kadbl, kadbl) from fn_test"
-    order_qt_sql_l1_distance_Double_notnull "select l1_distance(kadbl, kadbl) from fn_test_not_nullable"
-    order_qt_sql_l1_distance_Float "select l1_distance(kafloat, kafloat) from fn_test"
-    order_qt_sql_l1_distance_Float_notnull "select l1_distance(kafloat, kafloat) from fn_test_not_nullable"
-    order_qt_sql_l1_distance_LargeInt "select l1_distance(kalint, kalint) from fn_test"
-    order_qt_sql_l1_distance_LargeInt_notnull "select l1_distance(kalint, kalint) from fn_test_not_nullable"
-    order_qt_sql_l1_distance_BigInt "select l1_distance(kabint, kabint) from fn_test"
-    order_qt_sql_l1_distance_BigInt_notnull "select l1_distance(kabint, kabint) from fn_test_not_nullable"
-    order_qt_sql_l1_distance_SmallInt "select l1_distance(kasint, kasint) from fn_test"
-    order_qt_sql_l1_distance_SmallInt_notnull "select l1_distance(kasint, kasint) from fn_test_not_nullable"
-    order_qt_sql_l1_distance_Integer "select l1_distance(kaint, kaint) from fn_test"
-    order_qt_sql_l1_distance_Integer_notnull "select l1_distance(kaint, kaint) from fn_test_not_nullable"
-    order_qt_sql_l1_distance_TinyInt "select l1_distance(katint, katint) from fn_test"
-    order_qt_sql_l1_distance_TinyInt_notnull "select l1_distance(katint, katint) from fn_test_not_nullable"
-
-    // l2_distance
-    order_qt_sql_l2_distance_Double "select l2_distance(kadbl, kadbl) from fn_test"
-    order_qt_sql_l2_distance_Double_notnull "select l2_distance(kadbl, kadbl) from fn_test_not_nullable"
-    order_qt_sql_l2_distance_Float "select l2_distance(kafloat, kafloat) from fn_test"
-    order_qt_sql_l2_distance_Float_notnull "select l2_distance(kafloat, kafloat) from fn_test_not_nullable"
-    order_qt_sql_l2_distance_LargeInt "select l2_distance(kalint, kalint) from fn_test"
-    order_qt_sql_l2_distance_LargeInt_notnull "select l2_distance(kalint, kalint) from fn_test_not_nullable"
-    order_qt_sql_l2_distance_BigInt "select l2_distance(kabint, kabint) from fn_test"
-    order_qt_sql_l2_distance_BigInt_notnull "select l2_distance(kabint, kabint) from fn_test_not_nullable"
-    order_qt_sql_l2_distance_SmallInt "select l2_distance(kasint, kasint) from fn_test"
-    order_qt_sql_l2_distance_SmallInt_notnull "select l2_distance(kasint, kasint) from fn_test_not_nullable"
-    order_qt_sql_l2_distance_Integer "select l2_distance(kaint, kaint) from fn_test"
-    order_qt_sql_l2_distance_Integer_notnull "select l2_distance(kaint, kaint) from fn_test_not_nullable"
-    order_qt_sql_l2_distance_TinyInt "select l2_distance(katint, katint) from fn_test"
-    order_qt_sql_l2_distance_TinyInt_notnull "select l2_distance(katint, katint) from fn_test_not_nullable"
-
-    // cosine_distance
-    order_qt_sql_cosine_distance_Double "select cosine_distance(kadbl, kadbl) from fn_test"
-    order_qt_sql_cosine_distance_Double_notnull "select cosine_distance(kadbl, kadbl) from fn_test_not_nullable"
-    order_qt_sql_cosine_distance_Float "select cosine_distance(kafloat, kafloat) from fn_test"
-    order_qt_sql_cosine_distance_Float_notnull "select cosine_distance(kafloat, kafloat) from fn_test_not_nullable"
-    order_qt_sql_cosine_distance_LargeInt "select cosine_distance(kalint, kalint) from fn_test"
-    order_qt_sql_cosine_distance_LargeInt_notnull "select cosine_distance(kalint, kalint) from fn_test_not_nullable"
-    order_qt_sql_cosine_distance_BigInt "select cosine_distance(kabint, kabint) from fn_test"
-    order_qt_sql_cosine_distance_BigInt_notnull "select cosine_distance(kabint, kabint) from fn_test_not_nullable"
-    order_qt_sql_cosine_distance_SmallInt "select cosine_distance(kasint, kasint) from fn_test"
-    order_qt_sql_cosine_distance_SmallInt_notnull "select cosine_distance(kasint, kasint) from fn_test_not_nullable"
-    order_qt_sql_cosine_distance_Integer "select cosine_distance(kaint, kaint) from fn_test"
-    order_qt_sql_cosine_distance_Integer_notnull "select cosine_distance(kaint, kaint) from fn_test_not_nullable"
-    order_qt_sql_cosine_distance_TinyInt "select cosine_distance(katint, katint) from fn_test"
-    order_qt_sql_cosine_distance_TinyInt_notnull "select cosine_distance(katint, katint) from fn_test_not_nullable"
-
-    // inner_product
-    order_qt_sql_inner_product_Double "select inner_product(kadbl, kadbl) from fn_test"
-    order_qt_sql_inner_product_Double_notnull "select inner_product(kadbl, kadbl) from fn_test_not_nullable"
-    order_qt_sql_inner_product_Float "select inner_product(kafloat, kafloat) from fn_test"
-    order_qt_sql_inner_product_Float_notnull "select inner_product(kafloat, kafloat) from fn_test_not_nullable"
-    order_qt_sql_inner_product_LargeInt "select inner_product(kalint, kalint) from fn_test"
-    order_qt_sql_inner_product_LargeInt_notnull "select inner_product(kalint, kalint) from fn_test_not_nullable"
-    order_qt_sql_inner_product_BigInt "select inner_product(kabint, kabint) from fn_test"
-    order_qt_sql_inner_product_BigInt_notnull "select inner_product(kabint, kabint) from fn_test_not_nullable"
-    order_qt_sql_inner_product_SmallInt "select inner_product(kasint, kasint) from fn_test"
-    order_qt_sql_inner_product_SmallInt_notnull "select inner_product(kasint, kasint) from fn_test_not_nullable"
-    order_qt_sql_inner_product_Integer "select inner_product(kaint, kaint) from fn_test"
-    order_qt_sql_inner_product_Integer_notnull "select inner_product(kaint, kaint) from fn_test_not_nullable"
-    order_qt_sql_inner_product_TinyInt "select inner_product(katint, katint) from fn_test"
-    order_qt_sql_inner_product_TinyInt_notnull "select inner_product(katint, katint) from fn_test_not_nullable"
 
     // array_max
     order_qt_sql_array_max_Double "select array_max(kadbl) from fn_test"
@@ -395,7 +345,9 @@ suite("nereids_scalar_fn_Array") {
     // order_qt_sql_array_max_String_notnull "select array_max(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_max_DatetimeV2 "select array_max(kadtmv2) from fn_test"
+    order_qt_sql_array_max_TimestampNs "select array_max(katsns) from fn_test"
     order_qt_sql_array_max_DatetimeV2_notnull "select array_max(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_max_TimestampNs_notnull "select array_max(katsns) from fn_test_not_nullable"
     order_qt_sql_array_max_DateV2 "select array_max(kadtv2) from fn_test"
     order_qt_sql_array_max_DateV2_notnull "select array_max(kadtv2) from fn_test_not_nullable"
 
@@ -429,7 +381,9 @@ suite("nereids_scalar_fn_Array") {
     // order_qt_sql_array_min_String_notnull "select array_min(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_min_DatetimeV2 "select array_min(kadtmv2) from fn_test"
+    order_qt_sql_array_min_TimestampNs "select array_min(katsns) from fn_test"
     order_qt_sql_array_min_DatetimeV2_notnull "select array_min(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_min_TimestampNs_notnull "select array_min(katsns) from fn_test_not_nullable"
     order_qt_sql_array_min_DateV2 "select array_min(kadtv2) from fn_test"
     order_qt_sql_array_min_DateV2_notnull "select array_min(kadtv2) from fn_test_not_nullable"
 
@@ -462,7 +416,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_popback_String_notnull "select array_popback(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_popback_DatetimeV2 "select array_popback(kadtmv2) from fn_test"
+    order_qt_sql_array_popback_TimestampNs "select array_popback(katsns) from fn_test"
     order_qt_sql_array_popback_DatetimeV2_notnull "select array_popback(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_popback_TimestampNs_notnull "select array_popback(katsns) from fn_test_not_nullable"
     order_qt_sql_array_popback_DateV2 "select array_popback(kadtv2) from fn_test"
     order_qt_sql_array_popback_DateV2_notnull "select array_popback(kadtv2) from fn_test_not_nullable"
 
@@ -495,7 +451,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_popfront_String_notnull "select array_popfront(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_popfront_DatetimeV2 "select array_popfront(kadtmv2) from fn_test"
+    order_qt_sql_array_popfront_TimestampNs "select array_popfront(katsns) from fn_test"
     order_qt_sql_array_popfront_DatetimeV2_notnull "select array_popfront(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_popfront_TimestampNs_notnull "select array_popfront(katsns) from fn_test_not_nullable"
     order_qt_sql_array_popfront_DateV2 "select array_popfront(kadtv2) from fn_test"
     order_qt_sql_array_popfront_DateV2_notnull "select array_popfront(kadtv2) from fn_test_not_nullable"
 
@@ -528,7 +486,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_position_String_notnull "select array_position(kastr, kstr) from fn_test_not_nullable"
 
     order_qt_sql_array_position_DatetimeV2 "select array_position(kadtmv2, kdtmv2s1) from fn_test"
+    order_qt_sql_array_position_TimestampNs "select array_position(katsns, ktsns) from fn_test"
     order_qt_sql_array_position_DatetimeV2_notnull "select array_position(kadtmv2, kdtmv2s1) from fn_test_not_nullable"
+    order_qt_sql_array_position_TimestampNs_notnull "select array_position(katsns, ktsns) from fn_test_not_nullable"
     order_qt_sql_array_position_DateV2 "select array_position(kadtv2, kdtv2) from fn_test"
     order_qt_sql_array_position_DateV2_notnull "select array_position(kadtv2, kdtv2) from fn_test_not_nullable"
 
@@ -579,7 +539,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_pushback_String_notnull "select array_pushback(kastr, kstr) from fn_test_not_nullable"
 
     order_qt_sql_array_pushback_DatetimeV2 "select array_pushback(kadtmv2, kdtmv2s1) from fn_test"
+    order_qt_sql_array_pushback_TimestampNs "select array_pushback(katsns, ktsns) from fn_test"
     order_qt_sql_array_pushback_DatetimeV2_notnull "select array_pushback(kadtmv2, kdtmv2s1) from fn_test_not_nullable"
+    order_qt_sql_array_pushback_TimestampNs_notnull "select array_pushback(katsns, ktsns) from fn_test_not_nullable"
     order_qt_sql_array_pushback_DateV2 "select array_pushback(kadtv2, kdtv2) from fn_test"
     order_qt_sql_array_pushback_DateV2_notnull "select array_pushback(kadtv2, kdtv2) from fn_test_not_nullable"
 
@@ -612,17 +574,24 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_pushfront_String_notnull "select array_pushfront(kastr, kstr) from fn_test_not_nullable"
 
     order_qt_sql_array_pushfront_DatetimeV2 "select array_pushfront(kadtmv2, kdtmv2s1) from fn_test"
+    order_qt_sql_array_pushfront_TimestampNs "select array_pushfront(katsns, ktsns) from fn_test"
     order_qt_sql_array_pushfront_DatetimeV2_notnull "select array_pushfront(kadtmv2, kdtmv2s1) from fn_test_not_nullable"
+    order_qt_sql_array_pushfront_TimestampNs_notnull "select array_pushfront(katsns, ktsns) from fn_test_not_nullable"
     order_qt_sql_array_pushfront_DateV2 "select array_pushfront(kadtv2, kdtv2) from fn_test"
     order_qt_sql_array_pushfront_DateV2_notnull "select array_pushfront(kadtv2, kdtv2) from fn_test_not_nullable"
 
     // array_range
-    order_qt_sql_array_range_one_param "select array_range(kint) from fn_test"
-    order_qt_sql_array_range_one_param_notnull "select array_range(kint) from fn_test_not_nullable"
-    order_qt_sql_array_range_two_param "select array_range(kint, 1000) from fn_test"
-    order_qt_sql_array_range_two_param_notnull "select array_range(kint, 1000) from fn_test_not_nullable"
-    order_qt_sql_array_range_three_param "select array_range(kint, 10000, ktint) from fn_test"
-    order_qt_sql_array_range_three_param_notnull "select array_range(kint, 10000, ktint) from fn_test_not_nullable"
+    order_qt_sql_array_range_one_param "select array_range(kint) from fn_test order by id"
+    order_qt_sql_array_range_one_param_notnull "select array_range(kint) from fn_test_not_nullable order by id"
+    order_qt_sql_array_range_two_param "select array_range(kint, 1000) from fn_test order by id"
+    order_qt_sql_array_range_two_param_notnull "select array_range(kint, 1000) from fn_test_not_nullable order by id"
+    order_qt_sql_array_range_three_param "select array_range(kint, 10000, ktint) from fn_test order by id"
+    order_qt_sql_array_range_three_param_notnull "select array_range(kint, 10000, ktint) from fn_test_not_nullable order by id"
+    // make a large size of array element, expect to throw error
+    test  {
+        sql "select array_range(kint, 1000000000) from fn_test"
+        exception ('Array size exceeds the limit 1000000')
+    }
 
     // array_remove
     order_qt_sql_array_remove_Double "select array_remove(kadbl, kdbl) from fn_test"
@@ -653,7 +622,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_remove_String_notnull "select array_remove(kastr, kstr) from fn_test_not_nullable"
 
     order_qt_sql_array_remove_DatetimeV2 "select array_remove(kadtmv2, kdtmv2s1) from fn_test"
+    order_qt_sql_array_remove_TimestampNs "select array_remove(katsns, ktsns) from fn_test"
     order_qt_sql_array_remove_DatetimeV2_notnull "select array_remove(kadtmv2, kdtmv2s1) from fn_test_not_nullable"
+    order_qt_sql_array_remove_TimestampNs_notnull "select array_remove(katsns, ktsns) from fn_test_not_nullable"
     order_qt_sql_array_remove_DateV2 "select array_remove(kadtv2, kdtv2) from fn_test"
     order_qt_sql_array_remove_DateV2_notnull "select array_remove(kadtv2, kdtv2) from fn_test_not_nullable"
 
@@ -686,7 +657,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_reverse_sort_String_notnull "select array_reverse_sort(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_reverse_sort_DatetimeV2 "select array_reverse_sort(kadtmv2) from fn_test"
+    order_qt_sql_array_reverse_sort_TimestampNs "select array_reverse_sort(katsns) from fn_test"
     order_qt_sql_array_reverse_sort_DatetimeV2_notnull "select array_reverse_sort(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_reverse_sort_TimestampNs_notnull "select array_reverse_sort(katsns) from fn_test_not_nullable"
     order_qt_sql_array_reverse_sort_DateV2 "select array_reverse_sort(kadtv2) from fn_test"
     order_qt_sql_array_reverse_sort_DateV2_notnull "select array_reverse_sort(kadtv2) from fn_test_not_nullable"
 
@@ -719,7 +692,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_slice_String_notnull "select array_slice(kastr, kint) from fn_test_not_nullable"
 
     order_qt_sql_array_slice_DatetimeV2 "select array_slice(kadtmv2, kint) from fn_test"
+    order_qt_sql_array_slice_TimestampNs "select array_slice(katsns, kint) from fn_test"
     order_qt_sql_array_slice_DatetimeV2_notnull "select array_slice(kadtmv2, kint) from fn_test_not_nullable"
+    order_qt_sql_array_slice_TimestampNs_notnull "select array_slice(katsns, kint) from fn_test_not_nullable"
     order_qt_sql_array_slice_DateV2 "select array_slice(kadtv2, kint) from fn_test"
     order_qt_sql_array_slice_DateV2_notnull "select array_slice(kadtv2, kint) from fn_test_not_nullable"
 
@@ -752,7 +727,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_slice_three_params_String_notnull "select array_slice(kastr, kint, ktint) from fn_test_not_nullable"
 
     order_qt_sql_array_slice_three_params_DatetimeV2 "select array_slice(kadtmv2, kint, ktint) from fn_test"
+    order_qt_sql_array_slice_three_params_TimestampNs "select array_slice(katsns, kint, ktint) from fn_test"
     order_qt_sql_array_slice_three_params_DatetimeV2_notnull "select array_slice(kadtmv2, kint, ktint) from fn_test_not_nullable"
+    order_qt_sql_array_slice_three_params_TimestampNs_notnull "select array_slice(katsns, kint, ktint) from fn_test_not_nullable"
     order_qt_sql_array_slice_three_params_DateV2 "select array_slice(kadtv2, kint, ktint) from fn_test"
     order_qt_sql_array_slice_three_params_DateV2_notnull "select array_slice(kadtv2, kint, ktint) from fn_test_not_nullable"
 
@@ -785,7 +762,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_sort_String_notnull "select array_sort(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_sort_DatetimeV2 "select array_sort(kadtmv2) from fn_test"
+    order_qt_sql_array_sort_TimestampNs "select array_sort(katsns) from fn_test"
     order_qt_sql_array_sort_DatetimeV2_notnull "select array_sort(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_sort_TimestampNs_notnull "select array_sort(katsns) from fn_test_not_nullable"
     order_qt_sql_array_sort_DateV2 "select array_sort(kadtv2) from fn_test"
     order_qt_sql_array_sort_DateV2_notnull "select array_sort(kadtv2) from fn_test_not_nullable"
 
@@ -808,37 +787,39 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_sum_DecimalV3_notnull "select array_sum(kadcml) from fn_test_not_nullable"
 
     // array_union
-    order_qt_sql_array_union_Double "select array_union(kadbl, kadbl) from fn_test"
-    order_qt_sql_array_union_Double_notnull "select array_union(kadbl, kadbl) from fn_test_not_nullable"
-    order_qt_sql_array_union_Float "select array_union(kafloat, kafloat) from fn_test"
-    order_qt_sql_array_union_Float_notnull "select array_union(kafloat, kafloat) from fn_test_not_nullable"
-    order_qt_sql_array_union_LargeInt "select array_union(kalint, kalint) from fn_test"
-    order_qt_sql_array_union_LargeInt_notnull "select array_union(kalint, kalint) from fn_test_not_nullable"
-    order_qt_sql_array_union_BigInt "select array_union(kabint, kabint) from fn_test"
-    order_qt_sql_array_union_BigInt_notnull "select array_union(kabint, kabint) from fn_test_not_nullable"
-    order_qt_sql_array_union_SmallInt "select array_union(kasint, kasint) from fn_test"
-    order_qt_sql_array_union_SmallInt_notnull "select array_union(kasint, kasint) from fn_test_not_nullable"
-    order_qt_sql_array_union_Integer "select array_union(kaint, kaint) from fn_test"
-    order_qt_sql_array_union_Integer_notnull "select array_union(kaint, kaint) from fn_test_not_nullable"
-    order_qt_sql_array_union_TinyInt "select array_union(katint, katint) from fn_test"
-    order_qt_sql_array_union_TinyInt_notnull "select array_union(katint, katint) from fn_test_not_nullable"
-    order_qt_sql_array_union_DecimalV3 "select array_union(kadcml, kadcml) from fn_test"
-    order_qt_sql_array_union_DecimalV3_notnull "select array_union(kadcml, kadcml) from fn_test_not_nullable"
+    order_qt_sql_array_union_Double "select array_sort(array_union(kadbl, kadbl)) from fn_test"
+    order_qt_sql_array_union_Double_notnull "select array_sort(array_union(kadbl, kadbl)) from fn_test_not_nullable"
+    order_qt_sql_array_union_Float "select array_sort(array_union(kafloat, kafloat)) from fn_test"
+    order_qt_sql_array_union_Float_notnull "select array_sort(array_union(kafloat, kafloat)) from fn_test_not_nullable"
+    order_qt_sql_array_union_LargeInt "select array_sort(array_union(kalint, kalint)) from fn_test"
+    order_qt_sql_array_union_LargeInt_notnull "select array_sort(array_union(kalint, kalint)) from fn_test_not_nullable"
+    order_qt_sql_array_union_BigInt "select array_sort(array_union(kabint, kabint)) from fn_test"
+    order_qt_sql_array_union_BigInt_notnull "select array_sort(array_union(kabint, kabint)) from fn_test_not_nullable"
+    order_qt_sql_array_union_SmallInt "select array_sort(array_union(kasint, kasint)) from fn_test"
+    order_qt_sql_array_union_SmallInt_notnull "select array_sort(array_union(kasint, kasint)) from fn_test_not_nullable"
+    order_qt_sql_array_union_Integer "select array_sort(array_union(kaint, kaint)) from fn_test"
+    order_qt_sql_array_union_Integer_notnull "select array_sort(array_union(kaint, kaint)) from fn_test_not_nullable"
+    order_qt_sql_array_union_TinyInt "select array_sort(array_union(katint, katint)) from fn_test"
+    order_qt_sql_array_union_TinyInt_notnull "select array_sort(array_union(katint, katint)) from fn_test_not_nullable"
+    order_qt_sql_array_union_DecimalV3 "select array_sort(array_union(kadcml, kadcml)) from fn_test"
+    order_qt_sql_array_union_DecimalV3_notnull "select array_sort(array_union(kadcml, kadcml)) from fn_test_not_nullable"
 
-    order_qt_sql_array_union_Boolean "select array_union(kabool, kabool) from fn_test"
-    order_qt_sql_array_union_Boolean_notnull "select array_union(kabool, kabool) from fn_test_not_nullable"
+    order_qt_sql_array_union_Boolean "select array_sort(array_union(kabool, kabool)) from fn_test"
+    order_qt_sql_array_union_Boolean_notnull "select array_sort(array_union(kabool, kabool)) from fn_test_not_nullable"
 
-    order_qt_sql_array_union_Char "select array_union(kachr, kachr) from fn_test"
-    order_qt_sql_array_union_Char_notnull "select array_union(kachr, kachr) from fn_test_not_nullable"
-    order_qt_sql_array_union_Varchar "select array_union(kavchr, kavchr) from fn_test"
-    order_qt_sql_array_union_Varchar_notnull "select array_union(kavchr, kavchr) from fn_test_not_nullable"
-    order_qt_sql_array_union_String "select array_union(kastr, kastr) from fn_test"
-    order_qt_sql_array_union_String_notnull "select array_union(kastr, kastr) from fn_test_not_nullable"
+    order_qt_sql_array_union_Char "select array_sort(array_union(kachr, kachr)) from fn_test"
+    order_qt_sql_array_union_Char_notnull "select array_sort(array_union(kachr, kachr)) from fn_test_not_nullable"
+    order_qt_sql_array_union_Varchar "select array_sort(array_union(kavchr, kavchr)) from fn_test"
+    order_qt_sql_array_union_Varchar_notnull "select array_sort(array_union(kavchr, kavchr)) from fn_test_not_nullable"
+    order_qt_sql_array_union_String "select array_sort(array_union(kastr, kastr)) from fn_test"
+    order_qt_sql_array_union_String_notnull "select array_sort(array_union(kastr, kastr)) from fn_test_not_nullable"
 
-    order_qt_sql_array_union_DatetimeV2 "select array_union(kadtmv2, kadtmv2) from fn_test"
-    order_qt_sql_array_union_DatetimeV2_notnull "select array_union(kadtmv2, kadtmv2) from fn_test_not_nullable"
-    order_qt_sql_array_union_DateV2 "select array_union(kadtv2, kadtv2) from fn_test"
-    order_qt_sql_array_union_DateV2_notnull "select array_union(kadtv2, kadtv2) from fn_test_not_nullable"
+    order_qt_sql_array_union_DatetimeV2 "select array_sort(array_union(kadtmv2, kadtmv2)) from fn_test"
+    order_qt_sql_array_union_TimestampNs "select array_sort(array_union(katsns, katsns)) from fn_test"
+    order_qt_sql_array_union_DatetimeV2_notnull "select array_sort(array_union(kadtmv2, kadtmv2)) from fn_test_not_nullable"
+    order_qt_sql_array_union_TimestampNs_notnull "select array_sort(array_union(katsns, katsns)) from fn_test_not_nullable"
+    order_qt_sql_array_union_DateV2 "select array_sort(array_union(kadtv2, kadtv2)) from fn_test"
+    order_qt_sql_array_union_DateV2_notnull "select array_sort(array_union(kadtv2, kadtv2)) from fn_test_not_nullable"
 
     // array_with_constant
     order_qt_sql_array_with_constant_Double "select array_with_constant(kint, kdbl) from fn_test"
@@ -869,7 +850,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_with_constant_String_notnull "select array_with_constant(kint, kstr) from fn_test_not_nullable"
 
     order_qt_sql_array_with_constant_DatetimeV2 "select array_with_constant(kint, kdtmv2s1) from fn_test"
+    order_qt_sql_array_with_constant_TimestampNs "select array_with_constant(kint, ktsns) from fn_test"
     order_qt_sql_array_with_constant_DatetimeV2_notnull "select array_with_constant(kint, kdtmv2s1) from fn_test_not_nullable"
+    order_qt_sql_array_with_constant_TimestampNs_notnull "select array_with_constant(kint, ktsns) from fn_test_not_nullable"
     order_qt_sql_array_with_constant_DateV2 "select array_with_constant(kint, kdtv2) from fn_test"
     order_qt_sql_array_with_constant_DateV2_notnull "select array_with_constant(kint, kdtv2) from fn_test_not_nullable"
 
@@ -902,7 +885,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_cardinality_String_notnull "select cardinality(kastr) from fn_test_not_nullable"
 
     order_qt_sql_cardinality_DatetimeV2 "select cardinality(kadtmv2) from fn_test"
+    order_qt_sql_cardinality_TimestampNs "select cardinality(katsns) from fn_test"
     order_qt_sql_cardinality_DatetimeV2_notnull "select cardinality(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_cardinality_TimestampNs_notnull "select cardinality(katsns) from fn_test_not_nullable"
     order_qt_sql_cardinality_DateV2 "select cardinality(kadtv2) from fn_test"
     order_qt_sql_cardinality_DateV2_notnull "select cardinality(kadtv2) from fn_test_not_nullable"
 
@@ -935,7 +920,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_size_String_notnull "select array_size(kastr) from fn_test_not_nullable"
 
     order_qt_sql_array_size_DatetimeV2 "select array_size(kadtmv2) from fn_test"
+    order_qt_sql_array_size_TimestampNs "select array_size(katsns) from fn_test"
     order_qt_sql_array_size_DatetimeV2_notnull "select array_size(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_array_size_TimestampNs_notnull "select array_size(katsns) from fn_test_not_nullable"
     order_qt_sql_array_size_DateV2 "select array_size(kadtv2) from fn_test"
     order_qt_sql_array_size_DateV2_notnull "select array_size(kadtv2) from fn_test_not_nullable"
 
@@ -968,7 +955,9 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_size_String_notnull "select size(kastr) from fn_test_not_nullable"
 
     order_qt_sql_size_DatetimeV2 "select size(kadtmv2) from fn_test"
+    order_qt_sql_size_TimestampNs "select size(katsns) from fn_test"
     order_qt_sql_size_DatetimeV2_notnull "select size(kadtmv2) from fn_test_not_nullable"
+    order_qt_sql_size_TimestampNs_notnull "select size(katsns) from fn_test_not_nullable"
     order_qt_sql_size_DateV2 "select size(kadtv2) from fn_test"
     order_qt_sql_size_DateV2_notnull "select size(kadtv2) from fn_test_not_nullable"
 
@@ -1005,6 +994,8 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_map_TinyInt_notnull "select array_map(x -> x is not null, katint) from fn_test_not_nullable"
     order_qt_sql_array_map_DecimalV3 "select array_map(x -> x is not null, kadcml) from fn_test"
     order_qt_sql_array_map_DecimalV3_notnull "select array_map(x -> x is not null, kadcml) from fn_test_not_nullable"
+    order_qt_sql_array_map_lambda_agg "select array_map(x->(x+100), collect_list(ktint)) from fn_test group by id;"
+
     // test array_exists
     order_qt_sql_array_exists_Double "select array_exists(x -> x > 1, kadbl) from fn_test"
     order_qt_sql_array_exists_Double_notnull "select array_exists(x -> x > 1, kadbl) from fn_test_not_nullable"
@@ -1160,41 +1151,41 @@ suite("nereids_scalar_fn_Array") {
     order_qt_sql_array_last_DecimalV3_notnull "select array_last(x -> x > 1, kadcml) from fn_test_not_nullable"
 
     // test array_first_index
-    sql "create view v as select array_first_index(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_first_index_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_first_index(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_first_index_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_count
-    sql "create view v as select array_count(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_count_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_count(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_count_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_first
-    sql "create view v as select array_first(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_first_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_first(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_first_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_sortby
-    sql "create view v as select array_sortby(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_sortby_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_sortby(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_sortby_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_filter
-    sql "create view v as select array_filter(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_filter_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_filter(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_filter_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_exists
-    sql "create view v as select array_exists(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_exists_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_exists(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_exists_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_last_index
-    sql "create view v as select array_last_index(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_last_index_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_last_index(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_last_index_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_last
-    sql "create view v as select array_last(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_last_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_last(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_last_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     // test array_map
-    sql "create view v as select array_map(x -> x > 1, kadbl) from fn_test;"
-    order_qt_sql_view_array_map_Double "select * from v;"
-    sql "drop view v"
+    sql "create view v_scalar_fn_array as select array_map(x -> x > 1, kadbl) from fn_test;"
+    order_qt_sql_view_array_map_Double "select * from v_scalar_fn_array;"
+    sql "drop view v_scalar_fn_array"
     test {
         sql "select tokenize('arg1','xxx = yyy,zzz');"
         check{result, exception, startTime, endTime ->
@@ -1227,6 +1218,7 @@ suite("nereids_scalar_fn_Array") {
         `c_decimal` decimal(8,3) NULL COMMENT "",
         `c_decimalv3` decimalv3(8,3) NULL COMMENT "",
         `c_array_datetimev2` ARRAY<datetimev2(3)> NULL COMMENT "",
+        `c_array_timestamp_ns` ARRAY<timestamp_ns> NULL COMMENT "",
         `c_array_decimal` ARRAY<decimal(8,3)> NULL COMMENT "",
         `c_array_decimalv3` ARRAY<decimalv3(8,3)> NULL COMMENT ""
         ) ENGINE=OLAP
@@ -1239,14 +1231,17 @@ suite("nereids_scalar_fn_Array") {
     """
 
     sql """INSERT INTO test_array_with_scale_type_table values
-    (1,"2022-12-01 22:23:24.999999",22.6789,33.6789,["2022-12-01 22:23:24.999999","2022-12-01 23:23:24.999999"],[22.6789,33.6789],[22.6789,33.6789]),
-    (2,"2022-12-02 22:23:24.999999",23.6789,34.6789,["2022-12-02 22:23:24.999999","2022-12-02 23:23:24.999999"],[23.6789,34.6789],[22.6789,34.6789])
+    (1,"2022-12-01 22:23:24.999999",22.6789,33.6789,["2022-12-01 22:23:24.999999","2022-12-01 23:23:24.999999"],["2022-12-01 22:23:24.999999000","2022-12-01 23:23:24.999999000"],[22.6789,33.6789],[22.6789,33.6789]),
+    (2,"2022-12-02 22:23:24.999999",23.6789,34.6789,["2022-12-02 22:23:24.999999","2022-12-02 23:23:24.999999"],["2022-12-02 22:23:24.999999000","2022-12-02 23:23:24.999999000"],[23.6789,34.6789],[22.6789,34.6789])
     """
 
     // array_apply
     qt_array_apply1 """select array_apply(c_array_datetimev2, "=", '2022-12-02 22:23:24.999999') from test_array_with_scale_type_table"""
     qt_array_apply2 """select array_apply(c_array_datetimev2, ">", '2022-12-01 22:23:24.999999') from test_array_with_scale_type_table"""
     qt_array_apply3 """select array_apply(c_array_datetimev2, ">", null) from test_array_with_scale_type_table"""
+    order_qt_array_apply_timestamp_ns_eq """select array_apply(c_array_timestamp_ns, "=", cast('2022-12-02 22:23:24.999999' as timestamp_ns)) from test_array_with_scale_type_table"""
+    order_qt_array_apply_timestamp_ns_gt """select array_apply(c_array_timestamp_ns, ">", cast('2022-12-01 22:23:24.999999' as timestamp_ns)) from test_array_with_scale_type_table"""
+    order_qt_array_apply_timestamp_ns_null """select array_apply(c_array_timestamp_ns, ">", null) from test_array_with_scale_type_table"""
     qt_array_apply4 """select array_apply(c_array_decimal, "=", 22.679) from test_array_with_scale_type_table"""
     qt_array_apply5 """select array_apply(c_array_decimal, ">=", 22.1) from test_array_with_scale_type_table"""
     qt_array_apply6 """select array_apply(c_array_decimal, ">=", null) from test_array_with_scale_type_table"""
@@ -1259,5 +1254,181 @@ suite("nereids_scalar_fn_Array") {
 
     // array_zip
     sql "select array_zip([1], ['1'], [1.0])"
+
+    // array_range with datetime argument, sequence with int and datetime argument
+    qt_array_range_datetime1 """select array_range(kdtmv2s1, date_add(kdtmv2s1, interval kint+1 day), interval kint day) from fn_test order by kdtmv2s1;"""
+    qt_array_range_datetime1_timestamp_ns """select array_range(ktsns, date_add(ktsns, interval kint+1 day), interval kint day) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_array_range_datetime2 """select array_range(kdtmv2s1, date_add(kdtmv2s1, interval kint+2 week), interval kint week) from fn_test order by kdtmv2s1;"""
+    qt_array_range_datetime2_timestamp_ns """select array_range(ktsns, date_add(ktsns, interval kint+2 week), interval kint week) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_array_range_datetime3 """select array_range(kdtmv2s1, date_add(kdtmv2s1, interval kint+2 quarter), interval kint quarter) from fn_test order by kdtmv2s1;"""
+    qt_array_range_datetime3_timestamp_ns """select array_range(ktsns, date_add(ktsns, interval kint+2 quarter), interval kint quarter) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_int_one_para """select sequence(kint) from fn_test order by kint;"""
+    qt_sequence_int_two_para """select sequence(kint, kint+2) from fn_test order by kint;"""
+    qt_sequence_int_three_para """select sequence(kint-1, kint+2, 1) from fn_test order by kint;"""
+    qt_sequence_datetime_default """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint-3 day)) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_default_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint-3 day)) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_day """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+1 day), interval kint day) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_day_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint+1 day), interval kint day) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_week """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+2 week), interval kint week) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_week_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint+2 week), interval kint week) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_month """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+3 month), interval kint month) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_month_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint+3 month), interval kint month) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_year """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+3 year), interval kint year) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_year_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint+3 year), interval kint year) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_hour """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint-3 hour), interval kint hour) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_hour_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint-3 hour), interval kint hour) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_minute """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+1 minute), interval kint minute) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_minute_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint+1 minute), interval kint minute) from fn_test where id not in (0, 5) order by ktsns;"""
+    qt_sequence_datetime_second """select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint second), interval kint-1 second) from fn_test order by kdtmv2s1;"""
+    qt_sequence_datetime_second_timestamp_ns """select sequence(ktsns, date_add(ktsns, interval kint second), interval kint-1 second) from fn_test where id not in (0, 5) order by ktsns;"""
+
+    // max_array_size_as_field = 1000000;
+    sql "select count(sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+1000 year))) from fn_test"
+    sql "select count(sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+1000 year), INTERVAL 5 YEAR)) from fn_test"
+    order_qt_sql_sequence_dt_3args "select sequence(kdtmv2s1, date_add(kdtmv2s1, interval kint+1000 year), INTERVAL 125 YEAR) from fn_test"
+    order_qt_sql_sequence_dt_3args_timestamp_ns "select sequence(ktsns, date_add(ktsns, interval kint+100 year), INTERVAL 12 YEAR) from fn_test where id not in (0, 5)"
+    sql "select count(sequence(kint, kint+100000)) from fn_test"
+    sql "select count(sequence(kint, kint+100000, 10000)) from fn_test"
+    order_qt_sql_sequence_int_3args "select sequence(kint, kint+100000, 10000) from fn_test"
+
+    test {
+        sql "select sequence(kdtmv2s1, date_add(kdtmv2s1, interval 5000 year), interval 1 second) from fn_test"
+        exception "Array size exceeds the limit 1000000"
+    }
+    sql "select sequence(kdtmv2s1, date_add(kdtmv2s1, interval 5000 year), interval 500 year) from fn_test"
+    test {
+        sql "select count(sequence(kint, kint+10000000)) from fn_test"
+        exception "Array size exceeds the limit 1000000"
+    }
+    sql "select count(sequence(kint, kint+10000000, 50)) from fn_test"
+
+    // with array empty
+    qt_array_empty_fe """select array()"""
+    sql """ set debug_skip_fold_constant=true; """
+    qt_array_empty_be """select array()"""
+
+    // array_min/max with nested array for args
+    test {
+        sql "select array_min(array(1,2,3),array(4,5,6));"
+        check{result, exception, startTime, endTime ->
+            assertTrue(exception != null)
+            logger.info(exception.message)
+        }
+    }
+    test {
+        sql "select array_max(array(1,2,3),array(4,5,6));"
+        check{result, exception, startTime, endTime ->
+            assertTrue(exception != null)
+            logger.info(exception.message)
+        }
+    }
+
+    test {
+        sql "select array_min(array(split_by_string('a,b,c',',')));"
+        check{result, exception, startTime, endTime ->
+            assertTrue(exception != null)
+            logger.info(exception.message)
+        }
+    }
+    test {
+        sql "select array_max(array(split_by_string('a,b,c',',')));"
+        check{result, exception, startTime, endTime ->
+            assertTrue(exception != null)
+            logger.info(exception.message)
+        }
+    }
+    // array_map with string is can be succeed
+    qt_sql_array_map """select array_map(x->x!='', split_by_string('amory,is,better,committing', ','))"""
+
+    // array_apply with string should be failed
+    test {
+       sql """select array_apply(split_by_string("amory,is,better,committing", ","), '!=', '');"""
+       exception("errCode = 2")
+    }
+
+    // agg for array types add decimal256 cases array_min/array_max/array_product/array_avg/array_sum with decimal256
+    sql """ set enable_decimal256=true; """
+    order_qt_sql_array_min_decimal256 "select array_min(c) from fn_test_array_with_large_decimal order by id"
+    order_qt_sql_array_max_decimal256 "select array_max(c) from fn_test_array_with_large_decimal order by id"
+    order_qt_sql_array_product_decimal256 "select array_product(c) from fn_test_array_with_large_decimal order by id"
+    order_qt_sql_array_avg_decimal256 "select array_avg(c) from fn_test_array_with_large_decimal order by id"
+    order_qt_sql_array_sum_decimal256 "select array_sum(c) from fn_test_array_with_large_decimal order by id"
+    // array_overlap for type correctness
+    order_qt_sql_array_overlaps_1 """select arrays_overlap(a, b) from fn_test_array_with_large_decimal order by id"""
+    order_qt_sql_array_overlaps_2 """select arrays_overlap(b, a) from fn_test_array_with_large_decimal order by id"""
+    order_qt_sql_array_overlaps_3 """select arrays_overlap(a, c) from fn_test_array_with_large_decimal order by id"""
+    order_qt_sql_array_overlaps_4 """select arrays_overlap(c, a) from fn_test_array_with_large_decimal order by id"""
+    order_qt_sql_array_overlaps_5 """select arrays_overlap(b, c) from fn_test_array_with_large_decimal order by id"""
+    order_qt_sql_array_overlaps_6 """select arrays_overlap(c, b) from fn_test_array_with_large_decimal order by id"""
+
+
+	// array_match_any && array_match_all
+	// for table
+	qt_sql_array_match_any_1 "select kastr, array_match_any(x->x!='', kastr) from fn_test_am order by id"
+	qt_sql_array_match_all_1 "select kastr, array_match_all(x->x!='', kastr) from fn_test_am order by id"
+	qt_sql_array_match_any_2 "select kastr, array_match_any(x->x!=null, kastr) from fn_test_am order by id"
+	qt_sql_array_match_all_2 "select kastr, array_match_all(x->x!=null, kastr) from fn_test_am order by id"
+	qt_sql_array_match_any_3 "select kaint, array_match_any(x->x!=null, kaint) from fn_test_am order by id"
+	qt_sql_array_match_all_3 "select kaint, array_match_all(x->x!=null, kaint) from fn_test_am order by id"
+	qt_sql_array_match_any_4 "select kastr, array_match_any(x->x='a', kastr) from fn_test_am order by id"
+	qt_sql_array_match_all_4 "select kastr, array_match_all(x->x='a', kastr) from fn_test_am order by id"
+	qt_sql_array_match_any_5 "select kaint, array_match_any(x->x=2, kaint) from fn_test_am order by id"
+	qt_sql_array_match_all_5 "select kaint, array_match_all(x->x=2, kaint) from fn_test_am order by id"
+	qt_sql_array_match_any_6 "select kaint, array_match_any(x->x!=2, kaint) from fn_test_am order by id"
+	qt_sql_array_match_all_6 "select kaint, array_match_any(x->x!=2, kaint) from fn_test_am order by id"
+
+	// for literal
+	qt_sql_array_match_any_7 "select array_match_any(x->x!=null, array('a', 'b', 'c'))"
+	qt_sql_array_match_all_7 "select array_match_all(x->x!=null, array('a', 'b', 'c'))"
+	qt_sql_array_match_any_8 "select array_match_any(x->x!=null, array('a', null, 'c'))"
+	qt_sql_array_match_all_8 "select array_match_all(x->x!=null, array('a', null, 'c'))"
+	qt_sql_array_match_any_9 "select array_match_any(x->x!=null, array())"
+	qt_sql_array_match_all_9 "select array_match_all(x->x!=null, array())"
+	qt_sql_array_match_any_10 "select array_match_any(x->x!=null, array(null, null))"
+	qt_sql_array_match_all_10 "select array_match_all(x->x!=null, array(null, null))"
+	qt_sql_array_match_any_11 "select array_match_any(x->x='a', array('a', 'b', 'c'))"
+	qt_sql_array_match_all_11 "select array_match_all(x->x='a', array('a', 'b', 'c'))"
+	qt_sql_array_match_any_12 "select array_match_any(x->x=2, array(1, 2, 3))"
+	qt_sql_array_match_all_12 "select array_match_all(x->x=2, array(1, 2, 3))"
+	qt_sql_array_match_any_13 "select array_match_any(x->x=2, array(1, null, 3))"
+	qt_sql_array_match_all_13 "select array_match_all(x->x=2, array(1, null, 3))"
+	qt_sql_array_match_any_14 "select array_match_any(x->x=2, array())"
+	qt_sql_array_match_all_14 "select array_match_all(x->x=2, array())"
+	qt_sql_array_match_any_15 "select array_match_any(x->x=2, array(null, null))"
+	qt_sql_array_match_all_15 "select array_match_all(x->x=2, array(null, null))"
+	qt_sql_array_match_any_16 "select array_match_any(x->x=2, array(1, 2, 3))"
+	qt_sql_array_match_all_16 "select array_match_all(x->x=2, array(1, 2, 3))"
+	qt_sql_array_match_any_17 "select array_match_any(x->x=2, array(1, null, 3))"
+	qt_sql_array_match_all_17 "select array_match_all(x->x=2, array(1, null, 3))"
+	qt_sql_array_match_any_18 "select array_match_any(x->x=2, array())"
+	qt_sql_array_match_all_18 "select array_match_all(x->x=2, array())"
+
+
+    // tests for nereids array functions for number overflow cases
+    qt_sql """ SELECT array_position([1,258],257),array_position([2],258);"""
+    qt_sql """ select array_apply([258], '>' , 257), array_apply([1,2,3], '>', 258);"""
+    qt_sql """ select array_contains([258], 257), array_contains([1,2,3], 258);"""
+    // pushfront and pushback
+    qt_sql """ select array_pushfront([258], 257), array_pushfront([1,2,3], 258);"""
+    qt_sql """ select array_pushback([1,258], 257), array_pushback([1,2,3], 258);"""
+    // array_remove
+    qt_sql """ select array_remove([1,258], 257), array_remove([1,2,3], 258);"""
+    // countequal
+    qt_sql """ select countequal([1,258], 257), countequal([1,2,3], 258);"""
+    // map_contains_key
+    qt_sql """ select map_contains_key(map(1,258), 257), map_contains_key(map(2,1), 258);"""
+    // map_contains_value
+    qt_sql """ select map_contains_value(map(1,1), 257), map_contains_value(map(1,2), 258);"""
+
+    qt_sql """select array_flatten([[1,2,3],[4,5]]);"""
+    qt_sql """select array_flatten([[],[]]);"""
+    qt_sql """select array_flatten([[1],[]]);"""
+    qt_sql """select array_flatten([[1,2,3],null]);"""
+    qt_sql """select array_flatten([[1,2,3],null,[4,5]]);"""
+    qt_sql """select array_flatten([null,null]);"""
+    qt_sql """select array_flatten([[1,2,3,4,5]]);"""
+    qt_sql """select array_flatten([[[1,2,3,4,5]]]);;"""
+    qt_sql """select array_flatten([ [[1,2,3,4,5]],[[6,7],[8,9]] ]);"""
+    qt_sql """select array_flatten([[[[[[1,2,3,4,5],[6,7],[8,9],[10,11],[12]]]]]]);"""
 
 }

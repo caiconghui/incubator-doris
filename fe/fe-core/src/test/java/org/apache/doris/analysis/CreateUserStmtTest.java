@@ -17,26 +17,28 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.UserException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateUserInfo;
 import org.apache.doris.qe.ConnectContext;
 
-import mockit.Expectations;
-import mockit.Injectable;
-import mockit.Mocked;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.util.Collections;
 
 public class CreateUserStmtTest {
 
-    @Before
+    @BeforeEach
     public void setUp() {
         ConnectContext ctx = new ConnectContext();
-        ctx.setQualifiedUser("root");
         ctx.setRemoteIP("192.168.1.1");
         UserIdentity currentUserIdentity = new UserIdentity("root", "192.168.1.1");
         currentUserIdentity.setIsAnalyzed();
@@ -44,51 +46,128 @@ public class CreateUserStmtTest {
         ctx.setThreadLocalInfo();
     }
 
+    private MockedStatic<Env> mockValidateEnv(Env env, Auth auth,
+            AccessControllerManager accessManager) {
+        MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+        mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+        Mockito.when(env.getAuth()).thenReturn(auth);
+        Mockito.when(auth.getUserId(Mockito.anyString())).thenReturn("");
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(accessManager.checkGlobalPriv(Mockito.any(ConnectContext.class), Mockito.eq(PrivPredicate.GRANT)))
+                .thenReturn(true);
+        return mockedEnv;
+    }
+
     @Test
-    public void testToString(@Injectable Analyzer analyzer,
-            @Mocked AccessControllerManager accessManager) throws UserException, AnalysisException {
+    public void testPasswordNormalize() throws AnalysisException {
+        Env env = Mockito.mock(Env.class);
+        Auth auth = Mockito.mock(Auth.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+            CreateUserInfo info = new CreateUserInfo(new UserDesc(new UserIdentity("user", "%"), "passwd", true));
+            info.validate();
+            Assertions.assertEquals("user", info.getUserIdent().getQualifiedUser());
+            Assertions.assertEquals("*59C70DA2F3E3A5BDF46B68F5C8B8F25762BCCEF0", new String(info.getPassword()));
 
-        new Expectations() {
-            {
-                accessManager.checkHasPriv((ConnectContext) any, PrivPredicate.GRANT, Auth.PrivLevel.GLOBAL, Auth
-                        .PrivLevel.DATABASE);
-                result = true;
+            info = new CreateUserInfo(
+                    new UserDesc(new UserIdentity("user", "%"),
+                            "*59c70da2f3e3a5bdf46b68f5c8b8f25762bccef0", false));
+            info.validate();
+            Assertions.assertEquals("*59C70DA2F3E3A5BDF46B68F5C8B8F25762BCCEF0", new String(info.getPassword()));
+
+            info = new CreateUserInfo(new UserDesc(new UserIdentity("user", "%"), "", false));
+            info.validate();
+            Assertions.assertEquals("", new String(info.getPassword()));
+        }
+    }
+
+    @Test
+    public void testTlsRequireNone() throws AnalysisException {
+        Env env = Mockito.mock(Env.class);
+        Auth auth = Mockito.mock(Auth.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+            CreateUserInfo info = new CreateUserInfo(false,
+                    new UserDesc(new UserIdentity("tls_user", "%"), "passwd", true),
+                    null, null, null, TlsOptions.requireNone());
+            info.validate();
+
+            UserIdentity userIdent = info.getUserIdent();
+            Assertions.assertFalse(userIdent.hasTlsRequirements());
+            Assertions.assertNull(userIdent.getSan());
+        }
+    }
+
+    @Test
+    public void testTlsRequireSan() throws AnalysisException {
+        Env env = Mockito.mock(Env.class);
+        Auth auth = Mockito.mock(Auth.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+            TlsOptions tlsOptions = TlsOptions.of(Collections.singletonList(Pair.of("SAN", "DNS:example.com")));
+            CreateUserInfo info = new CreateUserInfo(false,
+                    new UserDesc(new UserIdentity("tls_user", "%"), "passwd", true),
+                    null, null, null, tlsOptions);
+            info.validate();
+
+            UserIdentity userIdent = info.getUserIdent();
+            Assertions.assertEquals("DNS:example.com", userIdent.getSan());
+        }
+    }
+
+    @Test
+    public void testTlsRequireSanEmptyValue() throws AnalysisException {
+        Assertions.assertThrows(AnalysisException.class, () -> {
+            Env env = Mockito.mock(Env.class);
+            Auth auth = Mockito.mock(Auth.class);
+            AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+            try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+                CreateUserInfo info = new CreateUserInfo(false,
+                        new UserDesc(new UserIdentity("tls_user", "%"), "passwd", true),
+                        null, null, null, TlsOptions.of(Collections.singletonList(Pair.of("SAN", ""))));
+                info.validate();
             }
-        };
-
-        CreateUserStmt stmt = new CreateUserStmt(new UserDesc(new UserIdentity("user", "%"), "passwd", true));
-        stmt.analyze(analyzer);
-
-        Assert.assertEquals("CREATE USER 'user'@'%' IDENTIFIED BY '*XXX'", stmt.toString());
-        Assert.assertEquals(new String(stmt.getPassword()), "*59C70DA2F3E3A5BDF46B68F5C8B8F25762BCCEF0");
-
-        stmt = new CreateUserStmt(
-                new UserDesc(new UserIdentity("user", "%"), "*59c70da2f3e3a5bdf46b68f5c8b8f25762bccef0", false));
-        stmt.analyze(analyzer);
-        Assert.assertEquals("user", stmt.getUserIdent().getQualifiedUser());
-
-        Assert.assertEquals("CREATE USER 'user'@'%' IDENTIFIED BY PASSWORD '*59c70da2f3e3a5bdf46b68f5c8b8f25762bccef0'",
-                stmt.toString());
-        Assert.assertEquals(new String(stmt.getPassword()), "*59C70DA2F3E3A5BDF46B68F5C8B8F25762BCCEF0");
-
-        stmt = new CreateUserStmt(new UserDesc(new UserIdentity("user", "%"), "", false));
-        stmt.analyze(analyzer);
-
-        Assert.assertEquals("CREATE USER 'user'@'%'", stmt.toString());
-        Assert.assertEquals(new String(stmt.getPassword()), "");
+        });
     }
 
-    @Test(expected = AnalysisException.class)
-    public void testEmptyUser(@Injectable Analyzer analyzer) throws UserException, AnalysisException {
-        CreateUserStmt stmt = new CreateUserStmt(new UserDesc(new UserIdentity("", "%"), "passwd", true));
-        stmt.analyze(analyzer);
-        Assert.fail("No exception throws.");
+    @Test
+    public void testTlsUnsupportedOption() throws AnalysisException {
+        Assertions.assertThrows(AnalysisException.class, () -> {
+            Env env = Mockito.mock(Env.class);
+            Auth auth = Mockito.mock(Auth.class);
+            AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+            try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+                CreateUserInfo info = new CreateUserInfo(false,
+                        new UserDesc(new UserIdentity("tls_user", "%"), "passwd", true),
+                        null, null, null, TlsOptions.of(Collections.singletonList(Pair.of("ISSUER", "ca"))));
+                info.validate();
+            }
+        });
     }
 
-    @Test(expected = AnalysisException.class)
-    public void testBadPass(@Injectable Analyzer analyzer) throws UserException, AnalysisException {
-        CreateUserStmt stmt = new CreateUserStmt(new UserDesc(new UserIdentity("", "%"), "passwd", false));
-        stmt.analyze(analyzer);
-        Assert.fail("No exception throws.");
+    @Test
+    public void testEmptyUser() throws AnalysisException {
+        Assertions.assertThrows(AnalysisException.class, () -> {
+            Env env = Mockito.mock(Env.class);
+            Auth auth = Mockito.mock(Auth.class);
+            AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+            try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+                CreateUserInfo info = new CreateUserInfo(new UserDesc(new UserIdentity("", "%"), "passwd", true));
+                info.validate();
+            }
+        });
+    }
+
+    @Test
+    public void testBadPass() throws AnalysisException {
+        Assertions.assertThrows(AnalysisException.class, () -> {
+            Env env = Mockito.mock(Env.class);
+            Auth auth = Mockito.mock(Auth.class);
+            AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+            try (MockedStatic<Env> ignored = mockValidateEnv(env, auth, accessManager)) {
+                CreateUserInfo info = new CreateUserInfo(new UserDesc(new UserIdentity("", "%"), "passwd", false));
+                info.validate();
+            }
+        });
     }
 }

@@ -16,6 +16,10 @@
 // under the License.
 
 suite ("test_alter_colocate_group") {
+    if (isCloudMode()) {
+        return
+    }
+
     sql "DROP DATABASE IF EXISTS test_alter_colocate_group_db FORCE"
     test {
         sql """
@@ -54,6 +58,12 @@ suite ("test_alter_colocate_group") {
     sql " DROP TABLE IF EXISTS tbl2 FORCE; "
     sql " DROP TABLE IF EXISTS tbl3 FORCE; "
 
+    def replication_num = 1
+    def forceReplicaNum = getFeConfig('force_olap_table_replication_num').toInteger()
+    if (forceReplicaNum > 0) {
+        replication_num = forceReplicaNum
+    }
+
     sql """
         CREATE TABLE tbl1
         (
@@ -64,7 +74,7 @@ suite ("test_alter_colocate_group") {
         PROPERTIES
         (
             "colocate_with" = "group_1",
-            "replication_num" = "1"
+            "replication_num" = "${replication_num}"
         );
     """
 
@@ -83,7 +93,7 @@ suite ("test_alter_colocate_group") {
         PROPERTIES
         (
             "colocate_with" = "group_2",
-            "replication_num" = "1"
+            "replication_num" = "${replication_num}"
         );
     """
 
@@ -99,13 +109,13 @@ suite ("test_alter_colocate_group") {
         PROPERTIES
         (
             "colocate_with" = "group_3",
-            "replication_num" = "1",
+            "replication_num" = "${replication_num}",
             "dynamic_partition.enable" = "true",
             "dynamic_partition.time_unit" = "DAY",
             "dynamic_partition.end" = "2",
             "dynamic_partition.prefix" = "p",
             "dynamic_partition.buckets" = "4",
-            "dynamic_partition.replication_num" = "1"
+            "dynamic_partition.replication_num" = "${replication_num}"
          );
     """
 
@@ -116,6 +126,7 @@ suite ("test_alter_colocate_group") {
         for (def group : groups) {
             allocMap[group[1]] = group[4]
         }
+        log.info("allocMap: ${allocMap}")
 
         assertEquals("tag.location.default: ${replicaNum}".toString(), allocMap[groupName])
     }
@@ -123,26 +134,40 @@ suite ("test_alter_colocate_group") {
     def checkTableReplicaAlloc = { tableName, hasDynamicPart, replicaNum ->
         def result = sql """ show create table ${tableName} """
         def createTbl = result[0][1].toString()
-        assertTrue(createTbl.indexOf("\"replication_allocation\" = \"tag.location.default: ${replicaNum}\"") > 0)
+        def expectString = "\"replication_allocation\" = \"tag.location.default: ${replicaNum}\""
+        log.info("createTbl: ${createTbl}, expectString: ${expectString}")
+        assertTrue(createTbl.indexOf(expectString) > 0)
         if (hasDynamicPart) {
-            assertTrue(createTbl.indexOf(
-                    "\"dynamic_partition.replication_allocation\" = \"tag.location.default: ${replicaNum}\"") > 0)
+            expectString = "\"dynamic_partition.replication_allocation\" = \"tag.location.default: ${replicaNum}\""
+            log.info("createTbl: ${createTbl}, expectString: ${expectString}")
+            assertTrue(createTbl.indexOf(expectString) > 0)
         }
 
         result = sql """ show partitions from ${tableName} """
+        log.info("result: ${result}")
         assertTrue(result.size() > 0)
         for (int i = 0; i < result.size(); i++) {
             assertEquals("${replicaNum}".toString(), result[i][9].toString())
         }
     }
 
+    def beNum = sql_return_maparray("show backends").size()
+    def modifyReplicaNum = -1
+    for (int i=1; i <= beNum; i++) {
+        if (i != replication_num) {
+            modifyReplicaNum = i
+            break
+        }
+    }
+    logger.info("old replica num ${replication_num}, modify replica num ${modifyReplicaNum}")
+
     for (int i = 1; i <= 3; i++) {
         def groupName = "regression_test_alter_p2.group_${i}"
-        checkGroupsReplicaAlloc(groupName, 1)
+        checkGroupsReplicaAlloc(groupName, replication_num)
 
         def tableName = "tbl${i}"
         def hasDynamicPart = i == 3
-        checkTableReplicaAlloc(tableName, hasDynamicPart, 1)
+        checkTableReplicaAlloc(tableName, hasDynamicPart, replication_num)
 
         test {
             sql """
@@ -153,15 +178,17 @@ suite ("test_alter_colocate_group") {
             exception "Failed to find enough host"
         }
 
-        test {
-            sql """
-              ALTER COLOCATE GROUP ${groupName}
-              SET ( "replication_num" = "3" );
-            """
-        }
+        if (modifyReplicaNum > 0) {
+            test {
+                sql """
+                  ALTER COLOCATE GROUP ${groupName}
+                  SET ( "replication_num" = "${modifyReplicaNum}" );
+                """
+            }
 
-        checkGroupsReplicaAlloc(groupName, 3)
-        checkTableReplicaAlloc(tableName, hasDynamicPart, 3)
+            checkGroupsReplicaAlloc(groupName, modifyReplicaNum)
+            checkTableReplicaAlloc(tableName, hasDynamicPart, modifyReplicaNum)
+        }
     }
 
     sql " DROP TABLE IF EXISTS tbl1 FORCE; "

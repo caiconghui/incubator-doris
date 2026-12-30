@@ -17,9 +17,11 @@
 
 package org.apache.doris.resource.workloadschedpolicy;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.UserException;
 
 import com.google.gson.annotations.SerializedName;
+import org.apache.commons.lang3.StringUtils;
 
 public class WorkloadActionMeta {
 
@@ -35,13 +37,25 @@ public class WorkloadActionMeta {
     }
 
     static WorkloadActionType getWorkloadActionType(String strType) throws UserException {
-        if (WorkloadActionType.CANCEL_QUERY.toString().equalsIgnoreCase(strType)) {
-            return WorkloadActionType.CANCEL_QUERY;
-        } else if (WorkloadActionType.MOVE_QUERY_TO_GROUP.toString().equalsIgnoreCase(strType)) {
-            return WorkloadActionType.MOVE_QUERY_TO_GROUP;
-        } else if (WorkloadActionType.SET_SESSION_VARIABLE.toString().equalsIgnoreCase(strType)) {
-            return WorkloadActionType.SET_SESSION_VARIABLE;
+        WorkloadActionType workloadActionType = WorkloadSchedPolicyMgr.STRING_ACTION_MAP.get(strType.toUpperCase());
+        if (workloadActionType == null) {
+            throw new UserException("invalid action type " + strType);
+        } else {
+            return workloadActionType;
         }
-        throw new UserException("invalid action type " + strType);
+    }
+
+    public String toString() {
+        if (StringUtils.isEmpty(actionArgs)) {
+            return action.toString();
+        } else {
+            String retActionArgs = actionArgs;
+            if (WorkloadActionType.MOVE_QUERY_TO_GROUP.equals(action)) {
+                retActionArgs = Env.getCurrentEnv().getWorkloadGroupMgr()
+                        .getWorkloadGroupNameById(Long.valueOf(actionArgs));
+            }
+            retActionArgs = retActionArgs == null ? "-1" : retActionArgs;
+            return action + " \"" + retActionArgs + "\"";
+        }
     }
 }

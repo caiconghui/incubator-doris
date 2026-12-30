@@ -31,9 +31,11 @@ public class LogicalRepeatToPhysicalRepeat extends OneImplementationRuleFactory 
             new PhysicalRepeat<>(
                 repeat.getGroupingSets(),
                 repeat.getOutputExpressions(),
+                repeat.getGroupingId().get(),
+                repeat.getGroupingIdValues(),
                 repeat.getLogicalProperties(),
                 repeat.child()
             )
-        ).toRule(RuleType.LOGICAL_TOP_N_TO_PHYSICAL_TOP_N_RULE);
+        ).toRule(RuleType.LOGICAL_REPEAT_TO_PHYSICAL_REPEAT_RULE);
     }
 }

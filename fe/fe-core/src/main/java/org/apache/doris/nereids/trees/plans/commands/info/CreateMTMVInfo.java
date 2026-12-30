@@ -17,55 +17,70 @@
 
 package org.apache.doris.nereids.trees.plans.commands.info;
 
-import org.apache.doris.analysis.CreateMTMVStmt;
-import org.apache.doris.analysis.KeysDesc;
+import org.apache.doris.analysis.AllPartitionDesc;
 import org.apache.doris.analysis.ListPartitionDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.RangePartitionDesc;
-import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
-import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FeNameFormat;
+import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
-import org.apache.doris.mtmv.EnvInfo;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVAnalyzeQueryInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
+import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.MTMVPropertyUtil;
+import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
+import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
+import org.apache.doris.mtmv.ivm.IvmRewriteContext;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
-import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils.RelatedTableInfo;
-import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.algebra.OneRowRelation;
-import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo.AnalyzerForCreateView;
+import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo.PlanSlotFinder;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
-import org.apache.doris.nereids.trees.plans.visitor.NondeterministicFunctionCollector;
-import org.apache.doris.nereids.trees.plans.visitor.TableCollector;
-import org.apache.doris.nereids.trees.plans.visitor.TableCollector.TableCollectorContext;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import com.google.common.collect.Sets;
-import org.apache.commons.collections.CollectionUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -77,76 +92,101 @@ import java.util.stream.Collectors;
 /**
  * MTMV info in creating MTMV.
  */
-public class CreateMTMVInfo {
-    private final boolean ifNotExists;
-    private final TableNameInfo mvName;
-    private List<String> keys;
-    private final String comment;
-    private final DistributionDescriptor distribution;
-    private Map<String, String> properties;
-    private Map<String, String> mvProperties = Maps.newHashMap();
+public class CreateMTMVInfo extends CreateTableInfo {
+    public static final Logger LOG = LogManager.getLogger(CreateMTMVInfo.class);
+    public static final String MTMV_PLANER_DISABLE_RULES = "OLAP_SCAN_PARTITION_PRUNE,PRUNE_EMPTY_PARTITION,"
+                + "ELIMINATE_GROUP_BY_KEY_BY_UNIFORM, ELIMINATE_GROUP_BY_KEY";
+    private LogicalPlan logicalQuery;
+    private List<SimpleColumnDefinition> simpleColumnDefinitions;
+    private MTMVPartitionDefinition mvPartitionDefinition;
 
-    private final LogicalPlan logicalQuery;
-    private final String querySql;
+    private String querySql;
+    private Map<String, String> mvProperties = Maps.newHashMap();
     private final MTMVRefreshInfo refreshInfo;
-    private final List<ColumnDefinition> columns = Lists.newArrayList();
-    private final List<SimpleColumnDefinition> simpleColumnDefinitions;
-    private final EnvInfo envInfo;
-    private final MTMVPartitionInfo mvPartitionInfo;
-    private PartitionDesc partitionDesc;
     private MTMVRelation relation;
+    private MTMVPartitionInfo mvPartitionInfo;
+    private final Map<String, String> sessionVariables;
+    private boolean enableIvm;
+    private DataType sequenceDataType = BigIntType.INSTANCE;
+    /**
+     * Whether the MV being created is an append-only detail table, as the normalize settled it. The
+     * distribution and table-information passes lay the MV out differently per table model.
+     */
+    private boolean ivmAppendOnlyDupModel;
 
     /**
      * constructor for create MTMV
      */
-    public CreateMTMVInfo(boolean ifNotExists, TableNameInfo mvName,
-            List<String> keys, String comment,
-            DistributionDescriptor distribution, Map<String, String> properties,
-            LogicalPlan logicalQuery, String querySql,
+    public CreateMTMVInfo(
+            boolean ifNotExists,
+            TableNameInfo mvName,
+            List<String> keys,
+            String comment,
+            DistributionDescriptor distribution,
+            Map<String, String> properties,
+            LogicalPlan logicalQuery,
+            String querySql,
             MTMVRefreshInfo refreshInfo,
             List<SimpleColumnDefinition> simpleColumnDefinitions,
-            MTMVPartitionInfo mvPartitionInfo) {
-        this.ifNotExists = Objects.requireNonNull(ifNotExists, "require ifNotExists object");
-        this.mvName = Objects.requireNonNull(mvName, "require mvName object");
-        this.keys = Utils.copyRequiredList(keys);
-        this.comment = comment;
-        this.distribution = Objects.requireNonNull(distribution, "require distribution object");
-        this.properties = Objects.requireNonNull(properties, "require properties object");
+            MTMVPartitionDefinition mvPartitionDefinition,
+            Map<String, String> sessionVariables) {
+        super(
+                ifNotExists,
+                mvName,
+                Utils.copyRequiredList(keys),
+                comment,
+                distribution,
+                properties);
         this.logicalQuery = Objects.requireNonNull(logicalQuery, "require logicalQuery object");
         this.querySql = Objects.requireNonNull(querySql, "require querySql object");
         this.refreshInfo = Objects.requireNonNull(refreshInfo, "require refreshInfo object");
         this.simpleColumnDefinitions = Objects
                 .requireNonNull(simpleColumnDefinitions, "require simpleColumnDefinitions object");
-        this.envInfo = new EnvInfo(ConnectContext.get().getCurrentCatalog().getId(),
-                ConnectContext.get().getCurrentDbId());
-        this.mvPartitionInfo = Objects
-                .requireNonNull(mvPartitionInfo, "require mtmvPartitionInfo object");
+        this.mvPartitionDefinition = Objects
+                .requireNonNull(mvPartitionDefinition, "require mtmvPartitionInfo object");
+        this.sessionVariables = sessionVariables;
+        this.enableIvm = isExplicitIncremental();
     }
 
     /**
      * analyze create table info
      */
-    public void analyze(ConnectContext ctx) {
+    public void analyze(ConnectContext ctx) throws Exception {
         // analyze table name
-        mvName.analyze(ctx);
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), mvName.getDb(),
-                mvName.getTbl(), PrivPredicate.CREATE)) {
+        tableNameInfo.analyze(ctx.getNameSpaceContext());
+        if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(tableNameInfo.getCtl())) {
+            throw new AnalysisException("Only support creating asynchronous materialized views in internal catalog");
+        }
+        if (ctx.getSessionVariable().isInDebugMode()) {
+            throw new AnalysisException("Create materialized view fail, because is in debug mode");
+        }
+        try {
+            FeNameFormat.checkTableName(tableNameInfo.getTbl());
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(),
+                tableNameInfo.getTbl(), PrivPredicate.CREATE)) {
             String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("CREATE",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
-                    mvName.getDb() + ": " + mvName.getTbl());
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
+                    tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
             throw new AnalysisException(message);
         }
         analyzeProperties();
-        analyzeQuery(ctx);
-        // analyze column
-        final boolean finalEnableMergeOnWrite = false;
-        Set<String> keysSet = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-        keysSet.addAll(keys);
-        columns.forEach(c -> c.validate(true, keysSet, finalEnableMergeOnWrite, KeysType.DUP_KEYS));
-
-        if (distribution == null) {
-            throw new AnalysisException("Create MTMV should contain distribution desc");
+        if (isAutoRefresh()) {
+            // AUTO probes IVM as an optimization. If IVM analysis cannot support
+            // the query, creation may still succeed as a regular MTMV.
+            analyzeAutoRefreshQuery(ctx);
+        } else {
+            // Explicit INCREMENTAL, including INCREMENTAL FALLBACK, is strict at
+            // create time: FALLBACK only affects refresh execution, not whether
+            // the MV is physically created with IVM metadata.
+            enableIvm = isExplicitIncremental();
+            analyzeQuery(ctx);
         }
+        validateRefreshStrategyForCreate();
+        validateIvmOnlyProperties();
+        this.partitionDesc = generatePartitionDesc(ctx);
 
         if (properties == null) {
             properties = Maps.newHashMap();
@@ -155,186 +195,469 @@ public class CreateMTMVInfo {
         // analyze distribute
         Map<String, ColumnDefinition> columnMap = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         columns.forEach(c -> columnMap.put(c.getName(), c));
+        // Which key model the MV is built on settles its distribution: the unique-key model is maintained
+        // through a row-id, so it is distributed on that unless the user hashed on something themselves,
+        // while an append-only detail MV holds the query's own rows and is distributed like any other DUP
+        // table -- which is what a non-IVM MV gets as well.
+        boolean ivmUniqueKeyModel = isEnableIvm() && !ivmAppendOnlyDupModel;
+        KeysType distributionKeysType = ivmUniqueKeyModel ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+        boolean userHashDistributionForIvm = ivmUniqueKeyModel && distribution != null && distribution.isHash();
+        if (ivmUniqueKeyModel) {
+            if (!userHashDistributionForIvm) {
+                distribution = buildIvmRowIdDistribution(distribution);
+            }
+        } else if (distribution == null) {
+            distribution = new DistributionDescriptor(false, false, FeConstants.default_bucket_num, null);
+        }
+
+        properties = CreateTableInfo.maybeRewriteByAutoBucket(distribution, properties);
         distribution.updateCols(columns.get(0).getName());
-        distribution.validate(columnMap, KeysType.DUP_KEYS);
+        distribution.validate(columnMap, distributionKeysType);
+        if (userHashDistributionForIvm) {
+            validateUserDistributionForIvm(columnMap);
+        }
         refreshInfo.validate();
 
         analyzeProperties();
+        rewriteQuerySql(ctx);
+
+        // set CreateTableInfo information
+        setTableInformation(ctx);
+    }
+
+    private void validateIvmOnlyProperties() {
+        if (!mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT)) {
+            return;
+        }
+        // Creation does not reject the property on a non-IVM MV: REFRESH AUTO may probe IVM
+        // and fall back to a regular MTMV, so rejecting here would break AUTO creation. The
+        // property is simply ineffective on the non-IVM MV; ALTER is the enforcement point.
+        if (relation == null || relation.getBaseTables() == null) {
+            return;
+        }
+        Set<TableNameInfo> baseTableNames = relation.getBaseTables().stream()
+                .map(baseTableInfo -> new TableNameInfo(baseTableInfo.getCtlName(),
+                        baseTableInfo.getDbName(), baseTableInfo.getTableName()))
+                .collect(Collectors.toSet());
+        Map<TableNameInfo, Integer> windowLimits =
+                MTMVPropertyUtil.getIvmPartitionWindowLimit(mvProperties);
+        for (TableNameInfo configured : windowLimits.keySet()) {
+            boolean matched = baseTableNames.stream()
+                    .anyMatch(baseTableName -> MTMVPartitionUtil.isTableNamelike(configured, baseTableName));
+            if (!matched) {
+                throw new AnalysisException("valid " + PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT
+                        + ": table '" + configured.getTbl() + "' is not a base table of the materialized view");
+            }
+        }
+        // Each base table may be configured at most once (e.g. 's' and 'db.s' together).
+        for (TableNameInfo baseTableName : baseTableNames) {
+            MTMVPropertyUtil.getPartitionWindowLimit(windowLimits, baseTableName);
+        }
+    }
+
+    private void validateUserDistributionForIvm(Map<String, ColumnDefinition> columnMap) {
+        for (String columnName : distribution.getCols()) {
+            ColumnDefinition column = columnMap.get(columnName);
+            if (!column.isVisible()) {
+                throw new AnalysisException("IVM hidden column can not be distribution column: " + columnName);
+            }
+        }
+    }
+
+    /**
+     * Build the physical IVM row-id distribution for omitted or RANDOM user distribution.
+     */
+    private DistributionDescriptor buildIvmRowIdDistribution(DistributionDescriptor sourceDistribution) {
+        boolean isAutoBucket = sourceDistribution == null || sourceDistribution.isAutoBucket();
+        int bucketNum = sourceDistribution == null ? FeConstants.default_bucket_num
+                : sourceDistribution.translateToCatalogStyle().getBuckets();
+        return new DistributionDescriptor(true, isAutoBucket, bucketNum,
+                Lists.newArrayList(Column.IVM_ROW_ID_COL));
+    }
+
+    private void analyzeAutoRefreshQuery(ConnectContext ctx) throws UserException {
+        AnalyzeQueryState origin = AnalyzeQueryState.capture(this);
+        try {
+            enableIvm = true;
+            analyzeQuery(ctx);
+        } catch (AnalysisException e) {
+            // AUTO uses IVM analysis only as a capability probe. Most IVM unsupported cases are reported as
+            // IvmException, but planner/PCT/nullable analysis can also throw a plain AnalysisException after
+            // IVM rewrite changes the plan shape. Treat those as probe failures too: restore the original create
+            // state and retry regular MTMV analysis. If the regular path also fails, that error is still returned
+            // to the user. Explicit INCREMENTAL does not call this helper, so its strict failure semantics remain.
+            LOG.info("REFRESH AUTO for {}: IVM probe failed, retrying as a regular asynchronous materialized view: {}",
+                    tableNameInfo.toSql(), e.getMessage());
+            origin.restore(this);
+            logicalQuery = parseFreshLogicalQuery();
+            resetStatementContext(ctx);
+            enableIvm = false;
+            analyzeQuery(ctx);
+        }
+    }
+
+    private LogicalPlan parseFreshLogicalQuery() {
+        return new NereidsParser().parseQuery(querySql);
+    }
+
+    private void resetStatementContext(ConnectContext ctx) {
+        StatementContext oldStatementContext = ctx.getStatementContext();
+        StatementContext statementContext = new StatementContext(ctx,
+                oldStatementContext == null ? null : oldStatementContext.getOriginStatement());
+        ctx.setStatementContext(statementContext);
+    }
+
+    private void rewriteQuerySql(ConnectContext ctx) {
+        TreeMap<Pair<Integer, Integer>, String> rewriteMap = ctx.getStatementContext().getIndexInSqlToString();
+        TreeMap<Pair<Integer, Integer>, String> snapshot = new TreeMap<>(rewriteMap);
+        rewriteMap.clear();
+        try {
+            analyzeAndFillRewriteSqlMap(querySql, ctx);
+            querySql = BaseViewInfo.rewriteSql(rewriteMap, querySql);
+            if (isEnableIvm() && !simpleColumnDefinitions.isEmpty()) {
+                querySql = BaseViewInfo.rewriteProjectsToUserDefineAlias(querySql, simpleColumnDefinitions.stream()
+                        .map(SimpleColumnDefinition::getName)
+                        .collect(Collectors.toList()));
+            }
+        } finally {
+            rewriteMap.clear();
+            rewriteMap.putAll(snapshot);
+        }
+    }
+
+    private void analyzeAndFillRewriteSqlMap(String sql, ConnectContext ctx) {
+        StatementContext stmtCtx = ctx.getStatementContext();
+        LogicalPlan parsedViewPlan = new NereidsParser().parseForCreateView(sql);
+        if (parsedViewPlan instanceof UnboundResultSink) {
+            parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
+        }
+        CascadesContext viewContextForStar = CascadesContext.initContext(
+                stmtCtx, parsedViewPlan, PhysicalProperties.ANY);
+        AnalyzerForCreateView analyzerForStar = new AnalyzerForCreateView(viewContextForStar);
+        analyzerForStar.analyze();
+        Plan analyzedPlan = viewContextForStar.getRewritePlan();
+        // Traverse all slots in the plan, and add the slot's location information
+        // and the fully qualified replacement string to the indexInSqlToString of the StatementContext.
+        analyzedPlan.accept(PlanSlotFinder.INSTANCE, ctx.getStatementContext());
     }
 
     private void analyzeProperties() {
-        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_GRACE_PERIOD)) {
-            String gracePeriod = properties.get(PropertyAnalyzer.PROPERTIES_GRACE_PERIOD);
-            try {
-                Long.parseLong(gracePeriod);
-            } catch (NumberFormatException e) {
-                throw new AnalysisException(
-                        "valid grace_period: " + properties.get(PropertyAnalyzer.PROPERTIES_GRACE_PERIOD));
-            }
-            mvProperties.put(PropertyAnalyzer.PROPERTIES_GRACE_PERIOD, gracePeriod);
-            properties.remove(PropertyAnalyzer.PROPERTIES_GRACE_PERIOD);
+        properties = PropertyAnalyzer.getInstance().rewriteOlapProperties(
+            tableNameInfo.getCtl(),
+            tableNameInfo.getDb(),
+            properties);
+        if (DynamicPartitionUtil.checkDynamicPartitionPropertiesExist(properties)) {
+            throw new AnalysisException("Not support dynamic partition properties on async materialized view");
         }
-        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM)) {
-            String refreshPartitionNum = properties.get(PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM);
-            try {
-                Integer.parseInt(refreshPartitionNum);
-            } catch (NumberFormatException e) {
-                throw new AnalysisException(
-                        "valid refresh_partition_num: " + properties
-                                .get(PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM));
+        for (String key : MTMVPropertyUtil.MV_PROPERTY_KEYS) {
+            if (properties.containsKey(key)) {
+                MTMVPropertyUtil.analyzeProperty(key, properties.get(key));
+                mvProperties.put(key, properties.get(key));
+                properties.remove(key);
             }
-            mvProperties.put(PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM, refreshPartitionNum);
-            properties.remove(PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM);
-        }
-        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)) {
-            String excludedTriggerTables = properties.get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES);
-            mvProperties.put(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES, excludedTriggerTables);
-            properties.remove(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES);
         }
     }
 
     /**
      * analyzeQuery
      */
-    public void analyzeQuery(ConnectContext ctx) {
-        // create table as select
-        NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
-        Plan plan = planner.plan(logicalQuery, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
-        if (plan.anyMatch(node -> node instanceof OneRowRelation)) {
-            throw new AnalysisException("at least contain one table");
+    public void analyzeQuery(ConnectContext ctx) throws UserException {
+        checkUserSpecifiedKeysForIvm();
+        MTMVAnalyzeQueryInfo mtmvAnalyzeQueryInfo = MTMVPlanUtil.analyzeQuery(ctx, this.mvProperties,
+                this.mvPartitionDefinition, this.distribution, this.simpleColumnDefinitions, this.properties, this.keys,
+                this.logicalQuery, isEnableIvm() ? Optional.of(IvmRewriteContext.create(tableNameInfo.getTbl()))
+                        : Optional.empty());
+        if (isEnableIvm()) {
+            validateIvmStreamPrerequisites(mtmvAnalyzeQueryInfo.getRelation());
         }
-        // can not contain VIEW or MTMV
-        analyzeBaseTables(plan);
-        // can not contain Random function
-        analyzeExpressions(planner.getAnalyzedPlan());
-        // can not contain partition or tablets
-        boolean containTableQueryOperator = MaterializedViewUtils.containTableQueryOperator(planner.getAnalyzedPlan());
-        if (containTableQueryOperator) {
-            throw new AnalysisException("can not contain invalid expression");
-        }
-        getRelation(planner);
-        getColumns(plan);
-        analyzePartition(planner);
-    }
-
-    private void getRelation(NereidsPlanner planner) {
-        Plan plan = planner.plan(logicalQuery, PhysicalProperties.ANY, ExplainLevel.NONE);
-        this.relation = MTMVPlanUtil.generateMTMVRelation(plan);
-    }
-
-    private void analyzePartition(NereidsPlanner planner) {
-        if (mvPartitionInfo.getPartitionType() == MTMVPartitionType.FOLLOW_BASE_TABLE) {
-            Plan mvRewrittenPlan =
-                    planner.plan(logicalQuery, PhysicalProperties.ANY, ExplainLevel.REWRITTEN_PLAN);
-            Optional<RelatedTableInfo> relatedTableInfo = MaterializedViewUtils
-                    .getRelatedTableInfo(mvPartitionInfo.getPartitionCol(), mvRewrittenPlan);
-            if (!relatedTableInfo.isPresent() || !relatedTableInfo.get().isPctPossible()) {
-                throw new AnalysisException("Unable to find a suitable base table for partitioning");
-            }
-            TableIf followTable = null;
-            try {
-                followTable = MTMVUtil.getTable(relatedTableInfo.get().getTableInfo());
-            } catch (org.apache.doris.common.AnalysisException e) {
-                throw new AnalysisException(e.getMessage(), e);
-            }
-            if (!(followTable instanceof OlapTable)) {
-                throw new AnalysisException("base table for partitioning only can be OlapTable.");
-            }
-            Set<String> partitionColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-            try {
-                partitionColumnNames.addAll(((OlapTable) followTable).getPartitionColumnNames());
-            } catch (DdlException e) {
-                throw new AnalysisException(e.getMessage(), e);
-            }
-
-            if (!partitionColumnNames.contains(relatedTableInfo.get().getColumn())) {
-                throw new AnalysisException("error related column: " + relatedTableInfo.get().getColumn());
-            }
-            if (partitionColumnNames.size() != 1) {
-                throw new AnalysisException("base table for partitioning only support single column.");
-            }
-            mvPartitionInfo.setRelatedTable(relatedTableInfo.get().getTableInfo());
-            mvPartitionInfo.setRelatedCol(relatedTableInfo.get().getColumn());
-            partitionDesc = generatePartitionDesc((OlapTable) followTable);
+        this.mvPartitionInfo = mtmvAnalyzeQueryInfo.getMvPartitionInfo();
+        this.columns = mtmvAnalyzeQueryInfo.getColumnDefinitions();
+        this.keys = Utils.copyRequiredList(mtmvAnalyzeQueryInfo.getKeys());
+        this.relation = mtmvAnalyzeQueryInfo.getRelation();
+        this.properties = mtmvAnalyzeQueryInfo.getProperties();
+        ivmAppendOnlyDupModel = isEnableIvm()
+                && mtmvAnalyzeQueryInfo.getIvmRewriteResult().isAppendOnlyDupTable();
+        if (isEnableIvm() && !ivmAppendOnlyDupModel) {
+            // The unique-key model orders what its delta writes against what the MV already holds, so its
+            // sequence column type is part of the MV's properties.
+            sequenceDataType = calculateSequenceDataType(mtmvAnalyzeQueryInfo.getIvmNormalizedPlan());
+            this.properties.put(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                    + PropertyAnalyzer.PROPERTIES_SEQUENCE_TYPE, sequenceDataType.toCatalogDataType().toSql());
         }
     }
 
-    private PartitionDesc generatePartitionDesc(OlapTable relatedTable) {
-        PartitionType type = relatedTable.getPartitionInfo().getType();
+    private void validateIvmStreamPrerequisites(MTMVRelation relation)
+            throws org.apache.doris.common.AnalysisException {
+        // CREATE IF NOT EXISTS skips stream creation when the name is already registered.
+        if (isIfNotExists() && Env.getCurrentInternalCatalog().getDb(tableNameInfo.getDb())
+                .map(db -> db.isTableExist(tableNameInfo.getTbl())).orElse(false)) {
+            return;
+        }
+        Set<TableNameInfo> excludedTables = MTMVPropertyUtil.parseTableNameInfos(
+                mvProperties.get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES));
         try {
+            for (BaseTableInfo base : relation.getBaseTables()) {
+                if (MTMVPartitionUtil.isTableExcluded(excludedTables,
+                        new TableNameInfo(base.getCtlName(), base.getDbName(), base.getTableName()))) {
+                    continue;
+                }
+                InternalCatalog.checkTableStreamEnabled();
+                TableIf table = MTMVUtil.getTable(base);
+                table.readLock();
+                try {
+                    table.checkAsTableStreamBaseTable(IvmUtil.IVM_STREAM_SCAN_TYPE);
+                } finally {
+                    table.readUnlock();
+                }
+            }
+        } catch (DdlException e) {
+            // Let CREATE with AUTO retry regular MTMV analysis before any table or stream is created.
+            throw new AnalysisException(e.getMessage(), e);
+        }
+    }
+
+    private void checkUserSpecifiedKeysForIvm() {
+        if (isEnableIvm() && keys.stream().anyMatch(Column.IVM_ROW_ID_COL::equalsIgnoreCase)) {
+            throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                    "Incremental materialized view does not allow specifying the hidden row-id column. "
+                    + "The row-id column is managed by IVM.");
+        }
+    }
+
+    private DataType calculateSequenceDataType(Plan normalizedPlan) {
+        if (DebugPointUtil.isEnable("CreateMTMVInfo.forceLargeIntSequence")) {
+            return LargeIntType.INSTANCE;
+        }
+        // Native-table streams use MIN_DELTA, which collapses one key to at most (-, +), so the
+        // sequence does not need a source changelog sequence. When IVM supports external tables,
+        // this method inspects normalizedPlan and returns LARGEINT if an external stream does not
+        // support MIN_DELTA and therefore needs its 64-bit changelog sequence in the IVM sequence.
+        return BigIntType.INSTANCE;
+    }
+
+    private List<Column> getPartitionColumn(String partitionColumnName) {
+        for (ColumnDefinition columnDefinition : columns) {
+            if (columnDefinition.getName().equalsIgnoreCase(partitionColumnName)) {
+                // current only support one partition col
+                return Lists.newArrayList(columnDefinition.translateToCatalogStyle());
+            }
+        }
+        throw new AnalysisException("can not find partition column");
+    }
+
+    private PartitionDesc generatePartitionDesc(ConnectContext ctx) {
+        if (mvPartitionInfo.getPartitionType() == MTMVPartitionType.SELF_MANAGE) {
+            return null;
+        }
+        // all pct table partition type is same
+        MTMVRelatedTableIf relatedTable = MTMVUtil.getRelatedTable(mvPartitionInfo.getPctInfos().get(0).getTableInfo());
+        List<AllPartitionDesc> allPartitionDescs = null;
+        try {
+            preloadCreationPartitionViews(ctx, mvPartitionInfo);
+            allPartitionDescs = MTMVPartitionUtil
+                    .getPartitionDescsByRelatedTable(properties, mvPartitionInfo, mvProperties,
+                            getPartitionColumn(mvPartitionInfo.getPartitionCol()));
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        if (allPartitionDescs.size() > ctx.getSessionVariable().getCreateTablePartitionMaxNum()) {
+            throw new AnalysisException(String.format(
+                    "The number of partitions to be created is [%s], exceeding the maximum value of [%s]. "
+                            + "Creating too many partitions can be time-consuming. If necessary, "
+                            + "You can set the session variable 'create_table_partition_max_num' to a larger value.",
+                    allPartitionDescs.size(), ctx.getSessionVariable().getCreateTablePartitionMaxNum()));
+        }
+        try {
+            PartitionType type = relatedTable.getPartitionType(Optional.empty());
             if (type == PartitionType.RANGE) {
                 return new RangePartitionDesc(Lists.newArrayList(mvPartitionInfo.getPartitionCol()),
-                        Lists.newArrayList());
+                        allPartitionDescs);
             } else if (type == PartitionType.LIST) {
                 return new ListPartitionDesc(Lists.newArrayList(mvPartitionInfo.getPartitionCol()),
-                        Lists.newArrayList());
+                        allPartitionDescs);
             } else {
                 return null;
             }
         } catch (org.apache.doris.common.AnalysisException e) {
-            throw new AnalysisException("can not generate partitionDesc", e);
+            throw new AnalysisException(e.getMessage(), e);
         }
     }
 
-    private void analyzeBaseTables(Plan plan) {
-        TableCollectorContext collectorContext =
-                new TableCollector.TableCollectorContext(Sets.newHashSet(TableType.MATERIALIZED_VIEW, TableType.VIEW));
-        plan.accept(TableCollector.INSTANCE, collectorContext);
-        List<TableIf> collectedTables = collectorContext.getCollectedTables();
-        if (!CollectionUtils.isEmpty(collectedTables)) {
-            throw new AnalysisException("can not contain MATERIALIZED_VIEW or VIEW");
-        }
-    }
-
-    private void analyzeExpressions(Plan plan) {
-        List<TreeNode<Expression>> functionCollectResult = new ArrayList<>();
-        plan.accept(NondeterministicFunctionCollector.INSTANCE, functionCollectResult);
-        if (!CollectionUtils.isEmpty(functionCollectResult)) {
-            throw new AnalysisException("can not contain invalid expression");
-        }
-    }
-
-    private void getColumns(Plan plan) {
-        List<Slot> slots = plan.getOutput();
-        if (slots.isEmpty()) {
-            throw new AnalysisException("table should contain at least one column");
-        }
-        if (!CollectionUtils.isEmpty(simpleColumnDefinitions) && simpleColumnDefinitions.size() != slots.size()) {
-            throw new AnalysisException("simpleColumnDefinitions size is not equal to the query's");
-        }
-        Set<String> colNames = Sets.newHashSet();
-        for (int i = 0; i < slots.size(); i++) {
-            String colName = CollectionUtils.isEmpty(simpleColumnDefinitions) ? slots.get(i).getName()
-                    : simpleColumnDefinitions.get(i).getName();
-            try {
-                FeNameFormat.checkColumnName(colName);
-            } catch (org.apache.doris.common.AnalysisException e) {
-                throw new AnalysisException(e.getMessage());
+    private static void preloadCreationPartitionViews(ConnectContext ctx, MTMVPartitionInfo partitionInfo)
+            throws org.apache.doris.common.AnalysisException {
+        for (MTMVRelatedTableIf relatedTable : partitionInfo.getPctTables()) {
+            if (relatedTable instanceof PluginDrivenMvccExternalTable) {
+                PluginDrivenMvccExternalTable table = (PluginDrivenMvccExternalTable) relatedTable;
+                MvccSnapshot snapshot = MvccUtil.getSnapshotFromContext(table)
+                        .orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()));
+                ctx.getStatementContext().setSnapshot(new MvccTableInfo(table),
+                        table.materializePartitionViewForMtmv(snapshot));
             }
-            if (colNames.contains(colName)) {
-                throw new AnalysisException("repeat cols:" + colName);
-            } else {
-                colNames.add(colName);
-            }
-            columns.add(new ColumnDefinition(
-                    colName, slots.get(i).getDataType(), slots.get(i).nullable(),
-                    CollectionUtils.isEmpty(simpleColumnDefinitions) ? null
-                            : simpleColumnDefinitions.get(i).getComment()));
         }
     }
 
     /**
-     * translate to catalog CreateMultiTableMaterializedViewStmt
+     * set CreateTableInfo Information
      */
-    public CreateMTMVStmt translateToLegacyStmt() {
-        TableName tableName = mvName.transferToTableName();
-        KeysDesc keysDesc = new KeysDesc(KeysType.DUP_KEYS, keys);
-        List<Column> catalogColumns = columns.stream()
-                .map(ColumnDefinition::translateToCatalogStyle)
+    private void setTableInformation(ConnectContext ctx) {
+        List<String> ctasColumns = simpleColumnDefinitions.stream()
+                .map(SimpleColumnDefinition::getName)
                 .collect(Collectors.toList());
-        return new CreateMTMVStmt(ifNotExists, tableName, catalogColumns, refreshInfo, keysDesc,
-                distribution.translateToCatalogStyle(), properties, mvProperties, querySql, comment, envInfo,
-                partitionDesc, mvPartitionInfo, relation);
+
+        this.setCatalog(tableNameInfo.getCtl());
+        this.setDbName(tableNameInfo.getDb());
+        this.setTableName(tableNameInfo.getTbl());
+        this.setCtasColumns(ctasColumns.isEmpty() ? null : ctasColumns);
+        this.setEngineName(CreateTableInfo.ENGINE_OLAP);
+        if (isEnableIvm() && !ivmAppendOnlyDupModel) {
+            // The unique-key model merges on write, which is what its row-id, delete sign and sequence
+            // column are for.
+            this.setKeysType(KeysType.UNIQUE_KEYS);
+            if (properties == null) {
+                properties = Maps.newHashMap();
+            }
+            properties.put(PropertyAnalyzer.ENABLE_UNIQUE_KEY_MERGE_ON_WRITE, "true");
+        } else {
+            // A non-IVM MV and an append-only detail MV are both plain DUP tables: the detail one holds the
+            // query's own rows and only appends them, so there is nothing for merge-on-write to do.
+            this.setKeysType(KeysType.DUP_KEYS);
+        }
+        this.analyzeUniqueKeyMergeOnWrite();
+        this.setPartitionTableInfo(partitionDesc == null
+                ? PartitionTableInfo.EMPTY : partitionDesc.convertToPartitionTableInfo());
+        this.setRollups(Lists.newArrayList());
+        this.setSortOrderFields(Lists.newArrayList());
+        this.setIndexes(Lists.newArrayList());
+
+        this.analyzeEngine();
+
+        validatePartitionInfo(ctx);
     }
 
+    private void validatePartitionInfo(ConnectContext ctx) {
+        Map<String, ColumnDefinition> columnMap = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        columns.forEach(c -> {
+            if (columnMap.put(c.getName(), c) != null) {
+                try {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_DUP_FIELDNAME,
+                            c.getName());
+                } catch (Exception e) {
+                    throw new AnalysisException(e.getMessage(), e.getCause());
+                }
+            }
+        });
+
+        // CreateMTMVInfo does not run CreateTableInfo.validate(), and the partition rule an MV is checked
+        // against is the one its own table model has. The unique-key model is physically a MOW UNIQUE
+        // table, so its partition columns must be key columns after the IVM key rewrite; an append-only
+        // detail MV is a plain DUP table, whose partition column may be one of its value columns.
+        boolean validateAsMow = isEnableIvm() ? !ivmAppendOnlyDupModel : isEnableMergeOnWrite();
+        getPartitionTableInfo().validatePartitionInfo(
+                columnMap,
+                properties,
+                ctx,
+                validateAsMow,
+                isExternal());
+    }
+
+    public String getQuerySql() {
+        return querySql;
+    }
+
+    public Map<String, String> getMvProperties() {
+        return mvProperties;
+    }
+
+    public MTMVRefreshInfo getRefreshInfo() {
+        return refreshInfo;
+    }
+
+    public MTMVRelation getRelation() {
+        return relation;
+    }
+
+    public boolean isEnableIvm() {
+        return enableIvm;
+    }
+
+    private boolean isExplicitIncremental() {
+        return refreshInfo.getRefreshMethod() == RefreshMethod.INCREMENTAL;
+    }
+
+    private boolean isAutoRefresh() {
+        return refreshInfo.getRefreshMethod() == RefreshMethod.AUTO;
+    }
+
+    private boolean isPartitionsRefresh() {
+        return refreshInfo.getRefreshMethod() == RefreshMethod.PARTITIONS;
+    }
+
+    private void validateRefreshStrategyForCreate() {
+        if (isPartitionsRefresh()
+                && mvPartitionInfo.getPartitionType() == MTMVPartitionType.SELF_MANAGE) {
+            // A persisted PARTITIONS refresh policy must match the MV physical
+            // partition definition. Manual PARTITIONS FALLBACK may recover to
+            // COMPLETE at refresh time, but the default policy should not be
+            // stored on a non-partitioned MV.
+            throw new AnalysisException(
+                    "REFRESH PARTITIONS requires PARTITION BY for materialized view");
+        }
+    }
+
+    public MTMVPartitionInfo getMvPartitionInfo() {
+        return mvPartitionInfo;
+    }
+
+    public Map<String, String> getSessionVariables() {
+        return sessionVariables;
+    }
+
+    private static class AnalyzeQueryState {
+        private final Map<String, String> properties;
+        private final Map<String, String> mvProperties;
+        private final List<ColumnDefinition> columns;
+        private final List<String> keys;
+        private final DistributionDescriptor distribution;
+        private final PartitionDesc partitionDesc;
+        private final LogicalPlan logicalQuery;
+        private final MTMVRelation relation;
+        private final MTMVPartitionInfo mvPartitionInfo;
+        private final MTMVPartitionType mvPartitionType;
+        private final Expression mvPartitionExpression;
+        private final boolean enableIvm;
+
+        private AnalyzeQueryState(CreateMTMVInfo info) {
+            this.properties = info.properties == null ? null : Maps.newHashMap(info.properties);
+            this.mvProperties = Maps.newHashMap(info.mvProperties);
+            this.columns = info.columns;
+            this.keys = Utils.copyRequiredList(info.keys);
+            this.distribution = info.distribution;
+            this.partitionDesc = info.partitionDesc;
+            this.logicalQuery = info.logicalQuery;
+            this.relation = info.relation;
+            this.mvPartitionInfo = info.mvPartitionInfo;
+            this.mvPartitionType = info.mvPartitionDefinition.getPartitionType();
+            this.mvPartitionExpression = info.mvPartitionDefinition.getFunctionCallExpression();
+            this.enableIvm = info.enableIvm;
+        }
+
+        private static AnalyzeQueryState capture(CreateMTMVInfo info) {
+            return new AnalyzeQueryState(info);
+        }
+
+        private void restore(CreateMTMVInfo info) {
+            info.properties = properties == null ? null : Maps.newHashMap(properties);
+            info.mvProperties = Maps.newHashMap(mvProperties);
+            info.columns = columns;
+            info.keys = Utils.copyRequiredList(keys);
+            info.distribution = distribution;
+            info.partitionDesc = partitionDesc;
+            info.logicalQuery = logicalQuery;
+            info.relation = relation;
+            info.mvPartitionInfo = mvPartitionInfo;
+            info.mvPartitionDefinition.setPartitionType(mvPartitionType);
+            info.mvPartitionDefinition.setFunctionCallExpression(mvPartitionExpression);
+            info.enableIvm = enableIvm;
+        }
+    }
 }

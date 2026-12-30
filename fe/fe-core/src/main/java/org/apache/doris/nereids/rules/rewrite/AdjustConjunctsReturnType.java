@@ -27,8 +27,9 @@ import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
+import com.google.common.collect.ImmutableSet;
+
 import java.util.List;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -42,17 +43,21 @@ public class AdjustConjunctsReturnType extends DefaultPlanRewriter<Void> impleme
     }
 
     @Override
-    public Plan visit(Plan plan, Void context) {
-        return super.visit(plan, context);
-    }
-
-    @Override
     public Plan visitLogicalFilter(LogicalFilter<? extends Plan> filter, Void context) {
         filter = (LogicalFilter<? extends Plan>) super.visit(filter, context);
-        Set<Expression> conjuncts = filter.getConjuncts().stream()
-                .map(expr -> TypeCoercionUtils.castIfNotSameType(expr, BooleanType.INSTANCE))
-                .collect(Collectors.toSet());
-        return filter.withConjuncts(conjuncts);
+
+        ImmutableSet.Builder<Expression> newConjuncts
+                = ImmutableSet.builderWithExpectedSize(filter.getConjuncts().size());
+        boolean changed = false;
+        for (Expression conjunct : filter.getConjuncts()) {
+            Expression newConjunct = TypeCoercionUtils.castIfNotSameType(conjunct, BooleanType.INSTANCE);
+            changed |= conjunct != newConjunct;
+            newConjuncts.add(newConjunct);
+        }
+        if (!changed) {
+            return filter;
+        }
+        return filter.withConjuncts(newConjuncts.build());
     }
 
     @Override
@@ -64,6 +69,9 @@ public class AdjustConjunctsReturnType extends DefaultPlanRewriter<Void> impleme
         List<Expression> otherConjuncts = join.getOtherJoinConjuncts().stream()
                 .map(expr -> TypeCoercionUtils.castIfNotSameType(expr, BooleanType.INSTANCE))
                 .collect(Collectors.toList());
-        return join.withJoinConjuncts(hashConjuncts, otherConjuncts);
+        List<Expression> markConjuncts = join.getMarkJoinConjuncts().stream()
+                .map(expr -> TypeCoercionUtils.castIfNotSameType(expr, BooleanType.INSTANCE))
+                .collect(Collectors.toList());
+        return join.withJoinConjuncts(hashConjuncts, otherConjuncts, markConjuncts, join.getJoinReorderContext());
     }
 }

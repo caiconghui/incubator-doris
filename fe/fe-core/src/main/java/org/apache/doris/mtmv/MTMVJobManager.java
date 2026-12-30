@@ -17,11 +17,13 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.TimeUtils;
@@ -29,7 +31,6 @@ import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.base.TimerDefinition;
 import org.apache.doris.job.common.JobStatus;
-import org.apache.doris.job.common.JobType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.mtmv.MTMVJob;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
@@ -37,101 +38,69 @@ import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
 import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
 import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
+import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
-import org.apache.doris.persist.AlterMTMV;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
+import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
 
-import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
-import java.util.List;
+import java.util.Optional;
 
 /**
  * when do some operation, do something about job
  */
 public class MTMVJobManager implements MTMVHookService {
+    private static final Logger LOG = LogManager.getLogger(MTMVJobManager.class);
+
     public static final String MTMV_JOB_PREFIX = "inner_mtmv_";
 
-    /**
-     * create MTMVJob
-     *
-     * @param mtmv
-     * @throws DdlException
-     */
+    // if immediate, triggerJob after create MTMT
     @Override
-    public void createMTMV(MTMV mtmv) throws DdlException {
-        MTMVJob job = new MTMVJob(mtmv.getDatabase().getId(), mtmv.getId());
-        job.setJobId(Env.getCurrentEnv().getNextId());
-        job.setJobName(mtmv.getJobInfo().getJobName());
-        job.setComment(mtmv.getName());
-        job.setCreateUser(ConnectContext.get().getCurrentUserIdentity());
-        job.setJobStatus(JobStatus.RUNNING);
-        job.setJobConfig(getJobConfig(mtmv));
+    public void postCreateMTMV(MTMV mtmv) {
+        if (!mtmv.getRefreshInfo().getBuildMode().equals(BuildMode.IMMEDIATE)) {
+            return;
+        }
+        MTMVTaskContext mtmvTaskContext = MTMVTaskContext.of(MTMVTaskTriggerMode.SYSTEM, null,
+                RefreshMode.COMPLETE);
         try {
-            Env.getCurrentEnv().getJobManager().registerJob(job);
+            Env.getCurrentEnv().getJobManager().triggerJob(mtmv.getId(), mtmvTaskContext);
         } catch (JobException e) {
-            throw new DdlException(e.getMessage(), e);
+            // should not happen
+            LOG.warn("triggerJob failed by mvName: {}", mtmv.getName(), e);
         }
     }
 
     private JobExecutionConfiguration getJobConfig(MTMV mtmv) {
         JobExecutionConfiguration jobExecutionConfiguration = new JobExecutionConfiguration();
-        if (mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger()
-                .equals(RefreshTrigger.SCHEDULE)) {
+        RefreshTrigger refreshTrigger = mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger();
+        // if immediate, mtmv will trigger it, not need job manager deal this
+        jobExecutionConfiguration.setImmediate(false);
+        if (refreshTrigger.equals(RefreshTrigger.SCHEDULE)) {
             setScheduleJobConfig(jobExecutionConfiguration, mtmv);
-        } else if (mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger()
-                .equals(RefreshTrigger.MANUAL)) {
-            setManualJobConfig(jobExecutionConfiguration, mtmv);
+        } else if (refreshTrigger.equals(RefreshTrigger.MANUAL) || refreshTrigger.equals(RefreshTrigger.COMMIT)) {
+            jobExecutionConfiguration.setExecuteType(JobExecuteType.MANUAL);
         }
         return jobExecutionConfiguration;
     }
 
-    private void setManualJobConfig(JobExecutionConfiguration jobExecutionConfiguration, MTMV mtmv) {
-        jobExecutionConfiguration.setExecuteType(JobExecuteType.MANUAL);
-        if (mtmv.getRefreshInfo().getBuildMode().equals(BuildMode.IMMEDIATE)) {
-            jobExecutionConfiguration.setImmediate(true);
-        } else {
-            jobExecutionConfiguration.setImmediate(false);
-        }
-    }
-
     private void setScheduleJobConfig(JobExecutionConfiguration jobExecutionConfiguration, MTMV mtmv) {
         jobExecutionConfiguration.setExecuteType(JobExecuteType.RECURRING);
+        MTMVRefreshInfo refreshMTMVInfo = mtmv.getRefreshInfo();
         TimerDefinition timerDefinition = new TimerDefinition();
         timerDefinition
-                .setInterval(mtmv.getRefreshInfo().getRefreshTriggerInfo().getIntervalTrigger().getInterval());
+                .setInterval(refreshMTMVInfo.getRefreshTriggerInfo().getIntervalTrigger().getInterval());
         timerDefinition
-                .setIntervalUnit(mtmv.getRefreshInfo().getRefreshTriggerInfo().getIntervalTrigger().getTimeUnit());
-        if (mtmv.getRefreshInfo().getBuildMode().equals(BuildMode.IMMEDIATE)) {
-            jobExecutionConfiguration.setImmediate(true);
-        } else if (mtmv.getRefreshInfo().getBuildMode().equals(BuildMode.DEFERRED) && !StringUtils
-                .isEmpty(mtmv.getRefreshInfo().getRefreshTriggerInfo().getIntervalTrigger().getStartTime())) {
+                .setIntervalUnit(refreshMTMVInfo.getRefreshTriggerInfo().getIntervalTrigger().getTimeUnit());
+        if (!StringUtils
+                .isEmpty(refreshMTMVInfo.getRefreshTriggerInfo().getIntervalTrigger().getStartTime())) {
             timerDefinition.setStartTimeMs(TimeUtils.timeStringToLong(
-                    mtmv.getRefreshInfo().getRefreshTriggerInfo().getIntervalTrigger().getStartTime()));
+                    refreshMTMVInfo.getRefreshTriggerInfo().getIntervalTrigger().getStartTime()));
         }
-
         jobExecutionConfiguration.setTimerDefinition(timerDefinition);
-    }
-
-    /**
-     * drop MTMVJob
-     *
-     * @param mtmv
-     * @throws DdlException
-     */
-    @Override
-    public void dropMTMV(MTMV mtmv) throws DdlException {
-        List<MTMVJob> jobs = Env.getCurrentEnv().getJobManager()
-                .queryJobs(JobType.MV, mtmv.getJobInfo().getJobName());
-        if (!CollectionUtils.isEmpty(jobs)) {
-            try {
-                Env.getCurrentEnv().getJobManager()
-                        .unregisterJob(jobs.get(0).getJobId());
-            } catch (JobException e) {
-                e.printStackTrace();
-                throw new DdlException(e.getMessage());
-            }
-        }
     }
 
     @Override
@@ -140,23 +109,40 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     @Override
-    public void deregisterMTMV(MTMV mtmv) {
+    public void unregisterMTMV(MTMV mtmv) {
 
     }
 
-    /**
-     * drop MTMVJob and then create MTMVJob
-     *
-     * @param mtmv
-     * @param alterMTMV
-     * @throws DdlException
-     */
-    @Override
-    public void alterMTMV(MTMV mtmv, AlterMTMV alterMTMV) throws DdlException {
-        if (alterMTMV.isNeedRebuildJob()) {
-            dropMTMV(mtmv);
-            createMTMV(mtmv);
+    public void createJob(MTMV mtmv, boolean isReplay) {
+        MTMVJob job = new MTMVJob(mtmv.getDatabase().getId(), mtmv.getId());
+        // The jobId should remain constant, as it serves as the unique identifier when updating the job.
+        job.setJobId(mtmv.getId());
+        job.setJobName(mtmv.getJobInfo().getJobName());
+        job.setCreateUser(UserIdentity.ADMIN);
+        job.setJobStatus(JobStatus.RUNNING);
+        job.setJobConfig(getJobConfig(mtmv));
+        job.initParams();
+        try {
+            Env.getCurrentEnv().getJobManager().createJobInternal(job, isReplay);
+        } catch (JobException e) {
+            // should not happen
+            LOG.warn("triggerJob failed by mvName: {}", mtmv.getName(), e);
         }
+    }
+
+    public void dropJob(MTMV mtmv, boolean isReplay) {
+        MTMVJob job = getJobByMTMV(mtmv);
+        try {
+            Env.getCurrentEnv().getJobManager().dropJobInternal(job, isReplay);
+        } catch (JobException e) {
+            // should not happen
+            LOG.warn("dropJob failed by mvName: {}", mtmv.getName(), e);
+        }
+    }
+
+    public void alterJob(MTMV mtmv, boolean isReplay) {
+        dropJob(mtmv, isReplay);
+        createJob(mtmv, isReplay);
     }
 
     /**
@@ -167,23 +153,12 @@ public class MTMVJobManager implements MTMVHookService {
      * @throws MetaNotFoundException
      */
     @Override
-    public void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException {
-        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(info.getMvName().getDb());
-        MTMV mtmv = (MTMV) db.getTableOrMetaException(info.getMvName().getTbl(), TableType.MATERIALIZED_VIEW);
-        List<MTMVJob> jobs = Env.getCurrentEnv().getJobManager()
-                .queryJobs(JobType.MV, mtmv.getJobInfo().getJobName());
-        if (CollectionUtils.isEmpty(jobs) || jobs.size() != 1) {
-            throw new DdlException("jobs not normal,should have one job,but job num is: " + jobs.size());
-        }
-        try {
-            MTMVTaskContext mtmvTaskContext = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL, info.getPartitions(),
-                    info.isComplete());
-            Env.getCurrentEnv().getJobManager().triggerJob(jobs.get(0).getJobId(), mtmvTaskContext);
-
-        } catch (JobException e) {
-            e.printStackTrace();
-            throw new DdlException(e.getMessage());
-        }
+    public void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException, JobException {
+        MTMVJob job = getJobByTableNameInfo(info.getMvName());
+        MTMVTaskContext mtmvTaskContext = MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, info.getPartitions(),
+                info.getRefreshMode(), info.allowFallback(), MTMVPlanUtil.getSessionComputeGroup(),
+                info.getSessionVariables());
+        Env.getCurrentEnv().getJobManager().triggerJob(job.getJobId(), mtmvTaskContext);
     }
 
     @Override
@@ -197,8 +172,59 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     @Override
-    public void alterTable(Table table) {
+    public void alterTable(BaseTableInfo oldTableInfo, Optional<BaseTableInfo> newTableInfo, boolean isReplace,
+            QueryJudgedChange queryJudgedChange) {
 
     }
 
+    @Override
+    public void pauseMTMV(PauseMTMVInfo info) throws MetaNotFoundException, DdlException, JobException {
+        MTMVJob job = getJobByTableNameInfo(info.getMvName());
+        Env.getCurrentEnv().getJobManager().alterJobStatus(job.getJobId(), JobStatus.PAUSED);
+    }
+
+    @Override
+    public void resumeMTMV(ResumeMTMVInfo info) throws MetaNotFoundException, DdlException, JobException {
+        MTMVJob job = getJobByTableNameInfo(info.getMvName());
+        Env.getCurrentEnv().getJobManager().alterJobStatus(job.getJobId(), JobStatus.RUNNING);
+    }
+
+    @Override
+    public void cancelMTMVTask(CancelMTMVTaskInfo info) throws DdlException, MetaNotFoundException, JobException {
+        MTMVJob job = getJobByTableNameInfo(info.getMvName());
+        job.cancelTaskById(info.getTaskId());
+    }
+
+    public void onCommit(MTMV mtmv) throws DdlException, JobException {
+        MTMVJob job = getJobByMTMV(mtmv);
+        if (!job.getJobStatus().equals(JobStatus.RUNNING)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("job status of async materialized view: [{}] is: [{}], ignore this event.", mtmv.getName(),
+                        job.getJobStatus());
+            }
+            return;
+        }
+        MTMVTaskContext mtmvTaskContext = MTMVTaskContext.forMvDefault(MTMVTaskTriggerMode.COMMIT);
+        Env.getCurrentEnv().getJobManager().triggerJob(job.getJobId(), mtmvTaskContext);
+    }
+
+    private MTMVJob getJobByTableNameInfo(TableNameInfo info) throws DdlException, MetaNotFoundException {
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(info.getDb());
+        MTMV mtmv = (MTMV) db.getTableOrMetaException(info.getTbl(), TableType.MATERIALIZED_VIEW);
+        return getJobByMTMV(mtmv);
+    }
+
+    private MTMVJob getJobByMTMV(MTMV mtmv) {
+        return (MTMVJob) Env.getCurrentEnv().getJobManager().getJob(mtmv.getId());
+    }
+
+    @Override
+    public void alterView(BaseTableInfo baseViewInfo) {
+
+    }
+
+    @Override
+    public void dropView(BaseTableInfo baseViewInfo) {
+
+    }
 }

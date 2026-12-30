@@ -17,164 +17,66 @@
 
 package org.apache.doris.paimon;
 
-import com.google.common.base.Objects;
-import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.CacheLoader;
-import com.google.common.cache.LoadingCache;
-import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.CatalogContext;
-import org.apache.paimon.catalog.CatalogFactory;
-import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.options.Options;
+import com.google.common.base.Preconditions;
 import org.apache.paimon.table.Table;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import java.util.Map;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
-public class PaimonTableCache {
-    private static final Logger LOG = LoggerFactory.getLogger(PaimonTableCache.class);
-    // Max cache num of paimon table
-    public static final long max_external_schema_cache_num = 50;
-    // The expiration time of a cache object after last access of it.
-    public static final long external_cache_expire_time_minutes_after_access = 100;
+final class PaimonTableCache {
+    private static final ConcurrentHashMap<String, TableCacheEntry> TABLE_CACHE = new ConcurrentHashMap<>();
 
-    private static LoadingCache<PaimonTableCacheKey, TableExt> tableCache = CacheBuilder.newBuilder()
-            .maximumSize(max_external_schema_cache_num)
-            .expireAfterAccess(external_cache_expire_time_minutes_after_access, TimeUnit.MINUTES)
-            .build(new CacheLoader<PaimonTableCacheKey, TableExt>() {
-                @Override
-                public TableExt load(PaimonTableCacheKey key) {
-                    return loadTable(key);
-                }
-            });
-
-    private static TableExt loadTable(PaimonTableCacheKey key) {
-        try {
-            LOG.warn("load table:{}", key);
-            Catalog catalog = createCatalog(key.getPaimonOptionParams());
-            Table table = catalog.getTable(Identifier.create(key.getDbName(), key.getTblName()));
-            return new TableExt(table, System.currentTimeMillis());
-        } catch (Catalog.TableNotExistException e) {
-            LOG.warn("failed to create paimon table ", e);
-            throw new RuntimeException(e);
-        }
+    private PaimonTableCache() {
     }
 
-    private static Catalog createCatalog(Map<String, String> paimonOptionParams) {
-        Options options = new Options();
-        paimonOptionParams.entrySet().stream().forEach(kv -> options.set(kv.getKey(), kv.getValue()));
-        CatalogContext context = CatalogContext.create(options);
-        return CatalogFactory.createCatalog(context);
+    static TableCacheEntry acquire(String cacheKey) {
+        return TABLE_CACHE.computeIfPresent(cacheKey, (key, entry) -> {
+            entry.users++;
+            return entry;
+        });
     }
 
-    public static void invalidateTableCache(PaimonTableCacheKey key) {
-        tableCache.invalidate(key);
+    static boolean publish(String cacheKey, TableCacheEntry entry) {
+        return TABLE_CACHE.putIfAbsent(cacheKey, entry) == null;
     }
 
-    public static TableExt getTable(PaimonTableCacheKey key) {
-        try {
-            return tableCache.get(key);
-        } catch (ExecutionException e) {
-            throw new RuntimeException("failed to get table for:" + key);
-        }
+    static void release(String cacheKey, TableCacheEntry expectedEntry) {
+        TABLE_CACHE.compute(cacheKey, (key, currentEntry) -> {
+            Preconditions.checkState(currentEntry == expectedEntry,
+                    "Paimon table cache entry changed unexpectedly for key %s", cacheKey);
+            Preconditions.checkState(currentEntry.users > 0,
+                    "Paimon table cache reference count is invalid for key %s", cacheKey);
+            currentEntry.users--;
+            return currentEntry.users == 0 ? null : currentEntry;
+        });
     }
 
-    public static class TableExt {
-        private Table table;
-        private long createTime;
+    static int size() {
+        return TABLE_CACHE.size();
+    }
 
-        public TableExt(Table table, long createTime) {
+    static void clearForTest() {
+        TABLE_CACHE.clear();
+    }
+
+    static final class TableCacheEntry {
+        private final Table table;
+        private final List<String> fieldNames;
+        private int users = 1;
+
+        TableCacheEntry(Table table, List<String> fieldNames) {
             this.table = table;
-            this.createTime = createTime;
+            this.fieldNames = Collections.unmodifiableList(new ArrayList<>(fieldNames));
         }
 
-        public Table getTable() {
+        Table table() {
             return table;
         }
 
-        public long getCreateTime() {
-            return createTime;
+        List<String> fieldNames() {
+            return fieldNames;
         }
     }
-
-    public static class PaimonTableCacheKey {
-        // in key
-        private long ctlId;
-        private long dbId;
-        private long tblId;
-
-        // not in key
-        private Map<String, String> paimonOptionParams;
-        private String dbName;
-        private String tblName;
-
-        public PaimonTableCacheKey(long ctlId, long dbId, long tblId,
-                Map<String, String> paimonOptionParams, String dbName, String tblName) {
-            this.ctlId = ctlId;
-            this.dbId = dbId;
-            this.tblId = tblId;
-            this.paimonOptionParams = paimonOptionParams;
-            this.dbName = dbName;
-            this.tblName = tblName;
-        }
-
-        public long getCtlId() {
-            return ctlId;
-        }
-
-        public long getDbId() {
-            return dbId;
-        }
-
-        public long getTblId() {
-            return tblId;
-        }
-
-        public Map<String, String> getPaimonOptionParams() {
-            return paimonOptionParams;
-        }
-
-        public String getDbName() {
-            return dbName;
-        }
-
-        public String getTblName() {
-            return tblName;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
-            }
-            PaimonTableCacheKey that = (PaimonTableCacheKey) o;
-            return ctlId == that.ctlId
-                    && dbId == that.dbId
-                    && tblId == that.tblId;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hashCode(ctlId, dbId, tblId);
-        }
-
-        @Override
-        public String toString() {
-            return "PaimonTableCacheKey{"
-                    + "ctlId=" + ctlId
-                    + ", dbId=" + dbId
-                    + ", tblId=" + tblId
-                    + ", paimonOptionParams=" + paimonOptionParams
-                    + ", dbName='" + dbName + '\''
-                    + ", tblName='" + tblName + '\''
-                    + '}';
-        }
-    }
-
 }

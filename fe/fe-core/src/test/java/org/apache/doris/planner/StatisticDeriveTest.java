@@ -17,20 +17,20 @@
 
 package org.apache.doris.planner;
 
-import org.apache.doris.common.Config;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
-import org.junit.Assert;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class StatisticDeriveTest extends TestWithFeService {
     @Override
     protected void runBeforeAll() throws Exception {
-        Config.enable_odbc_mysql_broker_table = true;
         // create database
         createDatabase("test");
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+        connectContext.getSessionVariable().parallelPipelineTaskNum = 2;
 
         createTable(
                 "CREATE TABLE test.join1 (\n"
@@ -59,48 +59,6 @@ public class StatisticDeriveTest extends TestWithFeService {
                         + "PROPERTIES (\n"
                         + "  \"replication_num\" = \"1\"\n"
                         + ");");
-
-        createTable("create external table test.mysql_table\n"
-                + "(k1 int, k2 int)\n"
-                + "ENGINE=MYSQL\n"
-                + "PROPERTIES (\n"
-                + "\"host\" = \"127.0.0.1\",\n"
-                + "\"port\" = \"3306\",\n"
-                + "\"user\" = \"root\",\n"
-                + "\"password\" = \"123\",\n"
-                + "\"database\" = \"db1\",\n"
-                + "\"table\" = \"tbl1\"\n"
-                + ");");
-
-        createTable("create external table test.odbc_oracle\n"
-                + "(k1 float, k2 int)\n"
-                + "ENGINE=ODBC\n"
-                + "PROPERTIES (\n"
-                + "\"host\" = \"127.0.0.1\",\n"
-                + "\"port\" = \"3306\",\n"
-                + "\"user\" = \"root\",\n"
-                + "\"password\" = \"123\",\n"
-                + "\"database\" = \"db1\",\n"
-                + "\"table\" = \"tbl1\",\n"
-                + "\"driver\" = \"Oracle Driver\",\n"
-                + "\"odbc_type\" = \"oracle\"\n"
-                + ");");
-
-        createTable(
-                "create external table test.odbc_mysql\n"
-                        + "(k1 int, k2 int)\n"
-                        + "ENGINE=ODBC\n"
-                        + "PROPERTIES (\n"
-                        + "\"host\" = \"127.0.0.1\",\n"
-                        + "\"port\" = \"3306\",\n"
-                        + "\"user\" = \"root\",\n"
-                        + "\"password\" = \"123\",\n"
-                        + "\"database\" = \"db1\",\n"
-                        + "\"table\" = \"tbl1\",\n"
-                        + "\"driver\" = \"Oracle Driver\",\n"
-                        + "\"odbc_type\" = \"mysql\"\n"
-                        + ");");
-
     }
 
     @Test
@@ -112,9 +70,9 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setEnableJoinReorderBasedCost(true);
         sessionVariable.setDisableJoinReorder(false);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         assertSQLPlanOrErrorMsgContains(sql, "AGGREGATE");
         assertSQLPlanOrErrorMsgContains(sql, "OlapScanNode");
     }
@@ -128,9 +86,9 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setEnableJoinReorderBasedCost(true);
         sessionVariable.setDisableJoinReorder(false);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "ANALYTIC");
         assertSQLPlanOrErrorMsgContains(sql, "SORT");
@@ -159,12 +117,11 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setEnableJoinReorderBasedCost(true);
         sessionVariable.setDisableJoinReorder(false);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "NESTED LOOP JOIN");
-        assertSQLPlanOrErrorMsgContains(sql, "ASSERT NUMBER OF ROWS");
         assertSQLPlanOrErrorMsgContains(sql, "EXCHANGE");
         assertSQLPlanOrErrorMsgContains(sql, "AGGREGATE");
         assertSQLPlanOrErrorMsgContains(sql, "OlapScanNode");
@@ -178,9 +135,10 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setEnableJoinReorderBasedCost(true);
         sessionVariable.setDisableJoinReorder(false);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size(),
+                connectContext.getState().getErrorMessage());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "EMPTYSET");
     }
@@ -193,9 +151,9 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setEnableJoinReorderBasedCost(true);
         sessionVariable.setDisableJoinReorder(false);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "REPEAT_NODE");
     }
@@ -209,41 +167,11 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setEnableJoinReorderBasedCost(true);
         sessionVariable.setDisableJoinReorder(false);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "HASH JOIN");
-    }
-
-    @Test
-    public void testMysqlScanStatsDerive() throws Exception {
-        String sql = "select * from test.mysql_table";
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        sessionVariable.setEnableJoinReorderBasedCost(true);
-        sessionVariable.setDisableJoinReorder(false);
-        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
-        stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
-        System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
-        assertSQLPlanOrErrorMsgContains(sql, "SCAN MYSQL");
-    }
-
-    @Test
-    public void testOdbcScanStatsDerive() throws Exception {
-        String sql = "select * from test.odbc_mysql";
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        sessionVariable.setEnableJoinReorderBasedCost(true);
-        sessionVariable.setDisableJoinReorder(false);
-        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
-        stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
-        System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
-        assertSQLPlanOrErrorMsgContains(sql, "SCAN ODBC");
     }
 
     @Test
@@ -254,9 +182,9 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setDisableJoinReorder(false);
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "TABLE FUNCTION NODE");
     }
@@ -269,9 +197,9 @@ public class StatisticDeriveTest extends TestWithFeService {
         sessionVariable.setDisableJoinReorder(false);
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
         stmtExecutor.execute();
-        Assert.assertNotNull(stmtExecutor.planner());
-        Assert.assertNotNull(stmtExecutor.planner().getFragments());
-        Assert.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
+        Assertions.assertNotNull(stmtExecutor.planner());
+        Assertions.assertNotNull(stmtExecutor.planner().getFragments());
+        Assertions.assertNotEquals(0, stmtExecutor.planner().getFragments().size());
         System.out.println(getSQLPlanOrErrorMsg("explain " + sql));
         assertSQLPlanOrErrorMsgContains(sql, "UNION");
     }

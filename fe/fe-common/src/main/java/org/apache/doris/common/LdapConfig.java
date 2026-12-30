@@ -25,6 +25,7 @@ public class LdapConfig extends ConfigBase {
     /**
      * Flag to enable LDAP authentication.
      */
+    @Deprecated
     @ConfigBase.ConfField
     public static boolean ldap_authentication_enabled = false;
 
@@ -53,6 +54,10 @@ public class LdapConfig extends ConfigBase {
     @ConfigBase.ConfField
     public static String ldap_admin_name = "";
 
+    @ConfigBase.ConfField(description = "Path to a local file containing the Base64-encoded 256-bit LDAP bind "
+            + "password encryption key shared by all FEs.")
+    public static String ldap_password_encryption_key_file = "";
+
     /**
      * User lookup filter, the placeholder {login} will be replaced by the user supplied login.
      */
@@ -66,11 +71,23 @@ public class LdapConfig extends ConfigBase {
     public static String ldap_group_basedn = "";
 
     /**
+     * Group lookup filter, the placeholder {login} will be replaced by the user supplied login.
+     */
+    @ConfigBase.ConfField
+    public static String ldap_group_filter = "";
+
+    /**
+     * Default Doris roles granted to every LDAP-authenticated user.
+     */
+    @ConfigBase.ConfField(mutable = true)
+    public static String[] ldap_default_roles = {};
+
+    /**
      * The user LDAP information cache time.
      * After timeout, the user information will be retrieved from the LDAP service again.
      */
     @ConfigBase.ConfField(mutable = true)
-    public static long ldap_user_cache_timeout_s = 12 * 60 * 60;
+    public static long ldap_user_cache_timeout_s = 5 * 60;
 
     /**
      * System LDAP information cache time.
@@ -80,7 +97,36 @@ public class LdapConfig extends ConfigBase {
     public static long ldap_cache_timeout_day = 30;
 
     /**
-     * LDAP pool configuration:
+     * LDAP read timeout in milliseconds.
+     * Controls the maximum time to wait for an LDAP response after a request is sent.
+     * Uses JNDI property "com.sun.jndi.ldap.read.timeout".
+     * Set to 0 for no timeout (not recommended). Default 5000ms.
+     */
+    @ConfigBase.ConfField
+    public static int ldap_read_timeout_ms = 5000;
+
+    /**
+     * LDAP connect timeout in milliseconds.
+     * Controls the maximum time to wait for establishing a TCP connection to the LDAP server.
+     * Uses JNDI property "com.sun.jndi.ldap.connect.timeout".
+     * Set to 0 for no timeout (not recommended). Default 5000ms.
+     */
+    @ConfigBase.ConfField
+    public static int ldap_connect_timeout_ms = 5000;
+
+    /**
+     * Whether to use connection pooling for LDAP search operations.
+     * When true (default), uses Spring PoolingContextSource with ldap_pool_* settings.
+     * When false, each LDAP search creates a fresh connection, avoiding dead connection
+     * detection cost (testOnBorrow can burn read_timeout discovering stale connections
+     * killed by firewalls/NAT idle timeout). Recommended to set false if experiencing
+     * intermittent ~5s LDAP search latency spikes.
+     */
+    @ConfigBase.ConfField
+    public static boolean ldap_search_use_pool = true;
+
+    /**
+     * LDAP pool configuration (only effective when ldap_search_use_pool = true):
      * https://docs.spring.io/spring-ldap/docs/2.3.3.RELEASE/reference/#pool-configuration
      */
     /**
@@ -136,18 +182,46 @@ public class LdapConfig extends ConfigBase {
      * it is dropped from the pool, and an attempt to borrow another is made.
      */
     @ConfigBase.ConfField
-    public static boolean ldap_pool_test_on_borrow = false;
+    public static boolean ldap_pool_test_on_borrow = true;
 
     /**
      * Whether objects are validated before being returned to the pool.
      */
     @ConfigBase.ConfField
-    public static boolean ldap_pool_test_on_return = false;
+    public static boolean ldap_pool_test_on_return = true;
 
     /**
      * Whether objects are validated by the idle object evictor (if any). If an object fails to validate,
      * it is dropped from the pool.
      */
     @ConfigBase.ConfField
-    public static boolean ldap_pool_test_while_idle = false;
+    public static boolean ldap_pool_test_while_idle = true;
+
+    /**
+     * Flag to enable usage of LDAPS.
+     */
+    @ConfigBase.ConfField
+    public static boolean ldap_use_ssl = false;
+
+    /**
+     * Allow LDAP users to log in with an empty password. Disabled by default: LDAP reports a bind
+     * with an empty password as a successful unauthenticated bind, so enabling this lets anyone
+     * who knows a valid LDAP user name log in without a password. Applies to the legacy LDAP
+     * authentication path only; the fe-authentication LDAP plugin always rejects empty passwords.
+     * Not runtime-mutable - changing it requires an FE restart.
+     */
+    @ConfigBase.ConfField
+    public static boolean ldap_allow_empty_pass = false;
+
+    /**
+     * The method constructs the correct URL connection string for the specified host and port depending on
+     * the value of the {@code ldap_use_ssl} property.
+     * If {@code ldap_use_ssl} is true, LDAPS is used as the protocol.
+     * If {@code ldap_use_ssl} is false or not specified, LDAP is used as the protocol.
+     * @param hostPortInAccessibleFormat the host and port in accessible format (for example, "host:port")
+     * @return the LDAP or LDAPS connection URL string
+     */
+    public static String getConnectionURL(String hostPortInAccessibleFormat) {
+        return ((LdapConfig.ldap_use_ssl ? "ldaps" : "ldap") + "://" + hostPortInAccessibleFormat);
+    }
 }

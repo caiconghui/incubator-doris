@@ -22,38 +22,47 @@ import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
 import org.apache.doris.thrift.TNetworkAddress;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
-import io.grpc.netty.NettyChannelBuilder;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 public class BackendServiceClient {
     public static final Logger LOG = LogManager.getLogger(BackendServiceClient.class);
+    private static final BackendServiceClientChannelProvider CHANNEL_PROVIDER =
+            BackendServiceClientChannelProviderFactory.create();
 
-    private static final int MAX_RETRY_NUM = 10;
+    public static boolean supportsPrivateFileKeys() {
+        return CHANNEL_PROVIDER.supportsPrivateFileKeys();
+    }
+
     private final TNetworkAddress address;
     private final PBackendServiceGrpc.PBackendServiceFutureStub stub;
     private final PBackendServiceGrpc.PBackendServiceBlockingStub blockingStub;
     private final ManagedChannel channel;
     private final long execPlanTimeout;
 
-    public BackendServiceClient(TNetworkAddress address, Executor executor) {
+    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor) {
+        this(address, resolvedIp, executor, true);
+    }
+
+    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc) {
         this.address = address;
-        channel = NettyChannelBuilder.forAddress(address.getHostname(), address.getPort())
-                .executor(executor)
-                .flowControlWindow(Config.grpc_max_message_size_bytes)
-                .keepAliveWithoutCalls(true)
-                .maxInboundMessageSize(Config.grpc_max_message_size_bytes).enableRetry().maxRetryAttempts(MAX_RETRY_NUM)
-                .usePlaintext().build();
+        channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor, internalRpc);
         stub = PBackendServiceGrpc.newFutureStub(channel);
         blockingStub = PBackendServiceGrpc.newBlockingStub(channel);
         // execPlanTimeout should be greater than future.get timeout, otherwise future will throw ExecutionException
         execPlanTimeout = Config.remote_fragment_exec_timeout_ms + 5000;
+    }
+
+    public static boolean supportsRemoteWorkers() {
+        return CHANNEL_PROVIDER.supportsRemoteWorkers();
     }
 
     // Is the underlying channel in a normal state? (That means the RPC call will not fail immediately)
@@ -82,12 +91,14 @@ public class BackendServiceClient {
                 .execPlanFragmentStart(request);
     }
 
-    public Future<InternalService.PCancelPlanFragmentResult> cancelPlanFragmentAsync(
+    public ListenableFuture<InternalService.PCancelPlanFragmentResult> cancelPlanFragmentAsync(
             InternalService.PCancelPlanFragmentRequest request) {
-        return stub.cancelPlanFragment(request);
+        return stub.withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
+                .cancelPlanFragment(request);
     }
 
-    public Future<InternalService.PFetchDataResult> fetchDataAsync(InternalService.PFetchDataRequest request) {
+    public ListenableFuture<InternalService.PFetchDataResult> fetchDataAsync(
+            InternalService.PFetchDataRequest request) {
         return stub.fetchData(request);
     }
 
@@ -105,9 +116,19 @@ public class BackendServiceClient {
         return stub.fetchArrowFlightSchema(request);
     }
 
+    public Future<InternalService.POutfileWriteSuccessResult> outfileWriteSuccessAsync(
+            InternalService.POutfileWriteSuccessRequest request) {
+        return stub.outfileWriteSuccess(request);
+    }
+
     public Future<InternalService.PFetchTableSchemaResult> fetchTableStructureAsync(
             InternalService.PFetchTableSchemaRequest request) {
         return stub.fetchTableSchema(request);
+    }
+
+    public Future<InternalService.PJdbcTestConnectionResult> testJdbcConnection(
+            InternalService.PJdbcTestConnectionRequest request) {
+        return stub.testJdbcConnection(request);
     }
 
     public Future<InternalService.PCacheResponse> updateCache(InternalService.PUpdateCacheRequest request) {
@@ -171,8 +192,60 @@ public class BackendServiceClient {
         return stub.getWalQueueSize(request);
     }
 
+    public Future<InternalService.PAlterVaultSyncResponse> alterVaultSync(
+            InternalService.PAlterVaultSyncRequest request) {
+        return stub.alterVaultSync(request);
+    }
+
+    public ListenableFuture<InternalService.PSyncTabletMetaResponse> syncTabletMeta(
+            InternalService.PSyncTabletMetaRequest request) {
+        return stub.syncTabletMeta(request);
+    }
+
+    public Future<InternalService.PGetBeResourceResponse> getBeResource(InternalService.PGetBeResourceRequest request,
+            int timeoutSec) {
+        return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).getBeResource(request);
+    }
+
+    public Future<InternalService.PDeleteDictionaryResponse> deleteDictionary(
+            InternalService.PDeleteDictionaryRequest request, int timeoutSec) {
+        return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).deleteDictionary(request);
+    }
+
+    public Future<InternalService.PCommitRefreshDictionaryResponse> commitRefreshDictionary(
+            InternalService.PCommitRefreshDictionaryRequest request, int timeoutSec) {
+        return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).commitRefreshDictionary(request);
+    }
+
+    public Future<InternalService.PAbortRefreshDictionaryResponse> abortRefreshDictionary(
+            InternalService.PAbortRefreshDictionaryRequest request, int timeoutSec) {
+        return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).abortRefreshDictionary(request);
+    }
+
+    public Future<InternalService.PRequestCdcClientResult> requestCdcClient(
+            InternalService.PRequestCdcClientRequest request) {
+        return stub.requestCdcClient(request);
+    }
+
+    public Future<InternalService.PRequestCdcClientResult> requestCdcClient(
+            InternalService.PRequestCdcClientRequest request, int timeoutSec) {
+        return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).requestCdcClient(request);
+    }
+
+    // Start closing before returning to the DNS listener. The gRPC callback pool can discard work
+    // under load, so neither starting nor enforcing shutdown should depend on that pool.
+    void shutdownAsync() {
+        channel.shutdown();
+        CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
+            if (!channel.isTerminated()) {
+                channel.shutdownNow();
+            }
+        });
+    }
 
     public void shutdown() {
+        ConnectivityState state = channel.getState(false);
+        LOG.warn("shut down backend service client: {}, channel state: {}", address, state);
         if (!channel.isShutdown()) {
             channel.shutdown();
             try {
@@ -194,7 +267,5 @@ public class BackendServiceClient {
                 return;
             }
         }
-
-        LOG.warn("shut down backend service client: {}", address);
     }
 }

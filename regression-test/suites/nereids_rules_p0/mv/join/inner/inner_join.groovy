@@ -18,12 +18,7 @@
 suite("inner_join") {
     String db = context.config.getDbNameByFile(context.file)
     sql "use ${db}"
-    sql "SET enable_nereids_planner=true"
-    sql "SET enable_fallback_to_original_planner=false"
-    sql "SET enable_materialized_view_rewrite=true"
-    sql "SET enable_nereids_timeout = false"
-    // tmp disable to rewrite, will be removed in the future
-    sql "SET disable_nereids_rules = 'INFER_PREDICATES, ELIMINATE_OUTER_JOIN'"
+    sql "set runtime_filter_mode=OFF"
 
     sql """
     drop table if exists orders
@@ -42,7 +37,6 @@ suite("inner_join") {
       o_comment        VARCHAR(79) NOT NULL
     )
     DUPLICATE KEY(o_orderkey, o_custkey)
-    PARTITION BY RANGE(o_orderdate) (PARTITION `day_2` VALUES LESS THAN ('2023-12-30'))
     DISTRIBUTED BY HASH(o_orderkey) BUCKETS 3
     PROPERTIES (
       "replication_num" = "1"
@@ -73,7 +67,6 @@ suite("inner_join") {
       l_comment      VARCHAR(44) NOT NULL
     )
     DUPLICATE KEY(l_orderkey, l_partkey, l_suppkey, l_linenumber)
-    PARTITION BY RANGE(l_shipdate) (PARTITION `day_1` VALUES LESS THAN ('2023-12-30'))
     DISTRIBUTED BY HASH(l_orderkey) BUCKETS 3
     PROPERTIES (
       "replication_num" = "1"
@@ -125,53 +118,28 @@ suite("inner_join") {
     (2, 3, 10, 11.01, 'supply2');
     """
 
-    def check_rewrite = { mv_sql, query_sql, mv_name ->
+    sql """analyze table lineitem with sync;"""
+    sql """analyze table orders with sync;"""
+    sql """analyze table partsupp with sync;"""
 
-        sql """DROP MATERIALIZED VIEW IF EXISTS ${mv_name}"""
-        sql"""
-        CREATE MATERIALIZED VIEW ${mv_name} 
-        BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
-        DISTRIBUTED BY RANDOM BUCKETS 2
-        PROPERTIES ('replication_num' = '1') 
-        AS ${mv_sql}
-        """
-
-        def job_name = getJobName(db, mv_name);
-        waitingMTMVTaskFinished(job_name)
-        explain {
-            sql("${query_sql}")
-            contains "(${mv_name})"
-        }
-    }
-
-    def check_not_match = { mv_sql, query_sql, mv_name ->
-
-        sql """DROP MATERIALIZED VIEW IF EXISTS ${mv_name}"""
-        sql"""
-        CREATE MATERIALIZED VIEW ${mv_name} 
-        BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
-        DISTRIBUTED BY RANDOM BUCKETS 2
-        PROPERTIES ('replication_num' = '1') 
-        AS ${mv_sql}
-        """
-
-        def job_name = getJobName(db, mv_name);
-        waitingMTMVTaskFinished(job_name)
-        explain {
-            sql("${query_sql}")
-            notContains "(${mv_name})"
-        }
-    }
+    sql """alter table lineitem modify column l_comment set stats ('row_count'='5');"""
+    sql """alter table orders modify column o_comment set stats ('row_count'='8');"""
+    sql """alter table partsupp modify column ps_comment set stats ('row_count'='2');"""
 
     // without filter
-    def mv1_0 = "select  lineitem.L_LINENUMBER, orders.O_CUSTKEY " +
-            "from lineitem " +
-            "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY "
-    def query1_0 = "select lineitem.L_LINENUMBER " +
-            "from lineitem " +
-            "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY "
+    def mv1_0 =
+            """
+            select  lineitem.L_LINENUMBER, orders.O_CUSTKEY
+            from lineitem
+            inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY
+            """
+    def query1_0 = """
+            select lineitem.L_LINENUMBER
+            from lineitem
+            inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY
+            """
     order_qt_query1_0_before "${query1_0}"
-    check_rewrite(mv1_0, query1_0, "mv1_0")
+    async_mv_rewrite_success(db, mv1_0, query1_0, "mv1_0")
     order_qt_query1_0_after "${query1_0}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv1_0"""
 
@@ -187,7 +155,7 @@ suite("inner_join") {
             "inner join partsupp on lineitem.L_PARTKEY = partsupp.PS_PARTKEY " +
             "and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY"
     order_qt_query1_1_before "${query1_1}"
-    check_rewrite(mv1_1, query1_1, "mv1_1")
+    async_mv_rewrite_success(db, mv1_1, query1_1, "mv1_1")
     order_qt_query1_1_after "${query1_1}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv1_1"""
 
@@ -198,8 +166,7 @@ suite("inner_join") {
             "from lineitem " +
             "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY "
     order_qt_query1_2_before "${query1_2}"
-    // join direction is not same, should not match
-    check_rewrite(mv1_2, query1_2, "mv1_2")
+    async_mv_rewrite_success(db, mv1_2, query1_2, "mv1_2")
     order_qt_query1_2_after "${query1_2}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv1_2"""
 
@@ -212,25 +179,44 @@ suite("inner_join") {
             "from orders " +
             "inner join lineitem on orders.O_ORDERKEY = lineitem.L_ORDERKEY"
     order_qt_query1_3_before "${query1_3}"
-    check_rewrite(mv1_3, query1_3, "mv1_3")
+    async_mv_rewrite_success(db, mv1_3, query1_3, "mv1_3")
     order_qt_query1_3_after "${query1_3}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv1_3"""
 
-    def mv1_4 = "select  lineitem.L_LINENUMBER, orders.O_CUSTKEY, partsupp.PS_AVAILQTY " +
-            "from lineitem " +
-            "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
-            "inner join partsupp on lineitem.L_PARTKEY = partsupp.PS_PARTKEY " +
-            "and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY"
-    def query1_4 = "select  lineitem.L_LINENUMBER " +
-            "from lineitem " +
-            "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
-            "inner join partsupp on lineitem.L_PARTKEY = partsupp.PS_PARTKEY " +
-            "and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY"
+    def mv1_4 = """
+        select  lineitem.L_LINENUMBER, orders.O_CUSTKEY, partsupp.PS_AVAILQTY
+        from lineitem
+        inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY
+        inner join partsupp on lineitem.L_PARTKEY = partsupp.PS_PARTKEY
+        and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY;
+    """
+    def query1_4 = """
+        select  lineitem.L_LINENUMBER
+        from lineitem
+        inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY
+        inner join partsupp on lineitem.L_PARTKEY = partsupp.PS_PARTKEY
+        and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY;
+    """
     order_qt_query1_4_before "${query1_4}"
-    check_rewrite(mv1_4, query1_4, "mv1_4")
+    async_mv_rewrite_success(db, mv1_4, query1_4, "mv1_4")
     order_qt_query1_4_after "${query1_4}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv1_4"""
 
+    def mv1_5 = """
+            select  lineitem.L_LINENUMBER, orders.O_CUSTKEY, l_partkey, o_shippriority
+            from lineitem
+            inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY;
+            """
+    def query1_5 = """
+            select  lineitem.L_LINENUMBER
+            from lineitem
+            inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY
+            and o_shippriority = l_partkey;
+            """
+    order_qt_query1_5_before "${query1_5}"
+    async_mv_rewrite_success(db, mv1_5, query1_5, "mv1_5")
+    order_qt_query1_5_after "${query1_5}"
+    sql """ DROP MATERIALIZED VIEW IF EXISTS mv1_5"""
 
     // filter outside + left
     def mv2_0 = "select  lineitem.L_LINENUMBER, orders.O_CUSTKEY " +
@@ -239,9 +225,9 @@ suite("inner_join") {
     def query2_0 = "select lineitem.L_LINENUMBER " +
             "from lineitem " +
             "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
-            "where lineitem.L_LINENUMBER > 10"
+            "where lineitem.L_LINENUMBER > 0"
     order_qt_query2_0_before "${query2_0}"
-    check_rewrite(mv2_0, query2_0, "mv2_0")
+    async_mv_rewrite_success(db, mv2_0, query2_0, "mv2_0")
     order_qt_query2_0_after "${query2_0}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv2_0"""
 
@@ -254,23 +240,22 @@ suite("inner_join") {
             "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
             "where lineitem.L_LINENUMBER > 1"
     order_qt_query2_1_before "${query2_1}"
-    check_rewrite(mv2_1, query2_1, "mv2_1")
+    async_mv_rewrite_success(db, mv2_1, query2_1, "mv2_1")
     order_qt_query2_1_after "${query2_1}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv2_1"""
 
 
-    def mv2_2 = "select  t1.L_LINENUMBER, orders.O_CUSTKEY " +
+    def mv2_2 = "select  t1.L_LINENUMBER, orders.O_CUSTKEY, l_suppkey " +
             "from (select * from lineitem where L_LINENUMBER > 1) t1 " +
             "inner join orders on t1.L_ORDERKEY = orders.O_ORDERKEY "
     def query2_2 = "select lineitem.L_LINENUMBER " +
             "from lineitem " +
             "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
             "where lineitem.L_LINENUMBER > 1 and l_suppkey = 3"
-    // Should success but not, because mv contains the part filter of mv, tmp
-//    order_qt_query2_2_before "${query2_2}"
-//    check_rewrite(mv2_2, query2_2, "mv2_2")
-//    order_qt_query2_2_after "${query2_2}"
-//    sql """ DROP MATERIALIZED VIEW IF EXISTS mv2_2"""
+    order_qt_query2_2_before "${query2_2}"
+    async_mv_rewrite_success(db, mv2_2, query2_2, "mv2_2")
+    order_qt_query2_2_after "${query2_2}"
+    sql """ DROP MATERIALIZED VIEW IF EXISTS mv2_2"""
 
 
     def mv2_3 = "select  lineitem.L_LINENUMBER, orders.O_CUSTKEY, partsupp.PS_AVAILQTY, l_suppkey " +
@@ -285,7 +270,8 @@ suite("inner_join") {
             "and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY " +
             "where lineitem.L_LINENUMBER > 1 and l_suppkey = 3 "
     order_qt_query2_3_before "${query2_3}"
-    check_rewrite(mv2_3, query2_3, "mv2_3")
+    async_mv_rewrite_success(db, mv2_3, query2_3, "mv2_3", [TRY_IN_RBO, FORCE_IN_RBO])
+    async_mv_rewrite_fail(db, mv2_3, query2_3, "mv2_3", [NOT_IN_RBO])
     order_qt_query2_3_after "${query2_3}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv2_3"""
 
@@ -300,7 +286,7 @@ suite("inner_join") {
             "where orders.O_ORDERSTATUS = 'o'"
     order_qt_query3_0_before "${query3_0}"
     // use a filed not from mv, should not success
-    check_not_match(mv3_0, query3_0, "mv3_0")
+    async_mv_rewrite_fail(db, mv3_0, query3_0, "mv3_0")
     order_qt_query3_0_after "${query3_0}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv3_0"""
 
@@ -313,7 +299,7 @@ suite("inner_join") {
             "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
             "where orders.O_ORDERSTATUS = 'o'"
     order_qt_query3_1_before "${query3_1}"
-    check_rewrite(mv3_1, query3_1, "mv3_1")
+    async_mv_rewrite_success(db, mv3_1, query3_1, "mv3_1")
     order_qt_query3_1_after "${query3_1}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv3_1"""
 
@@ -328,7 +314,7 @@ suite("inner_join") {
             "inner join orders on lineitem.L_ORDERKEY = orders.O_ORDERKEY " +
             "where orders.O_ORDERSTATUS = 'o'"
     order_qt_query3_2_before "${query3_2}"
-    check_rewrite(mv3_2, query3_2, "mv3_2")
+    async_mv_rewrite_success(db, mv3_2, query3_2, "mv3_2")
     order_qt_query3_2_after "${query3_2}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv3_2"""
 
@@ -345,21 +331,47 @@ suite("inner_join") {
             "and lineitem.L_SUPPKEY = partsupp.PS_SUPPKEY " +
             "where o_custkey in (1, 2, 3, 4) "
     order_qt_query3_3_before "${query3_3}"
-    check_rewrite(mv3_3, query3_3, "mv3_3")
+    async_mv_rewrite_success(db, mv3_3, query3_3, "mv3_3")
     order_qt_query3_3_after "${query3_3}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv3_3"""
 
+    // join derive, the mv is outer join with filter and query is inner join
+    // the predicate should be ComparisonPredicate
+    def mv3_4 = """
+            select l_linenumber, o_custkey
+            from orders
+            left join lineitem on lineitem.L_ORDERKEY = orders.O_ORDERKEY
+            where o_custkey = 1;
+            """
+    def query3_4 = """
+            select IFNULL(orders.O_CUSTKEY, 0) as custkey_not_null,
+            case when l_linenumber in (1,2,3) then l_linenumber else o_custkey end as case_when
+            from orders
+            inner join lineitem on orders.O_ORDERKEY = lineitem.L_ORDERKEY
+            where o_custkey = 1 and l_linenumber > 0;
+            """
+    order_qt_query3_4_before "${query3_4}"
+    async_mv_rewrite_success(db, mv3_4, query3_4, "mv3_4")
+    order_qt_query3_4_after "${query3_4}"
+    sql """ DROP MATERIALIZED VIEW IF EXISTS mv3_4"""
+
 
     // filter outside + left + right
-    def mv4_0 = "select l_linenumber, o_custkey, o_orderkey, o_orderstatus " +
-            "from lineitem " +
-            "inner join orders on lineitem.l_orderkey = orders.o_orderkey "
-    def query4_0 = "select lineitem.l_linenumber " +
-            "from lineitem " +
-            "inner join orders on lineitem.l_orderkey = orders.o_orderkey " +
-            "where o_orderstatus = 'o' AND l_linenumber in (1, 2, 3, 4, 5) "
+    def mv4_0 =
+            """
+            select l_linenumber, o_custkey, o_orderkey, o_orderstatus
+            from lineitem
+            inner join orders on lineitem.l_orderkey = orders.o_orderkey
+            """
+    def query4_0 =
+            """
+            select lineitem.l_linenumber
+            from lineitem
+            inner join orders on lineitem.l_orderkey = orders.o_orderkey
+            where o_orderstatus = 'o' AND l_linenumber in (1, 2, 3, 4, 5)
+            """
     order_qt_query4_0_before "${query4_0}"
-    check_rewrite(mv4_0, query4_0, "mv4_0")
+    async_mv_rewrite_success(db, mv4_0, query4_0, "mv4_0")
     order_qt_query4_0_after "${query4_0}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv4_0"""
 
@@ -373,7 +385,7 @@ suite("inner_join") {
             "from (select * from lineitem where l_linenumber > 1) t1 " +
             "inner join orders on t1.l_orderkey = orders.O_ORDERKEY "
     order_qt_query5_0_before "${query5_0}"
-    check_rewrite(mv5_0, query5_0, "mv5_0")
+    async_mv_rewrite_success(db, mv5_0, query5_0, "mv5_0")
     order_qt_query5_0_after "${query5_0}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv5_0"""
 
@@ -387,29 +399,29 @@ suite("inner_join") {
             "from lineitem t1 " +
             "inner join (select * from orders where o_orderdate = '2023-12-08') t2 " +
             "on t1.l_orderkey = o_orderkey and t1.l_shipdate = o_orderdate "
-    // should passed but not as isGraphLogicalEquals is false
-//    order_qt_query6_0_before "${query6_0}"
-//    check_rewrite(mv6_0, query6_0, "mv6_0")
-//    order_qt_query6_0_after "${query6_0}"
-//    sql """ DROP MATERIALIZED VIEW IF EXISTS mv6_0"""
+    order_qt_query6_0_before "${query6_0}"
+    async_mv_rewrite_success(db, mv6_0, query6_0, "mv6_0", [TRY_IN_RBO, FORCE_IN_RBO])
+    async_mv_rewrite_fail(db, mv6_0, query6_0, "mv6_0", [NOT_IN_RBO])
+    order_qt_query6_0_after "${query6_0}"
+    sql """ DROP MATERIALIZED VIEW IF EXISTS mv6_0"""
 
 
-    // filter inside + inner + right
+    // filter inside + left + right
     def mv7_0 = "select l_shipdate, o_orderdate, l_partkey, l_suppkey " +
             "from lineitem " +
             "inner join (select * from orders where o_orderdate = '2023-12-08') t2 " +
             "on lineitem.l_orderkey = o_orderkey and l_shipdate = o_orderdate "
     def query7_0 = "select l_partkey, l_suppkey, l_shipdate " +
             "from (select l_shipdate, l_orderkey, l_partkey, l_suppkey " +
-            "from lineitem where l_partkey in (3, 4)) t1  " +
+            "from lineitem where l_partkey in (2, 3, 4)) t1  " +
             "inner join (select * from orders where o_orderdate = '2023-12-08') t2 " +
             "on t1.l_orderkey = o_orderkey and t1.l_shipdate = o_orderdate " +
-            "where l_partkey = 3"
-    // should passed but not, because isGraphLogicalEquals is false
-//    order_qt_query7_0_before "${query7_0}"
-//    check_rewrite(mv7_0, query7_0, "mv7_0")
-//    order_qt_query7_0_after "${query7_0}"
-//    sql """ DROP MATERIALIZED VIEW IF EXISTS mv7_0"""
+            "where l_partkey = 2"
+    order_qt_query7_0_before "${query7_0}"
+    async_mv_rewrite_success(db, mv7_0, query7_0, "mv7_0", [TRY_IN_RBO, FORCE_IN_RBO])
+    async_mv_rewrite_fail(db, mv7_0, query7_0, "mv7_0", [NOT_IN_RBO])
+    order_qt_query7_0_after "${query7_0}"
+    sql """ DROP MATERIALIZED VIEW IF EXISTS mv7_0"""
 
 
     // check not match, because use a filed orders.O_SHIPPRIORITY which not in mv
@@ -419,10 +431,10 @@ suite("inner_join") {
     def query10_0 = "select orders.O_CUSTKEY " +
             "from orders " +
             "inner join lineitem on orders.O_ORDERKEY = lineitem.L_ORDERKEY " +
-            "WHERE lineitem.L_LINENUMBER > 10 AND orders.O_CUSTKEY = 5 AND " +
-            "orders.O_SHIPPRIORITY = 1"
+            "WHERE lineitem.L_LINENUMBER > 0 AND orders.O_CUSTKEY = 1 AND " +
+            "orders.O_SHIPPRIORITY = 2"
     order_qt_query10_0_before "${query10_0}"
-    check_not_match(mv10_0, query10_0, "mv10_0")
+    async_mv_rewrite_fail(db, mv10_0, query10_0, "mv10_0")
     order_qt_query10_0_after "${query10_0}"
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv10_0"""
 }

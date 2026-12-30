@@ -17,10 +17,9 @@
 
 package org.apache.doris.qe.cache;
 
-import org.apache.doris.analysis.Expr;
-import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.proto.InternalService;
+import org.apache.doris.proto.Types.PUniqueId;
 import org.apache.doris.qe.RowBatch;
 import org.apache.doris.thrift.TResultBatch;
 
@@ -30,7 +29,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -71,29 +69,6 @@ public class RowBatchBuilder {
         dataSize = 0;
     }
 
-    public void buildPartitionIndex(ArrayList<Expr> resultExpr,
-                                    List<String> columnLabel, Column partColumn,
-                                    List<PartitionRange.PartitionSingle> newSingleList) {
-        if (cacheMode != CacheAnalyzer.CacheMode.Partition) {
-            return;
-        }
-
-        for (int i = 0; i < columnLabel.size(); i++) {
-            if (columnLabel.get(i).equalsIgnoreCase(partColumn.getName())) {
-                keyType = resultExpr.get(i).getType();
-                keyIndex = i;
-                break;
-            }
-        }
-        if (newSingleList != null) {
-            for (PartitionRange.PartitionSingle single : newSingleList) {
-                cachePartMap.put(single.getCacheKey().realValue(), single);
-            }
-        } else {
-            LOG.info("no new partition single list ");
-        }
-    }
-
     public void copyRowData(RowBatch rowBatch) {
         batchSize++;
         TResultBatch resultBatch = rowBatch.getBatch();
@@ -117,10 +92,10 @@ public class RowBatchBuilder {
     }
 
     public InternalService.PUpdateCacheRequest buildSqlUpdateRequest(
-            String sql, long partitionKey, long lastVersion, long lastestTime, long partitionNum) {
+            PUniqueId cacheKeyMd5, long partitionKey, long lastVersion, long lastestTime, long partitionNum) {
         if (updateRequest == null) {
             updateRequest = InternalService.PUpdateCacheRequest.newBuilder()
-                    .setSqlKey(CacheProxy.getMd5(sql))
+                    .setSqlKey(cacheKeyMd5)
                     .setCacheType(InternalService.CacheType.SQL_CACHE).build();
         }
         updateRequest = updateRequest.toBuilder()
@@ -152,49 +127,5 @@ public class RowBatchBuilder {
             }
         }
         return key;
-    }
-
-    /**
-     * Rowbatch split to Row
-     */
-    public InternalService.PUpdateCacheRequest buildPartitionUpdateRequest(String sql) {
-        if (updateRequest == null) {
-            updateRequest = InternalService.PUpdateCacheRequest.newBuilder()
-                    .setSqlKey(CacheProxy.getMd5(sql))
-                    .setCacheType(InternalService.CacheType.PARTITION_CACHE).build();
-        }
-        HashMap<Long, List<byte[]>> partRowMap = new HashMap<>();
-        List<byte[]> partitionRowList;
-        PartitionRange.PartitionKeyType cacheKey;
-        for (byte[] row : rowList) {
-            cacheKey = getKeyFromRow(row, keyIndex, keyType);
-            if (!cachePartMap.containsKey(cacheKey.realValue())) {
-                LOG.info("cant find partition key {}", cacheKey.realValue());
-                continue;
-            }
-            if (!partRowMap.containsKey(cacheKey.realValue())) {
-                partitionRowList = Lists.newArrayList();
-                partitionRowList.add(row);
-                partRowMap.put(cacheKey.realValue(), partitionRowList);
-            } else {
-                partRowMap.get(cacheKey.realValue()).add(row);
-            }
-        }
-
-        for (HashMap.Entry<Long, List<byte[]>> entry : partRowMap.entrySet()) {
-            Long key = entry.getKey();
-            PartitionRange.PartitionSingle partition = cachePartMap.get(key);
-            partitionRowList = entry.getValue();
-            updateRequest = updateRequest.toBuilder()
-                    .addValues(InternalService.PCacheValue.newBuilder()
-                            .setParam(InternalService.PCacheParam.newBuilder()
-                                    .setPartitionKey(key)
-                                    .setLastVersion(partition.getPartition().getVisibleVersion())
-                                    .setLastVersionTime(partition.getPartition().getVisibleVersionTime())
-                                    .build()).setDataSize(dataSize).addAllRows(
-                                    partitionRowList.stream().map(ByteString::copyFrom)
-                                            .collect(Collectors.toList()))).build();
-        }
-        return updateRequest;
     }
 }

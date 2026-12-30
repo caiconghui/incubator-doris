@@ -18,26 +18,38 @@
 import groovy.io.FileType
 import java.nio.file.Files
 import java.nio.file.Paths
-import java.net.URL
-import java.io.File
-import java.util.concurrent.locks.ReentrantLock
+import java.time.LocalDate
 
-suite("multi_thread_load") {
-    def lock = new ReentrantLock()
-
+suite("multi_thread_load", "p1,nonConcurrent") { // stress case should use resource fully```
     // get doris-db from s3
     def dirPath = context.file.parent
     def fatherPath = context.file.parentFile.parentFile.getPath()
     def fileName = "doris-dbgen"
-    def fileUrl = "http://doris-build-1308700295.cos.ap-beijing.myqcloud.com/regression/doris-dbgen-23-10-18/doris-dbgen-23-10-20/doris-dbgen"
+    def fileUrl = "${getS3Url()}/regression/doris-dbgen-23-10-18/doris-dbgen-23-10-20/doris-dbgen"
     def filePath = Paths.get(dirPath, fileName)
-    if (!Files.exists(filePath)) {
+    boolean enableTls = context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true") ?: false
+    if (!enableTls && !Files.exists(filePath)) {
         new URL(fileUrl).withInputStream { inputStream ->
             Files.copy(inputStream, filePath)
         }
         def file = new File(dirPath + "/" + fileName)
         file.setExecutable(true)
     }
+
+    def dir_file_exist = { String cur_dir ->
+        assertTrue(new File(cur_dir).exists())
+        def subFolders = Files.list(Paths.get(cur_dir)).filter {Files.isDirectory(it)}.toList()
+        for (def folder_it : subFolders) {
+            logger.info("folder_if: " + folder_it)
+            def folder = new File(folder_it.toString())
+            def files = folder.listFiles()
+            assertTrue(files.length==1)
+            files.each {file ->
+                logger.info("file.name: " + folder_it.toString() + "/" + file.name)
+            }
+        }
+    }
+
 
     def data_count = 20 // number of load tasks and threads
     def rows = 100  // total rows to load
@@ -66,18 +78,44 @@ suite("multi_thread_load") {
         String password = context.config.jdbcPassword
 
         for (int i = 0; i < data_count; i++) {
-            def cm
-            if (password) {
-                cm = """${dirPath}/doris-dbgen gen --host ${sql_ip} --sql-port ${sql_port} --user ${user} --pass ${password} --database ${realDb} --table ${tableName} --rows ${rows} --bulk-size ${bulkSize} --http-port ${http_port} --config ${fatherPath}/doris_dbgen_conf/two_stream_load_conflict.yaml --save-to-dir ${dirPath}/${part_type}/${part_type}_${i}/"""
-            } else {
-                cm = """${dirPath}/doris-dbgen gen --host ${sql_ip} --sql-port ${sql_port} --user ${user} --database ${realDb} --table ${tableName} --rows ${rows} --bulk-size ${bulkSize} --http-port ${http_port} --config ${fatherPath}/doris_dbgen_conf/two_stream_load_conflict.yaml --save-to-dir ${dirPath}/${part_type}/${part_type}_${i}/"""
+            if (enableTls) {
+                // The archived doris-dbgen has no TLS options. Generate the same number of rows
+                // locally, with overlapping dates so concurrent loads still race to create partitions.
+                File outputDir = new File("${dirPath}/${part_type}/${part_type}_${i}")
+                assertTrue(outputDir.mkdirs() || outputDir.isDirectory())
+                new File(outputDir, "data.csv").withWriter("UTF-8") { writer ->
+                    for (int j = 0; j < rows; j++) {
+                        LocalDate date = LocalDate.of(2020, 1, 1).plusDays((i * rows + j) % 31)
+                        writer.write("${date} 00:00:00|true|1|${date}|1.0|1.0|value_${i}_${j}|value_${i}_${j}|1.000|x\n")
+                    }
+                }
+                continue
             }
+            def cm = password
+                    ? """${dirPath}/doris-dbgen gen --host ${sql_ip} --sql-port ${sql_port} --user ${user} --pass ${password} --database ${realDb} --table ${tableName} --rows ${rows} --bulk-size ${bulkSize} --http-port ${http_port} --config ${fatherPath}/doris_dbgen_conf/two_stream_load_conflict.yaml --save-to-dir ${dirPath}/${part_type}/${part_type}_${i}/"""
+                    : """${dirPath}/doris-dbgen gen --host ${sql_ip} --sql-port ${sql_port} --user ${user} --database ${realDb} --table ${tableName} --rows ${rows} --bulk-size ${bulkSize} --http-port ${http_port} --config ${fatherPath}/doris_dbgen_conf/two_stream_load_conflict.yaml --save-to-dir ${dirPath}/${part_type}/${part_type}_${i}/"""
             logger.info("datagen: " + cm)
             def proc = cm.execute()
             def sout = new StringBuilder(), serr = new StringBuilder()
             proc.consumeProcessOutput(sout, serr)
             proc.waitForOrKill(7200000)
-            // logger.info("std out: " + sout + "std err: " + serr)
+            logger.info("std out: " + sout + ", std err: " + serr)
+        }
+
+        def table_exist = sql """select * from information_schema.tables where  TABLE_SCHEMA = "${realDb}" and TABLE_NAME = "${tableName}";"""
+        assertTrue(table_exist.size() == 1)
+        dir_file_exist("""${dirPath}/${part_type}""")
+
+        for (int i = 0; i < data_count; i++) {
+            def dir_name = """${dirPath}/${part_type}/${part_type}_${i}"""
+            def directory = new File(dir_name)
+            assertTrue(directory.exists())
+            assertTrue(directory.isDirectory())
+
+            def files = directory.listFiles()
+            assertTrue(files.length == 1)
+            assertTrue(files[0].isFile())
+            logger.info("The file name is: + ${dirPath}/${part_type}/${part_type}_${i}/${files[0].name}")
         }
     }
 
@@ -89,6 +127,8 @@ suite("multi_thread_load") {
     def cm_list = []
     def doris_dbgen_load_data = { db_name, tb_name, part_type ->
         def tableName = tb_name
+        String protocol = getDorisHttpScheme()
+        String tlsOptions = getDorisCurlTlsOptions()
 
         def jdbcUrl = context.config.jdbcUrl
         def urlWithoutSchema = jdbcUrl.substring(jdbcUrl.indexOf("://") + 3)
@@ -117,9 +157,9 @@ suite("multi_thread_load") {
             }
 
             if (password) {
-                cm = """curl --location-trusted -u ${user}:${password} -H "column_separator:|" -T ${list[0]} http://${sql_ip}:${http_port}/api/${realDb}/${tableName}/_stream_load"""
+                cm = """curl --fail --location-trusted -u ${user}:${password} -H "column_separator:|" -T ${list[0]} ${protocol}://${sql_ip}:${http_port}/api/${realDb}/${tableName}/_stream_load${tlsOptions}"""
             } else {
-                cm = """curl --location-trusted -u root: -H "column_separator:|" -T ${list[0]} http://${sql_ip}:${http_port}/api/${realDb}/${tableName}/_stream_load"""
+                cm = """curl --fail --location-trusted -u root: -H "column_separator:|" -T ${list[0]} ${protocol}://${sql_ip}:${http_port}/api/${realDb}/${tableName}/_stream_load${tlsOptions}"""
             }
             logger.info("load data: " + cm)
 
@@ -155,10 +195,6 @@ suite("multi_thread_load") {
         proc.waitForOrKill(600000) // 10 minutes
     }
 
-    // for (int i = 0; i < data_count; i++) {
-    //     logger.info("try to run " + i + " : " + cm_list[i])
-    //     load_threads.add(Thread.startDaemon{concurrent_load(cm_list[i])})
-    // }
     load_threads.add(Thread.startDaemon{concurrent_load(cm_list[0])})
     load_threads.add(Thread.startDaemon{concurrent_load(cm_list[1])})
     load_threads.add(Thread.startDaemon{concurrent_load(cm_list[2])})
@@ -189,10 +225,10 @@ suite("multi_thread_load") {
     def row_count_range = sql """select count() from ${table_name};"""
     assertTrue(data_count*rows == row_count_range[0][0], "${data_count*rows}, ${row_count_range[0][0]}")
     // check there's no intersect in partitions
-    def partition_res_range = sql """show partitions from ${table_name} order by PartitionName;"""
+    def partition_res_range = sql_return_maparray """show partitions from ${table_name} order by PartitionName;"""
     for (int i = 0; i < partition_res_range.size(); i++) {
         for (int j = i+1; j < partition_res_range.size(); j++) {
-            if (partition_res_range[i][6] == partition_res_range[j][6]) {
+            if (partition_res_range[i].Range == partition_res_range[j].Range) {
                 assertTrue(false, "$i, $j")
             }
         }

@@ -25,11 +25,15 @@
 
 #include "gtest/gtest_pred_impl.h"
 #include "testutil/http_utils.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
-TEST(DebugPointsTest, BaseTest) {
+DORIS_TEST_CONFIG(DebugPointsTest, BaseTest) {
     config::enable_debug_points = true;
+}
+
+TEST(DebugPointsTest, BaseTest) {
     DebugPoints::instance()->clear();
 
     EXPECT_FALSE(DebugPoints::instance()->is_enable("dbug1"));
@@ -78,8 +82,11 @@ TEST(DebugPointsTest, BaseTest) {
     EXPECT_EQ(567, DebugPoints::instance()->get_debug_param_or_default("dbug6", 0));
 }
 
-TEST(DebugPointsTest, AddTest) {
+DORIS_TEST_CONFIG(DebugPointsTest, AddTest) {
     config::enable_debug_points = true;
+}
+
+TEST(DebugPointsTest, AddTest) {
     DebugPoints::instance()->clear();
 
     DebugPoints::instance()->add("dbug1");
@@ -94,6 +101,32 @@ TEST(DebugPointsTest, AddTest) {
     DebugPoints::instance()->add_with_value("dbug4", "hello");
     EXPECT_EQ("hello",
               DebugPoints::instance()->get_debug_param_or_default<std::string>("dbug4", ""));
+}
+
+void demo_callback() {
+    int a = 0;
+
+    DBUG_EXECUTE_IF("set_a", DBUG_RUN_CALLBACK(&a));
+    DBUG_EXECUTE_IF("get_a", DBUG_RUN_CALLBACK(a));
+}
+
+DORIS_TEST_CONFIG(DebugPointsTest, Callback) {
+    config::enable_debug_points = true;
+}
+
+TEST(DebugPointsTest, Callback) {
+    DebugPoints::instance()->clear();
+
+    int got_a = 0;
+
+    std::function<void(int*)> set_handler = [](int* a) { *a = 1000; };
+    std::function<void(int)> get_handler = [&got_a](int a) { got_a = a; };
+    DebugPoints::instance()->add_with_callback("set_a", set_handler);
+    DebugPoints::instance()->add_with_callback("get_a", get_handler);
+
+    demo_callback();
+
+    EXPECT_EQ(1000, got_a);
 }
 
 } // namespace doris

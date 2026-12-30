@@ -19,10 +19,8 @@ package org.apache.doris.common.proc;
 
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
-import org.apache.doris.catalog.EsTable;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
 
 import com.google.common.base.Preconditions;
@@ -40,9 +38,11 @@ public class TableProcDir implements ProcDirInterface {
     public static final String INDEX_SCHEMA = "index_schema";
     private static final String PARTITIONS = "partitions";
     private static final String TEMP_PARTITIONS = "temp_partitions";
+    private static final String INDEXES = "indexes";
 
     private static final ImmutableList<String> CHILDREN_NODES =
-            new ImmutableList.Builder<String>().add(PARTITIONS).add(TEMP_PARTITIONS).add(INDEX_SCHEMA).build();
+            new ImmutableList.Builder<String>().add(PARTITIONS).add(TEMP_PARTITIONS).add(INDEX_SCHEMA)
+                    .add(INDEXES).build();
 
     private DatabaseIf db;
     private TableIf table;
@@ -80,10 +80,8 @@ public class TableProcDir implements ProcDirInterface {
         if (entryName.equals(PARTITIONS)) {
             if (table.isManagedTable()) {
                 return new PartitionsProcDir((Database) db, (OlapTable) table, false);
-            } else if (table.getType() == TableType.ELASTICSEARCH) {
-                return new EsPartitionsProcDir((Database) db, (EsTable) table);
             } else {
-                throw new AnalysisException("Table[" + table.getName() + "] is not a OLAP or ELASTICSEARCH table");
+                throw new AnalysisException("Table[" + table.getName() + "] is not a OLAP table");
             }
         } else if (entryName.equals(TEMP_PARTITIONS)) {
             if (table instanceof OlapTable) {
@@ -93,6 +91,8 @@ public class TableProcDir implements ProcDirInterface {
             }
         } else if (entryName.equals(INDEX_SCHEMA)) {
             return new IndexInfoProcDir(db, table);
+        } else if (entryName.equals(INDEXES)) {
+            return new IndexesProcNode(table);
         } else {
             throw new AnalysisException("Not implemented yet: " + entryName);
         }

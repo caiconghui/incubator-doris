@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_different_column_orders", "p0,external,hive,external_docker,external_docker_hive") {
+suite("test_different_column_orders", "p0,external") {
     def q_parquet = {
         qt_q01 """
         select * from test_different_column_orders_parquet order by id;
@@ -28,6 +28,7 @@ suite("test_different_column_orders", "p0,external,hive,external_docker,external
         """
     }
     def q_orc = {
+        sql """ set hive_orc_use_column_names = true """
         qt_q01 """
         select * from test_different_column_orders_orc order by id;
         """
@@ -39,10 +40,15 @@ suite("test_different_column_orders", "p0,external,hive,external_docker,external
         """
     }
     String enabled = context.config.otherConfigs.get("enableHiveTest")
-    if (enabled != null && enabled.equalsIgnoreCase("true")) {
+    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
+        logger.info("diable Hive test.")
+        return;
+    }
+
+    for (String hivePrefix : ["hive3"]) {
         try {
-            String hms_port = context.config.otherConfigs.get("hms_port")
-            String catalog_name = "test_different_column_orders"
+            String hms_port = context.config.otherConfigs.get(hivePrefix + "HmsPort")
+            String catalog_name = "test_different_column_orders_${hivePrefix}"
             String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
 
             sql """drop catalog if exists ${catalog_name}"""

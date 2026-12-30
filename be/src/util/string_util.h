@@ -24,6 +24,7 @@
 #include <boost/tokenizer.hpp>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <sstream>
@@ -31,6 +32,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "common/exception.h"
+#include "common/status.h"
 
 namespace doris {
 
@@ -66,6 +70,21 @@ inline bool ends_with(std::string const& value, std::string const& ending) {
         return false;
     }
     return std::equal(ending.rbegin(), ending.rend(), value.rbegin());
+}
+
+inline std::string_view trim(std::string_view sv) {
+    size_t start = 0;
+    size_t end = sv.size();
+
+    while (start < end && std::isspace(static_cast<unsigned char>(sv[start]))) {
+        ++start;
+    }
+
+    while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1]))) {
+        --end;
+    }
+
+    return sv.substr(start, end - start);
 }
 
 inline std::vector<std::string> split(const std::string& s, const std::string& delim) {
@@ -124,7 +143,8 @@ public:
 };
 
 size_t hash_of_path(const std::string& identifier, const std::string& path);
-
+Result<int> safe_stoi(const std::string& input, const std::string& name);
+Result<int64_t> safe_stoll(const std::string& input, const std::string& name);
 using StringCaseSet = std::set<std::string, StringCaseLess>;
 using StringCaseUnorderedSet = std::unordered_set<std::string, StringCaseHasher, StringCaseEqual>;
 template <class T>
@@ -135,8 +155,12 @@ using StringCaseUnorderedMap =
 
 template <typename T>
 auto get_json_token(T& path_string) {
-    return boost::tokenizer<boost::escaped_list_separator<char>>(
-            path_string, boost::escaped_list_separator<char>("\\", ".", "\""));
+    try {
+        return boost::tokenizer<boost::escaped_list_separator<char>>(
+                path_string, boost::escaped_list_separator<char>("\\", ".", "\""));
+    } catch (const boost::escaped_list_error& err) {
+        throw doris::Exception(ErrorCode::INVALID_JSON_PATH, "meet error {}", err.what());
+    }
 }
 
 #ifdef USE_LIBCPP

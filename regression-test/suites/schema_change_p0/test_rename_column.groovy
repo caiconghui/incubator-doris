@@ -56,7 +56,9 @@ suite ("test_rename_column") {
     sql """ sync """
 
     // alter and test light schema change
-    sql """ALTER TABLE ${tableName} SET ("light_schema_change" = "true");"""
+    if (!isCloudMode()) {
+        sql """ALTER TABLE ${tableName} SET ("light_schema_change" = "true");"""
+    }
 
     qt_select """ SELECT * FROM ${tableName} order by user_id ASC, last_visit_date """
 
@@ -124,9 +126,11 @@ suite ("test_rename_column") {
         BUCKETS 8
         PROPERTIES ( "replication_num" = "1" , "light_schema_change" = "false")
         """
-    test {
-        sql """ ALTER table ${tableName} RENAME COLUMN  date new_date """
-        exception "not implemented"
+    if (!isCloudMode()) {
+        test {
+            sql """ ALTER table ${tableName} RENAME COLUMN  date new_date """
+            exception "not implemented"
+        }
     }
     sql """ DROP TABLE ${tableName} """
 
@@ -218,7 +222,7 @@ suite ("test_rename_column") {
     //add materialized view
     def resMv = "null"
     def mvName = "mv1"
-    sql "create materialized view ${mvName} as select user_id, sum(cost) from ${tableName} group by user_id;"
+    sql "create materialized view ${mvName} as select user_id as a1, sum(cost) from ${tableName} group by user_id;"
     max_try_time = 3000
     while (max_try_time--){
         String result = getMVJobState(tableName)

@@ -18,13 +18,16 @@
 
 suite("test_partial_update_strict_mode", "p0") {
 
+    // NOTE: after https://github.com/apache/doris/pull/41232, the handling of newly inserted rows in partial update
+    // is not controlled by strict mode
+
     String db = context.config.getDbNameByFile(context.file)
     sql "select 1;" // to create database
 
     for (def use_row_store : [false, true]) {
         logger.info("current params: use_row_store: ${use_row_store}")
 
-        connect(user = context.config.jdbcUser, password = context.config.jdbcPassword, url = context.config.jdbcUrl) {
+        connect( context.config.jdbcUser, context.config.jdbcPassword, context.config.jdbcUrl) {
             sql "use ${db};"
 
             def tableName = "test_partial_update_strict_mode"
@@ -45,7 +48,6 @@ suite("test_partial_update_strict_mode", "p0") {
                         "enable_unique_key_merge_on_write" = "true", 
                         "light_schema_change" = "true", 
                         "disable_auto_compaction" = "false", 
-                        "enable_single_replica_compaction" = "false",
                         "store_row_column" = "${use_row_store}"); """
             sql """insert into ${tableName} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
             qt_sql """select * from ${tableName} order by id;"""
@@ -67,8 +69,8 @@ suite("test_partial_update_strict_mode", "p0") {
                     def json = parseJson(result)
                     assertEquals("Success", json.Status)
                     assertEquals(3, json.NumberTotalRows)
-                    assertEquals(1, json.NumberLoadedRows)
-                    assertEquals(2, json.NumberFilteredRows)
+                    assertEquals(3, json.NumberLoadedRows)
+                    assertEquals(0, json.NumberFilteredRows)
                 }
             }
             sql "sync"
@@ -94,7 +96,6 @@ suite("test_partial_update_strict_mode", "p0") {
                         "enable_unique_key_merge_on_write" = "true", 
                         "light_schema_change" = "true", 
                         "disable_auto_compaction" = "false", 
-                        "enable_single_replica_compaction" = "false",
                         "store_row_column" = "${use_row_store}"); """
             sql """insert into ${tableName2} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
             qt_sql """select * from ${tableName2} order by id;"""
@@ -114,11 +115,10 @@ suite("test_partial_update_strict_mode", "p0") {
                 check {result, exception, startTime, endTime ->
                     assertTrue(exception == null)
                     def json = parseJson(result)
-                    assertEquals("Fail", json.Status)
-                    assertTrue(json.Message.contains("[DATA_QUALITY_ERROR]too many filtered rows"))
+                    assertEquals("Success", json.Status)
                     assertEquals(3, json.NumberTotalRows)
-                    assertEquals(1, json.NumberLoadedRows)
-                    assertEquals(2, json.NumberFilteredRows)
+                    assertEquals(3, json.NumberLoadedRows)
+                    assertEquals(0, json.NumberFilteredRows)
                 }
             }
             sql "sync"
@@ -143,7 +143,6 @@ suite("test_partial_update_strict_mode", "p0") {
                         "enable_unique_key_merge_on_write" = "true", 
                         "light_schema_change" = "true", 
                         "disable_auto_compaction" = "false", 
-                        "enable_single_replica_compaction" = "false",
                         "store_row_column" = "${use_row_store}"); """
             sql """insert into ${tableName3} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
             qt_sql """select * from ${tableName3} order by id;"""
@@ -166,7 +165,6 @@ suite("test_partial_update_strict_mode", "p0") {
                     assertEquals("Fail", json.Status)
                     assertTrue(json.Message.contains("[DATA_QUALITY_ERROR]too many filtered rows"))
                     assertEquals(3, json.NumberTotalRows)
-                    assertEquals(1, json.NumberLoadedRows)
                     assertEquals(2, json.NumberFilteredRows)
                 }
             }
@@ -193,7 +191,6 @@ suite("test_partial_update_strict_mode", "p0") {
                         "enable_unique_key_merge_on_write" = "true", 
                         "light_schema_change" = "true", 
                         "disable_auto_compaction" = "false", 
-                        "enable_single_replica_compaction" = "false",
                         "store_row_column" = "${use_row_store}"); """
             sql """insert into ${tableName4} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
             sql """insert into ${tableName4} values(3,"steve",23,"beijing",500,"2023-07-03 12:00:02");"""
@@ -212,13 +209,51 @@ suite("test_partial_update_strict_mode", "p0") {
                 check {result, exception, startTime, endTime ->
                     assertTrue(exception == null)
                     def json = parseJson(result)
-                    assertEquals("Fail", json.Status)
+                    assertEquals("Success", json.Status)
                 }
             }
 
             sql "sync"
             qt_sql """select * from ${tableName4} order by id;"""
             sql """ DROP TABLE IF EXISTS ${tableName4}; """
+
+
+            // column `city` is non-nullable and has no default value
+            def tableName5 = "test_partial_update_strict_mode5"
+            sql """ DROP TABLE IF EXISTS ${tableName5} """
+            sql """
+                    CREATE TABLE ${tableName5} ( 
+                        `id` int(11) NULL, 
+                        `name` varchar(10) NULL,
+                        `age` int(11) NULL DEFAULT "20", 
+                        `city` varchar(10) NOT NULL, 
+                        `balance` decimalv3(9, 0) NULL, 
+                        `last_access_time` datetime NULL 
+                    ) ENGINE = OLAP UNIQUE KEY(`id`) 
+                    COMMENT 'OLAP' DISTRIBUTED BY HASH(`id`) 
+                    BUCKETS 4 PROPERTIES ( 
+                        "replication_allocation" = "tag.location.default: 1", 
+                        "storage_format" = "V2", 
+                        "enable_unique_key_merge_on_write" = "true", 
+                        "light_schema_change" = "true", 
+                        "disable_auto_compaction" = "false", 
+                        "store_row_column" = "${use_row_store}"); """
+            sql """insert into ${tableName5} values(1,"kevin",18,"shenzhen",400,"2023-07-01 12:00:00");"""
+            sql """insert into ${tableName5} values(3,"steve",23,"beijing",500,"2023-07-03 12:00:02");"""
+            sql "sync;"
+            qt_sql """select * from ${tableName5} order by id;"""
+            sql "set enable_unique_key_partial_update=true;"
+            sql "set enable_insert_strict=true;"
+            sql "sync"
+            test {
+                sql """insert into ${tableName5}(id,balance,last_access_time) values
+                    (1,600,"2023-08-03 12:00:01"),
+                    (2,500,"2023-07-03 12:00:01"),
+                    (4,23,"2023-07-03 12:00:02");"""
+                exception "[E-207]the unmentioned column `city` should have default value or be nullable for newly inserted rows in non-strict mode partial update"
+            }
+            sql "sync;"
+            qt_sql """select * from ${tableName5} order by id;"""
         }
     }
 }

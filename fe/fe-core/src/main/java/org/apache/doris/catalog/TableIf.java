@@ -18,22 +18,17 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.alter.AlterCancelException;
-import org.apache.doris.catalog.constraint.Constraint;
-import org.apache.doris.catalog.constraint.ForeignKeyConstraint;
-import org.apache.doris.catalog.constraint.PrimaryKeyConstraint;
-import org.apache.doris.catalog.constraint.UniqueConstraint;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.statistics.AnalysisInfo;
-import org.apache.doris.statistics.BaseAnalysisTask;
-import org.apache.doris.statistics.ColumnStatistic;
-import org.apache.doris.statistics.TableStatsMeta;
+import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.statistics.analysis.AnalysisInfo;
+import org.apache.doris.statistics.analysis.BaseAnalysisTask;
+import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.thrift.TTableDescriptor;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
@@ -51,45 +46,123 @@ import java.util.concurrent.TimeUnit;
 public interface TableIf {
     Logger LOG = LogManager.getLogger(TableIf.class);
 
-    void readLock();
+    class TableStatusStats {
+        private final long rows;
+        private final long dataLength;
+        private final long avgRowLength;
+        private final long indexLength;
 
-    boolean tryReadLock(long timeout, TimeUnit unit);
+        public TableStatusStats(long rows, long dataLength, long avgRowLength, long indexLength) {
+            this.rows = rows;
+            this.dataLength = dataLength;
+            this.avgRowLength = avgRowLength;
+            this.indexLength = indexLength;
+        }
 
-    void readUnlock();
+        public long getRows() {
+            return rows;
+        }
 
-    void writeLock();
+        public long getDataLength() {
+            return dataLength;
+        }
 
-    boolean writeLockIfExist();
+        public long getAvgRowLength() {
+            return avgRowLength;
+        }
 
-    boolean tryWriteLock(long timeout, TimeUnit unit);
+        public long getIndexLength() {
+            return indexLength;
+        }
+    }
 
-    void writeUnlock();
+    long UNKNOWN_ROW_COUNT = -1;
 
-    boolean isWriteLockHeldByCurrentThread();
+    default void readLock() {
+    }
 
-    <E extends Exception> void writeLockOrException(E e) throws E;
+    default boolean tryReadLock(long timeout, TimeUnit unit) {
+        return true;
+    }
 
-    void writeLockOrDdlException() throws DdlException;
+    default void readUnlock() {
+    }
 
-    void writeLockOrMetaException() throws MetaNotFoundException;
+    default void writeLock() {
+    }
 
-    void writeLockOrAlterCancelException() throws AlterCancelException;
+    default boolean writeLockIfExist() {
+        return true;
+    }
 
-    boolean tryWriteLockOrMetaException(long timeout, TimeUnit unit) throws MetaNotFoundException;
+    default boolean tryWriteLock(long timeout, TimeUnit unit) {
+        return true;
+    }
 
-    <E extends Exception> boolean tryWriteLockOrException(long timeout, TimeUnit unit, E e) throws E;
+    default void writeUnlock() {
+    }
 
-    boolean tryWriteLockIfExist(long timeout, TimeUnit unit);
+    default boolean isWriteLockHeldByCurrentThread() {
+        return true;
+    }
+
+    default <E extends Exception> void writeLockOrException(E e) throws E {
+    }
+
+    default void writeLockOrDdlException() throws DdlException {
+    }
+
+    default void writeLockOrMetaException() throws MetaNotFoundException {
+    }
+
+    default void writeLockOrAlterCancelException() throws AlterCancelException {
+    }
+
+    default boolean tryWriteLockOrMetaException(long timeout, TimeUnit unit) throws MetaNotFoundException {
+        return true;
+    }
+
+    default <E extends Exception> boolean tryWriteLockOrException(long timeout, TimeUnit unit, E e) throws E {
+        return true;
+    }
+
+    default boolean tryWriteLockIfExist(long timeout, TimeUnit unit) {
+        return true;
+    }
 
     long getId();
 
     String getName();
 
+    /**
+     * The name a user sees in SQL. Same as {@link #getName()} except for a temporary table,
+     * whose stored name is qualified with the id of the session that owns it.
+     */
+    default String getDisplayName() {
+        return getName();
+    }
+
     TableType getType();
+
+    /**
+     * Returns the table type name used in ENGINE= clause of SHOW CREATE TABLE.
+     * By default this is the same as getType().name(); a plugin-driven table overrides it
+     * with the engine name its connector declares, so that both places a user sees an
+     * engine name agree.
+     */
+    default String getEngineTableTypeName() {
+        return getType().name();
+    }
 
     List<Column> getFullSchema();
 
     List<Column> getBaseSchema();
+
+    default Set<Column> getSchemaAllIndexes(boolean full) {
+        Set<Column> ret = Sets.newHashSet();
+        ret.addAll(getBaseSchema());
+        return ret;
+    }
 
     default List<Column> getBaseSchemaOrEmpty() {
         try {
@@ -100,7 +173,32 @@ public interface TableIf {
         }
     }
 
+    /** {@link #getBaseSchemaOrEmpty()} over the metadata view; see {@link #getBaseSchemaForDisplay()}. */
+    default List<Column> getBaseSchemaForDisplayOrEmpty() {
+        try {
+            return getBaseSchemaForDisplay();
+        } catch (Exception e) {
+            LOG.warn("failed to get base schema for table {}", getName(), e);
+            return Lists.newArrayList();
+        }
+    }
+
     List<Column> getBaseSchema(boolean full);
+
+    /**
+     * The base schema shown by metadata statements (DESC, SHOW CREATE TABLE, SHOW COLUMNS and
+     * information_schema.columns). It differs from {@link #getBaseSchema()} only for a table whose source
+     * declares columns NOT NULL that are still read as nullable. Execution (scans, the optimizer, write
+     * validation, the BE descriptor) must keep using {@link #getBaseSchema()}.
+     */
+    default List<Column> getBaseSchemaForDisplay() {
+        return getBaseSchema();
+    }
+
+    /** Same as {@link #getBaseSchemaForDisplay()}, with the hidden-column choice of {@link #getBaseSchema(boolean)}. */
+    default List<Column> getBaseSchemaForDisplay(boolean full) {
+        return getBaseSchema(full);
+    }
 
     void setNewFullSchema(List<Column> newSchema);
 
@@ -129,13 +227,22 @@ public interface TableIf {
 
     long getRowCount();
 
-    // Get the exact number of rows in the internal table;
-    // Get the number of cached rows or estimated rows in the external table, if not, return -1.
-    long getCacheRowCount();
+    // Get the row count from cache,
+    // If miss, just return 0
+    // This is used for external table, because for external table, the fetching row count may be expensive
+    long getCachedRowCount();
+
+    long fetchRowCount();
 
     long getDataLength();
 
     long getAvgRowLength();
+
+    long getIndexLength();
+
+    default TableStatusStats getTableStatusStats() {
+        return new TableStatusStats(getCachedRowCount(), getDataLength(), getAvgRowLength(), getIndexLength());
+    }
 
     long getLastCheckTime();
 
@@ -145,127 +252,21 @@ public interface TableIf {
 
     BaseAnalysisTask createAnalysisTask(AnalysisInfo info);
 
-    long estimatedRowCount();
-
     DatabaseIf getDatabase();
 
     Optional<ColumnStatistic> getColumnStatistic(String colName);
 
-    boolean needReAnalyzeTable(TableStatsMeta tblStats);
+    /**
+     * @param columns Set of column names.
+     * @return Set of pairs. Each pair is <IndexName, ColumnName>. For external table, index name is table name.
+     */
+    Set<Pair<String, String>> getColumnIndexPairs(Set<String> columns);
 
-    Map<String, Set<String>> findReAnalyzeNeededPartitions();
-
-    // Get all the chunk sizes of this table. Now, only HMS external table implemented this interface.
-    // For HMS external table, the return result is a list of all the files' size.
+    // Get all the chunk sizes of this table. Only a plugin-driven external table whose connector can list
+    // file sizes implements this; the return result is a list of all the files' size.
     List<Long> getChunkSizes();
 
     void write(DataOutput out) throws IOException;
-
-    default Map<String, Constraint> getConstraintsMap() {
-        throw new RuntimeException(String.format("Not implemented constraint for table %s", this));
-    }
-
-    // Note this function is not thread safe
-    default void checkConstraintNotExistence(String name, Constraint primaryKeyConstraint,
-            Map<String, Constraint> constraintMap) {
-        if (constraintMap.containsKey(name)) {
-            throw new RuntimeException(String.format("Constraint name %s has existed", name));
-        }
-        for (Map.Entry<String, Constraint> entry : constraintMap.entrySet()) {
-            if (entry.getValue().equals(primaryKeyConstraint)) {
-                throw new RuntimeException(String.format(
-                        "Constraint %s has existed, named %s", primaryKeyConstraint, entry.getKey()));
-            }
-        }
-    }
-
-    default void addUniqueConstraint(String name, ImmutableList<String> columns) {
-        writeLock();
-        try {
-            Map<String, Constraint> constraintMap = getConstraintsMap();
-            UniqueConstraint uniqueConstraint =  new UniqueConstraint(name, ImmutableSet.copyOf(columns));
-            checkConstraintNotExistence(name, uniqueConstraint, constraintMap);
-            constraintMap.put(name, uniqueConstraint);
-        } finally {
-            writeUnlock();
-        }
-    }
-
-    default void addPrimaryKeyConstraint(String name, ImmutableList<String> columns) {
-        writeLock();
-        try {
-            Map<String, Constraint> constraintMap = getConstraintsMap();
-            PrimaryKeyConstraint primaryKeyConstraint = new PrimaryKeyConstraint(name, ImmutableSet.copyOf(columns));
-            checkConstraintNotExistence(name, primaryKeyConstraint, constraintMap);
-            constraintMap.put(name, primaryKeyConstraint);
-        } finally {
-            writeUnlock();
-        }
-    }
-
-    default void updatePrimaryKeyForForeignKey(PrimaryKeyConstraint requirePrimaryKey, TableIf referencedTable) {
-        referencedTable.writeLock();
-        try {
-            Optional<Constraint> primaryKeyConstraint = referencedTable.getConstraintsMap().values().stream()
-                    .filter(requirePrimaryKey::equals)
-                    .findFirst();
-            if (!primaryKeyConstraint.isPresent()) {
-                throw new AnalysisException(String.format(
-                        "Foreign key constraint requires a primary key constraint %s in %s",
-                        requirePrimaryKey.getPrimaryKeyNames(), referencedTable.getName()));
-            }
-            ((PrimaryKeyConstraint) (primaryKeyConstraint.get())).addForeignTable(this);
-        } finally {
-            referencedTable.writeUnlock();
-        }
-    }
-
-    default void addForeignConstraint(String name, ImmutableList<String> columns,
-            TableIf referencedTable, ImmutableList<String> referencedColumns) {
-        writeLock();
-        try {
-            Map<String, Constraint> constraintMap = getConstraintsMap();
-            ForeignKeyConstraint foreignKeyConstraint =
-                    new ForeignKeyConstraint(name, columns, referencedTable, referencedColumns);
-            checkConstraintNotExistence(name, foreignKeyConstraint, constraintMap);
-            PrimaryKeyConstraint requirePrimaryKey = new PrimaryKeyConstraint(name,
-                    foreignKeyConstraint.getReferencedColumnNames());
-            updatePrimaryKeyForForeignKey(requirePrimaryKey, referencedTable);
-            constraintMap.put(name, foreignKeyConstraint);
-        } finally {
-            writeUnlock();
-        }
-    }
-
-    default void dropConstraint(String name) {
-        writeLock();
-        try {
-            Map<String, Constraint> constraintMap = getConstraintsMap();
-            if (!constraintMap.containsKey(name)) {
-                throw new AnalysisException(
-                        String.format("Unknown constraint %s on table %s.", name, this.getName()));
-            }
-            Constraint constraint = constraintMap.get(name);
-            constraintMap.remove(name);
-            if (constraint instanceof PrimaryKeyConstraint) {
-                ((PrimaryKeyConstraint) constraint).getForeignTables()
-                        .forEach(t -> t.dropFKReferringPK(this, (PrimaryKeyConstraint) constraint));
-            }
-        } finally {
-            writeUnlock();
-        }
-    }
-
-    default void dropFKReferringPK(TableIf table, PrimaryKeyConstraint constraint) {
-        writeLock();
-        try {
-            Map<String, Constraint> constraintMap = getConstraintsMap();
-            constraintMap.entrySet().removeIf(e -> e.getValue() instanceof ForeignKeyConstraint
-                    && ((ForeignKeyConstraint) e.getValue()).isReferringPK(table, constraint));
-        } finally {
-            writeUnlock();
-        }
-    }
 
     /**
      * return true if this kind of table need read lock when doing query plan.
@@ -277,13 +278,42 @@ public interface TableIf {
     }
 
     /**
+     * Returns whether the table can preload planning metadata before internal table locks are acquired.
+     */
+    default boolean supportsExternalMetadataPreload() {
+        return false;
+    }
+
+    /**
+     * Returns whether the table has a meaningful latest snapshot that can be preloaded ahead of analysis.
+     */
+    default boolean supportsLatestSnapshotPreload() {
+        return false;
+    }
+
+    /**
      * Doris table type.
+     *
+     * <p>There is no per-data-source external table type: an external table served by a connector plugin is a
+     * {@code PLUGIN_EXTERNAL_TABLE}, and the source's own name is answered by the connector
+     * ({@code PluginDrivenExternalCatalog#getDisplayEngineName}), never by a mapping held here.</p>
+     *
+     * <p>An image written before the cutover still carries the old per-source names, and stays readable:
+     * the persisted table class is remapped by {@code GsonUtils}' compatible-subtype registry, and the stale
+     * {@code type} string deserializes to {@code null} (Gson returns null for an enum name it does not know,
+     * it does not throw), which {@code PluginDrivenExternalTable#gsonPostProcess} then normalizes to
+     * {@code PLUGIN_EXTERNAL_TABLE} — the same normalization it already applied to a recognized legacy name.</p>
+     *
+     * <p>The legacy internal-catalog {@code CREATE EXTERNAL TABLE ... ENGINE=iceberg|hudi} types are gone as
+     * well: no {@code IcebergTable} / {@code HudiTable} class exists to carry them, and neither appears in the
+     * 4.1.3 GSON table registry ({@code upgrade/413/labels.tbl.txt}), so no readable image can hold one.
+     * {@code HIVE} stays because {@code HiveTable} is still registered there.</p>
      */
     enum TableType {
-        MYSQL, ODBC, OLAP, SCHEMA, INLINE_VIEW, VIEW, BROKER, ELASTICSEARCH, HIVE, ICEBERG, @Deprecated HUDI, JDBC,
-        TABLE_VALUED_FUNCTION, HMS_EXTERNAL_TABLE, ES_EXTERNAL_TABLE, MATERIALIZED_VIEW, JDBC_EXTERNAL_TABLE,
-        ICEBERG_EXTERNAL_TABLE, TEST_EXTERNAL_TABLE, PAIMON_EXTERNAL_TABLE, MAX_COMPUTE_EXTERNAL_TABLE,
-        HUDI_EXTERNAL_TABLE;
+        MYSQL, ODBC, OLAP, SCHEMA, INLINE_VIEW, VIEW, BROKER, ELASTICSEARCH, HIVE, JDBC,
+        TABLE_VALUED_FUNCTION, MATERIALIZED_VIEW, TEST_EXTERNAL_TABLE, DICTIONARY, DORIS_EXTERNAL_TABLE,
+        PLUGIN_EXTERNAL_TABLE,
+        STREAM;
 
         public String toEngineName() {
             switch (this) {
@@ -294,7 +324,7 @@ public interface TableIf {
                 case OLAP:
                     return "Doris";
                 case SCHEMA:
-                    return "MEMORY";
+                    return "SYSTEM VIEW";
                 case INLINE_VIEW:
                     return "InlineView";
                 case VIEW:
@@ -305,21 +335,20 @@ public interface TableIf {
                     return "ElasticSearch";
                 case HIVE:
                     return "Hive";
-                case HUDI:
-                    return "Hudi";
                 case JDBC:
-                case JDBC_EXTERNAL_TABLE:
                     return "jdbc";
                 case TABLE_VALUED_FUNCTION:
                     return "Table_Valued_Function";
-                case HMS_EXTERNAL_TABLE:
-                    return "hms";
-                case ES_EXTERNAL_TABLE:
-                    return "es";
-                case ICEBERG_EXTERNAL_TABLE:
-                    return "iceberg";
-                case HUDI_EXTERNAL_TABLE:
-                    return "hudi";
+                case MATERIALIZED_VIEW:
+                    return "MaterializedView";
+                case DICTIONARY:
+                    return "dictionary";
+                case DORIS_EXTERNAL_TABLE:
+                    return "External_Doris";
+                case PLUGIN_EXTERNAL_TABLE:
+                    return "Plugin";
+                case STREAM:
+                    return "Stream";
                 default:
                     return null;
             }
@@ -334,30 +363,28 @@ public interface TableIf {
             }
         }
 
+        // Refer to https://dev.mysql.com/doc/refman/8.0/en/information-schema-tables-table.html
         public String toMysqlType() {
             switch (this) {
-                case OLAP:
-                    return "BASE TABLE";
                 case SCHEMA:
                     return "SYSTEM VIEW";
                 case INLINE_VIEW:
                 case VIEW:
-                case MATERIALIZED_VIEW:
                     return "VIEW";
+                // A stream is read like a table and has no view definition
+                case STREAM:
+                case OLAP:
                 case MYSQL:
                 case ODBC:
                 case BROKER:
                 case ELASTICSEARCH:
                 case HIVE:
-                case HUDI:
                 case JDBC:
-                case JDBC_EXTERNAL_TABLE:
                 case TABLE_VALUED_FUNCTION:
-                case HMS_EXTERNAL_TABLE:
-                case ES_EXTERNAL_TABLE:
-                case ICEBERG_EXTERNAL_TABLE:
-                case PAIMON_EXTERNAL_TABLE:
-                    return "EXTERNAL TABLE";
+                case MATERIALIZED_VIEW:
+                case DORIS_EXTERNAL_TABLE:
+                case PLUGIN_EXTERNAL_TABLE:
+                    return "BASE TABLE";
                 default:
                     return null;
             }
@@ -378,16 +405,24 @@ public interface TableIf {
 
     default List<String> getFullQualifiers() {
         return ImmutableList.of(getDatabase().getCatalog().getName(),
-                ClusterNamespace.getNameFromFullName(getDatabase().getFullName()),
+                getDatabase().getFullName(),
                 getName());
+    }
+
+    default String getNameWithFullQualifiers() {
+        DatabaseIf db = getDatabase();
+        // Some kind of table like FunctionGenTable does not belong to any database
+        if (db == null) {
+            return "null.null." + getName();
+        } else {
+            return db.getCatalog().getName()
+                    + "." + db.getFullName()
+                    + "." + getName();
+        }
     }
 
     default boolean isManagedTable() {
         return getType() == TableType.OLAP || getType() == TableType.MATERIALIZED_VIEW;
-    }
-
-    default long getLastUpdateTime() {
-        return -1L;
     }
 
     default long getDataSize(boolean singleReplica) {
@@ -395,16 +430,53 @@ public interface TableIf {
         return 0;
     }
 
-    default boolean isDistributionColumn(String columnName) {
-        return false;
-    }
-
-    default boolean isPartitionColumn(String columnName) {
+    default boolean isPartitionColumn(Column column) {
         return false;
     }
 
     default Set<String> getDistributionColumnNames() {
         return Sets.newHashSet();
     }
-}
 
+    default boolean isPartitionedTable() {
+        return false;
+    }
+
+    boolean autoAnalyzeEnabled();
+
+    TableIndexes getTableIndexes();
+
+    default boolean isTemporary() {
+        return false;
+    }
+
+    /**
+     * Get the map of supported system table types for this table.
+     * Key is the system table name (e.g., "snapshots", "partitions").
+     *
+     * @return map of system table name to SysTable
+     */
+    default Map<String, SysTable> getSupportedSysTables() {
+        return Collections.emptyMap();
+    }
+
+    /**
+     * Find the SysTable that matches the given table name.
+     * Uses O(1) map lookup after extracting the system table name suffix.
+     *
+     * @param tableNameWithSysTableName e.g., "table$partitions"
+     * @return the matching SysTable, or empty if not found
+     */
+    default Optional<SysTable> findSysTable(String tableNameWithSysTableName) {
+        String sysTableName = SysTable.getTableNameWithSysTableName(tableNameWithSysTableName).second;
+        if (sysTableName.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(getSupportedSysTables().get(sysTableName));
+    }
+
+    default void checkAsTableStreamBaseTable(BaseTableStream.StreamScanType streamScanType) throws DdlException {
+        throw new DdlException("Base table type: " + getType()  + ", StreamScanType: " + streamScanType
+                + " is not supported for create table stream");
+    }
+}

@@ -17,7 +17,9 @@
 
 package org.apache.doris.nereids.processor.post;
 
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -26,15 +28,30 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalAssertNumRows;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalIntersect;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalNestedLoopJoin;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalRecursiveUnion;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalRecursiveUnionAnchor;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
-import org.apache.doris.statistics.ColumnStatistic;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalWorkTableReference;
+import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.Statistics;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -46,69 +63,181 @@ import java.util.Set;
  * 1. the build column value range covers part of that of probe column, OR
  * 2. the build column ndv is less than that of probe column, OR
  * 3. the build column's ColumnStats.selectivity < 1, OR
- * 4. the build column is reduced by another RF, which satisfies above criterions.
+ * 4. the build column is reduced by another RF, which satisfies above criterions, OR
+ * 5. the RF can eliminate whole scan ranges, OR
+ * 6. the build subtree reads a table stream's incremental data.
  *
  * TODO: item 2 is not used since the estimation is not accurate now.
  */
 public class RuntimeFilterPruner extends PlanPostProcessor {
+    private final Set<CTEId> changelogCteIds = new HashSet<>();
+    private final Set<CTEId> changelogWorkTableIds = new HashSet<>();
 
     @Override
     public Plan visit(Plan plan, CascadesContext context) {
         if (!plan.children().isEmpty()) {
-            plan.child(0).accept(this, context);
-            if (context.getRuntimeFilterContext().isEffectiveSrcNode(plan.child(0))) {
-                context.getRuntimeFilterContext().addEffectiveSrcNode(plan);
-            }
+            Preconditions.checkArgument(plan.children().size() == 1,
+                    plan.getClass().getSimpleName()
+                    + " has more than one child, needs its own visitor implementation");
+            return propagateEffectiveSrc(plan, context);
         }
         return plan;
     }
 
     @Override
-    public PhysicalTopN visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext context) {
-        topN.child().accept(this, context);
-        context.getRuntimeFilterContext().addEffectiveSrcNode(topN);
+    public PhysicalRecursiveUnion<? extends Plan, ? extends Plan> visitPhysicalRecursiveUnion(
+            PhysicalRecursiveUnion<? extends Plan, ? extends Plan> recursiveUnion, CascadesContext context) {
+        visitChildrenAndPropagateChangelog(recursiveUnion, context);
+        return recursiveUnion;
+    }
+
+    @Override
+    public PhysicalRecursiveUnionAnchor<? extends Plan> visitPhysicalRecursiveUnionAnchor(
+            PhysicalRecursiveUnionAnchor<? extends Plan> anchor, CascadesContext context) {
+        // The recursive union visits the seed before the recursive term reads the work table.
+        propagateEffectiveSrc(anchor, context);
+        if (context.getRuntimeFilterContext().getEffectiveSrcType(anchor)
+                == RuntimeFilterContext.EffectiveSrcType.CHANGELOG) {
+            changelogWorkTableIds.add(anchor.getCteId());
+        }
+        return anchor;
+    }
+
+    @Override
+    public PhysicalWorkTableReference visitPhysicalWorkTableReference(
+            PhysicalWorkTableReference reference, CascadesContext context) {
+        if (changelogWorkTableIds.contains(reference.getCteId())) {
+            context.getRuntimeFilterContext().addEffectiveSrcNode(reference,
+                    RuntimeFilterContext.EffectiveSrcType.CHANGELOG);
+        } else {
+            visitPhysicalRelation(reference, context);
+        }
+        return reference;
+    }
+
+    @Override
+    public PhysicalSetOperation visitPhysicalSetOperation(PhysicalSetOperation setOperation, CascadesContext context) {
+        visitChildrenAndPropagateChangelog(setOperation, context);
+        return setOperation;
+    }
+
+    private void visitChildrenAndPropagateChangelog(Plan plan, CascadesContext context) {
+        RuntimeFilterContext rfContext = context.getRuntimeFilterContext();
+        for (Plan child : plan.children()) {
+            child.accept(this, context);
+            propagateChangelog(plan, child, rfContext);
+        }
+    }
+
+    private void propagateChangelog(Plan plan, Plan child, RuntimeFilterContext rfContext) {
+        if (rfContext.getEffectiveSrcType(child) == RuntimeFilterContext.EffectiveSrcType.CHANGELOG) {
+            rfContext.addEffectiveSrcNode(plan, RuntimeFilterContext.EffectiveSrcType.CHANGELOG);
+        }
+    }
+
+    @Override
+    public PhysicalIntersect visitPhysicalIntersect(PhysicalIntersect intersect, CascadesContext context) {
+        visitPhysicalSetOperation(intersect, context);
+        context.getRuntimeFilterContext().addEffectiveSrcNode(intersect, RuntimeFilterContext.EffectiveSrcType.NATIVE);
+        return intersect;
+    }
+
+    @Override
+    public PhysicalNestedLoopJoin<? extends Plan, ? extends Plan> visitPhysicalNestedLoopJoin(
+            PhysicalNestedLoopJoin<? extends Plan, ? extends Plan> join,
+            CascadesContext context) {
+        join.right().accept(this, context);
+        join.left().accept(this, context);
+        RuntimeFilterContext rfContext = context.getRuntimeFilterContext();
+        propagateEffectiveSrc(join, join.left(), rfContext);
+        // The right stream can affect the result even when the join emits only left slots.
+        propagateChangelog(join, join.right(), rfContext);
+        return join;
+    }
+
+    @Override
+    public PhysicalCTEAnchor<? extends Plan, ? extends Plan> visitPhysicalCTEAnchor(
+            PhysicalCTEAnchor<? extends Plan, ? extends Plan> cteAnchor,
+            CascadesContext context) {
+        RuntimeFilterContext rfContext = context.getRuntimeFilterContext();
+        // Visit the producer first so that its source is available to all consumers in the query.
+        cteAnchor.left().accept(this, context);
+        if (rfContext.getEffectiveSrcType(cteAnchor.left()) == RuntimeFilterContext.EffectiveSrcType.CHANGELOG) {
+            changelogCteIds.add(cteAnchor.getCteId());
+        }
+        cteAnchor.right().accept(this, context);
+        propagateChangelog(cteAnchor, cteAnchor.right(), rfContext);
+        return cteAnchor;
+    }
+
+    @Override
+    public PhysicalCTEConsumer visitPhysicalCTEConsumer(PhysicalCTEConsumer consumer, CascadesContext context) {
+        if (changelogCteIds.contains(consumer.getCteId())) {
+            context.getRuntimeFilterContext().addEffectiveSrcNode(consumer,
+                    RuntimeFilterContext.EffectiveSrcType.CHANGELOG);
+        } else {
+            visitPhysicalRelation(consumer, context);
+        }
+        return consumer;
+    }
+
+    @Override
+    public PhysicalTopN<? extends Plan> visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext context) {
+        propagateEffectiveSrc(topN, context);
+        context.getRuntimeFilterContext().addEffectiveSrcNode(topN, RuntimeFilterContext.EffectiveSrcType.NATIVE);
         return topN;
     }
 
-    public PhysicalLimit visitPhysicalLimit(PhysicalLimit<? extends Plan> limit, CascadesContext context) {
-        limit.child().accept(this, context);
-        context.getRuntimeFilterContext().addEffectiveSrcNode(limit);
+    public PhysicalLimit<? extends Plan> visitPhysicalLimit(
+            PhysicalLimit<? extends Plan> limit,
+            CascadesContext context) {
+        propagateEffectiveSrc(limit, context);
+        context.getRuntimeFilterContext().addEffectiveSrcNode(limit, RuntimeFilterContext.EffectiveSrcType.NATIVE);
         return limit;
     }
 
     @Override
-    public PhysicalHashJoin visitPhysicalHashJoin(PhysicalHashJoin<? extends Plan, ? extends Plan> join,
+    public PhysicalHashJoin<? extends Plan, ? extends Plan> visitPhysicalHashJoin(
+            PhysicalHashJoin<? extends Plan, ? extends Plan> join,
             CascadesContext context) {
         join.right().accept(this, context);
-        if (context.getRuntimeFilterContext().isEffectiveSrcNode(join.right())) {
-            context.getRuntimeFilterContext().addEffectiveSrcNode(join);
+        RuntimeFilterContext rfContext = context.getRuntimeFilterContext();
+        RuntimeFilterContext.EffectiveSrcType buildSource = rfContext.getEffectiveSrcType(join.right());
+        if (buildSource != null) {
+            rfContext.addEffectiveSrcNode(join, buildSource);
         } else {
-            RuntimeFilterContext ctx = context.getRuntimeFilterContext();
-            List<ExprId> exprIds = ctx.getTargetExprIdByFilterJoin(join);
+            List<ExprId> exprIds = rfContext.getTargetExprIdByFilterJoin(join);
             if (exprIds != null && !exprIds.isEmpty()) {
-                boolean isEffective = false;
+                // Check the row-level filtering effectiveness of runtime filters, not partition/bucket pruning.
+                // A filter may still prune whole scan ranges even when this check returns false.
+                boolean hasEffectiveRowFilter = false;
                 for (Expression expr : join.getEqualToConjuncts()) {
                     if (isEffectiveRuntimeFilter((EqualTo) expr, join)) {
-                        isEffective = true;
+                        hasEffectiveRowFilter = true;
+                        break;
                     }
                 }
-                if (!isEffective) {
-                    exprIds.stream().forEach(exprId -> context.getRuntimeFilterContext().removeFilter(exprId, join));
+                if (!hasEffectiveRowFilter) {
+                    // Scan-range pruning is target-specific. Keep only the filters whose own target
+                    // can prune partitions or buckets instead of retaining every filter from the join.
+                    for (RuntimeFilter filter : ImmutableList.copyOf(join.getRuntimeFilters())) {
+                        if (!filter.canPruneScanRanges()) {
+                            rfContext.removeFilter(filter, filter.getTargetSlot().getExprId());
+                        }
+                    }
                 }
             }
         }
         join.left().accept(this, context);
-        if (context.getRuntimeFilterContext().isEffectiveSrcNode(join.left())) {
-            context.getRuntimeFilterContext().addEffectiveSrcNode(join);
-        }
+        propagateEffectiveSrc(join, join.left(), rfContext);
         return join;
     }
 
     private boolean isVisibleColumn(Slot slot) {
         if (slot instanceof SlotReference) {
             SlotReference slotReference = (SlotReference) slot;
-            if (slotReference.getColumn().isPresent()) {
-                return slotReference.getColumn().get().isVisible();
+            if (slotReference.getOriginalColumn().isPresent()) {
+                return slotReference.getOriginalColumn().get().isVisible();
             }
         }
         return true;
@@ -116,15 +245,47 @@ public class RuntimeFilterPruner extends PlanPostProcessor {
 
     @Override
     public PhysicalFilter visitPhysicalFilter(PhysicalFilter<? extends Plan> filter, CascadesContext context) {
-        filter.child().accept(this, context);
-        boolean visibleFilter = filter.getExpressions().stream()
-                .flatMap(expression -> expression.getInputSlots().stream())
-                .anyMatch(slot -> isVisibleColumn(slot));
+        // Hidden predicates do not add selectivity, but must preserve the child's effective source.
+        propagateEffectiveSrc(filter, context);
+
+        boolean visibleFilter = false;
+
+        for (Expression expr : filter.getExpressions()) {
+            for (Slot inputSlot : expr.getInputSlots()) {
+                if (isVisibleColumn(inputSlot)) {
+                    visibleFilter = true;
+                    break;
+                }
+            }
+            if (visibleFilter) {
+                break;
+            }
+        }
         if (visibleFilter) {
             // skip filters like: __DORIS_DELETE_SIGN__ = 0
-            context.getRuntimeFilterContext().addEffectiveSrcNode(filter);
+            context.getRuntimeFilterContext().addEffectiveSrcNode(filter, RuntimeFilterContext.EffectiveSrcType.NATIVE);
         }
         return filter;
+    }
+
+    @Override
+    public PhysicalOlapScan visitPhysicalOlapScan(PhysicalOlapScan scan, CascadesContext context) {
+        if (scan.getTable() instanceof OlapChangelogTableWrapper) {
+            // Base-table statistics do not describe the stream's incremental data.
+            context.getRuntimeFilterContext().addEffectiveSrcNode(scan,
+                    RuntimeFilterContext.EffectiveSrcType.CHANGELOG);
+        } else {
+            visitPhysicalRelation(scan, context);
+        }
+        return scan;
+    }
+
+    @Override
+    public Plan visitPhysicalStorageLayerAggregate(PhysicalStorageLayerAggregate aggregate, CascadesContext context) {
+        PhysicalStorageLayerAggregate visited =
+                (PhysicalStorageLayerAggregate) super.visitPhysicalStorageLayerAggregate(aggregate, context);
+        propagateChangelog(visited, visited.getRelation(), context.getRuntimeFilterContext());
+        return visited;
     }
 
     @Override
@@ -134,7 +295,7 @@ public class RuntimeFilterPruner extends PlanPostProcessor {
         for (Slot slot : slots) {
             //if this scan node is the target of any effective RF, it is effective source
             if (!rfCtx.getTargetExprIdToFilter().get(slot.getExprId()).isEmpty()) {
-                context.getRuntimeFilterContext().addEffectiveSrcNode(scan);
+                context.getRuntimeFilterContext().addEffectiveSrcNode(scan, RuntimeFilterContext.EffectiveSrcType.REF);
                 break;
             }
         }
@@ -144,23 +305,39 @@ public class RuntimeFilterPruner extends PlanPostProcessor {
     @Override
     public PhysicalAssertNumRows visitPhysicalAssertNumRows(PhysicalAssertNumRows<? extends Plan> assertNumRows,
             CascadesContext context) {
-        assertNumRows.child().accept(this, context);
-        context.getRuntimeFilterContext().addEffectiveSrcNode(assertNumRows);
+        propagateEffectiveSrc(assertNumRows, context);
+        context.getRuntimeFilterContext().addEffectiveSrcNode(assertNumRows,
+                RuntimeFilterContext.EffectiveSrcType.NATIVE);
         return assertNumRows;
     }
 
     @Override
     public PhysicalHashAggregate visitPhysicalHashAggregate(PhysicalHashAggregate<? extends Plan> aggregate,
                                                             CascadesContext context) {
-        aggregate.child().accept(this, context);
-        // q1: A join (select x, sum(y) as z from B group by x) T on A.a = T.x
-        // q2: A join (select x, sum(y) as z from B group by x) T on A.a = T.z
-        // RF on q1 is not effective, but RF on q2 is. But q1 is a more generous pattern, and hence agg is not
-        // regarded as an effective source. Let this RF judge by ndv.
-        if (context.getRuntimeFilterContext().isEffectiveSrcNode(aggregate.child(0))) {
-            context.getRuntimeFilterContext().addEffectiveSrcNode(aggregate);
+        return propagateEffectiveSrc(aggregate, context);
+    }
+
+    /**
+     * Visit child and propagate effective source type if applicable.
+     * Shared by visitPhysicalFilter and visitPhysicalHashAggregate.
+     *
+     * Note: agg is not regarded as an effective source itself. For example:
+     * q1: A join (select x, sum(y) as z from B group by x) T on A.a = T.x
+     * q2: A join (select x, sum(y) as z from B group by x) T on A.a = T.z
+     * RF on q1 is not effective, but RF on q2 is. Let RF judge by ndv.
+     */
+    private <T extends Plan> T propagateEffectiveSrc(T plan, CascadesContext context) {
+        Plan child = plan.child(0);
+        child.accept(this, context);
+        propagateEffectiveSrc(plan, child, context.getRuntimeFilterContext());
+        return plan;
+    }
+
+    private void propagateEffectiveSrc(Plan plan, Plan child, RuntimeFilterContext rfContext) {
+        RuntimeFilterContext.EffectiveSrcType type = rfContext.getEffectiveSrcType(child);
+        if (type != null) {
+            rfContext.addEffectiveSrcNode(plan, type);
         }
-        return aggregate;
     }
 
     /**
@@ -178,6 +355,9 @@ public class RuntimeFilterPruner extends PlanPostProcessor {
     private boolean isEffectiveRuntimeFilter(EqualTo equalTo, PhysicalHashJoin join) {
         Statistics leftStats = ((AbstractPlan) join.child(0)).getStats();
         Statistics rightStats = ((AbstractPlan) join.child(1)).getStats();
+        if (leftStats == null || rightStats == null) {
+            return true;
+        }
         Set<Slot> leftSlots = equalTo.child(0).getInputSlots();
         if (leftSlots.size() > 1) {
             return false;
@@ -206,4 +386,5 @@ public class RuntimeFilterPruner extends PlanPostProcessor {
         double buildNdvInProbeRange = buildColumnStat.ndvIntersection(probeColumnStat);
         return probeColumnStat.ndv > buildNdvInProbeRange * (1 + ColumnStatistic.STATS_ERROR);
     }
+
 }

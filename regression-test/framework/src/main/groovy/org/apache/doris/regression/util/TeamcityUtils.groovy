@@ -25,13 +25,16 @@ import org.apache.tools.ant.util.DateUtils
 @CompileStatic
 class TeamcityUtils {
     static String postfix = ""
+    static String prefix = ""
 
     static String getSuiteName(String name) {
-        if (postfix == "") {
-            return name
-        } else {
-            return name+"-"+postfix
+        if (prefix != "") {
+            name = prefix + "-" + name
         }
+        if (postfix != "") {
+            name = name + "-" + postfix
+        }
+        return name
     }
 
     static String formatNow() {
@@ -71,6 +74,11 @@ class TeamcityUtils {
     }
 
     static String escape(String str) {
+        int maxCharLength = 3_000_000
+        if (str.size() > maxCharLength) {
+            str = str.substring(0, maxCharLength) + "...<skip long msg>"
+        }
+
         StringBuilder sb = new StringBuilder()
         char[] chars = str.toCharArray()
         for (int i = 0; i < chars.length; ++i) {

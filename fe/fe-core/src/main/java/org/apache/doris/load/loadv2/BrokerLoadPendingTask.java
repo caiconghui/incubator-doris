@@ -24,6 +24,11 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.BrokerUtil;
 import org.apache.doris.common.util.LogBuilder;
 import org.apache.doris.common.util.LogKey;
+import org.apache.doris.filesystem.FileEntry;
+import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.GlobListing;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.load.BrokerFileGroup;
 import org.apache.doris.load.BrokerFileGroupAggInfo.FileGroupAggKey;
 import org.apache.doris.load.FailMsg;
@@ -40,8 +45,8 @@ public class BrokerLoadPendingTask extends LoadTask {
 
     private static final Logger LOG = LogManager.getLogger(BrokerLoadPendingTask.class);
 
-    private Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups;
-    private BrokerDesc brokerDesc;
+    protected Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups;
+    protected BrokerDesc brokerDesc;
 
     public BrokerLoadPendingTask(BrokerLoadJob loadTaskCallback,
                                  Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups,
@@ -55,13 +60,13 @@ public class BrokerLoadPendingTask extends LoadTask {
     }
 
     @Override
-    void executeTask() throws UserException {
+    public void executeTask() throws UserException {
         LOG.info("begin to execute broker pending task. job: {}", callback.getCallbackId());
         getAllFileStatus();
         ((BrokerLoadJob) callback).beginTxn();
     }
 
-    private void getAllFileStatus() throws UserException {
+    protected void getAllFileStatus() throws UserException {
         long start = System.currentTimeMillis();
         long totalFileSize = 0;
         int totalFileNum = 0;
@@ -95,35 +100,65 @@ public class BrokerLoadPendingTask extends LoadTask {
                     long groupFileSize = 0;
                     List<TBrokerFileStatus> fileStatuses = Lists.newArrayList();
                     for (String path : fileGroup.getFilePaths()) {
-                        BrokerUtil.parseFile(path, brokerDesc, fileStatuses);
-                    }
-                    boolean isBinaryFileFormat = fileGroup.isBinaryFileFormat();
-                    List<TBrokerFileStatus> filteredFileStatuses = Lists.newArrayList();
-                    for (TBrokerFileStatus fstatus : fileStatuses) {
-                        if (fstatus.getSize() == 0 && isBinaryFileFormat) {
-                            // For parquet or orc file, if it is an empty file, ignore it.
-                            // Because we can not read an empty parquet or orc file.
-                            if (LOG.isDebugEnabled()) {
-                                LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
-                                        .add("empty file", fstatus).build());
+                        try (FileSystem fs = FileSystemFactory.getFileSystem(brokerDesc)) {
+                            // Use glob semantics (matching the old BrokerUtil.parseFile/globList behavior):
+                            // exact paths match only that file, glob patterns expand.
+                            // Plain listFiles uses S3 prefix matching which can return unintended
+                            // prefix-siblings (e.g. "file.csv.bz2" when listing "file.csv").
+                            List<FileEntry> entries;
+                            try {
+                                GlobListing listing = fs.globListWithLimit(
+                                        Location.of(path), null, 0, 0);
+                                entries = listing.getFiles();
+                            } catch (UnsupportedOperationException ex) {
+                                entries = fs.listFiles(Location.of(path));
                             }
-                        } else {
-                            groupFileSize += fstatus.size;
-                            filteredFileStatuses.add(fstatus);
-                            if (LOG.isDebugEnabled()) {
-                                LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
-                                        .add("file_status", fstatus).build());
+                            for (FileEntry e : entries) {
+                                fileStatuses.add(new TBrokerFileStatus(
+                                        e.location().uri(), e.isDirectory(), e.length(), !e.isDirectory()));
                             }
+                        } catch (java.io.IOException e) {
+                            throw new org.apache.doris.common.UserException(
+                                    brokerDesc.getName() + " list path exception. path=" + path
+                                    + ", err: " + e.getMessage(), e);
                         }
                     }
-                    fileStatusList.add(filteredFileStatuses);
-                    tableTotalFileSize += groupFileSize;
-                    tableTotalFileNum += filteredFileStatuses.size();
-                    LOG.info("get {} files in file group {} for table {}. size: {}. job: {}, broker: {} ",
-                            filteredFileStatuses.size(), groupNum, entry.getKey(), groupFileSize,
-                            callback.getCallbackId(),
-                            brokerDesc.getStorageType() == StorageBackend.StorageType.BROKER
-                                    ? BrokerUtil.getAddress(brokerDesc) : brokerDesc.getStorageType());
+                    if (!fileStatuses.isEmpty()) {
+                        fileGroup.initDeferredFileFormatPropertiesIfNecessary(fileStatuses);
+                        boolean isBinaryFileFormat = fileGroup.isBinaryFileFormat();
+                        List<TBrokerFileStatus> filteredFileStatuses = Lists.newArrayList();
+                        for (TBrokerFileStatus fstatus : fileStatuses) {
+                            if (fstatus.getSize() == 0 && isBinaryFileFormat) {
+                                // Binary readers require a container header even when there are no rows.
+                                if (LOG.isDebugEnabled()) {
+                                    LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
+                                            .add("empty file", fstatus).build());
+                                }
+                            } else {
+                                groupFileSize += fstatus.size;
+                                filteredFileStatuses.add(fstatus);
+                                if (LOG.isDebugEnabled()) {
+                                    LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
+                                            .add("file_status", fstatus).build());
+                                }
+                            }
+                        }
+                        fileStatusList.add(filteredFileStatuses);
+                        tableTotalFileSize += groupFileSize;
+                        tableTotalFileNum += filteredFileStatuses.size();
+                        LOG.info("get {} files in file group {} for table {}. size: {}. job: {}, broker: {} ",
+                                filteredFileStatuses.size(), groupNum, entry.getKey(), groupFileSize,
+                                callback.getCallbackId(),
+                                brokerDesc.getStorageType() == StorageBackend.StorageType.BROKER
+                                        ? BrokerUtil.getAddress(brokerDesc) : brokerDesc.getStorageType());
+                    } else {
+                        LOG.info("no file found in file group {} for table {}, job: {}, broker: {}",
+                                groupNum, entry.getKey(), callback.getCallbackId(),
+                                brokerDesc.getStorageType() == StorageBackend.StorageType.BROKER
+                                        ? BrokerUtil.getAddress(brokerDesc) : brokerDesc.getStorageType());
+                        throw new UserException("No source files found in the specified paths: "
+                                + fileGroup.getFilePaths());
+                    }
                     groupNum++;
                 }
             }

@@ -38,15 +38,20 @@ public class PlanPreprocessors {
     public LogicalPlan process(LogicalPlan logicalPlan) {
         LogicalPlan resultPlan = logicalPlan;
         for (PlanPreprocessor processor : getProcessors()) {
-            resultPlan = (LogicalPlan) resultPlan.accept(processor, statementContext);
+            resultPlan = (LogicalPlan) processor.rewriteRoot(resultPlan, statementContext);
         }
         return resultPlan;
     }
 
+    /**
+     * get preprocessors before doing optimize
+     * @return preprocessors
+     */
     public List<PlanPreprocessor> getProcessors() {
         // add processor if we need
         return ImmutableList.of(
-                new TurnOffPipelineForDml()
+                new TurnOffPageCacheForInsertIntoSelect(),
+                new PullUpSubqueryAliasToCTE()
         );
     }
 }

@@ -17,24 +17,22 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.udf;
 
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.catalog.AliasFunction;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.nereids.analyzer.UnboundFunction;
-import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
-import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.qe.AutoCloseSessionVariable;
+import org.apache.doris.qe.ConnectContext;
 
-import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Maps;
 
 import java.util.Arrays;
 import java.util.List;
@@ -45,37 +43,52 @@ import java.util.stream.Collectors;
  * alias function
  */
 public class AliasUdf extends ScalarFunction implements ExplicitlyCastableSignature {
-    private final UnboundFunction unboundFunction;
+    private final Expression unboundFunction;
     private final List<String> parameters;
     private final List<DataType> argTypes;
+    private final boolean hasVarArguments;
+    private final Map<String, String> sessionVariables;
 
     /**
-     * constructor
+     * constructor with session variables
      */
-    public AliasUdf(String name, List<DataType> argTypes, UnboundFunction unboundFunction,
-            List<String> parameters, Expression... arguments) {
+    public AliasUdf(String name, List<DataType> argTypes, Expression unboundFunction,
+            List<String> parameters, Map<String, String> sessionVariables, Expression... arguments) {
+        this(name, argTypes, false, unboundFunction, parameters, sessionVariables, arguments);
+    }
+
+    /**
+     * constructor with session variables.
+     */
+    public AliasUdf(String name, List<DataType> argTypes, boolean hasVarArguments, Expression unboundFunction,
+            List<String> parameters, Map<String, String> sessionVariables, Expression... arguments) {
         super(name, arguments);
         this.argTypes = argTypes;
+        this.hasVarArguments = hasVarArguments;
         this.unboundFunction = unboundFunction;
         this.parameters = parameters;
+        this.sessionVariables = sessionVariables;
     }
 
     @Override
     public List<FunctionSignature> getSignatures() {
-        return ImmutableList.of(Suppliers.memoize(() -> FunctionSignature
-                .of(NullType.INSTANCE, argTypes)).get());
+        return ImmutableList.of(FunctionSignature.of(NullType.INSTANCE, hasVarArguments, argTypes));
     }
 
     public List<String> getParameters() {
         return parameters;
     }
 
-    public UnboundFunction getUnboundFunction() {
+    public Expression getUnboundFunction() {
         return unboundFunction;
     }
 
     public List<DataType> getArgTypes() {
         return argTypes;
+    }
+
+    public Map<String, String> getSessionVariables() {
+        return sessionVariables;
     }
 
     @Override
@@ -87,24 +100,21 @@ public class AliasUdf extends ScalarFunction implements ExplicitlyCastableSignat
      * translate catalog alias function to nereids alias function
      */
     public static void translateToNereidsFunction(String dbName, AliasFunction function) {
-        String functionSql = function.getOriginFunction().toSql();
-        Expression parsedFunction = new NereidsParser().parseExpression(functionSql);
-
-        Map<String, SlotReference> replaceMap = Maps.newHashMap();
-        for (int i = 0; i < function.getNumArgs(); ++i) {
-            replaceMap.put(function.getParameters().get(i),
-                    new SlotReference(
-                            function.getParameters().get(i),
-                            DataType.fromCatalogType(function.getArgs()[i])));
+        String functionSql = function.getOriginFunction().accept(
+                ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE);
+        Map<String, String> sessionVariables = function.getSessionVariables();
+        Expression parsedFunction;
+        try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ConnectContext.get(),
+                sessionVariables)) {
+            parsedFunction = new NereidsParser().parseExpression(functionSql);
         }
-
-        Expression slotBoundFunction = VirtualSlotReplacer.INSTANCE.replace(parsedFunction, replaceMap);
-
         AliasUdf aliasUdf = new AliasUdf(
                 function.functionName(),
                 Arrays.stream(function.getArgs()).map(DataType::fromCatalogType).collect(Collectors.toList()),
-                ((UnboundFunction) slotBoundFunction),
-                function.getParameters());
+                function.hasVarArgs(),
+                parsedFunction,
+                function.getParameters(),
+                sessionVariables);
 
         AliasUdfBuilder builder = new AliasUdfBuilder(aliasUdf);
         Env.getCurrentEnv().getFunctionRegistry().addUdf(dbName, aliasUdf.getName(), builder);
@@ -117,25 +127,12 @@ public class AliasUdf extends ScalarFunction implements ExplicitlyCastableSignat
 
     @Override
     public Expression withChildren(List<Expression> children) {
-        return new AliasUdf(getName(), argTypes, unboundFunction, parameters,
+        return new AliasUdf(getName(), argTypes, hasVarArguments, unboundFunction, parameters, sessionVariables,
                 children.toArray(new Expression[0]));
     }
 
     @Override
     public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
         return visitor.visitAliasUdf(this, context);
-    }
-
-    private static class VirtualSlotReplacer extends DefaultExpressionRewriter<Map<String, SlotReference>> {
-        public static final VirtualSlotReplacer INSTANCE = new VirtualSlotReplacer();
-
-        public Expression replace(Expression expression, Map<String, SlotReference> context) {
-            return expression.accept(this, context);
-        }
-
-        @Override
-        public Expression visitUnboundSlot(UnboundSlot slot, Map<String, SlotReference> context) {
-            return context.get(slot.getName());
-        }
     }
 }

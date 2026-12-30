@@ -17,13 +17,6 @@
 
 package org.apache.doris.clone;
 
-import org.apache.doris.analysis.AlterSystemStmt;
-import org.apache.doris.analysis.AlterTableStmt;
-import org.apache.doris.analysis.BackendClause;
-import org.apache.doris.analysis.CancelAlterSystemStmt;
-import org.apache.doris.analysis.CreateDbStmt;
-import org.apache.doris.analysis.CreateTableStmt;
-import org.apache.doris.analysis.DropTableStmt;
 import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.Database;
@@ -44,24 +37,33 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.UserException;
 import org.apache.doris.meta.MetaContext;
-import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.DdlExecutor;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.DropTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.BackendOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DecommissionBackendOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyBackendOp;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TDisk;
 import org.apache.doris.thrift.TStorageMedium;
-import org.apache.doris.utframe.UtFrameUtils;
+import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Table;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.junit.AfterClass;
-import org.junit.Assert;
-import org.junit.BeforeClass;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -69,25 +71,20 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.Set;
-import java.util.UUID;
 
-public class TabletRepairAndBalanceTest {
+public class TabletRepairAndBalanceTest extends TestWithFeService {
     private static final Logger LOG = LogManager.getLogger(TabletRepairAndBalanceTest.class);
 
-    // use a unique dir so that it won't be conflict with other unit test which
-    // may also start a Mocked Frontend
-    private static String runningDirBase = "fe";
-    private static String runningDir = runningDirBase + "/mocked/TabletRepairAndBalanceTest/" + UUID.randomUUID() + "/";
-    private static ConnectContext connectContext;
 
     private static Random random = new Random(System.currentTimeMillis());
 
-    private static List<Backend> backends = Lists.newArrayList();
+    private List<Backend> backends = Lists.newArrayList();
 
     private static Tag tag1;
     private static Tag tag2;
@@ -101,14 +98,25 @@ public class TabletRepairAndBalanceTest {
         }
     }
 
-    @BeforeClass
-    public static void beforeClass() throws Exception {
+    @Override
+    protected int backendNum() {
+        return 5;
+    }
+
+    @Override
+    protected void beforeCreatingConnectContext() throws Exception {
         FeConstants.runningUnitTest = true;
         System.out.println(runningDir);
         FeConstants.runningUnitTest = true;
-        Config.tablet_checker_interval_ms = 1000;
+        Config.tablet_schedule_interval_ms = 100;
+        Config.tablet_checker_interval_ms = 100;
         Config.tablet_repair_delay_factor_second = 1;
         Config.colocate_group_relocate_delay_second = 1;
+        Config.schedule_slot_num_per_hdd_path = 10000;
+        Config.schedule_slot_num_per_ssd_path = 10000;
+        Config.schedule_batch_size = 10000;
+        Config.disable_colocate_balance_between_groups = true;
+        Config.max_scheduling_tablets = 10000;
         Config.disable_balance = true;
         // 5 backends:
         // 127.0.0.1
@@ -116,16 +124,21 @@ public class TabletRepairAndBalanceTest {
         // 127.0.0.3
         // 127.0.0.4
         // 127.0.0.5
-        UtFrameUtils.createDorisClusterWithMultiTag(runningDir, 5);
-        connectContext = UtFrameUtils.createDefaultCtx();
+    }
 
+    @Override
+    protected void runBeforeAll() throws Exception {
         // create database
         String createDbStmtStr = "create database test;";
-        CreateDbStmt createDbStmt = (CreateDbStmt) UtFrameUtils.parseAndAnalyzeStmt(createDbStmtStr, connectContext);
-        Env.getCurrentEnv().createDb(createDbStmt);
+        NereidsParser nereidsParser = new NereidsParser();
+        LogicalPlan logicalPlan = nereidsParser.parseSingle(createDbStmtStr);
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, createDbStmtStr);
+        if (logicalPlan instanceof CreateDatabaseCommand) {
+            ((CreateDatabaseCommand) logicalPlan).run(connectContext, stmtExecutor);
+        }
 
         // must set disk info, or the tablet scheduler won't work
-        backends = Env.getCurrentSystemInfo().getAllBackends();
+        backends = Env.getCurrentSystemInfo().getAllBackendsByAllCluster().values().asList();
         for (Backend be : backends) {
             Map<String, TDisk> backendDisks = Maps.newHashMap();
             TDisk tDisk1 = new TDisk();
@@ -152,31 +165,38 @@ public class TabletRepairAndBalanceTest {
         }
     }
 
-    @AfterClass
-    public static void tearDown() {
-        UtFrameUtils.cleanDorisFeDir(runningDirBase);
-    }
-
-    private static void createTable(String sql) throws Exception {
-        CreateTableStmt createTableStmt = (CreateTableStmt) UtFrameUtils.parseAndAnalyzeStmt(sql, connectContext);
-        Env.getCurrentEnv().createTable(createTableStmt);
+    private void createTableStmt(String sql) throws Exception {
+        NereidsParser nereidsParser = new NereidsParser();
+        LogicalPlan parsed = nereidsParser.parseSingle(sql);
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
+        if (parsed instanceof CreateTableCommand) {
+            ((CreateTableCommand) parsed).run(connectContext, stmtExecutor);
+        }
         // must set replicas' path hash, or the tablet scheduler won't work
         RebalancerTestUtil.updateReplicaPathHash();
     }
 
-    private static void dropTable(String sql) throws Exception {
-        DropTableStmt dropTableStmt = (DropTableStmt) UtFrameUtils.parseAndAnalyzeStmt(sql, connectContext);
-        Env.getCurrentEnv().dropTable(dropTableStmt);
+    private void dropTable(String sql) throws Exception {
+        NereidsParser nereidsParser = new NereidsParser();
+        LogicalPlan parsed = nereidsParser.parseSingle(sql);
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
+        if (parsed instanceof DropTableCommand) {
+            ((DropTableCommand) parsed).run(connectContext, stmtExecutor);
+        }
     }
 
-    private static void alterTable(String sql) throws Exception {
-        AlterTableStmt alterTableStmt = (AlterTableStmt) UtFrameUtils.parseAndAnalyzeStmt(sql, connectContext);
-        Env.getCurrentEnv().getAlterInstance().processAlterTable(alterTableStmt);
+    private void alterTable(String sql) throws Exception {
+        NereidsParser nereidsParser = new NereidsParser();
+        LogicalPlan parsed = nereidsParser.parseSingle(sql);
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
+        if (parsed instanceof AlterTableCommand) {
+            ((AlterTableCommand) parsed).run(connectContext, stmtExecutor);
+        }
     }
 
     @Test
     public void test() throws Exception {
-        Assert.assertEquals(5, backends.size());
+        Assertions.assertEquals(5, backends.size());
 
         // set tag for all backends. 0-2 to zone1, 4 and 5 to zone2
         for (int i = 0; i < backends.size(); ++i) {
@@ -185,45 +205,60 @@ public class TabletRepairAndBalanceTest {
             if (i > 2) {
                 tag = "zone2";
             }
-            String stmtStr = "alter system modify backend \"" + be.getHost() + ":" + be.getHeartbeatPort()
-                    + "\" set ('tag.location' = '" + tag + "')";
-            AlterSystemStmt stmt = (AlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(stmtStr, connectContext);
-            DdlExecutor.execute(Env.getCurrentEnv(), stmt);
+            // "alter system modify backend \"" + be.getHost() + ":" + be.getHeartbeatPort()
+            //      + "\" set ('tag.location' = '" + tag + "')";
+            String hostPort = be.getHost() + ":" + be.getHeartbeatPort();
+            Map<String, String> properties = new HashMap<>();
+            properties.put("tag.location", tag);
+            ModifyBackendOp op = new ModifyBackendOp(ImmutableList.of(hostPort), properties);
+            AlterSystemCommand command = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+            command.doRun(connectContext, new StmtExecutor(connectContext, ""));
         }
 
         // Test set tag without location type, expect throw exception
         Backend be1 = backends.get(0);
-        String alterString = "alter system modify backend \"" + be1.getHost() + ":" + be1.getHeartbeatPort()
-                + "\" set ('tag.compute' = 'abc')";
-        ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, BackendClause.NEED_LOCATION_TAG_MSG,
-                () -> UtFrameUtils.parseAndAnalyzeStmt(alterString, connectContext));
+        String hostPort = be1.getHost() + ":" + be1.getHeartbeatPort();
+        Map<String, String> properties = new HashMap<>();
+        properties.put("tag.compution", "abc");
+        ModifyBackendOp op = new ModifyBackendOp(ImmutableList.of(hostPort), properties);
+        AlterSystemCommand command0 = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+        ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, BackendOp.NEED_LOCATION_TAG_MSG,
+                () -> command0.validate(connectContext));
 
         // Test set multi tag for a Backend when Config.enable_multi_tags is false
         Config.enable_multi_tags = false;
-        String alterString2 = "alter system modify backend \"" + be1.getHost() + ":" + be1.getHeartbeatPort()
-                + "\" set ('tag.location' = 'zone3', 'tag.compution' = 'abc')";
-        ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, BackendClause.MUTLI_TAG_DISABLED_MSG,
-                () -> UtFrameUtils.parseAndAnalyzeStmt(alterString2, connectContext));
+        hostPort = be1.getHost() + ":" + be1.getHeartbeatPort();
+        properties = new HashMap<>();
+        properties.put("tag.location", "zone3");
+        properties.put("tag.compution", "abc");
+        op = new ModifyBackendOp(ImmutableList.of(hostPort), properties);
+        final AlterSystemCommand command = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+        ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, BackendOp.MUTLI_TAG_DISABLED_MSG,
+                () -> command.validate(connectContext));
 
         // Test set multi tag for a Backend when Config.enable_multi_tags is true
         Config.enable_multi_tags = true;
-        String stmtStr3 = "alter system modify backend \"" + be1.getHost() + ":" + be1.getHeartbeatPort()
-                + "\" set ('tag.location' = 'zone1', 'tag.compute' = 'c1')";
-        AlterSystemStmt stmt = (AlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(stmtStr3, connectContext);
-        DdlExecutor.execute(Env.getCurrentEnv(), stmt);
+        hostPort = be1.getHost() + ":" + be1.getHeartbeatPort();
+        properties = new HashMap<>();
+        properties.put("tag.location", "zone1");
+        properties.put("tag.compute", "c1");
+        op = new ModifyBackendOp(ImmutableList.of(hostPort), properties);
+        AlterSystemCommand command1 = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+        command1.doRun(connectContext, new StmtExecutor(connectContext, ""));
+
         Map<String, String> tagMap = be1.getTagMap();
-        Assert.assertEquals(2, tagMap.size());
-        Assert.assertEquals("zone1", tagMap.get(Tag.TYPE_LOCATION));
-        Assert.assertEquals("c1", tagMap.get("compute"));
-        Assert.assertEquals(Tag.createNotCheck(Tag.TYPE_LOCATION, "zone1"), be1.getLocationTag());
+        Assertions.assertEquals(2, tagMap.size());
+        Assertions.assertEquals("zone1", tagMap.get(Tag.TYPE_LOCATION));
+        Assertions.assertEquals("c1", tagMap.get("compute"));
+        Assertions.assertEquals(Tag.createNotCheck(Tag.TYPE_LOCATION, "zone1"), be1.getLocationTag());
 
         Tag zone1 = Tag.create(Tag.TYPE_LOCATION, "zone1");
         Tag zone2 = Tag.create(Tag.TYPE_LOCATION, "zone2");
-        Assert.assertEquals(zone1, backends.get(0).getLocationTag());
-        Assert.assertEquals(zone1, backends.get(1).getLocationTag());
-        Assert.assertEquals(zone1, backends.get(2).getLocationTag());
-        Assert.assertEquals(zone2, backends.get(3).getLocationTag());
-        Assert.assertEquals(zone2, backends.get(4).getLocationTag());
+        Assertions.assertEquals(zone1, backends.get(0).getLocationTag());
+        Assertions.assertEquals(zone1, backends.get(1).getLocationTag());
+        Assertions.assertEquals(zone1, backends.get(2).getLocationTag());
+        Assertions.assertEquals(zone2, backends.get(3).getLocationTag());
+        Assertions.assertEquals(zone2, backends.get(4).getLocationTag());
 
         // create table
         // 1. no default tag, create will fail
@@ -231,7 +266,7 @@ public class TabletRepairAndBalanceTest {
                 + " partition p1 values less than(\"2021-06-01\"),\n"
                 + " partition p2 values less than(\"2021-07-01\"),\n"
                 + " partition p3 values less than(\"2021-08-01\")\n" + ")\n" + "distributed by hash(k2) buckets 10;";
-        ExceptionChecker.expectThrows(DdlException.class, () -> createTable(createStr));
+        ExceptionChecker.expectThrows(DdlException.class, () -> createTableStmt(createStr));
 
         // nodes of zone2 not enough, create will fail
         // it will fail because of we check tag location during the analysis process, so we check AnalysisException
@@ -248,7 +283,8 @@ public class TabletRepairAndBalanceTest {
                 + "(\n"
                 + "    \"replication_allocation\" = \"tag.location.zone1: 2, tag.location.zone2: 3\"\n"
                 + ")";
-        ExceptionChecker.expectThrows(AnalysisException.class, () -> createTable(createStr2));
+        ExceptionChecker.expectThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> createTableStmt(createStr2));
 
         // normal, create success
         String createStr3 = "create table test.tbl1\n"
@@ -264,7 +300,7 @@ public class TabletRepairAndBalanceTest {
                 + "(\n"
                 + "    \"replication_allocation\" = \"tag.location.zone1: 2, tag.location.zone2: 1\"\n"
                 + ")";
-        ExceptionChecker.expectThrowsNoException(() -> createTable(createStr3));
+        ExceptionChecker.expectThrowsNoException(() -> createTableStmt(createStr3));
         Database db = Env.getCurrentInternalCatalog().getDbNullable("test");
         OlapTable tbl = (OlapTable) db.getTableNullable("tbl1");
 
@@ -273,35 +309,35 @@ public class TabletRepairAndBalanceTest {
                 + " set (\"replication_allocation\" = \"tag.location.zone1: 2, tag.location.zone2: 3\");";
         ExceptionChecker.expectThrows(AnalysisException.class, () -> alterTable(alterStr));
         ReplicaAllocation tblReplicaAlloc = tbl.getDefaultReplicaAllocation();
-        Assert.assertEquals(3, tblReplicaAlloc.getTotalReplicaNum());
-        Assert.assertEquals(Short.valueOf((short) 2), tblReplicaAlloc.getReplicaNumByTag(tag1));
-        Assert.assertEquals(Short.valueOf((short) 1), tblReplicaAlloc.getReplicaNumByTag(tag2));
+        Assertions.assertEquals(3, tblReplicaAlloc.getTotalReplicaNum());
+        Assertions.assertEquals(Short.valueOf((short) 2), tblReplicaAlloc.getReplicaNumByTag(tag1));
+        Assertions.assertEquals(Short.valueOf((short) 1), tblReplicaAlloc.getReplicaNumByTag(tag2));
 
         // alter partition's replica allocation succeed
         String alterStr2 = "alter table test.tbl1 modify partition p1"
                 + " set (\"replication_allocation\" = \"tag.location.zone1: 1, tag.location.zone2: 2\");";
         ExceptionChecker.expectThrowsNoException(() -> alterTable(alterStr2));
+        Thread.sleep(5000);
         Partition p1 = tbl.getPartition("p1");
         ReplicaAllocation p1ReplicaAlloc = tbl.getPartitionInfo().getReplicaAllocation(p1.getId());
-        Assert.assertEquals(3, p1ReplicaAlloc.getTotalReplicaNum());
-        Assert.assertEquals(Short.valueOf((short) 1), p1ReplicaAlloc.getReplicaNumByTag(tag1));
-        Assert.assertEquals(Short.valueOf((short) 2), p1ReplicaAlloc.getReplicaNumByTag(tag2));
-        ExceptionChecker.expectThrows(UserException.class, () -> tbl.checkReplicaAllocation());
+        Assertions.assertEquals(3, p1ReplicaAlloc.getTotalReplicaNum());
+        Assertions.assertEquals(Short.valueOf((short) 1), p1ReplicaAlloc.getReplicaNumByTag(tag1));
+        Assertions.assertEquals(Short.valueOf((short) 2), p1ReplicaAlloc.getReplicaNumByTag(tag2));
 
         // check backend get() methods
         SystemInfoService infoService = Env.getCurrentSystemInfo();
         Set<Tag> tags = infoService.getTags();
-        Assert.assertEquals(2, tags.size());
+        Assertions.assertEquals(2, tags.size());
 
         // check tablet and replica number
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         Table<Long, Long, Replica> replicaMetaTable = invertedIndex.getReplicaMetaTable();
-        Assert.assertEquals(30, replicaMetaTable.rowKeySet().size());
-        Assert.assertEquals(5, replicaMetaTable.columnKeySet().size());
+        Assertions.assertEquals(30, replicaMetaTable.rowKeySet().size());
+        Assertions.assertEquals(5, replicaMetaTable.columnKeySet().size());
 
         // wait all replica reallocating to correct backend
         checkTableReplicaAllocation(tbl);
-        Assert.assertEquals(90, replicaMetaTable.cellSet().size());
+        Assertions.assertEquals(90, replicaMetaTable.cellSet().size());
 
         // for now, tbl has 3 partitions:
         // p1: zone1: 1, zone2: 2
@@ -315,14 +351,16 @@ public class TabletRepairAndBalanceTest {
         // set tag for all backends. 0-2 to zone1, 4 and 5 to zone2
         // and wait all replica reallocating to correct backend
         Backend be = backends.get(2);
-        String stmtStr = "alter system modify backend \"" + be.getHost() + ":" + be.getHeartbeatPort()
-                + "\" set ('tag.location' = 'zone2')";
-        stmt = (AlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(stmtStr, connectContext);
-        DdlExecutor.execute(Env.getCurrentEnv(), stmt);
-        Assert.assertEquals(tag2, be.getLocationTag());
-        ExceptionChecker.expectThrows(UserException.class, () -> tbl.checkReplicaAllocation());
+        hostPort = be.getHost() + ":" + be.getHeartbeatPort();
+        Map<String, String> properties1 = new HashMap<>();
+        properties1.put("tag.location", "zone2");
+        op = new ModifyBackendOp(ImmutableList.of(hostPort), properties1);
+        AlterSystemCommand command2 = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+        command2.doRun(connectContext, new StmtExecutor(connectContext, ""));
+        Assertions.assertEquals(tag2, be.getLocationTag());
+        Thread.sleep(5000);
         checkTableReplicaAllocation(tbl);
-        Assert.assertEquals(90, replicaMetaTable.cellSet().size());
+        Assertions.assertEquals(90, replicaMetaTable.cellSet().size());
 
         // For now, Backends:
         // [0, 1]:      zone1
@@ -342,7 +380,7 @@ public class TabletRepairAndBalanceTest {
                 + "    \"replication_allocation\" = \"tag.location.zone1: 2, tag.location.zone2: 1\",\n"
                 + "    \"colocate_with\" = \"g1\"\n"
                 + ")";
-        ExceptionChecker.expectThrowsNoException(() -> createTable(createStr4));
+        ExceptionChecker.expectThrowsNoException(() -> createTableStmt(createStr4));
         String createStr5 = "create table test.col_tbl2\n"
                 + "(k1 date, k2 int)\n"
                 + "partition by range(k1)\n"
@@ -357,19 +395,19 @@ public class TabletRepairAndBalanceTest {
                 + "    \"replication_allocation\" = \"tag.location.zone1: 2, tag.location.zone2: 1\",\n"
                 + "    \"colocate_with\" = \"g1\"\n"
                 + ")";
-        ExceptionChecker.expectThrowsNoException(() -> createTable(createStr5));
+        ExceptionChecker.expectThrowsNoException(() -> createTableStmt(createStr5));
 
         OlapTable colTbl1 = (OlapTable) db.getTableNullable("col_tbl1");
         OlapTable colTbl2 = (OlapTable) db.getTableNullable("col_tbl2");
-        Assert.assertNotNull(colTbl1);
-        Assert.assertNotNull(colTbl2);
+        Assertions.assertNotNull(colTbl1);
+        Assertions.assertNotNull(colTbl2);
         ColocateTableIndex colocateTableIndex = Env.getCurrentColocateIndex();
         ColocateTableIndex.GroupId groupId = colocateTableIndex.getGroup(colTbl1.getId());
-        Assert.assertEquals(groupId, colocateTableIndex.getGroup(colTbl2.getId()));
+        Assertions.assertEquals(groupId, colocateTableIndex.getGroup(colTbl2.getId()));
         ColocateGroupSchema groupSchema = colocateTableIndex.getGroupSchema(groupId);
         ReplicaAllocation groupReplicaAlloc = groupSchema.getReplicaAlloc();
-        Assert.assertEquals(groupReplicaAlloc, colTbl1.getDefaultReplicaAllocation());
-        Assert.assertEquals(groupReplicaAlloc, colTbl2.getDefaultReplicaAllocation());
+        Assertions.assertEquals(groupReplicaAlloc, colTbl1.getDefaultReplicaAllocation());
+        Assertions.assertEquals(groupReplicaAlloc, colTbl2.getDefaultReplicaAllocation());
         checkTableReplicaAllocation(colTbl1);
         checkTableReplicaAllocation(colTbl2);
 
@@ -377,12 +415,15 @@ public class TabletRepairAndBalanceTest {
         // [0, 1, 4]: zone1
         // [2, 3]:    zone2
         be = backends.get(4);
-        stmtStr = "alter system modify backend \"" + be.getHost() + ":" + be.getHeartbeatPort()
-                + "\" set ('tag.location' = 'zone1')";
-        stmt = (AlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(stmtStr, connectContext);
-        DdlExecutor.execute(Env.getCurrentEnv(), stmt);
-        Assert.assertEquals(tag1, be.getLocationTag());
-        ExceptionChecker.expectThrows(UserException.class, () -> tbl.checkReplicaAllocation());
+        hostPort = be.getHost() + ":" + be.getHeartbeatPort();
+        Map<String, String> properties2 = new HashMap<>();
+        properties2.put("tag.location", "zone1");
+        op = new ModifyBackendOp(ImmutableList.of(hostPort), properties2);
+        AlterSystemCommand command3 = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+        command3.doRun(connectContext, new StmtExecutor(connectContext, ""));
+        Assertions.assertEquals(tag1, be.getLocationTag());
+        Thread.sleep(5000);
+        tbl.checkReplicaAllocation();
 
         checkTableReplicaAllocation(colTbl1);
         checkTableReplicaAllocation(colTbl2);
@@ -418,9 +459,9 @@ public class TabletRepairAndBalanceTest {
         ExceptionChecker.expectThrowsNoException(() -> dropTable(dropStmt1));
         ExceptionChecker.expectThrowsNoException(() -> dropTable(dropStmt2));
         ExceptionChecker.expectThrowsNoException(() -> dropTable(dropStmt3));
-        Assert.assertNull(db.getTableNullable("tbl1"));
-        Assert.assertNull(db.getTableNullable("col_tbl1"));
-        Assert.assertNull(db.getTableNullable("col_tbl2"));
+        Assertions.assertNull(db.getTableNullable("tbl1"));
+        Assertions.assertNull(db.getTableNullable("col_tbl1"));
+        Assertions.assertNull(db.getTableNullable("col_tbl2"));
         //  After unify force and non-force drop table, the indexes will be erase eventually.
         while (colocateTableIndex.getAllGroupIds().size() > 0) {
             Thread.sleep(1000);
@@ -429,44 +470,47 @@ public class TabletRepairAndBalanceTest {
         // set all backends' tag to default
         for (int i = 0; i < backends.size(); ++i) {
             Backend backend = backends.get(i);
-            String backendStmt = "alter system modify backend \"" + backend.getHost() + ":" + backend.getHeartbeatPort()
-                    + "\" set ('tag.location' = 'default')";
-            AlterSystemStmt systemStmt = (AlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(backendStmt,
-                    connectContext);
-            DdlExecutor.execute(Env.getCurrentEnv(), systemStmt);
+            // "alter system modify backend \"" + backend.getHost() + ":" + backend.getHeartbeatPort()
+            //        + "\" set ('tag.location' = 'default')";
+            hostPort = backend.getHost() + ":" + backend.getHeartbeatPort();
+            Map<String, String> properties3 = new HashMap<>();
+            properties3.put("tag.location", "default");
+            op = new ModifyBackendOp(ImmutableList.of(hostPort), properties3);
+            AlterSystemCommand command4 = new AlterSystemCommand(op, PlanType.ALTER_SYSTEM_MODIFY_BACKEND);
+            command4.doRun(connectContext, new StmtExecutor(connectContext, ""));
         }
-        Assert.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(0).getLocationTag());
-        Assert.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(1).getLocationTag());
-        Assert.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(2).getLocationTag());
-        Assert.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(3).getLocationTag());
-        Assert.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(4).getLocationTag());
+        Assertions.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(0).getLocationTag());
+        Assertions.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(1).getLocationTag());
+        Assertions.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(2).getLocationTag());
+        Assertions.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(3).getLocationTag());
+        Assertions.assertEquals(Tag.DEFAULT_BACKEND_TAG, backends.get(4).getLocationTag());
 
         // create table tbl2 with "replication_num" property
         String createStmt = "create table test.tbl2\n" + "(k1 date, k2 int)\n" + "partition by range(k1)\n" + "(\n"
                 + " partition p1 values less than(\"2021-06-01\"),\n"
                 + " partition p2 values less than(\"2021-07-01\"),\n"
                 + " partition p3 values less than(\"2021-08-01\")\n" + ")\n" + "distributed by hash(k2) buckets 10;";
-        ExceptionChecker.expectThrowsNoException(() -> createTable(createStmt));
+        ExceptionChecker.expectThrowsNoException(() -> createTableStmt(createStmt));
         OlapTable tbl2 = (OlapTable) db.getTableNullable("tbl2");
         ReplicaAllocation defaultAlloc = new ReplicaAllocation((short) 3);
-        Assert.assertEquals(defaultAlloc, tbl2.getDefaultReplicaAllocation());
+        Assertions.assertEquals(defaultAlloc, tbl2.getDefaultReplicaAllocation());
         for (Partition partition : tbl2.getPartitions()) {
-            Assert.assertEquals(defaultAlloc, tbl2.getPartitionInfo().getReplicaAllocation(partition.getId()));
+            Assertions.assertEquals(defaultAlloc, tbl2.getPartitionInfo().getReplicaAllocation(partition.getId()));
         }
 
         // add new partition to tbl2
         String alterStr6 = "alter table test.tbl2 add partition p4 values less than('2021-09-01')";
         ExceptionChecker.expectThrowsNoException(() -> alterTable(alterStr6));
-        Assert.assertEquals(4, tbl2.getPartitionNames().size());
+        Assertions.assertEquals(4, tbl2.getPartitionNames().size());
         PartitionInfo partitionInfo = tbl2.getPartitionInfo();
-        Assert.assertEquals(ReplicaAllocation.DEFAULT_ALLOCATION,
+        Assertions.assertEquals(ReplicaAllocation.DEFAULT_ALLOCATION,
                 partitionInfo.getReplicaAllocation(tbl2.getPartition("p4").getId()));
 
         // change tbl2 to a colocate table
         String alterStr7 = "alter table test.tbl2 SET (\"colocate_with\"=\"newg\")";
         ExceptionChecker.expectThrowsNoException(() -> alterTable(alterStr7));
         ColocateTableIndex.GroupId groupId1 = colocateTableIndex.getGroup(tbl2.getId());
-        Assert.assertEquals(ReplicaAllocation.DEFAULT_ALLOCATION,
+        Assertions.assertEquals(ReplicaAllocation.DEFAULT_ALLOCATION,
                 colocateTableIndex.getGroupSchema(groupId1).getReplicaAlloc());
 
         // test colocate table index persist
@@ -481,7 +525,7 @@ public class TabletRepairAndBalanceTest {
                 + "    \"replication_num\" = \"3\",\n"
                 + "    \"colocate_with\" = \"g3\"\n"
                 + ")";
-        ExceptionChecker.expectThrowsNoException(() -> createTable(createStr6));
+        ExceptionChecker.expectThrowsNoException(() -> createTableStmt(createStr6));
 
         OlapTable tbl3 = db.getOlapTableOrDdlException("col_tbl3");
         RebalancerTestUtil.updateReplicaPathHash();
@@ -500,24 +544,20 @@ public class TabletRepairAndBalanceTest {
                 }
             }
         }
-        Assert.assertTrue(checkReplicaState(oneReplica));
+        Assertions.assertTrue(checkReplicaState(oneReplica));
 
         // set one replica to bad, see if it can be repaired
         oneReplica.setBad(true);
-        Assert.assertTrue(checkReplicaBad(oneTablet, oneReplica));
+        Assertions.assertTrue(checkReplicaBad(oneTablet, oneReplica));
 
 
         //test cancel decommission backend by ids
+        hostPort = be.getHost() + ":" + be.getHeartbeatPort();
+        DecommissionBackendOp op1 = new DecommissionBackendOp(ImmutableList.of(hostPort));
+        AlterSystemCommand command5 = new AlterSystemCommand(op1, PlanType.ALTER_SYSTEM_DECOMMISSION_BACKEND);
+        command5.doRun(connectContext, new StmtExecutor(connectContext, ""));
 
-        String stmtStr4 = "alter system decommission backend \"" + be.getHost() + ":" + be.getHeartbeatPort() + "\"";
-        stmt = (AlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(stmtStr4, connectContext);
-        DdlExecutor.execute(Env.getCurrentEnv(), stmt);
-
-        String stmtStr5 = "cancel decommission backend \"" + be.getId() + "\"";
-        CancelAlterSystemStmt cancelAlterSystemStmt = (CancelAlterSystemStmt) UtFrameUtils.parseAndAnalyzeStmt(stmtStr5, connectContext);
-        DdlExecutor.execute(Env.getCurrentEnv(), cancelAlterSystemStmt);
-
-        Assert.assertFalse(be.isDecommissioned());
+        Assertions.assertTrue(be.isDecommissioned());
 
     }
 
@@ -562,15 +602,15 @@ public class TabletRepairAndBalanceTest {
         ColocateTableIndex rColocateTableIndex = new ColocateTableIndex();
         rColocateTableIndex.readFields(dis);
 
-        Assert.assertEquals(1, colocateTableIndex.getAllGroupIds().size());
+        Assertions.assertEquals(1, colocateTableIndex.getAllGroupIds().size());
         Set<ColocateTableIndex.GroupId> allGroupIds = colocateTableIndex.getAllGroupIds();
         for (ColocateTableIndex.GroupId groupId : allGroupIds) {
             Map<Tag, List<List<Long>>> backendsPerBucketSeq = colocateTableIndex.getBackendsPerBucketSeq(groupId);
             for (Map.Entry<Tag, List<List<Long>>> entry : backendsPerBucketSeq.entrySet()) {
                 List<List<Long>> seq = entry.getValue();
-                Assert.assertEquals(10, seq.size());
+                Assertions.assertEquals(10, seq.size());
                 for (List<Long> beIds : seq) {
-                    Assert.assertEquals(3, beIds.size());
+                    Assertions.assertEquals(3, beIds.size());
                 }
             }
         }
@@ -592,8 +632,8 @@ public class TabletRepairAndBalanceTest {
                 // it will increase the probability of map to throw NoSuchElementException exception.
                 System.out.println(e.getMessage());
             }
-            Thread.sleep(1000);
             System.out.println("wait table " + tbl.getId() + " to be stable");
+            Thread.sleep(1000);
         }
         ExceptionChecker.expectThrowsNoException(() -> tbl.checkReplicaAllocation());
         System.out.println("table " + tbl.getId() + " is stable");

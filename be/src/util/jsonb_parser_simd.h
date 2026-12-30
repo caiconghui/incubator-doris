@@ -56,298 +56,427 @@
  * and modified by Doris
  */
 
-#ifndef JSONB_JSONBJSONPARSERSIMD_H
-#define JSONB_JSONBJSONPARSERSIMD_H
-
+#pragma once
 #include <simdjson.h>
 
-#include <cmath>
 #include <limits>
+#include <string_view>
+#include <unordered_map>
 
-#include "jsonb_document.h"
-#include "jsonb_error.h"
-#include "jsonb_writer.h"
-#include "string_parser.hpp"
+#include "common/status.h"
+#include "util/jsonb_document.h"
+#include "util/jsonb_writer.h"
+#include "util/string_parser.hpp"
 
 namespace doris {
-
 using int128_t = __int128;
+struct JsonbParser {
+    using StringCache = std::unordered_map<std::string_view, std::string_view>;
 
-/*
- * Template JsonbParserTSIMD
- */
-template <class OS_TYPE>
-class JsonbParserTSIMD {
-public:
-    JsonbParserTSIMD() : err_(JsonbErrType::E_NONE) {}
-
-    explicit JsonbParserTSIMD(OS_TYPE& os) : writer_(os), err_(JsonbErrType::E_NONE) {}
-
-    // parse a UTF-8 JSON string
-    bool parse(const std::string& str, hDictInsert handler = nullptr) {
-        return parse(str.c_str(), (unsigned int)str.size(), handler);
+    // Rewinding an On-Demand object does not rewind its unescape buffer. Cache decoded values
+    // and keys when jsonpaths revisit a subtree, e.g. $.payload followed by $.payload.text.
+    static std::string_view decoded_string(simdjson::ondemand::value& value, StringCache* cache) {
+        if (cache == nullptr) {
+            return value.get_string().value();
+        }
+        const auto token = value.raw_json().value();
+        const auto it = cache->find(token);
+        if (it != cache->end()) {
+            return it->second;
+        }
+        const auto text = value.get_string().value();
+        cache->emplace(token, text);
+        return text;
     }
 
-    // parse a UTF-8 JSON c-style string (NULL terminated)
-    bool parse(const char* c_str, hDictInsert handler = nullptr) {
-        return parse(c_str, (unsigned int)strlen(c_str), handler);
+    static std::string_view decoded_key(simdjson::ondemand::field& field, StringCache* cache) {
+        if (cache == nullptr) {
+            return field.unescaped_key().value();
+        }
+        const auto token = field.key_raw_json_token();
+        const auto it = cache->find(token);
+        if (it != cache->end()) {
+            return it->second;
+        }
+        const auto key = field.unescaped_key().value();
+        cache->emplace(token, key);
+        return key;
     }
 
-    // parse a UTF-8 JSON string with length
-    bool parse(const char* pch, unsigned int len, hDictInsert handler = nullptr) {
-        // reset state before parse
-        reset();
+private:
+    static bool is_json_whitespace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
 
-        if (!pch || len == 0) {
-            err_ = JsonbErrType::E_EMPTY_DOCUMENT;
-            LOG(WARNING) << "empty json string";
+    static std::string_view trim_json_whitespace(std::string_view token) {
+        while (!token.empty() && is_json_whitespace(token.front())) {
+            token.remove_prefix(1);
+        }
+        while (!token.empty() && is_json_whitespace(token.back())) {
+            token.remove_suffix(1);
+        }
+        return token;
+    }
+
+    static bool is_valid_json_number(std::string_view token) {
+        size_t pos = 0;
+        if (pos < token.size() && token[pos] == '-') {
+            ++pos;
+        }
+        if (pos == token.size()) {
             return false;
         }
 
-        // parse json using simdjson, return false on exception
+        if (token[pos] == '0') {
+            ++pos;
+        } else if (token[pos] >= '1' && token[pos] <= '9') {
+            do {
+                ++pos;
+            } while (pos < token.size() && token[pos] >= '0' && token[pos] <= '9');
+        } else {
+            return false;
+        }
+
+        if (pos < token.size() && token[pos] == '.') {
+            ++pos;
+            const size_t fraction_start = pos;
+            while (pos < token.size() && token[pos] >= '0' && token[pos] <= '9') {
+                ++pos;
+            }
+            if (pos == fraction_start) {
+                return false;
+            }
+        }
+
+        if (pos < token.size() && (token[pos] == 'e' || token[pos] == 'E')) {
+            ++pos;
+            if (pos < token.size() && (token[pos] == '+' || token[pos] == '-')) {
+                ++pos;
+            }
+            const size_t exponent_start = pos;
+            while (pos < token.size() && token[pos] >= '0' && token[pos] <= '9') {
+                ++pos;
+            }
+            if (pos == exponent_start) {
+                return false;
+            }
+        }
+
+        return pos == token.size();
+    }
+
+    // According to https://github.com/simdjson/simdjson/pull/2139
+    // For numbers larger than 64 bits, we can obtain the raw_json_token and parse it ourselves.
+    // This allows handling numbers larger than 64 bits, such as int128.
+    // For example, try to parse a 18446744073709551616, this number is just 1 greater than the maximum value of uint64_t, and simdjson will return a NUMBER_ERROR
+    // If try to parse a 18446744073709551616231231, it is obviously a large integer, at this time simdjson will return a BIGINT_ERROR
+    static bool parse_number_success(simdjson::error_code error_code, std::string_view raw_token) {
+        if (error_code == simdjson::error_code::SUCCESS) {
+            return true;
+        }
+        if (error_code != simdjson::error_code::NUMBER_ERROR &&
+            error_code != simdjson::error_code::BIGINT_ERROR) {
+            return false;
+        }
+        return is_valid_json_number(raw_token);
+    }
+
+public:
+    // Consume a subtree without copying/re-indexing its text. No value escapes: encoding
+    // row.payload leaves the reader ready to advance to row.id.
+    static Status parse_value(simdjson::ondemand::value value, JsonbWriter& writer,
+                              StringCache* cache = nullptr) {
+        writer.reset();
+        try {
+            return parse(value, writer, cache);
+        } catch (simdjson::simdjson_error& e) {
+            return Status::InvalidArgument("simdjson parse exception: {}", e.what());
+        }
+    }
+
+    // parse a UTF-8 JSON string with length
+    // will reset writer before parse
+    static Status parse(const char* pch, size_t len, JsonbWriter& writer) {
+        simdjson::ondemand::parser simdjson_parser;
+        return parse(pch, len, writer, simdjson_parser);
+    }
+
+    // Reuse parser buffers across documents, e.g. when converting a column of JSON strings.
+    // No ondemand values escape this call, so the parser can parse the next row on return.
+    template <typename Writer>
+    static Status parse(const char* pch, size_t len, Writer& writer,
+                        simdjson::ondemand::parser& simdjson_parser) {
+        if (!pch || len == 0) {
+            return Status::InvalidArgument("Empty JSON document");
+        }
+        writer.reset();
         try {
             simdjson::padded_string json_str {pch, len};
-            simdjson::ondemand::document doc = parser_.iterate(json_str);
+            simdjson::ondemand::document doc = simdjson_parser.iterate(json_str);
+            bool root_number_validated_from_raw_token = false;
 
             // simdjson process top level primitive types specially
             // so some repeated code here
             switch (doc.type()) {
             case simdjson::ondemand::json_type::object:
             case simdjson::ondemand::json_type::array: {
-                parse(doc.get_value(), handler);
+                RETURN_IF_ERROR(parse(doc.get_value(), writer));
                 break;
             }
             case simdjson::ondemand::json_type::null: {
-                if (writer_.writeNull() == 0) {
-                    err_ = JsonbErrType::E_OUTPUT_FAIL;
-                    LOG(WARNING) << "writeNull failed";
-                }
+                RETURN_IF_ERROR(write_null(doc, writer));
                 break;
             }
             case simdjson::ondemand::json_type::boolean: {
-                if (writer_.writeBool(doc.get_bool()) == 0) {
-                    err_ = JsonbErrType::E_OUTPUT_FAIL;
-                    LOG(WARNING) << "writeBool failed";
+                if (writer.writeBool(doc.get_bool()) == 0) {
+                    return Status::InvalidArgument("writeBool failed");
                 }
                 break;
             }
             case simdjson::ondemand::json_type::string: {
-                write_string(doc.get_string());
+                RETURN_IF_ERROR(write_string(doc.get_string(), writer));
                 break;
             }
             case simdjson::ondemand::json_type::number: {
-                write_number(doc.get_number());
+                simdjson::ondemand::number num;
+                simdjson::error_code res = doc.get_number().get(num);
+                const auto raw_token = trim_json_whitespace(doc.raw_json_token());
+                if (!parse_number_success(res, raw_token)) {
+                    return Status::InvalidArgument(fmt::format("simdjson get_number failed: {}",
+                                                               simdjson::error_message(res)));
+                }
+                // simdjson get_number() returns a number object, which can be
+                RETURN_IF_ERROR(write_number(num, doc.get_number_type(), raw_token, writer));
+                if (res != simdjson::error_code::SUCCESS) {
+                    const auto document = trim_json_whitespace(std::string_view {pch, len});
+                    if (raw_token != document) {
+                        return Status::InvalidArgument("JSON document was not fully consumed");
+                    }
+                    root_number_validated_from_raw_token = true;
+                }
                 break;
             }
             }
-
-            return err_ == JsonbErrType::E_NONE;
+            if (!root_number_validated_from_raw_token && !doc.at_end()) {
+                return Status::InvalidArgument("JSON document was not fully consumed");
+            }
         } catch (simdjson::simdjson_error& e) {
-            err_ = JsonbErrType::E_EXCEPTION;
-            LOG(WARNING) << "simdjson parse exception: " << e.what();
-            return false;
+            return Status::InvalidArgument(fmt::format("simdjson parse exception: {}", e.what()));
         }
+        return Status::OK();
+    }
+
+private:
+    template <typename JsonValue, typename Writer>
+    static Status write_null(JsonValue& value, Writer& writer) {
+        if (!value.is_null()) {
+            return Status::InvalidArgument("Invalid null literal");
+        }
+        if (writer.writeNull() == 0) {
+            return Status::InvalidArgument("writeNull failed");
+        }
+        return Status::OK();
+    }
+
+    template <typename Writer>
+    static Status parse_number(simdjson::ondemand::value& value, Writer& writer) {
+        simdjson::ondemand::number num;
+        const auto result = value.get_number().get(num);
+        const auto raw_token = trim_json_whitespace(value.raw_json_token());
+        if (!parse_number_success(result, raw_token)) {
+            return Status::InvalidArgument(
+                    fmt::format("simdjson get_number failed: {}", simdjson::error_message(result)));
+        }
+        return write_number(num, value.get_number_type(), raw_token, writer);
     }
 
     // parse json, recursively if necessary, by simdjson
     //  and serialize to binary format by writer
-    void parse(simdjson::ondemand::value value, hDictInsert handler = nullptr) {
+    template <typename Writer>
+    static Status parse(simdjson::ondemand::value value, Writer& writer,
+                        StringCache* cache = nullptr) {
         switch (value.type()) {
         case simdjson::ondemand::json_type::null: {
-            if (writer_.writeNull() == 0) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeNull failed";
-            }
-            break;
+            return write_null(value, writer);
         }
         case simdjson::ondemand::json_type::boolean: {
-            if (writer_.writeBool(value.get_bool()) == 0) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeBool failed";
+            if (writer.writeBool(value.get_bool()) == 0) {
+                return Status::InvalidArgument("writeBool failed");
             }
             break;
         }
         case simdjson::ondemand::json_type::string: {
-            write_string(value.get_string());
+            RETURN_IF_ERROR(write_string(decoded_string(value, cache), writer));
             break;
         }
         case simdjson::ondemand::json_type::number: {
-            write_number(value.get_number());
-            break;
+            return parse_number(value, writer);
         }
         case simdjson::ondemand::json_type::object: {
-            if (!writer_.writeStartObject()) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeStartObject failed";
-                break;
+            if (!writer.writeStartObject()) {
+                return Status::InvalidArgument("writeStartObject failed");
             }
 
-            for (auto kv : value.get_object()) {
-                std::string_view key;
-                simdjson::error_code e = kv.unescaped_key().get(key);
-                if (e != simdjson::SUCCESS) {
-                    err_ = JsonbErrType::E_INVALID_KEY_STRING;
-                    LOG(WARNING) << "simdjson get key failed: " << e;
-                    break;
-                }
+            for (simdjson::ondemand::field field : value.get_object()) {
+                const auto key = decoded_key(field, cache);
 
-                int key_id = -1;
-                if (handler) {
-                    key_id = handler(key.data(), key.size());
+                // write key
+                if (key.size() > std::numeric_limits<uint8_t>::max()) {
+                    return Status::InvalidArgument("key size exceeds max limit: {} , {}",
+                                                   key.size(), std::numeric_limits<uint8_t>::max());
                 }
-
-                if (key_id < 0) {
-                    if (writer_.writeKey(key.data(), key.size()) == 0) {
-                        err_ = JsonbErrType::E_OUTPUT_FAIL;
-                        LOG(WARNING) << "writeKey failed key: " << key;
-                        break;
-                    }
-                } else {
-                    if (writer_.writeKey(key_id) == 0) {
-                        err_ = JsonbErrType::E_OUTPUT_FAIL;
-                        LOG(WARNING) << "writeKey failed key_id: " << key_id;
-                        break;
-                    }
+                if (!writer.writeKey(key.data(), (uint8_t)key.size())) {
+                    return Status::InvalidArgument("writeKey failed : {}", key);
                 }
 
                 // parse object value
-                parse(kv.value(), handler);
-                if (err_ != JsonbErrType::E_NONE) {
-                    LOG(WARNING) << "parse object value failed";
-                    break;
-                }
-            }
-            if (err_ != JsonbErrType::E_NONE) {
-                break;
+                RETURN_IF_ERROR(parse(field.value(), writer, cache));
             }
 
-            if (!writer_.writeEndObject()) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeEndObject failed";
-                break;
+            if (!writer.writeEndObject()) {
+                return Status::InvalidArgument("writeEndObject failed");
             }
 
             break;
         }
         case simdjson::ondemand::json_type::array: {
-            if (!writer_.writeStartArray()) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeStartArray failed";
-                break;
+            if (!writer.writeStartArray()) {
+                return Status::InvalidArgument("writeStartArray failed");
             }
 
             for (auto elem : value.get_array()) {
                 // parse array element
-                parse(elem.value(), handler);
-                if (err_ != JsonbErrType::E_NONE) {
-                    LOG(WARNING) << "parse array element failed";
-                    break;
-                }
-            }
-            if (err_ != JsonbErrType::E_NONE) {
-                break;
+                RETURN_IF_ERROR(parse(elem.value(), writer, cache));
             }
 
-            if (!writer_.writeEndArray()) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeEndArray failed";
-                break;
+            if (!writer.writeEndArray()) {
+                return Status::InvalidArgument("writeEndArray failed");
             }
-
             break;
         }
         default: {
-            err_ = JsonbErrType::E_INVALID_TYPE;
-            LOG(WARNING) << "unknown value type: "; // << value;
-            break;
+            return Status::InvalidArgument("unknown value type: ");
         }
 
         } // end of switch
+        return Status::OK();
     }
 
-    void write_string(std::string_view str) {
+    template <typename Writer>
+    static Status write_floating_number(double number, std::string_view raw_string,
+                                        Writer& writer) {
+        // When a double exceeds the precision that can be represented by a double type in
+        // simdjson, it gets converted to 0. The correct approach is to truncate the value instead.
+        if (number == 0) {
+            StringParser::ParseResult result;
+            number = StringParser::string_to_float<double>(raw_string.data(), raw_string.size(),
+                                                           &result);
+            if (result != StringParser::PARSE_SUCCESS) {
+                return Status::InvalidArgument("invalid number, raw string is: " +
+                                               std::string(raw_string));
+            }
+        }
+        if (writer.writeDouble(number) == 0) {
+            return Status::InvalidArgument("writeDouble failed");
+        }
+        return Status::OK();
+    }
+
+    template <typename Writer>
+    static Status write_big_integer(std::string_view raw_string, Writer& writer) {
+        StringParser::ParseResult result;
+        auto value = StringParser::string_to_int<int128_t>(raw_string.data(), raw_string.size(),
+                                                           &result);
+        if (result == StringParser::PARSE_SUCCESS) {
+            if (!writer.writeInt128(value)) {
+                return Status::InvalidArgument("writeInt128 failed");
+            }
+            return Status::OK();
+        }
+
+        // JSON text can represent integers beyond int128. Preserve the existing fallback to
+        // double, even though the conversion may lose precision.
+        double double_value = StringParser::string_to_float<double>(raw_string.data(),
+                                                                    raw_string.size(), &result);
+        if (result != StringParser::PARSE_SUCCESS) {
+            return Status::InvalidArgument("invalid number, raw string is: " +
+                                           std::string(raw_string));
+        }
+        if (!writer.writeDouble(double_value)) {
+            return Status::InvalidArgument("writeDouble failed");
+        }
+        return Status::OK();
+    }
+
+    template <typename Writer>
+    static Status write_string(std::string_view str, Writer& writer) {
         // start writing string
-        if (!writer_.writeStartString()) {
-            err_ = JsonbErrType::E_OUTPUT_FAIL;
-            LOG(WARNING) << "writeStartString failed";
-            return;
+        if (!writer.writeStartString()) {
+            return Status::InvalidArgument("writeStartString failed");
         }
 
         // write string
         if (str.size() > 0) {
-            if (writer_.writeString(str.data(), str.size()) == 0) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeString failed";
-                return;
+            if (writer.writeString(str.data(), str.size()) == 0) {
+                return Status::InvalidArgument("writeString failed");
             }
         }
 
         // end writing string
-        if (!writer_.writeEndString()) {
-            err_ = JsonbErrType::E_OUTPUT_FAIL;
-            LOG(WARNING) << "writeEndString failed";
-            return;
+        if (!writer.writeEndString()) {
+            return Status::InvalidArgument("writeEndString failed");
         }
+        return Status::OK();
     }
 
-    void write_number(simdjson::ondemand::number num) {
-        if (num.is_double()) {
-            if (writer_.writeDouble(num.get_double()) == 0) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeDouble failed";
-                return;
-            }
-        } else if (num.is_int64() || num.is_uint64()) {
+    template <typename Writer>
+    static Status write_number(simdjson::ondemand::number num,
+                               simdjson ::ondemand::number_type num_type,
+                               std::string_view raw_string, Writer& writer) {
+        // The simdjson library supports four types of numbers:
+        // 1. floating_point_number: A binary64 number, which will be converted to jsonb's double type.
+        // 2. signed_integer: A signed integer that fits in a 64-bit word using two's complement.
+        // 3. unsigned_integer: A positive integer larger or equal to 1<<63.
+        //    For these two integer types, we will convert them to jsonb's int8/int16/int32/int64/int128 types according to the specific value.
+        // 4. big_integer: An integer that does not fit in a 64-bit word.
+        //    For this type, simdjson cannot handle it directly. We first try to convert it to jsonb's int128 type.
+        //    If conversion fails, we attempt to convert it to a double type.
+        //    If conversion to double also fails, an error is returned.
+
+        switch (num_type) {
+        case simdjson::ondemand::number_type::floating_point_number: {
+            return write_floating_number(num.get_double(), raw_string, writer);
+        }
+        case simdjson::ondemand::number_type::signed_integer:
+        case simdjson::ondemand::number_type::unsigned_integer: {
             int128_t val = num.is_int64() ? (int128_t)num.get_int64() : (int128_t)num.get_uint64();
-            int size = 0;
+            bool success = false;
             if (val >= std::numeric_limits<int8_t>::min() &&
                 val <= std::numeric_limits<int8_t>::max()) {
-                size = writer_.writeInt8((int8_t)val);
+                success = writer.writeInt8((int8_t)val);
             } else if (val >= std::numeric_limits<int16_t>::min() &&
                        val <= std::numeric_limits<int16_t>::max()) {
-                size = writer_.writeInt16((int16_t)val);
+                success = writer.writeInt16((int16_t)val);
             } else if (val >= std::numeric_limits<int32_t>::min() &&
                        val <= std::numeric_limits<int32_t>::max()) {
-                size = writer_.writeInt32((int32_t)val);
+                success = writer.writeInt32((int32_t)val);
             } else if (val >= std::numeric_limits<int64_t>::min() &&
                        val <= std::numeric_limits<int64_t>::max()) {
-                size = writer_.writeInt64((int64_t)val);
+                success = writer.writeInt64((int64_t)val);
             } else { // INT128
-                size = writer_.writeInt128(val);
+                success = writer.writeInt128(val);
             }
 
-            if (size == 0) {
-                err_ = JsonbErrType::E_OUTPUT_FAIL;
-                LOG(WARNING) << "writeInt failed";
-                return;
+            if (!success) {
+                return Status::InvalidArgument("writeInt failed");
             }
-        } else {
-            err_ = JsonbErrType::E_INVALID_NUMBER;
-            LOG(WARNING) << "invalid number: " << num.as_double();
-            return;
+            return Status::OK();
         }
+        case simdjson::ondemand::number_type::big_integer: {
+            return write_big_integer(raw_string, writer);
+        }
+        }
+        return Status::InvalidArgument("unknown number type");
     }
-
-    JsonbWriterT<OS_TYPE>& getWriter() { return writer_; }
-
-    JsonbErrType getErrorCode() { return err_; }
-
-    // clear error code
-    void clearErr() { err_ = JsonbErrType::E_NONE; }
-
-    void reset() {
-        writer_.reset();
-        clearErr();
-    }
-
-private:
-    simdjson::ondemand::parser parser_;
-    JsonbWriterT<OS_TYPE> writer_;
-    JsonbErrType err_;
 };
-
-using JsonbParser = JsonbParserTSIMD<JsonbOutStream>;
-
 } // namespace doris
-
-#endif // JSONB_JSONBJSONPARSERSIMD_H

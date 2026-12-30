@@ -17,8 +17,6 @@
 
 package org.apache.doris.alter;
 
-import org.apache.doris.analysis.AlterClause;
-import org.apache.doris.analysis.CancelStmt;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex;
@@ -27,6 +25,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -34,6 +33,8 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
 import org.apache.doris.persist.RemoveAlterJobV2OperationLog;
 import org.apache.doris.persist.ReplicaPersistInfo;
 import org.apache.doris.task.AlterReplicaTask;
@@ -81,7 +82,7 @@ public abstract class AlterHandler extends MasterDaemon {
         lock.unlock();
     }
 
-    protected void addAlterJobV2(AlterJobV2 alterJob) {
+    protected void addAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
         this.alterJobsV2.put(alterJob.getJobId(), alterJob);
         LOG.info("add {} job {}", alterJob.getType(), alterJob.getJobId());
     }
@@ -173,28 +174,32 @@ public abstract class AlterHandler extends MasterDaemon {
     /*
      * entry function. handle alter ops
      */
-    public abstract void process(String rawSql, List<AlterClause> alterClauses, Database db,
+    public abstract void process(String rawSql, List<AlterOp> alterOps, Database db,
+                                 OlapTable olapTable)
+            throws UserException;
+
+    public abstract void processForNereids(String rawSql, List<AlterCommand> alterCommands, Database db,
                                  OlapTable olapTable)
             throws UserException;
 
     /*
      * entry function. handle alter ops
      */
-    public void process(List<AlterClause> alterClauses, Database db, OlapTable olapTable)
+    public void process(List<AlterOp> alterOps, Database db, OlapTable olapTable)
             throws UserException {
-        process("", alterClauses, db, olapTable);
+        process("", alterOps, db, olapTable);
+    }
+
+    public void processForNereids(List<AlterCommand> alterSystemCommands, Database db, OlapTable olapTable)
+            throws UserException {
+        processForNereids("", alterSystemCommands, db, olapTable);
     }
 
     /*
      * entry function. handle alter ops for external table
      */
-    public void processExternalTable(List<AlterClause> alterClauses, Database db, Table externalTable)
+    public void processExternalTable(List<AlterOp> alterOps, Database db, Table externalTable)
             throws UserException {}
-
-    /*
-     * cancel alter ops
-     */
-    public abstract void cancel(CancelStmt stmt) throws DdlException;
 
     /*
      * Handle the finish report of alter task.
@@ -241,8 +246,7 @@ public abstract class AlterHandler extends MasterDaemon {
                     task.getSignature(), replica, task.getVersion());
             boolean versionChanged = false;
             if (replica.getVersion() < task.getVersion()) {
-                replica.updateVersionInfo(task.getVersion(), replica.getDataSize(), replica.getRemoteDataSize(),
-                        replica.getRowCount());
+                replica.updateVersion(task.getVersion());
                 versionChanged = true;
             }
 
@@ -262,13 +266,14 @@ public abstract class AlterHandler extends MasterDaemon {
     }
 
     // replay the alter job v2
-    public void replayAlterJobV2(AlterJobV2 alterJob) {
+    public void replayAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
         AlterJobV2 existingJob = alterJobsV2.get(alterJob.getJobId());
         if (existingJob == null) {
             // This is the first time to replay the alter job, so just using the replayed alterJob to call replay();
             alterJob.replay(alterJob);
             alterJobsV2.put(alterJob.getJobId(), alterJob);
         } else {
+            existingJob.failedTabletBackends = alterJob.failedTabletBackends;
             existingJob.replay(alterJob);
         }
     }

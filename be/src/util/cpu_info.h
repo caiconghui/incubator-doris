@@ -21,8 +21,8 @@
 #pragma once
 
 #include <glog/logging.h>
-#include <stdint.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -145,6 +145,10 @@ public:
         DCHECK(initialized_);
         return model_name_;
     }
+
+    // Some virtualized hosts do not expose cache topology. Always return a positive value so hot
+    // decode paths can use this threshold without repeating platform-specific guards.
+    static long get_l2_cache_size();
 
     static std::string debug_string();
 

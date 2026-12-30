@@ -28,7 +28,6 @@
 
 // CLucene headers
 #include <CLucene.h>
-#include <CLucene/analysis/LanguageBasedAnalyzer.h>
 #include <CLucene/clucene-config.h>
 #include <CLucene/debug/error.h>
 #include <CLucene/debug/mem.h>
@@ -186,7 +185,6 @@
 #include <gen_cpp/DataSinks_types.h>
 #include <gen_cpp/Data_types.h>
 #include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
@@ -231,11 +229,14 @@
 #include <google/protobuf/stubs/common.h>
 #include <google/protobuf/stubs/port.h>
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(ADDRESS_SANITIZER) && !defined(LEAK_SANITIZER) && \
+        !defined(THREAD_SANITIZER) && !defined(USE_JEMALLOC)
 // gperftools headers
 #include <gperftools/malloc_extension.h>
 #include <gperftools/malloc_hook.h>
 #include <gperftools/nallocx.h>
 #include <gperftools/tcmalloc.h>
+#endif
 
 // hs headers
 #include <hs/hs.h>
@@ -254,10 +255,6 @@
 // lz4 headers
 #include <lz4/lz4.h>
 #include <lz4/lz4frame.h>
-
-// lzo headers
-#include <lzo/lzo1x.h>
-#include <lzo/lzoconf.h>
 
 // mysql headers
 #include <mysql/mysql.h>
@@ -528,4 +525,3 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "common/version_internal.h"
-#include "olap/olap_common.h"
