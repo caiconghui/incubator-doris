@@ -17,73 +17,41 @@
 
 #include "util/path_util.h"
 
-#include <cstring>
-#include <memory>
 // Use the POSIX version of dirname(3). See `man 3 dirname`
+#include <absl/strings/strip.h>
 #include <libgen.h>
-
-#include "common/logging.h"
-#include "gutil/strings/split.h"
-#include "gutil/strings/stringpiece.h"
-#include "gutil/strings/strip.h"
 
 using std::string;
 using std::vector;
-using strings::SkipEmpty;
-using strings::Split;
 
 namespace doris {
 namespace path_util {
 
-const string kTmpInfix = ".doristmp";
-
-string join_path_segments(const string& a, const string& b) {
+std::string join_path_segments(const string& a, const string& b) {
     if (a.empty()) {
         return b;
     } else if (b.empty()) {
         return a;
     } else {
-        return StripSuffixString(a, "/") + "/" + StripPrefixString(b, "/");
+        return std::string(absl::StripSuffix(a, "/")) + "/" +
+               std::string(absl::StripPrefix(b, "/"));
     }
-}
-
-vector<string> join_path_segments_v(const vector<string>& v, const string& s) {
-    vector<string> out;
-    for (const string& path : v) {
-        out.emplace_back(join_path_segments(path, s));
-    }
-    return out;
-}
-
-vector<string> split_path(const string& path) {
-    if (path.empty()) {
-        return {};
-    }
-    vector<string> segments;
-    if (path[0] == '/') {
-        segments.emplace_back("/");
-    }
-    vector<StringPiece> pieces = Split(path, "/", SkipEmpty());
-    for (const StringPiece& piece : pieces) {
-        segments.emplace_back(piece.data(), piece.size());
-    }
-    return segments;
 }
 
 // strdup use malloc to obtain memory for the new string, it should be freed with free.
-// but unique_ptr use delete to free memory by default, so it should specify free memory using free
+// but std::unique_ptr use delete to free memory by default, so it should specify free memory using free
 
-string dir_name(const string& path) {
+std::string dir_name(const string& path) {
     std::vector<char> path_copy(path.c_str(), path.c_str() + path.size() + 1);
     return dirname(&path_copy[0]);
 }
 
-string base_name(const string& path) {
+std::string base_name(const string& path) {
     std::vector<char> path_copy(path.c_str(), path.c_str() + path.size() + 1);
     return basename(&path_copy[0]);
 }
 
-string file_extension(const string& path) {
+std::string file_extension(const string& path) {
     string file_name = base_name(path);
     if (file_name == "." || file_name == "..") {
         return "";

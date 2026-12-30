@@ -17,16 +17,22 @@
 
 #pragma once
 
+#include <gen_cpp/Types_types.h>
+#include <stdint.h>
+
+#include <functional>
+#include <string>
+
 #include "common/config.h"
 #include "common/status.h"
-#include "gen_cpp/FrontendService_types.h"
 
 namespace doris {
 
 class ExecEnv;
-class FrontendServiceClient;
-template <class T> 
+template <class T>
 class ClientConnection;
+template <class T>
+class ClientCache;
 
 // this class is a helper for jni call. easy for unit test
 class ThriftRpcHelper {
@@ -34,25 +40,32 @@ public:
     static void setup(ExecEnv* exec_env);
 
     // for default timeout
-    template<typename T>
-    static Status rpc(
-        const std::string& ip,
-        const int32_t port,
-        std::function<void (ClientConnection<T>&)> callback) {
-
+    template <typename T>
+    static Status rpc(const std::string& ip, const int32_t port,
+                      std::function<void(ClientConnection<T>&)> callback) {
         return rpc(ip, port, callback, config::thrift_rpc_timeout_ms);
     }
 
-    template<typename T>
-    static Status rpc(
-        const std::string& ip,
-        const int32_t port,
-        std::function<void (ClientConnection<T>&)> callback,
-        int timeout_ms);
+    template <typename T>
+    static Status rpc(std::function<TNetworkAddress()> address_provider,
+                      std::function<void(ClientConnection<T>&)> callback) {
+        return rpc(address_provider, callback, config::thrift_rpc_timeout_ms);
+    }
+
+    template <typename T>
+    static Status rpc(const std::string& ip, const int32_t port,
+                      std::function<void(ClientConnection<T>&)> callback, int timeout_ms,
+                      ClientCache<T>* client_cache = nullptr);
+
+    template <typename T>
+    static Status rpc(std::function<TNetworkAddress()> address_provider,
+                      std::function<void(ClientConnection<T>&)> callback, int timeout_ms,
+                      ClientCache<T>* client_cache = nullptr);
+
+    static ExecEnv* get_exec_env() { return _s_exec_env; }
 
 private:
     static ExecEnv* _s_exec_env;
 };
 
-}
-
+} // namespace doris

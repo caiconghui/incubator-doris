@@ -27,17 +27,8 @@ namespace path_util {
 // NOTE: The methods here are only related to path processing, do not involve
 // any file and IO operations.
 
-extern const std::string kTmpInfix;
-
 // Join two path segments with the appropriate path separator, if necessary.
 std::string join_path_segments(const std::string& a, const std::string& b);
-
-// Join each path segment in a list with a common suffix segment.
-std::vector<std::string> join_path_segments_v(const std::vector<std::string>& v,
-                                              const std::string& s);
-
-// Split a path into segments with the appropriate path separator.
-std::vector<std::string> split_path(const std::string& path);
 
 // Return the enclosing directory of path.
 // This is like dirname(3) but for C++ strings.
@@ -55,7 +46,7 @@ std::string dir_name(const std::string& path);
 // This is like basename(3) but for C++ strings.
 std::string base_name(const std::string& path);
 
-// It is used to replace boost::filesystem::path::extension().
+// It is used to replace std::filesystem::path::extension().
 // If the filename contains a dot but does not consist solely of one or to two dots,
 // returns the substring of file_name starting at the rightmost dot and ending at
 // the path's end. Otherwise, returns an empty string.

@@ -17,151 +17,152 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Apache Doris (incubating)
-[![Join the chat at https://gitter.im/apache-doris/Lobby](https://badges.gitter.im/apache-doris/Lobby.svg)](https://gitter.im/apache-doris/Lobby?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
+## 🌍 Read this in other language
 
-Doris is an MPP-based interactive SQL data warehousing for reporting and analysis.
-Its original name was Palo, developed in Baidu. After donating it to Apache Software Foundation, it was renamed Doris.
+[English](README.md) • [العربية](docs/ar-SA/README.md) • [বাংলা](docs/bn-BD/README.md) • [Deutsch](docs/de-DE/README.md) • [Español](docs/es-ES/README.md) • [فارسی](docs/fa-IR/README.md) • [Français](docs/fr-FR/README.md) • [हिन्दी](docs/hi-IN/README.md) • [Bahasa Indonesia](docs/id-ID/README.md) • [Italiano](docs/it-IT/README.md) • [日本語](docs/ja-JP/README.md) • [한국어](docs/ko-KR/README.md) • [Polski](docs/pl-PL/README.md) • [Português](docs/pt-BR/README.md) • [Română](docs/ro-RO/README.md) • [Русский](docs/ru-RU/README.md) • [Slovenščina](docs/sl-SI/README.md) • [ไทย](docs/th-TH/README.md) • [Türkçe](docs/tr-TR/README.md) • [Українська](docs/uk-UA/README.md) • [Tiếng Việt](docs/vi-VN/README.md) • [简体中文](docs/zh-CN/README.md) • [繁體中文](docs/zh-TW/README.md)
 
-## 1. License
+<div align="center">
 
-[Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0)
+# Apache Doris
 
-## 2. Technology
-Doris mainly integrates the technology of Google Mesa and Apache Impala, and it is based on a column-oriented storage engine and can communicate by MySQL client.
+[![License](https://img.shields.io/badge/license-Apache%202-4EB1BA.svg)](https://www.apache.org/licenses/LICENSE-2.0.html)
+[![GitHub release](https://img.shields.io/github/release/apache/doris.svg)](https://github.com/apache/doris/releases)
+[![Slack](https://img.shields.io/badge/Join%20Our%20Community-Slack-blue)](https://doris.apache.org/slack?utm_source=github&utm_medium=community&utm_content=github_readme)
+[![EN doc](https://img.shields.io/badge/Docs-English-blue.svg)](https://doris.apache.org/docs/dev/getting-started/what-is-apache-doris)
+[![CN doc](https://img.shields.io/badge/文档-中文版-blue.svg)](https://doris.apache.org/zh-CN/docs/dev/getting-started/what-is-apache-doris)
 
-## 3. User cases
-Doris not only provides high concurrent low latency point query performance, but also provides high throughput queries of ad-hoc analysis.
+<div>
 
-Doris not only provides batch data loading, but also provides near real-time mini-batch data loading.
-
-Doris also provides high availability, reliability, fault tolerance, and scalability.
-
-The simplicity (of developing, deploying and using) and meeting many data serving requirements in single system are the main features of Doris (refer to [Overview](https://github.com/apache/incubator-doris/wiki/Doris-Overview)).
-
-## 4. Compile and install
-
-Currently only supports Docker environment and Linux OS, such as Ubuntu and CentOS.
-
-### 4.1 Compile in Docker environment (Recommended)
-
-We offer a docker image as a Doris compilation environment. You can compile Doris from source in it and run the output binaries in other Linux environment.
-
-Firstly, you must be install and start docker service.
-
-And then you could build Doris as following steps:
-
-#### Step1: Pull the docker image with Doris building environment
-
-```
-$ docker pull apachedoris/doris-dev:build-env-1.2
-```
-
-You can check it by listing images, for example:
-
-```
-$ docker images
-REPOSITORY              TAG                 IMAGE ID            CREATED             SIZE
-apachedoris/doris-dev   build-env-1.2       69cf7fff9d10        2 weeks ago         4.12GB
-```
-> NOTE: You may have to use different images to compile from source.
->
-> | image version | commit id | release version |
-> |---|---|---|
-> | apachedoris/doris-dev:build-env | before [ff0dd0d](https://github.com/apache/incubator-doris/commit/ff0dd0d2daa588f18b6db56f947e813a56d8ec81) | 0.8.x, 0.9.x |
-> | apachedoris/doris-dev:build-env-1.1 | [ff0dd0d](https://github.com/apache/incubator-doris/commit/ff0dd0d2daa588f18b6db56f947e813a56d8ec81) or later | 0.10.x or 0.11.x |
-> | apachedoris/doris-dev:build-env-1.2 | [1648226](https://github.com/apache/incubator-doris/commit/1648226927c5b4e33f33ce2e12bf0e06369b7f6e) or later | 0.12.x or later |
+[![Official Website](<https://img.shields.io/badge/-Visit%20the%20Official%20Website%20%E2%86%92-rgb(15,214,106)?style=for-the-badge>)](https://doris.apache.org/)
+[![Quick Download](<https://img.shields.io/badge/-Quick%20%20Download%20%E2%86%92-rgb(66,56,255)?style=for-the-badge>)](https://doris.apache.org/download)
 
 
+</div>
 
 
-#### Step2: Run the Docker image
+<div>
+    <a href="https://twitter.com/doris_apache"><img src="https://img.shields.io/badge/- @Doris_Apache -424549?style=social&logo=x" height=25></a>
+    &nbsp;
+    <a href="https://github.com/apache/doris/discussions"><img src="https://img.shields.io/badge/- Discussion -red?style=social&logo=discourse" height=25></a>
+    &nbsp;
+    <a href="https://doris.apache.org/slack?utm_source=github&amp;utm_medium=community&amp;utm_content=github_readme" height=25></a>
+    &nbsp;
+    <a href="https://medium.com/@ApacheDoris"><img src="https://img.shields.io/badge/-Medium-red?style=social&logo=medium" height=25></a>
 
-You can run the image directly:
+</div>
 
-```
-$ docker run -it apachedoris/doris-dev:build-env-1.2
-```
+</div>
 
-Or if you want to compile the source located in your local host, you can map the local directory to the image by running:
+---
 
-```
-$ docker run -it -v /your/local/path/incubator-doris-DORIS-x.x.x-release/:/root/incubator-doris-DORIS-x.x.x-release/ apachedoris/doris-dev:build-env-1.2
-```
+<div align="center">
+  <a href="https://trendshift.io/repositories/1156" target="_blank"><img src="https://trendshift.io/api/badge/repositories/1156" alt="apache%2Fdoris | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+</div>
 
-#### Step3: Download Doris source
+Apache Doris is an open-source, real-time analytics and search database built on MPP architecture. It provides fast SQL analytics, lakehouse query acceleration, and hybrid search across structured, text, and vector data.
 
-Now you should attached in docker environment.
+Explore the [official website](https://doris.apache.org/) for the latest product overview, use cases, ecosystem updates, blogs, and user stories. For version updates, see [all release notes](https://doris.apache.org/releases/all-release).
 
-You can download Doris source by release package or by git clone in image.
+## 📈 Use Cases
 
-(If you already downloaded the source in your local host and map it to the image in Step2, you can skip this step.)
+| Use Case | What it provides |
+| -------- | ---------------- |
+| [Customer-Facing Analytics](https://doris.apache.org/use-cases/customer-facing-analytics) | Ship sub-second interactive analytics to external users. |
+| [Data Warehousing](https://doris.apache.org/use-cases/data-warehousing) | Build one real-time warehouse across business domains. |
+| [Observability](https://doris.apache.org/use-cases/observability) | Analyze high-throughput logs, events, and metrics with SQL. |
+| [Doris for AI](https://doris.apache.org/use-cases/ai) | Use vector, text, JSON, and structured search in one SQL engine. |
 
-```
-$ wget https://dist.apache.org/repos/dist/dev/incubator/doris/xxx.tar.gz
-or
-$ git clone https://github.com/apache/incubator-doris.git
-```
+## 🚀 Core Capabilities
 
-#### Step4: Build Doris
+Apache Doris is built around three core capabilities. The website is the source of truth for detailed product descriptions and examples.
 
-Enter Doris source path and build Doris.
+| Capability | What it provides |
+| ---------- | ---------------- |
+| [Real-Time Analytics](https://doris.apache.org/#real-time-analytics) | Streaming ingestion, incremental transformation, and sub-second queries under high concurrency. |
+| [Lakehouse Analytics](https://doris.apache.org/#lakehouse-analytics) | Fast SQL analytics over open table formats such as Iceberg, Delta Lake, and Hudi. |
+| [Hybrid Search](https://doris.apache.org/#hybrid-search) | SQL-native analytics across JSON, full-text, and vector data for AI and search workloads. |
 
-```
-$ sh build.sh
-```
+## 🔌 Ecosystem
 
-After successfully building, it will install binary files in the directory `output/`.
+Doris sits at the center of the modern data stack. It connects upstream databases, streaming systems, and lakehouse storage with downstream BI, AI, analytics, and observability tools.
 
-### 4.2 For Linux OS
+<p align="center">
+  <img src="https://doris.apache.org/images/doris-ecosystem.jpg" alt="Apache Doris ecosystem" width="850" />
+</p>
 
-#### Prerequisites
+For the latest ecosystem coverage, visit the [official website](https://doris.apache.org/) and the [connection and integration documentation](https://doris.apache.org/docs/dev/connection-integration/data-integration/intro).
 
-You must be install following softwares:
+## 👣 Get Started
 
-```
-GCC 5.3.1+, Oracle JDK 1.8+, Python 2.7+, Apache Maven 3.5+, CMake 3.4.3+
-```
+- [What is Apache Doris](https://doris.apache.org/docs/dev/getting-started/what-is-apache-doris)
+- [Quick Start](https://doris.apache.org/docs/dev/getting-started/quick-start)
+- [Download](https://doris.apache.org/download)
+- [Installation](https://doris.apache.org/docs/dev/install/intro)
+- [Compile from source](https://doris.apache.org/community/source-install/compilation-with-docker)
 
-After you installed above all, you also must be set them to environment variable PATH and set JAVA_HOME.
+## 🧱 Architecture
 
-If your GCC version is lower than 5.3.1, you can run:
+Apache Doris supports both compute-storage coupled and compute-storage decoupled deployments. In decoupled mode, stateless compute groups run over shared object storage, so you can scale compute on demand and isolate workloads.
 
-```
-sudo yum install devtoolset-4-toolchain -y
-```
+<p align="center">
+  <img src="https://doris.apache.org/images/next/home-page/cs-decoupled.jpg" alt="Apache Doris compute-storage decoupled architecture" width="850" />
+</p>
 
-and then, set the path of GCC (e.g /opt/rh/devtoolset-4/root/usr/bin) to the environment variable PATH.
+Learn more in the [deployment guide](https://doris.apache.org/docs/dev/install/intro) and [deployment mode guide](https://doris.apache.org/docs/dev/install/choosing-deployment-mode).
 
-#### Compile and install
+## 📣 Project Updates
 
-Run the following script, it will compile thirdparty libraries and build whole Doris.
+| Resource | What it provides |
+| -------- | ---------------- |
+| [Community Report](https://doris.apache.org/community-report/) | Weekly updates on community activity, merged PRs, contributors, and feature progress. |
+| [Roadmap 2026](https://github.com/apache/doris/issues/60036) | The 2026 planning discussion for AI and hybrid search, query engine, storage, and data lake work. |
 
-```
-sh build.sh
-```
+## 🧩 Components
 
-After successfully building, it will install binary files in the directory `output/`.
+Doris provides connectors and tools for common data engineering workflows.
 
-## 5. License Notice
+- [Doris Flink Connector](https://doris.apache.org/docs/dev/connection-integration/data-integration/flink-doris-connector)
+- [Doris Spark Connector](https://doris.apache.org/docs/dev/connection-integration/data-integration/spark-doris-connector)
+- [Doris Kafka Connector](https://doris.apache.org/docs/dev/connection-integration/data-integration/doris-kafka-connector)
+- [Doris Stream Loader](https://doris.apache.org/docs/dev/connection-integration/data-integration/doris-streamloader)
+- [Doris Kubernetes Operator](https://doris.apache.org/docs/dev/install/deploy-on-kubernetes/doris-operator/intro)
 
-Some of the third-party dependencies' license are not compatible with Apache 2.0 License. So you may have to disable
-some features of Doris to be complied with Apache 2.0 License. Details can be found in `thirdparty/LICENSE.txt`
+## 👨‍👩‍👧‍👦 Users
 
-## 6. Reporting Issues
+Apache Doris is used in production by thousands of companies worldwide across internet services, finance, retail, logistics, manufacturing, energy, telecommunications, AI, and other industries.
 
-If you find any bugs, please file a [GitHub issue](https://github.com/apache/incubator-doris/issues).
+- [Apache Doris users](https://doris.apache.org/why-doris/users/)
+- [Add your company](https://github.com/apache/doris/discussions/27683)
 
-## 7. Links
+## 🙌 Contributors
 
-* Doris official site - <http://doris.incubator.apache.org>
-* User Manual (GitHub Wiki) - <https://github.com/apache/incubator-doris/wiki>
-* Developer Mailing list - Subscribe to <dev@doris.incubator.apache.org> to discuss with us.
-* Gitter channel - <https://gitter.im/apache-doris/Lobby> - Online chat room with Doris developers.
-* Overview - <https://github.com/apache/incubator-doris/wiki/Doris-Overview>
-* Compile and install - <https://github.com/apache/incubator-doris/wiki/Doris-Install>
-* Getting start - <https://github.com/apache/incubator-doris/wiki/Getting-start>
-* Deploy and Upgrade - <https://github.com/apache/incubator-doris/wiki/Doris-Deploy-%26-Upgrade>
-* User Manual - <https://github.com/apache/incubator-doris/wiki/Doris-Create%2C-Load-and-Delete>
-* FAQs - <https://github.com/apache/incubator-doris/wiki/Doris-FAQ>
+Apache Doris graduated from the Apache Incubator and became an Apache Top-Level Project in June 2022. Thanks to all [community contributors](https://github.com/apache/doris/graphs/contributors) who help build Doris.
 
+[![contrib graph](https://contrib.rocks/image?repo=apache/doris)](https://github.com/apache/doris/graphs/contributors)
+
+## 🌈 Community and Support
+
+- [GitHub Issues](https://github.com/apache/doris/issues)
+- [GitHub Discussions](https://github.com/apache/doris/discussions)
+- [Pull Requests](https://github.com/apache/doris/pulls)
+- [How to contribute](https://doris.apache.org/community/how-to-contribute/contribute-to-doris)
+- [Code submission guide](https://doris.apache.org/community/how-to-contribute/pull-request/)
+
+## 💬 Contact Us
+
+- [Join Slack](https://doris.apache.org/slack?utm_source=github&utm_medium=community&utm_content=github_readme)
+- [Subscribe to the dev mailing list](https://doris.apache.org/community/subscribe-mail-list)
+
+## 🧰 Links
+
+- Apache Doris official website: [doris.apache.org](https://doris.apache.org)
+- X: [@doris_apache](https://twitter.com/doris_apache)
+- Medium: [@ApacheDoris](https://medium.com/@ApacheDoris)
+
+## 📜 License
+
+[Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+
+> **Note**
+> Some licenses of the third-party dependencies are not compatible with Apache 2.0 License. So you need to disable
+some Doris features to comply with Apache 2.0 License. For details, refer to the `thirdparty/LICENSE.txt`

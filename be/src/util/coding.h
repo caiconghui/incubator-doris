@@ -2,22 +2,25 @@
 //  This source code is licensed under both the GPLv2 (found in the
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
-//
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
 
-#include <string>
+#include <bit>
 
-#include "olap/olap_common.h"
+#ifndef __APPLE__
+#include <endian.h>
+#endif
+#include <stdint.h>
+#include <string.h>
 
-#include "gutil/endian.h"
+#include "core/extended_types.h"
+#include "exec/common/endian.h"
 #include "util/slice.h"
 
 namespace doris {
-
 // TODO(zc): add encode big endian later when we need it
 // use big endian when we have order requirement.
 // little endian is more efficient when we use X86 CPU, so
@@ -27,39 +30,23 @@ inline void encode_fixed8(uint8_t* buf, uint8_t val) {
 }
 
 inline void encode_fixed16_le(uint8_t* buf, uint16_t val) {
-#if __BYTE_ORDER == __LITTLE_ENDIAN
+    val = to_endian<std::endian::little>(val);
     memcpy(buf, &val, sizeof(val));
-#else
-    uint16_t res = bswap_16(val);
-    memcpy(buf, &res, sizeof(res));
-#endif
 }
 
 inline void encode_fixed32_le(uint8_t* buf, uint32_t val) {
-#if __BYTE_ORDER == __LITTLE_ENDIAN
+    val = to_endian<std::endian::little>(val);
     memcpy(buf, &val, sizeof(val));
-#else
-    uint32_t res = bswap_32(val);
-    memcpy(buf, &res, sizeof(res));
-#endif
 }
 
 inline void encode_fixed64_le(uint8_t* buf, uint64_t val) {
-#if __BYTE_ORDER == __LITTLE_ENDIAN
+    val = to_endian<std::endian::little>(val);
     memcpy(buf, &val, sizeof(val));
-#else
-    uint64_t res = gbswap_64(val);
-    memcpy(buf, &res, sizeof(res));
-#endif
 }
 
 inline void encode_fixed128_le(uint8_t* buf, uint128_t val) {
-#if __BYTE_ORDER == __LITTLE_ENDIAN
+    val = to_endian<std::endian::little>(val);
     memcpy(buf, &val, sizeof(val));
-#else
-    uint128_t res = gbswap_128(val);
-    memcpy(buf, &res, sizeof(res));
-#endif
 }
 
 inline uint8_t decode_fixed8(const uint8_t* buf) {
@@ -69,52 +56,51 @@ inline uint8_t decode_fixed8(const uint8_t* buf) {
 inline uint16_t decode_fixed16_le(const uint8_t* buf) {
     uint16_t res;
     memcpy(&res, buf, sizeof(res));
-#if __BYTE_ORDER == __LITTLE_ENDIAN
-    return res;
-#else
-    return bswap_16(res);
-#endif
+    return to_endian<std::endian::little>(res);
 }
 
 inline uint32_t decode_fixed32_le(const uint8_t* buf) {
     uint32_t res;
     memcpy(&res, buf, sizeof(res));
-#if __BYTE_ORDER == __LITTLE_ENDIAN
-    return res;
-#else
-    return bswap_32(res);
-#endif
+    return to_endian<std::endian::little>(res);
 }
 
 inline uint64_t decode_fixed64_le(const uint8_t* buf) {
     uint64_t res;
     memcpy(&res, buf, sizeof(res));
-#if __BYTE_ORDER == __LITTLE_ENDIAN
-    return res;
-#else
-    return gbswap_64(res);
-#endif
+    return to_endian<std::endian::little>(res);
+}
+
+inline void decode_fixed64_le_array(uint64_t* dst, const void* src, size_t n) {
+    if (n == 0) {
+        return;
+    }
+    if constexpr (std::endian::native == std::endian::little) {
+        memcpy(dst, src, sizeof(uint64_t) * n);
+    } else {
+        const auto* ptr = reinterpret_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = decode_fixed64_le(ptr);
+            ptr += sizeof(uint64_t);
+        }
+    }
 }
 
 inline uint128_t decode_fixed128_le(const uint8_t* buf) {
     uint128_t res;
     memcpy(&res, buf, sizeof(res));
-#if __BYTE_ORDER == __LITTLE_ENDIAN
-    return res;
-#else
-    return gbswap_128(res);
-#endif
+    return to_endian<std::endian::little>(res);
 }
 
-template<typename T>
-inline void put_fixed32_le(T* dst, uint32_t val) {
+template <typename T>
+void put_fixed32_le(T* dst, uint32_t val) {
     uint8_t buf[sizeof(val)];
     encode_fixed32_le(buf, val);
     dst->append((char*)buf, sizeof(buf));
 }
 
-template<typename T>
-inline void put_fixed64_le(T* dst, uint64_t val) {
+template <typename T>
+void put_fixed64_le(T* dst, uint64_t val) {
     uint8_t buf[sizeof(val)];
     encode_fixed64_le(buf, val);
     dst->append((char*)buf, sizeof(buf));
@@ -130,8 +116,8 @@ inline int varint_length(uint64_t v) {
     return len;
 }
 
-template<typename T>
-inline void put_fixed128_le(T* dst, uint128_t val) {
+template <typename T>
+void put_fixed128_le(T* dst, uint128_t val) {
     uint8_t buf[sizeof(val)];
     encode_fixed128_le(buf, val);
     dst->append((char*)buf, sizeof(buf));
@@ -143,18 +129,21 @@ extern uint8_t* encode_varint64(uint8_t* dst, uint64_t value);
 inline uint8_t* encode_varint64(uint8_t* dst, uint64_t v) {
     static const unsigned int B = 128;
     while (v >= B) {
-        *(dst++) = (v & (B - 1)) | B;
+        // Fetch low seven bits from current v, and the eight bit is marked as compression mark.
+        // v | B is optimised from (v & (B-1)) | B, because result is assigned to uint8_t and other bits
+        // is cleared by implicit conversion.
+        *(dst++) = uint8_t(v | B);
         v >>= 7;
     }
     *(dst++) = static_cast<unsigned char>(v);
     return dst;
 }
 
-extern const uint8_t* decode_varint32_ptr_fallback(
-    const uint8_t* p, const uint8_t* limit, uint32_t* value);
+extern const uint8_t* decode_varint32_ptr_fallback(const uint8_t* p, const uint8_t* limit,
+                                                   uint32_t* value);
 
-inline const uint8_t* decode_varint32_ptr(
-        const uint8_t* ptr, const uint8_t* limit, uint32_t* value) {
+inline const uint8_t* decode_varint32_ptr(const uint8_t* ptr, const uint8_t* limit,
+                                          uint32_t* value) {
     if (ptr < limit) {
         uint32_t result = *ptr;
         if ((result & 128) == 0) {
@@ -167,29 +156,29 @@ inline const uint8_t* decode_varint32_ptr(
 
 extern const uint8_t* decode_varint64_ptr(const uint8_t* p, const uint8_t* limit, uint64_t* value);
 
-template<typename T>
-inline void put_varint32(T* dst, uint32_t v) {
-    uint8_t buf[5];
+template <typename T>
+void put_varint32(T* dst, uint32_t v) {
+    uint8_t buf[16];
     uint8_t* ptr = encode_varint32(buf, v);
     dst->append((char*)buf, static_cast<size_t>(ptr - buf));
 }
 
-template<typename T>
-inline void put_varint64(T* dst, uint64_t v) {
-    uint8_t buf[10];
+template <typename T>
+void put_varint64(T* dst, uint64_t v) {
+    uint8_t buf[16];
     uint8_t* ptr = encode_varint64(buf, v);
     dst->append((char*)buf, static_cast<size_t>(ptr - buf));
 }
 
-template<typename T>
-inline void put_length_prefixed_slice(T* dst, const Slice& value) {
-    put_varint32(dst, value.get_size());
+template <typename T>
+void put_length_prefixed_slice(T* dst, const Slice& value) {
+    put_varint32(dst, uint32_t(value.get_size()));
     dst->append(value.get_data(), value.get_size());
 }
 
-template<typename T>
-inline void put_varint64_varint32(T* dst, uint64_t v1, uint32_t v2) {
-    uint8_t buf[15];
+template <typename T>
+void put_varint64_varint32(T* dst, uint64_t v1, uint32_t v2) {
+    uint8_t buf[16];
     uint8_t* ptr = encode_varint64(buf, v1);
     ptr = encode_varint32(ptr, v2);
     dst->append((char*)buf, static_cast<size_t>(ptr - buf));
@@ -199,7 +188,7 @@ inline void put_varint64_varint32(T* dst, uint64_t v1, uint32_t v2) {
 // on success, return true and advance `input` past the parsed value.
 // on failure, return false and `input` is not modified.
 inline bool get_varint32(Slice* input, uint32_t* val) {
-    const uint8_t* p = (const uint8_t*)input->data;
+    const auto* p = (const uint8_t*)input->data;
     const uint8_t* limit = p + input->size;
     const uint8_t* q = decode_varint32_ptr(p, limit, val);
     if (q == nullptr) {
@@ -214,7 +203,7 @@ inline bool get_varint32(Slice* input, uint32_t* val) {
 // on success, return true and advance `input` past the parsed value.
 // on failure, return false and `input` is not modified.
 inline bool get_varint64(Slice* input, uint64_t* val) {
-    const uint8_t* p = (const uint8_t*)input->data;
+    const auto* p = (const uint8_t*)input->data;
     const uint8_t* limit = p + input->size;
     const uint8_t* q = decode_varint64_ptr(p, limit, val);
     if (q == nullptr) {
@@ -238,5 +227,4 @@ inline bool get_length_prefixed_slice(Slice* input, Slice* val) {
         return false;
     }
 }
-
 } // namespace doris

@@ -1,4 +1,3 @@
-
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -16,17 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#ifndef DORIS_BE_SRC_UTIL_UTF8_CHECK_H
-#define DORIS_BE_SRC_UTIL_UTF8_CHECK_H
+#pragma once
 
 #include <cstddef>
 
 namespace doris {
-// check utf8 code using simd instructions
-// Return true - success,  false fail
-bool validate_utf8(const char *src, size_t len);
-// chech utf8 use naive c++
-bool validate_utf8_naive(const char *data, size_t len);
-} // namespce doris
 
-#endif // DORIS_BE_SRC_UTIL_UTF8_CHECK_H
+class TFileScanRangeParams;
+
+// Validate UTF-8 with simdutf runtime CPU dispatch. Empty input is valid.
+bool validate_utf8(const char* src, size_t len);
+
+bool validate_utf8(const TFileScanRangeParams& params, const char* src, size_t len);
+} // namespace doris

@@ -14,190 +14,366 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/be/src/runtime/runtime-state.cpp
+// and modified by Doris
 
+#include "runtime/runtime_state.h"
+
+#include <fmt/format.h>
+#include <gen_cpp/PaloInternalService_types.h>
+#include <gen_cpp/Types_types.h>
+#include <gen_cpp/segment_v2.pb.h>
+#include <glog/logging.h>
+
+#include <fstream>
+#include <memory>
 #include <string>
-#include <sstream>
-#include <iostream>
 
+#include "cloud/cloud_storage_engine.h"
+#include "cloud/config.h"
+#include "common/config.h"
 #include "common/logging.h"
-#include <boost/algorithm/string/join.hpp>
-
 #include "common/object_pool.h"
 #include "common/status.h"
-#include "exec/exec_node.h"
-#include "exprs/expr.h"
-#include "exprs/timezone_db.h"
-#include "runtime/buffered_block_mgr.h"
-#include "runtime/buffered_block_mgr2.h"
-#include "runtime/bufferpool/reservation_util.h"
-#include "runtime/descriptors.h"
+#include "core/value/vdatetime_value.h"
+#include "exec/operator/operator.h"
+#include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/pipeline_task.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
+#include "exec/runtime_filter/runtime_filter_producer.h"
+#include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
+#include "io/fs/obj_storage_file_system.h"
+#include "io/io_common.h"
+#include "load/load_path_mgr.h"
 #include "runtime/exec_env.h"
-#include "runtime/initial_reservations.h"
-#include "runtime/runtime_state.h"
-#include "runtime/load_path_mgr.h"
-#include "util/cpu_info.h"
-#include "util/mem_info.h"
+#include "runtime/fragment_mgr.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/query_context.h"
+#include "runtime/thread_context.h"
+#include "storage/id_manager.h"
+#include "storage/storage_engine.h"
+#include "util/thrift_util.h"
+#include "util/timezone_utils.h"
 #include "util/uid_util.h"
-#include "util/disk_info.h"
-#include "util/file_utils.h"
-#include "util/pretty_printer.h"
-#include "util/load_error_hub.h"
-#include "runtime/mem_tracker.h"
-#include "runtime/bufferpool/reservation_tracker.h"
 
 namespace doris {
 
-// for ut only
-RuntimeState::RuntimeState(
-        const TUniqueId& fragment_instance_id,
-        const TQueryOptions& query_options,
-        const TQueryGlobals& query_globals, ExecEnv* exec_env) :
-            _obj_pool(new ObjectPool()),
-            _data_stream_recvrs_pool(new ObjectPool()),
-            _unreported_error_idx(0),
-            _profile(_obj_pool.get(), "Fragment " + print_id(fragment_instance_id)),
-            _fragment_mem_tracker(NULL),
-            _is_cancelled(false),
-            _per_fragment_instance_idx(0),
-            _root_node_id(-1),
-            _num_rows_load_total(0),
-            _num_rows_load_filtered(0),
-            _num_rows_load_unselected(0),
-            _num_print_error_rows(0),
-            _normal_row_number(0),
-            _error_row_number(0),
-            _error_log_file_path(""),
-            _error_log_file(nullptr),
-            _instance_buffer_reservation(new ReservationTracker) {
-    Status status = init(fragment_instance_id, query_options, query_globals, exec_env);
-    DCHECK(status.ok());
-}
-
-RuntimeState::RuntimeState(
-        const TExecPlanFragmentParams& fragment_params,
-        const TQueryOptions& query_options,
-        const TQueryGlobals& query_globals, ExecEnv* exec_env) :
-            _obj_pool(new ObjectPool()),
-            _data_stream_recvrs_pool(new ObjectPool()),
-            _unreported_error_idx(0),
-            _query_id(fragment_params.params.query_id),
-            _profile(_obj_pool.get(),
-                    "Fragment " + print_id(fragment_params.params.fragment_instance_id)),
-            _fragment_mem_tracker(NULL),
-            _is_cancelled(false),
-            _per_fragment_instance_idx(0),
-            _root_node_id(-1),
-            _num_rows_load_total(0),
-            _num_rows_load_filtered(0),
-            _num_rows_load_unselected(0),
-            _num_print_error_rows(0),
-            _normal_row_number(0),
-            _error_row_number(0),
-            _error_log_file_path(""),
-            _error_log_file(nullptr),
-            _instance_buffer_reservation(new ReservationTracker) {
-    Status status = init(fragment_params.params.fragment_instance_id, query_options, query_globals, exec_env);
-    DCHECK(status.ok());
-}
-
-RuntimeState::RuntimeState(const TQueryGlobals& query_globals)
-    : _obj_pool(new ObjectPool()),
-      _data_stream_recvrs_pool(new ObjectPool()),
-      _unreported_error_idx(0),
-      _profile(_obj_pool.get(), "<unnamed>"),
-      _is_cancelled(false),
-      _per_fragment_instance_idx(0) {
-    _query_options.batch_size = DEFAULT_BATCH_SIZE;
-    if (query_globals.__isset.time_zone) {
-        _timezone = query_globals.time_zone;
-        _timestamp_ms = query_globals.timestamp_ms;
-    } else if (!query_globals.now_string.empty()) {
-        _timezone = TimezoneDatabase::default_time_zone;
-        DateTimeValue dt;
-        dt.from_date_str(query_globals.now_string.c_str(), query_globals.now_string.size());
-        int64_t timestamp;
-        dt.unix_timestamp(&timestamp, _timezone);
-        _timestamp_ms = timestamp * 1000;
-    } else {
-        //Unit test may set into here
-        _timezone = TimezoneDatabase::default_time_zone;
-        _timestamp_ms = 0;
+void RuntimeState::init_file_read_io_context(io::IOContext* io_ctx) const {
+    io_ctx->query_id = &query_id();
+    if (query_options().query_type == TQueryType::SELECT) {
+        io_ctx->reader_type = ReaderType::READER_QUERY;
+        // Missing options from an older FE must not enable a new remote-read policy.
+        io_ctx->enable_file_cache_io_adaptor =
+                query_options().__isset.enable_file_cache_io_adaptor &&
+                query_options().enable_file_cache_io_adaptor;
+        if (auto* query_ctx = get_query_ctx(); query_ctx != nullptr) {
+            io_ctx->remote_scan_cache_write_limiter = query_ctx->remote_scan_cache_write_limiter();
+        }
     }
+}
+
+segment_v2::CompressionTypePB RuntimeState::fragement_transmission_compression_type() const {
+    if (_query_options.__isset.fragment_transmission_compression_codec) {
+        if (_query_options.fragment_transmission_compression_codec == "lz4") {
+            return segment_v2::CompressionTypePB::LZ4;
+        } else if (_query_options.fragment_transmission_compression_codec == "snappy") {
+            return segment_v2::CompressionTypePB::SNAPPY;
+        } else {
+            return segment_v2::CompressionTypePB::NO_COMPRESSION;
+        }
+    }
+    return segment_v2::CompressionTypePB::NO_COMPRESSION;
+}
+
+ExternalFileReportReservation::~ExternalFileReportReservation() {
+    if (_state != nullptr) {
+        _state->release_external_file_report_reservation(_reserved_bytes);
+    }
+}
+
+using namespace ErrorCode;
+
+Status RuntimeState::add_iceberg_commit_datas(TIcebergCommitData iceberg_commit_data) {
+    ThriftSerializer serializer(false, 256);
+    uint32_t serialized_size = 0;
+    uint8_t* buffer = nullptr;
+    RETURN_IF_ERROR(serializer.serialize(&iceberg_commit_data, &serialized_size, &buffer));
+
+    // This is an early per-vector guard only; the assembled RPC is measured again before send.
+    constexpr size_t report_envelope_headroom = 1024 * 1024;
+    const size_t thrift_limit = coordinator_thrift_message_limit();
+    const size_t commit_data_limit =
+            thrift_limit > report_envelope_headroom ? thrift_limit - report_envelope_headroom : 0;
+    std::lock_guard<std::mutex> budget_lock(_external_file_report_state->mutex);
+    // Parallel task states share this budget because FE receives their vectors in one fragment report.
+    if (_external_file_report_state->serialized_commit_bytes + serialized_size + sizeof(uint32_t) >
+        commit_data_limit) {
+        return Status::InternalError(
+                "Iceberg commit metadata exceeds the Thrift report limit; reduce output file "
+                "count");
+    }
+    std::lock_guard<std::mutex> data_lock(_iceberg_commit_datas_mutex);
+    _external_file_report_state->serialized_commit_bytes += serialized_size + sizeof(uint32_t);
+    _iceberg_commit_datas.emplace_back(std::move(iceberg_commit_data));
+    return Status::OK();
+}
+
+Status RuntimeState::reserve_paimon_commit_messages(
+        const std::vector<TPaimonCommitMessage>& commit_messages,
+        ExternalFileReportReservation* reservation) {
+    DORIS_CHECK(reservation != nullptr);
+    DORIS_CHECK(reservation->_state == nullptr);
+    size_t serialized_bytes = 0;
+    ThriftSerializer serializer(false, 256);
+    for (const auto& commit_message : commit_messages) {
+        uint32_t serialized_size = 0;
+        uint8_t* buffer = nullptr;
+        RETURN_IF_ERROR(serializer.serialize(&commit_message, &serialized_size, &buffer));
+        serialized_bytes += serialized_size + sizeof(uint32_t);
+    }
+
+    constexpr size_t report_envelope_headroom = 1024 * 1024;
+    const size_t thrift_limit = coordinator_thrift_message_limit();
+    const size_t commit_data_limit =
+            thrift_limit > report_envelope_headroom ? thrift_limit - report_envelope_headroom : 0;
+    std::lock_guard<std::mutex> budget_lock(_external_file_report_state->mutex);
+    if (_external_file_report_state->serialized_commit_bytes + serialized_bytes >
+        commit_data_limit) {
+        return Status::InternalError(
+                "Paimon commit metadata exceeds the Thrift report limit; reduce output file "
+                "count");
+    }
+    _external_file_report_state->serialized_commit_bytes += serialized_bytes;
+    reservation->_state = this;
+    reservation->_reserved_bytes = serialized_bytes;
+    return Status::OK();
+}
+
+void RuntimeState::publish_reserved_paimon_commit_messages(
+        std::vector<TPaimonCommitMessage> commit_messages,
+        ExternalFileReportReservation* reservation) {
+    DORIS_CHECK(reservation != nullptr);
+    DORIS_CHECK(reservation->_state == this);
+    std::lock_guard<std::mutex> data_lock(_paimon_commit_messages_mutex);
+    for (auto& commit_message : commit_messages) {
+        _paimon_commit_messages.emplace_back(std::move(commit_message));
+    }
+    reservation->_state = nullptr;
+    reservation->_reserved_bytes = 0;
+}
+
+void RuntimeState::release_external_file_report_reservation(size_t reserved_bytes) {
+    std::lock_guard<std::mutex> budget_lock(_external_file_report_state->mutex);
+    DORIS_CHECK_GE(_external_file_report_state->serialized_commit_bytes, reserved_bytes);
+    _external_file_report_state->serialized_commit_bytes -= reserved_bytes;
+}
+
+size_t RuntimeState::coordinator_thrift_message_limit() const {
+    int32_t effective_thrift_limit = std::max(config::thrift_max_message_size, 0);
+    if (_query_options.__isset.coordinator_thrift_max_message_size &&
+        _query_options.coordinator_thrift_max_message_size > 0) {
+        // An older FE omits this field; otherwise the receiver's smaller limit is authoritative.
+        effective_thrift_limit = std::min(effective_thrift_limit,
+                                          _query_options.coordinator_thrift_max_message_size);
+    }
+    return static_cast<size_t>(effective_thrift_limit);
+}
+
+void RuntimeState::append_external_file_commit_data(TReportExecStatusParams* params,
+                                                    bool final_report) const {
+    if (!final_report) {
+        // Ownership-bearing commit vectors must only appear in the final report that transfers them.
+        return;
+    }
+    if (auto updates = hive_partition_updates(); !updates.empty()) {
+        params->__isset.hive_partition_updates = true;
+        params->hive_partition_updates.insert(params->hive_partition_updates.end(), updates.begin(),
+                                              updates.end());
+    }
+    append_iceberg_commit_datas(&params->iceberg_commit_datas);
+    if (!params->iceberg_commit_datas.empty()) {
+        params->__isset.iceberg_commit_datas = true;
+    }
+    if (auto commit_datas = mc_commit_datas(); !commit_datas.empty()) {
+        params->__isset.mc_commit_datas = true;
+        params->mc_commit_datas.insert(params->mc_commit_datas.end(), commit_datas.begin(),
+                                       commit_datas.end());
+    }
+    append_paimon_commit_messages(&params->paimon_commit_messages);
+    if (!params->paimon_commit_messages.empty()) {
+        params->__isset.paimon_commit_messages = true;
+    }
+}
+
+void RuntimeState::add_rejected_external_file_report_cleanup(std::function<void()> cleanup) {
+    std::lock_guard lock(_external_file_report_state->mutex);
+    _external_file_report_state->rejected_report_cleanups.emplace_back(std::move(cleanup));
+}
+
+void RuntimeState::finalize_external_file_report_cleanup(ExternalFileReportOutcome outcome) {
+    std::vector<std::function<void()>> cleanups;
+    {
+        std::lock_guard lock(_external_file_report_state->mutex);
+        if (outcome == ExternalFileReportOutcome::ACKNOWLEDGED) {
+            _external_file_report_state->rejected_report_cleanups.clear();
+            return;
+        }
+        if (outcome == ExternalFileReportOutcome::AMBIGUOUS) {
+            // Once an ACK can have been lost, a later rejection cannot prove FE never accepted the files.
+            _external_file_report_state->ownership_may_have_transferred = true;
+            return;
+        }
+        if (_external_file_report_state->ownership_may_have_transferred) {
+            return;
+        }
+        cleanups.swap(_external_file_report_state->rejected_report_cleanups);
+    }
+    for (auto& cleanup : cleanups) {
+        cleanup();
+    }
+}
+
+RuntimeState::RuntimeState(const TPlanFragmentExecParams& fragment_exec_params,
+                           const TQueryOptions& query_options, const TQueryGlobals& query_globals,
+                           ExecEnv* exec_env, QueryContext* ctx,
+                           const std::shared_ptr<MemTrackerLimiter>& query_mem_tracker)
+        : _profile("Fragment " + print_id(fragment_exec_params.fragment_instance_id)),
+          _load_channel_profile("<unnamed>"),
+          _obj_pool(new ObjectPool()),
+          _query_id(fragment_exec_params.query_id),
+          _query_ctx(ctx) {
+    Status status =
+            init(fragment_exec_params.fragment_instance_id, query_options, query_globals, exec_env);
+    DORIS_CHECK(status.ok()) << status;
+    _query_mem_tracker = query_mem_tracker;
+    DCHECK(_query_mem_tracker != nullptr);
+}
+
+RuntimeState::RuntimeState(const TUniqueId& instance_id, const TUniqueId& query_id,
+                           int32_t fragment_id, const TQueryOptions& query_options,
+                           const TQueryGlobals& query_globals, ExecEnv* exec_env, QueryContext* ctx)
+        : _profile("Fragment " + print_id(instance_id)),
+          _load_channel_profile("<unnamed>"),
+          _obj_pool(new ObjectPool()),
+          _query_id(query_id),
+          _fragment_id(fragment_id),
+          _query_ctx(ctx) {
+    Status status = init(instance_id, query_options, query_globals, exec_env);
+    DORIS_CHECK(status.ok()) << status;
+    _query_mem_tracker = ctx->query_mem_tracker();
+}
+
+RuntimeState::RuntimeState(const TUniqueId& query_id, int32_t fragment_id,
+                           const TQueryOptions& query_options, const TQueryGlobals& query_globals,
+                           ExecEnv* exec_env, QueryContext* ctx)
+        : _profile(fmt::format("PipelineX(fragment_id={})", fragment_id)),
+          _load_channel_profile("<unnamed>"),
+          _obj_pool(new ObjectPool()),
+          _query_id(query_id),
+          _fragment_id(fragment_id),
+          _query_ctx(ctx) {
+    // TODO: do we really need instance id?
+    Status status = init(TUniqueId(), query_options, query_globals, exec_env);
+    DORIS_CHECK(status.ok()) << status;
+    _query_mem_tracker = ctx->query_mem_tracker();
+}
+
+RuntimeState::RuntimeState(const TUniqueId& query_id, int32_t fragment_id,
+                           const TQueryOptions& query_options, const TQueryGlobals& query_globals,
+                           ExecEnv* exec_env,
+                           const std::shared_ptr<MemTrackerLimiter>& query_mem_tracker)
+        : _profile(fmt::format("PipelineX(fragment_id={})", fragment_id)),
+          _load_channel_profile("<unnamed>"),
+          _obj_pool(new ObjectPool()),
+          _query_id(query_id),
+          _fragment_id(fragment_id) {
+    Status status = init(TUniqueId(), query_options, query_globals, exec_env);
+    DORIS_CHECK(status.ok()) << status;
+    _query_mem_tracker = query_mem_tracker;
+    DCHECK(_query_mem_tracker != nullptr);
+}
+
+RuntimeState::RuntimeState(const TQueryOptions& query_options, const TQueryGlobals& query_globals)
+        : _profile("<unnamed>"), _load_channel_profile("<unnamed>"), _obj_pool(new ObjectPool()) {
+    Status status = init(TUniqueId(), query_options, query_globals, nullptr);
+    _exec_env = ExecEnv::GetInstance();
+    init_mem_trackers("<unnamed>");
+    DORIS_CHECK(status.ok()) << status;
+}
+
+RuntimeState::RuntimeState()
+        : _profile("<unnamed>"), _load_channel_profile("<unnamed>"), _obj_pool(new ObjectPool()) {
+    _query_options.batch_size = DEFAULT_BATCH_SIZE;
+    _query_options.be_exec_version = BeExecVersionManager::get_newest_version();
+    _timezone = TimezoneUtils::default_time_zone;
+    DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj));
+    _exec_env = ExecEnv::GetInstance();
+    init_mem_trackers("<unnamed>");
 }
 
 RuntimeState::~RuntimeState() {
-    _block_mgr.reset();
-    _block_mgr2.reset();
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_query_mem_tracker);
     // close error log file
     if (_error_log_file != nullptr && _error_log_file->is_open()) {
         _error_log_file->close();
-        delete _error_log_file;
-        _error_log_file = nullptr;
     }
-
-    if (_error_hub != nullptr) {
-        _error_hub->close();
-    }
-
-    // Release the reservation, which should be unused at the point.
-    if (_instance_buffer_reservation != nullptr) {
-        _instance_buffer_reservation->Close();
-    }
-
-    if (_initial_reservations != nullptr) { 
-        _initial_reservations->ReleaseResources();
-    }
-    
-    if (_buffer_reservation != nullptr) {
-        _buffer_reservation->Close();
-    }
-
-    if (_exec_env != nullptr && _exec_env->thread_mgr() != nullptr) {
-        _exec_env->thread_mgr()->unregister_pool(_resource_pool);
-    }
-
-#ifndef BE_TEST
-    // _query_mem_tracker must be valid as long as _instance_mem_tracker is so
-    // delete _instance_mem_tracker first.
-    // LogUsage() walks the MemTracker tree top-down when the memory limit is exceeded.
-    // Break the link between the instance_mem_tracker and its parent (_query_mem_tracker)
-    // before the _instance_mem_tracker and its children are destroyed.
-    if (_instance_mem_tracker.get() != NULL) {
-        // May be NULL if InitMemTrackers() is not called, for example from tests.
-        _instance_mem_tracker->unregister_from_parent();
-        _instance_mem_tracker->close();
-    }
-
-    _instance_mem_tracker.reset();
-   
-    if (_query_mem_tracker.get() != NULL) {
-        _query_mem_tracker->unregister_from_parent();
-        _query_mem_tracker->close();
-    }
-    _query_mem_tracker.reset();
-#endif
+    // Local states use profiles and other objects allocated in _obj_pool, also in their
+    // destructors (e.g. a spill writer closing its last part): release them first, in the order
+    // the members would be destroyed.
+    _sink_local_state.reset();
+    _op_id_to_local_state.clear();
+    _obj_pool->clear();
 }
 
-Status RuntimeState::init(
-    const TUniqueId& fragment_instance_id, const TQueryOptions& query_options,
-    const TQueryGlobals&  query_globals, ExecEnv* exec_env) {
+const std::set<int>& RuntimeState::get_deregister_runtime_filter() const {
+    return _registered_runtime_filter_ids;
+}
+
+void RuntimeState::merge_register_runtime_filter(const std::set<int>& runtime_filter_ids) {
+    _registered_runtime_filter_ids.insert(runtime_filter_ids.begin(), runtime_filter_ids.end());
+}
+
+Status RuntimeState::init(const TUniqueId& fragment_instance_id, const TQueryOptions& query_options,
+                          const TQueryGlobals& query_globals, ExecEnv* exec_env) {
     _fragment_instance_id = fragment_instance_id;
     _query_options = query_options;
-    if (query_globals.__isset.time_zone) {
+    _lc_time_names = query_globals.lc_time_names;
+    if (query_globals.__isset.time_zone && query_globals.__isset.nano_seconds) {
         _timezone = query_globals.time_zone;
         _timestamp_ms = query_globals.timestamp_ms;
+        _nano_seconds = query_globals.nano_seconds;
+    } else if (query_globals.__isset.time_zone) {
+        _timezone = query_globals.time_zone;
+        _timestamp_ms = query_globals.timestamp_ms;
+        _nano_seconds = 0;
     } else if (!query_globals.now_string.empty()) {
-        _timezone = TimezoneDatabase::default_time_zone;
-        DateTimeValue dt;
-        dt.from_date_str(query_globals.now_string.c_str(), query_globals.now_string.size());
+        _timezone = TimezoneUtils::default_time_zone;
+        VecDateTimeValue dt;
+        CastParameters params;
+        DORIS_CHECK((CastToDateOrDatetime::from_string_strict_mode<DatelikeParseMode::STRICT,
+                                                                   DatelikeTargetType::DATE_TIME>(
+                {query_globals.now_string.c_str(), query_globals.now_string.size()}, dt, nullptr,
+                params)));
         int64_t timestamp;
         dt.unix_timestamp(&timestamp, _timezone);
         _timestamp_ms = timestamp * 1000;
+        _nano_seconds = 0;
     } else {
         //Unit test may set into here
-        _timezone = TimezoneDatabase::default_time_zone;
+        _timezone = TimezoneUtils::default_time_zone;
         _timestamp_ms = 0;
+        _nano_seconds = 0;
     }
+    if (!TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj)) {
+        return Status::InvalidArgument("Invalid timezone: {}", _timezone);
+    }
+
+    if (query_globals.__isset.load_zero_tolerance) {
+        _load_zero_tolerance = query_globals.load_zero_tolerance;
+    }
+
     _exec_env = exec_env;
 
     if (_query_options.max_errors <= 0) {
@@ -210,120 +386,34 @@ Status RuntimeState::init(
         _query_options.batch_size = DEFAULT_BATCH_SIZE;
     }
 
-    // Register with the thread mgr
-    if (exec_env != NULL) {
-        _resource_pool = exec_env->thread_mgr()->register_pool();
-        DCHECK(_resource_pool != NULL);
-    }
     _db_name = "insert_stmt";
     _import_label = print_id(fragment_instance_id);
 
-    return Status::OK();
-}
-
-Status RuntimeState::init_mem_trackers(const TUniqueId& query_id) {
-    bool has_query_mem_tracker = _query_options.__isset.mem_limit && (_query_options.mem_limit > 0);
-    int64_t bytes_limit = has_query_mem_tracker ? _query_options.mem_limit : -1;
-    // we do not use global query-map  for now, to avoid mem-exceeded different fragments
-    // running on the same machine.
-    // TODO(lingbin): open it later. note that open with BufferedBlcokMgr's BlockMgrsMap
-    // at the same time.
-
-    // _query_mem_tracker = MemTracker::get_query_mem_tracker(
-    //         query_id, bytes_limit, _exec_env->process_mem_tracker());
-
-    auto mem_tracker_counter = ADD_COUNTER(&_profile, "MemoryLimit", TUnit::BYTES);
-    mem_tracker_counter->set(bytes_limit);
-
-    _query_mem_tracker.reset(
-            new MemTracker(bytes_limit, runtime_profile()->name(), _exec_env->process_mem_tracker()));
-    _instance_mem_tracker.reset(
-            new MemTracker(&_profile, -1, runtime_profile()->name(), _query_mem_tracker.get()));
-
-    /*
-    // TODO: this is a stopgap until we implement ExprContext
-    _udf_mem_tracker.reset(
-        new MemTracker(-1, "UDFs", _instance_mem_tracker.get()));
-    _udf_pool.reset(new MemPool(_udf_mem_tracker.get()));
-    */
-    // _udf_pool.reset(new MemPool(_instance_mem_tracker.get()));
-
-    RETURN_IF_ERROR(init_buffer_poolstate());
-
-    _initial_reservations = _obj_pool->add(new InitialReservations(_obj_pool.get(),
-                      _buffer_reservation, _query_mem_tracker.get(), 
-                      _query_options.initial_reservation_total_claims));
-    RETURN_IF_ERROR(
-        _initial_reservations->Init(_query_id, min_reservation()));
-    DCHECK_EQ(0, _initial_reservation_refcnt.load());
-
-    if (_instance_buffer_reservation != nullptr) {
-        _instance_buffer_reservation->InitChildTracker(&_profile,
-            _buffer_reservation, _instance_mem_tracker.get(),
-            std::numeric_limits<int64_t>::max());
-    } 
+    _profile_level = query_options.__isset.profile_level ? query_options.profile_level : 2;
 
     return Status::OK();
 }
 
-Status RuntimeState::init_instance_mem_tracker() {
-    _instance_mem_tracker.reset(new MemTracker(-1));
-    return Status::OK();
+std::weak_ptr<QueryContext> RuntimeState::get_query_ctx_weak() {
+    return _exec_env->fragment_mgr()->get_query_ctx(_query_ctx->query_id());
 }
 
-Status RuntimeState::init_buffer_poolstate() {
-  ExecEnv* exec_env = ExecEnv::GetInstance();
-  int64_t mem_limit = _query_mem_tracker->lowest_limit();
-  int64_t max_reservation;
-  if (query_options().__isset.buffer_pool_limit
-      && query_options().buffer_pool_limit > 0) {
-    max_reservation = query_options().buffer_pool_limit;
-  } else if (mem_limit == -1) {
-    // No query mem limit. The process-wide reservation limit is the only limit on
-    // reservations.
-    max_reservation = std::numeric_limits<int64_t>::max();
-  } else {
-    DCHECK_GE(mem_limit, 0);
-    max_reservation = ReservationUtil::GetReservationLimitFromMemLimit(mem_limit);
-  }
-
-  VLOG_QUERY << "Buffer pool limit for " << print_id(_query_id) << ": " << max_reservation;
-
-  _buffer_reservation = _obj_pool->add(new ReservationTracker);
-  _buffer_reservation->InitChildTracker(
-      NULL, exec_env->buffer_reservation(), _query_mem_tracker.get(), max_reservation);
-  
-  return Status::OK();
+void RuntimeState::init_mem_trackers(const std::string& name, const TUniqueId& id) {
+    _query_mem_tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::OTHER, fmt::format("{}#Id={}", name, print_id(id)));
 }
 
-Status RuntimeState::create_block_mgr() {
-    DCHECK(_block_mgr.get() == NULL);
-    DCHECK(_block_mgr2.get() == NULL);
-
-    RETURN_IF_ERROR(BufferedBlockMgr::create(this, config::sorter_block_size, &_block_mgr));
-
-    int64_t block_mgr_limit = _query_mem_tracker->limit();
-    if (block_mgr_limit < 0) {
-        block_mgr_limit = std::numeric_limits<int64_t>::max();
-    }
-    RETURN_IF_ERROR(BufferedBlockMgr2::create(this, _query_mem_tracker.get(),
-            runtime_profile(), _exec_env->tmp_file_mgr(),
-            block_mgr_limit, _exec_env->disk_io_mgr()->max_read_buffer_size(), &_block_mgr2));
-    return Status::OK();
+std::shared_ptr<MemTrackerLimiter> RuntimeState::query_mem_tracker() const {
+    CHECK(_query_mem_tracker != nullptr);
+    return _query_mem_tracker;
 }
 
-bool RuntimeState::error_log_is_empty() {
-    boost::lock_guard<boost::mutex> l(_error_log_lock);
-    return (_error_log.size() > 0);
-}
-
-std::string RuntimeState::error_log() {
-    boost::lock_guard<boost::mutex> l(_error_log_lock);
-    return boost::algorithm::join(_error_log, "\n");
+WorkloadGroupPtr RuntimeState::workload_group() {
+    return _query_ctx->workload_group();
 }
 
 bool RuntimeState::log_error(const std::string& error) {
-    boost::lock_guard<boost::mutex> l(_error_log_lock);
+    std::lock_guard<std::mutex> l(_error_log_lock);
 
     if (_error_log.size() < _query_options.max_errors) {
         _error_log.push_back(error);
@@ -333,194 +423,313 @@ bool RuntimeState::log_error(const std::string& error) {
     return false;
 }
 
-void RuntimeState::log_error(const Status& status) {
-    if (status.ok()) {
-        return;
-    }
-
-    log_error(status.get_error_msg());
-}
-
 void RuntimeState::get_unreported_errors(std::vector<std::string>* new_errors) {
-    boost::lock_guard<boost::mutex> l(_error_log_lock);
+    std::lock_guard<std::mutex> l(_error_log_lock);
 
     if (_unreported_error_idx < _error_log.size()) {
         new_errors->assign(_error_log.begin() + _unreported_error_idx, _error_log.end());
-        _unreported_error_idx = _error_log.size();
+        _unreported_error_idx = (int)_error_log.size();
     }
 }
 
-Status RuntimeState::set_mem_limit_exceeded(
-        MemTracker* tracker,
-        int64_t failed_allocation_size,
-        const std::string* msg) {
-    DCHECK_GE(failed_allocation_size, 0);
-    {
-        boost::lock_guard<boost::mutex> l(_process_status_lock);
-        if (_process_status.ok()) {
-            if (msg != nullptr) {
-                _process_status = Status::MemoryLimitExceeded(*msg);
-            } else {
-                _process_status = Status::MemoryLimitExceeded("Memory limit exceeded");
-            }
-        } else {
-            return _process_status;
+bool RuntimeState::is_cancelled() const {
+    // Maybe we should just return _is_cancelled.load()
+    return !_exec_status.ok() || (_query_ctx && _query_ctx->is_cancelled());
+}
+
+Status RuntimeState::cancel_reason() const {
+    if (!_exec_status.ok()) {
+        return _exec_status.status();
+    }
+
+    if (_query_ctx) {
+        return _query_ctx->exec_status();
+    }
+
+    return Status::Cancelled("Query cancelled");
+}
+
+const int64_t MAX_ERROR_NUM = 50;
+
+Status RuntimeState::create_error_log_file() {
+    if (config::save_load_error_log_to_s3 && config::is_cloud_mode()) {
+        _error_log_fs = std::dynamic_pointer_cast<io::ObjStorageFileSystem>(
+                ExecEnv::GetInstance()->storage_engine().to_cloud().latest_fs());
+        if (_error_log_fs) {
+            std::stringstream ss;
+            // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_basic_err_packet.html
+            // shorten the path as much as possible to prevent the length of the presigned URL from
+            // exceeding the MySQL error packet size limit
+            ss << "error_log/" << std::hex << _fragment_instance_id.lo;
+            _s3_error_log_file_path = ss.str();
         }
     }
 
-    DCHECK(_query_mem_tracker.get() != NULL);
-    std::stringstream ss;
-    ss << "Memory Limit Exceeded\n";
-    if (failed_allocation_size != 0) {
-        DCHECK(tracker != NULL);
-        ss << "  " << tracker->label() << " could not allocate "
-            << PrettyPrinter::print(failed_allocation_size, TUnit::BYTES)
-            << " without exceeding limit." << std::endl;
-    }
-
-    // if (_exec_env->process_mem_tracker()->LimitExceeded()) {
-    //     ss << _exec_env->process_mem_tracker()->LogUsage();
-    // } else {
-    //     ss << _query_mem_tracker->LogUsage();
-    // }
-    // log_error(ErrorMsg(TErrorCode::GENERAL, ss.str()));
-    log_error(ss.str());
-    // Add warning about missing stats except for compute stats child queries.
-    // if (!query_ctx().__isset.parent_query_id &&
-    //         query_ctx().__isset.tables_missing_stats &&
-    //         !query_ctx().tables_missing_stats.empty()) {
-    //     LogError(ErrorMsg(TErrorCode::GENERAL,
-    //                 GetTablesMissingStatsWarning(query_ctx().tables_missing_stats)));
-    // }
-    DCHECK(_process_status.is_mem_limit_exceeded());
-    return _process_status;
-}
-
-Status RuntimeState::check_query_state(const std::string& msg) {
-    // TODO: it would be nice if this also checked for cancellation, but doing so breaks
-    // cases where we use Status::Cancelled("Cancelled") to indicate that the limit was reached.
-    RETURN_IF_LIMIT_EXCEEDED(this, msg);
-    return query_status();
-}
-
-const std::string ERROR_FILE_NAME = "error_log";
-const int64_t MAX_ERROR_NUM = 50;
-
-Status RuntimeState::create_load_dir() {
-    if (!_load_dir.empty()) {
-        return Status::OK();
-    }
-    RETURN_IF_ERROR(_exec_env->load_path_mgr()->allocate_dir(
-            _db_name, _import_label, &_load_dir));
-    _load_dir += "/output";
-    return FileUtils::create_dir(_load_dir);
-}
-
-Status RuntimeState::create_error_log_file() {
-    // Make sure that load dir exists.
-    // create_load_dir();
-
-    _exec_env->load_path_mgr()->get_load_error_file_name(
-            _db_name, _import_label, _fragment_instance_id, &_error_log_file_path);
-    // std::stringstream ss;
-    // ss << load_dir() << "/" << ERROR_FILE_NAME
-    //     << "_" << std::hex << fragment_instance_id().hi
-    //     << "_" << fragment_instance_id().lo;
-    // _error_log_file_path = ss.str();
-    std::string error_log_absolute_path
-        = _exec_env->load_path_mgr()->get_load_error_absolute_path(_error_log_file_path);
-    _error_log_file = new std::ofstream(error_log_absolute_path, std::ifstream::out);
+    static_cast<void>(_exec_env->load_path_mgr()->get_load_error_file_name(
+            _db_name, _import_label, _fragment_instance_id, &_error_log_file_path));
+    std::string error_log_absolute_path =
+            _exec_env->load_path_mgr()->get_load_error_absolute_path(_error_log_file_path);
+    _error_log_file = std::make_unique<std::ofstream>(error_log_absolute_path, std::ifstream::out);
     if (!_error_log_file->is_open()) {
         std::stringstream error_msg;
         error_msg << "Fail to open error file: [" << _error_log_file_path << "].";
         LOG(WARNING) << error_msg.str();
         return Status::InternalError(error_msg.str());
     }
-    VLOG_ROW << "create error log file: " << _error_log_file_path;
+    LOG(INFO) << "create error log file: " << _error_log_file_path
+              << ", query id: " << print_id(_query_id)
+              << ", fragment instance id: " << print_id(_fragment_instance_id);
 
     return Status::OK();
 }
 
-void RuntimeState::append_error_msg_to_file(
-        const std::string& line,
-        const std::string& error_msg,
-        bool is_summary) {
-    if (_query_options.query_type != TQueryType::LOAD) {
-        return;
+Status RuntimeState::append_error_msg_to_file(std::function<std::string()> line,
+                                              std::function<std::string()> error_msg) {
+    if (query_type() != TQueryType::LOAD) {
+        return Status::OK();
     }
-    // If file havn't been opened, open it here
+
+    const auto error_limit_status = [this]() -> Status {
+        if (_load_zero_tolerance) {
+            return Status::DataQualityError(
+                    "Encountered unqualified data, stop processing. Please check if the source "
+                    "data matches the schema, and consider disabling strict mode or increasing "
+                    "max_filter_ratio.");
+        }
+        return Status::OK();
+    };
+    if (_num_print_error_rows.load(std::memory_order_relaxed) > MAX_ERROR_NUM) {
+        return error_limit_status();
+    }
+
+    std::lock_guard<std::mutex> l(_load_error_log_lock);
+    // If file haven't been opened, open it here
     if (_error_log_file == nullptr) {
         Status status = create_error_log_file();
         if (!status.ok()) {
-            LOG(WARNING) << "Create error file log failed. because: " << status.get_error_msg();
+            LOG(WARNING) << "Create error file log failed. because: " << status;
             if (_error_log_file != nullptr) {
                 _error_log_file->close();
-                delete _error_log_file;
-                _error_log_file = nullptr;
             }
-            return;
+            return status;
+        }
+        // record the first error message if the file is just created
+        _first_error_msg = error_msg() + ". Src line: " + line();
+        LOG(INFO) << "The first error message: " << _first_error_msg;
+    }
+    // If num of printed error row exceeds the limit, don't add error messages to error log file any more
+    if (_num_print_error_rows.fetch_add(1, std::memory_order_relaxed) > MAX_ERROR_NUM) {
+        return error_limit_status();
+    }
+
+    fmt::memory_buffer out;
+    // Note: export reason first in case src line too long and be truncated.
+    fmt::format_to(out, "Reason: {}. src line [{}]; ", error_msg(), line());
+
+    size_t error_row_size = out.size();
+    if (error_row_size > 0) {
+        if (error_row_size > config::load_error_log_limit_bytes) {
+            fmt::memory_buffer limit_byte_out;
+            limit_byte_out.append(out.data(), out.data() + config::load_error_log_limit_bytes);
+            (*_error_log_file) << fmt::to_string(limit_byte_out) + "error log is too long"
+                               << std::endl;
+        } else {
+            (*_error_log_file) << fmt::to_string(out) << std::endl;
         }
     }
 
-    // if num of printed error row exceeds the limit, and this is not a summary message,
-    // return
-    if (_num_print_error_rows.fetch_add(1, std::memory_order_relaxed) > MAX_ERROR_NUM
-            && !is_summary) {
-        return;
+    return Status::OK();
+}
+
+std::string RuntimeState::get_first_error_msg() const {
+    std::lock_guard<std::mutex> l(_load_error_log_lock);
+    return _first_error_msg;
+}
+
+std::string RuntimeState::get_error_log_file_path() {
+    std::lock_guard<std::mutex> s3_lock(_s3_error_log_file_lock);
+    std::shared_ptr<io::ObjStorageFileSystem> error_log_fs;
+    std::string local_error_log_file_path;
+    std::string remote_error_log_file_path;
+    {
+        std::lock_guard<std::mutex> load_lock(_load_error_log_lock);
+        DBUG_EXECUTE_IF("RuntimeState::get_error_log_file_path.block", {
+            if (!_error_log_file_path.empty()) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        });
+        if (!_error_log_fs || !_error_log_file || !_error_log_file->is_open()) {
+            return _error_log_file_path;
+        }
+
+        // close error log file
+        _error_log_file->close();
+        error_log_fs = _error_log_fs;
+        local_error_log_file_path = _error_log_file_path;
+        remote_error_log_file_path = _s3_error_log_file_path;
     }
 
-    std::stringstream out;
-    if (is_summary) {
-        out << "Summary: ";
-        out << error_msg;
-    } else {
-        if (_error_row_number < MAX_ERROR_NUM) {
-            // Note: export reason first in case src line too long and be truncated.
-            out << "Reason: " << error_msg;
-            out << ". src line: [" << line << "]; ";
-        } else if (_error_row_number == MAX_ERROR_NUM) {
-            out << "TOO MUCH ERROR! already reach " << MAX_ERROR_NUM << "."
-                    << " no more show next error.";
+    std::string error_log_absolute_path =
+            _exec_env->load_path_mgr()->get_load_error_absolute_path(local_error_log_file_path);
+    // upload error log file to s3
+    Status st = error_log_fs->upload(error_log_absolute_path, remote_error_log_file_path);
+    if (!st.ok()) {
+        // upload failed and return local error log file path
+        LOG(WARNING) << "Fail to upload error file to s3, error_log_file_path="
+                     << local_error_log_file_path << ", error=" << st;
+        return local_error_log_file_path;
+    }
+    // expiration must be less than a week (in seconds) for presigned url
+    static const unsigned EXPIRATION_SECONDS = 7 * 24 * 60 * 60 - 1;
+    // Use public or private endpoint based on configuration
+    auto presigned_url =
+            error_log_fs->generate_presigned_url(remote_error_log_file_path, EXPIRATION_SECONDS,
+                                                 config::use_public_endpoint_for_error_log);
+    if (presigned_url.empty()) {
+        LOG(WARNING) << "Fail to generate presigned URL for S3 error log; retain local path "
+                     << local_error_log_file_path;
+        return local_error_log_file_path;
+    }
+    std::lock_guard<std::mutex> load_lock(_load_error_log_lock);
+    _error_log_file_path = std::move(presigned_url);
+    return _error_log_file_path;
+}
+
+void RuntimeState::resize_op_id_to_local_state(int operator_size) {
+    _op_id_to_local_state.resize(-operator_size);
+}
+
+void RuntimeState::emplace_local_state(int id,
+                                       std::unique_ptr<doris::PipelineXLocalStateBase> state) {
+    id = -id;
+    DCHECK_LT(id, _op_id_to_local_state.size())
+            << state->parent()->get_name() << " node id = " << state->parent()->node_id();
+    DCHECK(!_op_id_to_local_state[id]);
+    _op_id_to_local_state[id] = std::move(state);
+}
+
+doris::PipelineXLocalStateBase* RuntimeState::get_local_state(int id) {
+    DCHECK_GT(_op_id_to_local_state.size(), -id);
+    return _op_id_to_local_state[-id].get();
+}
+
+Result<RuntimeState::LocalState*> RuntimeState::get_local_state_result(int id) {
+    id = -id;
+    if (id >= _op_id_to_local_state.size()) {
+        return ResultError(Status::InternalError("get_local_state out of range size:{} , id:{}",
+                                                 _op_id_to_local_state.size(), id));
+    }
+    if (!_op_id_to_local_state[id]) {
+        return ResultError(Status::InternalError("get_local_state id:{} is null", id));
+    }
+    return _op_id_to_local_state[id].get();
+};
+
+void RuntimeState::emplace_sink_local_state(
+        int id, std::unique_ptr<doris::PipelineXSinkLocalStateBase> state) {
+    DCHECK(!_sink_local_state) << " id=" << id << " state: " << state->debug_string(0);
+    _sink_local_state = std::move(state);
+}
+
+doris::PipelineXSinkLocalStateBase* RuntimeState::get_sink_local_state() {
+    return _sink_local_state.get();
+}
+
+Result<RuntimeState::SinkLocalState*> RuntimeState::get_sink_local_state_result() {
+    if (!_sink_local_state) {
+        return ResultError(Status::InternalError("_op_id_to_sink_local_state not exist"));
+    }
+    return _sink_local_state.get();
+}
+
+bool RuntimeState::enable_page_cache() const {
+    return !config::disable_storage_page_cache &&
+           (_query_options.__isset.enable_page_cache && _query_options.enable_page_cache);
+}
+
+RuntimeFilterMgr* RuntimeState::global_runtime_filter_mgr() {
+    return _query_ctx->runtime_filter_mgr();
+}
+
+Status RuntimeState::register_producer_runtime_filter(
+        const TRuntimeFilterDesc& desc, std::shared_ptr<RuntimeFilterProducer>* producer_filter) {
+    _registered_runtime_filter_ids.insert(desc.filter_id);
+    // Producers are created by local runtime filter mgr and shared by global runtime filter manager.
+    // When RF is published, consumers in both global and local RF mgr will be found.
+    RETURN_IF_ERROR(local_runtime_filter_mgr()->register_producer_filter(_query_ctx, desc,
+                                                                         producer_filter));
+    // Stamp the producer with the current recursive CTE stage so that outgoing merge RPCs
+    // carry the correct round number and stale messages from old rounds are discarded.
+    // PFC must still be alive: this runs inside a pipeline task, so the execution context
+    // cannot have expired yet.
+    // In unit-test scenarios the task execution context is never set (no PipelineFragmentContext
+    // exists), so skip the stage stamping — the default stage (0) is correct.
+    if (task_execution_context_inited()) {
+        auto pfc = std::static_pointer_cast<PipelineFragmentContext>(
+                get_task_execution_context().lock());
+        DORIS_CHECK(pfc);
+        (*producer_filter)->set_stage(pfc->rec_cte_stage());
+    }
+    RETURN_IF_ERROR(global_runtime_filter_mgr()->register_local_merge_producer_filter(
+            _query_ctx, desc, *producer_filter));
+    return Status::OK();
+}
+
+Status RuntimeState::register_consumer_runtime_filter(
+        const TRuntimeFilterDesc& desc, bool need_local_merge, int node_id,
+        std::shared_ptr<RuntimeFilterConsumer>* consumer_filter) {
+    _registered_runtime_filter_ids.insert(desc.filter_id);
+    bool need_merge = desc.has_remote_targets || need_local_merge ||
+                      (desc.__isset.force_local_merge && desc.force_local_merge);
+    RuntimeFilterMgr* mgr = need_merge ? global_runtime_filter_mgr() : local_runtime_filter_mgr();
+    // A late RPC must never see a newly registered recursive consumer at stage zero.
+    uint32_t stage = 0;
+    if (task_execution_context_inited()) {
+        auto pfc = std::static_pointer_cast<PipelineFragmentContext>(
+                get_task_execution_context().lock());
+        DORIS_CHECK(pfc);
+        stage = pfc->rec_cte_stage();
+    }
+    return mgr->register_consumer_filter(this, desc, node_id, consumer_filter, stage);
+}
+
+bool RuntimeState::is_nereids() const {
+    return _query_ctx->is_nereids();
+}
+
+std::vector<std::shared_ptr<RuntimeProfile>> RuntimeState::pipeline_id_to_profile() {
+    std::shared_lock lc(_pipeline_profile_lock);
+    return _pipeline_id_to_profile;
+}
+
+std::vector<std::shared_ptr<RuntimeProfile>> RuntimeState::build_pipeline_profile(
+        std::size_t pipeline_size) {
+    std::unique_lock lc(_pipeline_profile_lock);
+    if (!_pipeline_id_to_profile.empty()) {
+        return _pipeline_id_to_profile;
+    }
+    _pipeline_id_to_profile.resize(pipeline_size);
+    {
+        size_t pip_idx = 0;
+        for (auto& pipeline_profile : _pipeline_id_to_profile) {
+            pipeline_profile =
+                    std::make_shared<RuntimeProfile>(fmt::format("Pipeline(id={})", pip_idx));
+            pip_idx++;
         }
     }
-
-    if (!out.str().empty()) {
-        (*_error_log_file) << out.str() << std::endl;
-        export_load_error(out.str());
-    }
+    return _pipeline_id_to_profile;
 }
 
-const int64_t HUB_MAX_ERROR_NUM = 10;
-
-void RuntimeState::export_load_error(const std::string& err_msg) {
-    if (_error_hub == nullptr) {
-        if (_load_error_hub_info == nullptr) {
-            return;
-        }
-        LoadErrorHub::create_hub(_exec_env, _load_error_hub_info.get(),
-                _error_log_file_path, &_error_hub);
+bool RuntimeState::low_memory_mode() const {
+#ifdef BE_TEST
+    if (!_query_ctx) {
+        return false;
     }
-
-    if (_error_row_number <= HUB_MAX_ERROR_NUM) {
-        LoadErrorHub::ErrorMsg err(_load_job_id, err_msg);
-        // TODO(lingbin): think if should check return value?
-        _error_hub->export_error(err);
-    }
+#endif
+    return _query_ctx->low_memory_mode();
 }
 
-// TODO chenhao , check scratch_limit, disable_spilling and file_group
-// before spillng
-Status RuntimeState::StartSpilling(MemTracker* mem_tracker) {
-    return Status::InternalError("Mem limit exceeded.");
+void RuntimeState::set_id_file_map() {
+    _id_file_map = _exec_env->get_id_manager()->add_id_file_map(_query_id, execution_timeout());
 }
-
-int64_t RuntimeState::get_load_mem_limit() {
-    if (_query_options.__isset.load_mem_limit && _query_options.load_mem_limit > 0) {
-        return  _query_options.load_mem_limit;
-    } else {
-        return _query_mem_tracker->limit();
-    }
-}
-
 } // end namespace doris
-
