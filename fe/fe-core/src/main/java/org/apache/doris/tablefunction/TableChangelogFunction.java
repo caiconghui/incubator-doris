@@ -17,6 +17,9 @@
 
 package org.apache.doris.tablefunction;
 
+import org.apache.doris.analysis.BaseTableRef;
+import org.apache.doris.analysis.TableName;
+import org.apache.doris.analysis.TableRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
@@ -159,6 +162,9 @@ public class TableChangelogFunction extends TableValuedFunctionIf {
     public ScanNode getScanNode(PlanNodeId id, TupleDescriptor desc, SessionVariable sv) {
         // Replace tvf FunctionGenTable with the changelog OlapTable wrapper.
         desc.setTable(changelogTableWrapper);
+        // OlapScanNode reads the partition names from the table ref, same as Nereids PhysicalPlanTranslator.
+        TableName emptyName = new TableName(null, "", "");
+        desc.setRef(new BaseTableRef(new TableRef(emptyName, null, null), changelogTableWrapper, emptyName));
         OlapScanNode olapScanNode = new OlapScanNode(id, desc, "OlapScanNode",
                 ScanContext.builder().clusterName(sv.resolveCloudClusterName()).build());
         olapScanNode.setSelectedIndexInfo(changelogTableWrapper.getBaseIndexId(), true, "changelog read");
