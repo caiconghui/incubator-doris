@@ -24,9 +24,7 @@ suite("load"){
 
     sql """ DROP TABLE IF EXISTS $tableName """
 
-    scriptDir = new File(getClass().protectionDomain.codeSource.location.path).parent
-
-    sql new File("""${scriptDir}/ddl/${tableName}.sql""").text
+    sql new File("""${context.file.parent}/ddl/${tableName}.sql""").text
 
     for (String sourceFile in sourceFiles) {
         streamLoad {
@@ -60,7 +58,7 @@ suite("load"){
                 log.info("Stream load result: ${result}".toString())
                     def json = parseJson(result)
                     assertEquals("success", json.Status.toLowerCase())
-                    // assertEquals(json.NumberTotalRows, json.NumberLoadedRows)
+                    assertEquals(json.NumberTotalRows, json.NumberLoadedRows)
                     assertTrue(json.NumberLoadedRows > 0 && json.LoadBytes > 0)
             }
         }

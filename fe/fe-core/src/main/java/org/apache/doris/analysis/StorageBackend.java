@@ -21,34 +21,33 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.NotImplementedException;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.util.PrintableMap;
-import org.apache.doris.datasource.property.constants.BosProperties;
 import org.apache.doris.thrift.TStorageBackendType;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
+import com.google.gson.annotations.SerializedName;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.Map;
+import java.util.Set;
 
-public class StorageBackend implements ParseNode {
+public class StorageBackend {
     private String location;
     private StorageDesc storageDesc;
 
-    public StorageBackend(String storageName, String location,
-            StorageType storageType, Map<String, String> properties) {
-        this.storageDesc = new StorageDesc(storageName, storageType, properties);
-        this.location = location;
-        boolean convertedToS3 = BosProperties.tryConvertBosToS3(properties, storageType);
-        if (convertedToS3) {
-            this.storageDesc.setStorageType(StorageBackend.StorageType.S3);
-            this.location = BosProperties.convertPathToS3(location);
-        } else {
-            this.location = location;
+    public static void checkPath(String path, StorageBackend.StorageType type, String exceptionMsg)
+            throws AnalysisException {
+        if (Strings.isNullOrEmpty(path)) {
+            throw new AnalysisException(exceptionMsg == null ? "No destination path specified." : exceptionMsg);
         }
+        //checkUri(URI.create(path), type);
     }
 
-    public void setStorageDesc(StorageDesc storageDesc) {
-        this.storageDesc = storageDesc;
+
+    public StorageBackend(String storageName, String location,
+                          StorageType storageType, Map<String, String> properties) {
+        this.storageDesc = new StorageDesc(storageName, storageType, properties);
+        this.location = location;
     }
 
     public StorageDesc getStorageDesc() {
@@ -63,8 +62,7 @@ public class StorageBackend implements ParseNode {
         this.location = location;
     }
 
-    @Override
-    public void analyze(Analyzer analyzer) throws UserException {
+    public void validate() throws UserException {
         StorageBackend.StorageType storageType = storageDesc.getStorageType();
         if (storageType != StorageType.BROKER && StringUtils.isEmpty(storageDesc.getName())) {
             storageDesc.setName(storageType.name());
@@ -78,21 +76,7 @@ public class StorageBackend implements ParseNode {
         if (Strings.isNullOrEmpty(location)) {
             throw new AnalysisException("You must specify a location on the repository");
         }
-        location = ExportStmt.checkPath(location, storageType);
-    }
-
-    @Override
-    public String toSql() {
-        StringBuilder sb = new StringBuilder();
-        StorageBackend.StorageType storageType = storageDesc.getStorageType();
-        sb.append(storageType.name());
-        if (storageType == StorageType.BROKER) {
-            sb.append(" `").append(storageDesc.getName()).append("`");
-        }
-        sb.append(" ON LOCATION ").append(location).append(" PROPERTIES(")
-            .append(new PrintableMap<>(storageDesc.getProperties(), " = ", true, false))
-            .append(")");
-        return sb.toString();
+        checkPath(location, storageType, null);
     }
 
     public enum StorageType {
@@ -103,8 +87,11 @@ public class StorageBackend implements ParseNode {
         OFS("Tencent CHDFS"),
         GFS("Tencent Goose File System"),
         JFS("Juicefs"),
-        STREAM("Stream load pipe");
+        STREAM("Stream load pipe"),
+        AZURE("MicroSoft Azure Blob"),
+        HTTP("HTTP");
 
+        @SerializedName("desc")
         private final String description;
 
         StorageType(String description) {
@@ -114,6 +101,16 @@ public class StorageBackend implements ParseNode {
         @Override
         public String toString() {
             return description;
+        }
+
+        public static StorageBackend.StorageType valueOfIgnoreCase(String name) {
+            for (StorageBackend.StorageType type : StorageBackend.StorageType.values()) {
+                if (type.name().equalsIgnoreCase(name)) {
+                    return type;
+                }
+            }
+            throw new IllegalArgumentException("No enum constant "
+                    + StorageBackend.StorageType.class.getCanonicalName() + "." + name);
         }
 
         public TStorageBackendType toThrift() {
@@ -128,10 +125,27 @@ public class StorageBackend implements ParseNode {
                     return TStorageBackendType.JFS;
                 case LOCAL:
                     return TStorageBackendType.LOCAL;
+                // deprecated
+                case AZURE:
+                    return TStorageBackendType.AZURE;
                 default:
                     return TStorageBackendType.BROKER;
             }
         }
+
+        /**
+         * A set of storage types that currently support parameter refactoring.
+         * <p>
+         * Includes: S3 (referring to all systems compatible with the S3 protocol),
+         * HDFS, OFS, JFS, and AZURE. For S3, this is a generalized type that matches
+         * any system whose storage type name is returned as "s3" (or compatible)
+         * by {@link org.apache.doris.datasource.storage.StorageAdapter#getStorageName()}.
+         * <p>
+         * This set is a temporary solution. Once parameter refactoring is fully supported
+         * across all storage systems, this class can be removed.
+         */
+        public static final Set<StorageType> REFACTOR_STORAGE_TYPES =
+                ImmutableSet.of(StorageType.S3, StorageType.HDFS, StorageType.OFS, StorageType.JFS, StorageType.AZURE);
     }
 
 }

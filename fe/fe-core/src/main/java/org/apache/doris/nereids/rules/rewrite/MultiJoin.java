@@ -21,6 +21,7 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.BlockFuncDepsPropagation;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -52,7 +53,7 @@ import java.util.Optional;
  * firstChild [RIGHT (OUTER/SEMI/ANTI) JOIN] children[1, last].
  * eg: MJ([ROJ] A, B, C, D) is {A} [ROJ] {B C D}.
  */
-public class MultiJoin extends AbstractLogicalPlan {
+public class MultiJoin extends AbstractLogicalPlan implements BlockFuncDepsPropagation {
     /*
      *        topJoin
      *        /     \            MultiJoin
@@ -68,14 +69,16 @@ public class MultiJoin extends AbstractLogicalPlan {
     // MultiJoin just contains one OUTER/SEMI/ANTI.
     private final JoinType joinType;
     // When contains one OUTER/SEMI/ANTI join, keep separately its condition.
-    private final List<Expression> notInnerJoinConditions;
+    private final List<Expression> notInnerJoinHashConditions;
+    private final List<Expression> notInnerJoinOtherConditions;
 
     public MultiJoin(List<Plan> inputs, List<Expression> joinFilter, JoinType joinType,
-            List<Expression> notInnerJoinConditions) {
+            List<Expression> notInnerJoinHashConditions, List<Expression> notInnerJoinOtherConditions) {
         super(PlanType.LOGICAL_MULTI_JOIN, inputs);
         this.joinFilter = Objects.requireNonNull(joinFilter);
         this.joinType = joinType;
-        this.notInnerJoinConditions = Objects.requireNonNull(notInnerJoinConditions);
+        this.notInnerJoinHashConditions = Objects.requireNonNull(notInnerJoinHashConditions);
+        this.notInnerJoinOtherConditions = Objects.requireNonNull(notInnerJoinOtherConditions);
     }
 
     public JoinType getJoinType() {
@@ -86,13 +89,17 @@ public class MultiJoin extends AbstractLogicalPlan {
         return joinFilter;
     }
 
-    public List<Expression> getNotInnerJoinConditions() {
-        return notInnerJoinConditions;
+    public List<Expression> getNotInnerHashJoinConditions() {
+        return notInnerJoinHashConditions;
+    }
+
+    public List<Expression> getNotInnerOtherJoinConditions() {
+        return notInnerJoinOtherConditions;
     }
 
     @Override
     public MultiJoin withChildren(List<Plan> children) {
-        return new MultiJoin(children, joinFilter, joinType, notInnerJoinConditions);
+        return new MultiJoin(children, joinFilter, joinType, notInnerJoinHashConditions, notInnerJoinOtherConditions);
     }
 
     @Override
@@ -159,7 +166,8 @@ public class MultiJoin extends AbstractLogicalPlan {
     public List<? extends Expression> getExpressions() {
         return new Builder<Expression>()
                 .addAll(joinFilter)
-                .addAll(notInnerJoinConditions)
+                .addAll(notInnerJoinHashConditions)
+                .addAll(notInnerJoinOtherConditions)
                 .build();
     }
 
@@ -179,7 +187,8 @@ public class MultiJoin extends AbstractLogicalPlan {
         return Utils.toSqlString("MultiJoin",
                 "joinType", joinType,
                 "joinFilter", joinFilter,
-                "notInnerJoinConditions", notInnerJoinConditions
+                "notInnerHashJoinConditions", notInnerJoinHashConditions,
+                "notInnerOtherJoinConditions", notInnerJoinOtherConditions
         );
     }
 }

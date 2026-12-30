@@ -18,6 +18,7 @@
 package org.apache.doris.persist.meta;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.common.io.CountingDataOutputStream;
 
 import java.io.DataInputStream;
@@ -77,6 +78,12 @@ public class MetaPersistMethod {
                 metaPersistMethod.writeMethod =
                         Env.class.getDeclaredMethod("saveAlterJob", CountingDataOutputStream.class, long.class);
                 break;
+            case "cloudWarmUpJob":
+                metaPersistMethod.readMethod = CloudEnv.class.getDeclaredMethod(
+                        "loadCloudWarmUpJob", DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod = CloudEnv.class.getDeclaredMethod(
+                        "saveCloudWarmUpJob", CountingDataOutputStream.class, long.class);
+                break;
             case "recycleBin":
                 metaPersistMethod.readMethod =
                         Env.class.getDeclaredMethod("loadRecycleBin", DataInputStream.class, long.class);
@@ -113,12 +120,6 @@ public class MetaPersistMethod {
                         Env.class.getDeclaredMethod("loadExportJob", DataInputStream.class, long.class);
                 metaPersistMethod.writeMethod =
                         Env.class.getDeclaredMethod("saveExportJob", CountingDataOutputStream.class, long.class);
-                break;
-            case "syncJob":
-                metaPersistMethod.readMethod =
-                        Env.class.getDeclaredMethod("loadSyncJobs", DataInputStream.class, long.class);
-                metaPersistMethod.writeMethod =
-                        Env.class.getDeclaredMethod("saveSyncJobs", CountingDataOutputStream.class, long.class);
                 break;
             case "backupHandler":
                 metaPersistMethod.readMethod =
@@ -185,22 +186,36 @@ public class MetaPersistMethod {
                 metaPersistMethod.writeMethod =
                         Env.class.getDeclaredMethod("saveSqlBlockRule", CountingDataOutputStream.class, long.class);
                 break;
+            case "authenticationIntegrations":
+                metaPersistMethod.readMethod =
+                        Env.class.getDeclaredMethod("loadAuthenticationIntegrations", DataInputStream.class,
+                                long.class);
+                metaPersistMethod.writeMethod =
+                        Env.class.getDeclaredMethod("saveAuthenticationIntegrations",
+                                CountingDataOutputStream.class, long.class);
+                break;
+            case "roleMappings":
+                metaPersistMethod.readMethod =
+                        Env.class.getDeclaredMethod("loadRoleMappings", DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod =
+                        Env.class.getDeclaredMethod("saveRoleMappings", CountingDataOutputStream.class, long.class);
+                break;
             case "policy":
                 metaPersistMethod.readMethod =
                         Env.class.getDeclaredMethod("loadPolicy", DataInputStream.class, long.class);
                 metaPersistMethod.writeMethod =
                         Env.class.getDeclaredMethod("savePolicy", CountingDataOutputStream.class, long.class);
                 break;
+            case "indexPolicy":
+                metaPersistMethod.readMethod =
+                        Env.class.getDeclaredMethod("loadIndexPolicy", DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod =
+                        Env.class.getDeclaredMethod("saveIndexPolicy", CountingDataOutputStream.class, long.class);
+                break;
             case "datasource":
                 metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadCatalog", DataInputStream.class,
                         long.class);
                 metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveCatalog",
-                        CountingDataOutputStream.class, long.class);
-                break;
-            case "mtmvJobManager":
-                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadMTMVJobManager", DataInputStream.class,
-                        long.class);
-                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveMTMVJobManager",
                         CountingDataOutputStream.class, long.class);
                 break;
             case "globalFunction":
@@ -218,6 +233,13 @@ public class MetaPersistMethod {
                 metaPersistMethod.writeMethod =
                         Env.class.getDeclaredMethod("saveWorkloadGroups", CountingDataOutputStream.class, long.class);
                 break;
+            case "workloadSchedPolicy":
+                metaPersistMethod.readMethod =
+                        Env.class.getDeclaredMethod("loadWorkloadSchedPolicy", DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod =
+                        Env.class.getDeclaredMethod("saveWorkloadSchedPolicy", CountingDataOutputStream.class,
+                                long.class);
+                break;
             case "binlogs":
                 metaPersistMethod.readMethod =
                         Env.class.getDeclaredMethod("loadBinlogs", DataInputStream.class, long.class);
@@ -225,6 +247,7 @@ public class MetaPersistMethod {
                         Env.class.getDeclaredMethod("saveBinlogs", CountingDataOutputStream.class, long.class);
                 break;
             case "AnalysisMgr":
+            case "AnalysisMgrV2":
                 metaPersistMethod.readMethod =
                         Env.class.getDeclaredMethod("loadAnalysisManager", DataInputStream.class, long.class);
                 metaPersistMethod.writeMethod =
@@ -237,10 +260,50 @@ public class MetaPersistMethod {
                         Env.class.getDeclaredMethod("saveAsyncJobManager", CountingDataOutputStream.class, long.class);
                 break;
             case "JobTaskManager":
+                break;
+            case "insertOverwrite":
                 metaPersistMethod.readMethod =
-                        Env.class.getDeclaredMethod("loadJobTaskManager", DataInputStream.class, long.class);
+                        Env.class.getDeclaredMethod("loadInsertOverwrite", DataInputStream.class, long.class);
                 metaPersistMethod.writeMethod =
-                        Env.class.getDeclaredMethod("saveJobTaskManager", CountingDataOutputStream.class, long.class);
+                        Env.class.getDeclaredMethod("saveInsertOverwrite", CountingDataOutputStream.class, long.class);
+                break;
+            case "plsql":
+                // package and stored procedure use the same method in PlsqlManager.
+                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadPlsqlProcedure", DataInputStream.class,
+                        long.class);
+                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("savePlsqlProcedure",
+                        CountingDataOutputStream.class, long.class);
+                break;
+            case "dictionaryManager":
+                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadDictionaryManager",
+                        DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveDictionaryManager",
+                        CountingDataOutputStream.class, long.class);
+                break;
+            case "KeyManagerStore":
+                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadKeyManagerStore", DataInputStream.class,
+                    long.class);
+                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveKeyManagerStore",
+                    CountingDataOutputStream.class, long.class);
+                break;
+            case "constraintManager":
+                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadConstraintManager",
+                        DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveConstraintManager",
+                        CountingDataOutputStream.class, long.class);
+                break;
+            case "TableStreamManager":
+                metaPersistMethod.readMethod =
+                        Env.class.getDeclaredMethod("loadTableStreamManager", DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod =
+                        Env.class.getDeclaredMethod("saveTableStreamManager",
+                                CountingDataOutputStream.class, long.class);
+                break;
+            case "tso":
+                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadTSO", DataInputStream.class,
+                        long.class);
+                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveTSO",
+                        CountingDataOutputStream.class, long.class);
                 break;
             default:
                 break;

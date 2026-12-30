@@ -17,27 +17,24 @@
 
 #pragma once
 
-#include <stdint.h>
-#include <time.h>
-
+#include <cstdint>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "common/status.h"
-#include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/file_system.h"
 #include "io/fs/path.h"
 
-namespace doris {
-namespace io {
-class FileReaderOptions;
+namespace doris::io {
 
 class LocalFileSystem final : public FileSystem {
 public:
-    static std::shared_ptr<LocalFileSystem> create(Path path, std::string id = "");
     ~LocalFileSystem() override;
+
+    static Status convert_to_abs_path(const Path& path, Path& abs_path);
 
     /// hard link dest file to src file
     Status link_file(const Path& src, const Path& dest);
@@ -56,21 +53,27 @@ public:
     // iterate the given dir and execute cb on each entry
     Status iterate_directory(const std::string& dir,
                              const std::function<bool(const FileInfo&)>& cb);
-    // Return the mtime of given file
-    Status mtime(const Path& file, time_t* m_time);
-    // remove dir if eixsts and create a new one
-    Status delete_and_create_directory(const Path& dir);
     // return disk available space where the given path is.
     Status get_space_info(const Path& path, size_t* capacity, size_t* available);
-    // copy src dir to dest dir, recursivly
-    Status copy_dirs(const Path& src, const Path& dest);
+    // return inode statistics of the file system where the given path is.
+    // `total` is the number of inodes in the file system and `available` is the number of free
+    // inodes usable by unprivileged processes. Some file systems (e.g. btrfs) allocate inodes
+    // dynamically and report `total` as 0, callers must treat that as "unknown".
+    Status get_inode_info(const Path& path, size_t* total, size_t* available);
+    // Copy src path to dest path. If `src` is a directory, this method will call recursively for each directory entry.
+    Status copy_path(const Path& src, const Path& dest);
     // return true if parent path contain sub path
     static bool contain_path(const Path& parent, const Path& sub);
+    // return true if `parent` equals `child` or contains it as a descendant path.
+    static bool equal_or_sub_path(const Path& parent, const Path& child);
     // delete dir or file
     Status delete_directory_or_file(const Path& path);
+    // delete directory only if it is empty
+    Status delete_empty_directory(const Path& dir);
+    // change the file permission of the given path
+    Status permission(const Path& file, std::filesystem::perms prms);
 
-    // read local file and save content to "content"
-    Status read_file_to_string(const Path& file, std::string* content);
+    static std::filesystem::perms PERMS_OWNER_RW;
 
     Status canonicalize_local_file(const std::string& dir, const std::string& file_path,
                                    std::string* full_path);
@@ -80,38 +83,47 @@ public:
     // "safe" means the path will be concat with the path prefix config::user_files_secure_path,
     // so that it can not list any files outside the config::user_files_secure_path
     Status safe_glob(const std::string& path, std::vector<FileInfo>* res);
+    Status directory_size(const Path& dir_path, size_t* dir_size);
 
 protected:
-    Status create_file_impl(const Path& file, FileWriterPtr* writer) override;
-    Status open_file_impl(const FileDescription& file_desc, const Path& abs_path,
-                          const FileReaderOptions& reader_options, FileReaderSPtr* reader) override;
+    Status create_file_impl(const Path& file, FileWriterPtr* writer,
+                            const FileWriterOptions* opts) override;
+    Status open_file_impl(const Path& file, FileReaderSPtr* reader,
+                          const FileReaderOptions* opts) override;
     Status create_directory_impl(const Path& dir, bool failed_if_exists = false) override;
     Status delete_file_impl(const Path& file) override;
     Status delete_directory_impl(const Path& dir) override;
+    Status delete_directory_or_file_impl(const Path& path);
+    Status delete_empty_directory_impl(const Path& dir);
     Status batch_delete_impl(const std::vector<Path>& files) override;
     Status exists_impl(const Path& path, bool* res) const override;
     Status file_size_impl(const Path& file, int64_t* file_size) const override;
     Status list_impl(const Path& dir, bool only_file, std::vector<FileInfo>* files,
                      bool* exists) override;
     Status rename_impl(const Path& orig_name, const Path& new_name) override;
-    Status rename_dir_impl(const Path& orig_name, const Path& new_name) override;
     Status link_file_impl(const Path& src, const Path& dest);
     Status md5sum_impl(const Path& file, std::string* md5sum);
     Status iterate_directory_impl(const std::string& dir,
                                   const std::function<bool(const FileInfo&)>& cb);
-    Status mtime_impl(const Path& file, time_t* m_time);
-    Status delete_and_create_directory_impl(const Path& dir);
     Status get_space_info_impl(const Path& path, size_t* capacity, size_t* available);
-    Status copy_dirs_impl(const Path& src, const Path& dest);
-    Status delete_directory_or_file_impl(const Path& path);
+    Status get_inode_info_impl(const Path& path, size_t* total, size_t* available);
+    Status copy_path_impl(const Path& src, const Path& dest);
+    Status permission_impl(const Path& file, std::filesystem::perms prms);
 
 private:
     // a wrapper for glob(), return file list in "res"
     Status _glob(const std::string& pattern, std::vector<std::string>* res);
-    LocalFileSystem(Path&& root_path, std::string&& id = "");
+    LocalFileSystem();
+
+    // `LocalFileSystem` always use absolute path as arguments
+    // FIXME(plat1ko): Eliminate this method
+    Status absolute_path(const Path& path, Path& abs_path) const override {
+        return convert_to_abs_path(path, abs_path);
+    }
+
+    friend const std::shared_ptr<LocalFileSystem>& global_local_filesystem();
 };
 
 const std::shared_ptr<LocalFileSystem>& global_local_filesystem();
 
-} // namespace io
-} // namespace doris
+} // namespace doris::io

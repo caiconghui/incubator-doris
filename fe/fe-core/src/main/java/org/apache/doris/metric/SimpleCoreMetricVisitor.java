@@ -18,6 +18,7 @@
 package org.apache.doris.metric;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.monitor.jvm.JvmStats;
 import org.apache.doris.monitor.jvm.JvmStats.MemoryPool;
 import org.apache.doris.monitor.jvm.JvmStats.Threads;
@@ -26,8 +27,11 @@ import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Snapshot;
 import com.google.common.base.Joiner;
 import com.google.common.collect.Maps;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 /*
@@ -38,7 +42,7 @@ import java.util.Map;
  *      query_latency_ms_75 LONG 2
  */
 public class SimpleCoreMetricVisitor extends MetricVisitor {
-
+    private static final Logger LOG = LogManager.getLogger(SimpleCoreMetricVisitor.class);
     private static final String TYPE_LONG = "LONG";
     private static final String TYPE_DOUBLE = "DOUBLE";
 
@@ -55,9 +59,6 @@ public class SimpleCoreMetricVisitor extends MetricVisitor {
     public static final String QUERY_ERR_RATE = "query_err_rate";
 
     public static final String MAX_TABLET_COMPACTION_SCORE = "max_tablet_compaction_score";
-
-    private int ordinal = 0;
-    private int metricNumber = 0;
 
     private static final Map<String, String> CORE_METRICS = Maps.newHashMap();
 
@@ -76,12 +77,7 @@ public class SimpleCoreMetricVisitor extends MetricVisitor {
     }
 
     @Override
-    public void setMetricNumber(int metricNumber) {
-        this.metricNumber = metricNumber;
-    }
-
-    @Override
-    public void visitJvm(StringBuilder sb, JvmStats jvmStats) {
+    public void visitJvm(JvmStats jvmStats) {
         Iterator<MemoryPool> memIter = jvmStats.getMem().iterator();
         while (memIter.hasNext()) {
             MemoryPool memPool = memIter.next();
@@ -104,7 +100,7 @@ public class SimpleCoreMetricVisitor extends MetricVisitor {
     }
 
     @Override
-    public void visit(StringBuilder sb, String prefix, Metric metric) {
+    public void visit(String prefix, Metric metric) {
         if (!CORE_METRICS.containsKey(metric.getName())) {
             return;
         }
@@ -120,7 +116,7 @@ public class SimpleCoreMetricVisitor extends MetricVisitor {
     }
 
     @Override
-    public void visitHistogram(StringBuilder sb, String prefix, String name, Histogram histogram) {
+    public void visitHistogram(String prefix, String name, Histogram histogram) {
         if (!CORE_METRICS.containsKey(name)) {
             return;
         }
@@ -134,14 +130,36 @@ public class SimpleCoreMetricVisitor extends MetricVisitor {
     }
 
     @Override
-    public void getNodeInfo(StringBuilder sb) {
+    public void visitHistogram(String prefix, String name, Histogram histogram, List<MetricLabel> labels) {
+        visitHistogram(prefix, name, histogram);
+    }
+
+    @Override
+    public void visitNodeInfo() {
         long feDeadNum = Env.getCurrentEnv().getFrontends(null).stream().filter(f -> !f.isAlive()).count();
-        long beDeadNum = Env.getCurrentSystemInfo().getIdToBackend().values().stream().filter(b -> !b.isAlive())
-                .count();
+        long beDeadNum = 0;
+        try {
+            beDeadNum = Env.getCurrentSystemInfo().getAllBackendsByAllCluster()
+                    .values().stream().filter(b -> !b.isAlive())
+                    .count();
+        } catch (AnalysisException e) {
+            LOG.warn("failed get backend, ", e);
+        }
         long brokerDeadNum = Env.getCurrentEnv().getBrokerMgr().getAllBrokers().stream().filter(b -> !b.isAlive)
                 .count();
         sb.append("doris_fe_frontend_dead_num").append(" ").append(feDeadNum).append("\n");
         sb.append("doris_fe_backend_dead_num").append(" ").append(beDeadNum).append("\n");
         sb.append("doris_fe_broker_dead_num").append(" ").append(brokerDeadNum).append("\n");
     }
+
+    @Override
+    public void visitCloudTableStats() {
+        return;
+    }
+
+    @Override
+    public void visitWorkloadGroup() {
+        return;
+    }
+
 }

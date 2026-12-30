@@ -17,123 +17,118 @@
 
 #include "runtime/runtime_predicate.h"
 
-#include <stdint.h>
-
 #include <memory>
+#include <unordered_set>
 
-// IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
 #include "common/compiler_util.h" // IWYU pragma: keep
-#include "olap/accept_null_predicate.h"
-#include "olap/column_predicate.h"
-#include "olap/predicate_creator.h"
+#include "common/exception.h"
+#include "common/status.h"
+#include "core/data_type/define_primitive_type.h"
+#include "runtime/descriptors.h"
+#include "storage/predicate/accept_null_predicate.h"
+#include "storage/predicate/column_predicate.h"
+#include "storage/predicate/predicate_creator.h"
+#include "util/simd/parquet_kernels.h"
 
 namespace doris {
 
-namespace vectorized {
+RuntimePredicate::ComparisonMode RuntimePredicate::select_comparison(bool is_asc, bool is_strict) {
+    using simd::RawComparisonOp;
+    if (is_asc) {
+        if (is_strict) {
+            return {.opcode = TExprOpcode::LT,
+                    .function = "lt",
+                    .raw_op = RawComparisonOp::LT,
+                    .create_predicate = create_comparison_predicate<PredicateType::LT>};
+        }
+        return {.opcode = TExprOpcode::LE,
+                .function = "le",
+                .raw_op = RawComparisonOp::LE,
+                .create_predicate = create_comparison_predicate<PredicateType::LE>};
+    }
+    if (is_strict) {
+        return {.opcode = TExprOpcode::GT,
+                .function = "gt",
+                .raw_op = RawComparisonOp::GT,
+                .create_predicate = create_comparison_predicate<PredicateType::GT>};
+    }
+    return {.opcode = TExprOpcode::GE,
+            .function = "ge",
+            .raw_op = RawComparisonOp::GE,
+            .create_predicate = create_comparison_predicate<PredicateType::GE>};
+}
 
-Status RuntimePredicate::init(const PrimitiveType type, const bool nulls_first) {
+RuntimePredicate::RuntimePredicate(const TTopnFilterDesc& desc)
+        : _nulls_first(desc.null_first),
+          _is_asc(desc.is_asc),
+          _comparison(select_comparison(desc.is_asc, !desc.strict_target_node_ids.empty())) {
+    DCHECK(!desc.target_node_id_to_target_expr.empty());
+    // FE selects all targets or none. A partial list, e.g. {20} for targets {20, 30},
+    // must not silently make target 30 strict when it requires inclusive bounds.
+    const std::unordered_set<int32_t> strict_targets(desc.strict_target_node_ids.begin(),
+                                                     desc.strict_target_node_ids.end());
+    DORIS_CHECK(strict_targets.empty() ||
+                strict_targets.size() == desc.target_node_id_to_target_expr.size());
+    for (const auto& [target_id, expression] : desc.target_node_id_to_target_expr) {
+        DORIS_CHECK(strict_targets.empty() || strict_targets.contains(target_id));
+        auto& ctx = _contexts[target_id];
+        ctx.expr = expression;
+    }
+
+    _type = thrift_to_type(desc.target_node_id_to_target_expr.begin()
+                                   ->second.nodes[0]
+                                   .type.types[0]
+                                   .scalar_type.type);
+    if (!_init(_type)) {
+        std::stringstream ss;
+        desc.target_node_id_to_target_expr.begin()->second.nodes[0].printTo(ss);
+        throw Exception(ErrorCode::INTERNAL_ERROR, "meet invalid type, type={}, expr={}",
+                        type_to_string(_type), ss.str());
+    }
+}
+
+void RuntimePredicate::reset_bounds() {
     std::unique_lock<std::shared_mutex> wlock(_rwlock);
+    _orderby_extrem = Field(PrimitiveType::TYPE_NULL);
+    _has_value = false;
+    for (auto& [node_id, ctx] : _contexts) {
+        // Expression targets have no storage predicate. Slot targets may already have been
+        // prepared for the new round, so clear their bound without replacing the shared wrapper.
+        if (ctx.predicate != nullptr) {
+            static_cast<SharedPredicate*>(ctx.predicate.get())->reset_for_new_execution();
+        }
+    }
+}
 
-    if (_inited) {
+Status RuntimePredicate::init_target(int32_t target_node_id, const SlotDescriptor* slot_desc,
+                                     const int column_id) {
+    if (column_id < 0) {
+        _detected_target = true;
         return Status::OK();
     }
-
-    _nulls_first = nulls_first;
-
-    _predicate_arena.reset(new Arena());
-
-    // set get value function
-    switch (type) {
-    case PrimitiveType::TYPE_BOOLEAN: {
-        _get_value_fn = get_bool_value;
-        break;
-    }
-    case PrimitiveType::TYPE_TINYINT: {
-        _get_value_fn = get_tinyint_value;
-        break;
-    }
-    case PrimitiveType::TYPE_SMALLINT: {
-        _get_value_fn = get_smallint_value;
-        break;
-    }
-    case PrimitiveType::TYPE_INT: {
-        _get_value_fn = get_int_value;
-        break;
-    }
-    case PrimitiveType::TYPE_BIGINT: {
-        _get_value_fn = get_bigint_value;
-        break;
-    }
-    case PrimitiveType::TYPE_LARGEINT: {
-        _get_value_fn = get_largeint_value;
-        break;
-    }
-    case PrimitiveType::TYPE_FLOAT: {
-        _get_value_fn = get_float_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DOUBLE: {
-        _get_value_fn = get_double_value;
-        break;
-    }
-    case PrimitiveType::TYPE_STRING: {
-        _get_value_fn = get_string_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DATEV2: {
-        _get_value_fn = get_datev2_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DATETIMEV2: {
-        _get_value_fn = get_datetimev2_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DATE: {
-        _get_value_fn = get_date_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DATETIME: {
-        _get_value_fn = get_datetime_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DECIMAL32: {
-        _get_value_fn = get_decimal32_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DECIMAL64: {
-        _get_value_fn = get_decimal64_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DECIMALV2: {
-        _get_value_fn = get_decimalv2_value;
-        break;
-    }
-    case PrimitiveType::TYPE_DECIMAL128I: {
-        _get_value_fn = get_decimal128_value;
-        break;
-    }
-    default:
-        return Status::InvalidArgument("unsupported runtime predicate type {}", type);
-    }
-
-    _inited = true;
+    std::unique_lock<std::shared_mutex> wlock(_rwlock);
+    check_target_node_id(target_node_id);
+    // ScanOperatorX resolves a storage column only for a direct slot; expressions use column_id=-1.
+    DORIS_CHECK(target_is_slot(target_node_id));
+    DORIS_CHECK(slot_desc != nullptr);
+    auto& ctx = _contexts.at(target_node_id);
+    ctx.col_name = slot_desc->col_name();
+    ctx.col_data_type = slot_desc->type();
+    ctx.predicate = SharedPredicate::create_shared(cast_set<uint32_t>(column_id), ctx.col_name);
+    _detected_target = true;
     return Status::OK();
 }
 
-Status RuntimePredicate::update(const Field& value, const String& col_name, bool is_reverse) {
+bool RuntimePredicate::_init(PrimitiveType type) {
+    return is_int_or_bool(type) || is_decimal(type) || is_string_type(type) || is_date_type(type) ||
+           is_timestamp_ns_type(type) || is_time_type(type) || is_timestamptz_type(type) ||
+           is_ip(type) || is_varbinary(type) || type == TYPE_UUID;
+}
+
+Status RuntimePredicate::update(const Field& value) {
+    std::unique_lock<std::shared_mutex> wlock(_rwlock);
     // skip null value
     if (value.is_null()) {
-        return Status::OK();
-    }
-
-    if (!_inited) {
-        return Status::OK();
-    }
-
-    std::unique_lock<std::shared_mutex> wlock(_rwlock);
-
-    // TODO why null
-    if (!_tablet_schema) {
         return Status::OK();
     }
 
@@ -142,50 +137,50 @@ Status RuntimePredicate::update(const Field& value, const String& col_name, bool
     if (UNLIKELY(_orderby_extrem.is_null())) {
         _orderby_extrem = value;
         updated = true;
-    } else if (is_reverse) {
-        if (value > _orderby_extrem) {
-            _orderby_extrem = value;
-            updated = true;
-        }
     } else {
-        if (value < _orderby_extrem) {
+        if ((_is_asc && value < _orderby_extrem) || (!_is_asc && value > _orderby_extrem)) {
             _orderby_extrem = value;
             updated = true;
         }
     }
+
+    _has_value = true;
 
     if (!updated) {
         return Status::OK();
     }
+    for (const auto& [target_id, ctx] : _contexts) {
+        if (ctx.predicate == nullptr) {
+            // 1. `init_target` will not create predicate. example : `order by abs(col1) limit x;`
+            // So don't need create new `ColumnPredicate`,
+            // but need update `_orderby_extrem` for  `VTopNPred.execute_column`
+            // 2. this `RuntimePredicate` will associate multiple scan nodes.
+            // When the sort node is updated, some scan nodes may not have called `init_target` yet.
+            // example:
+            //SELECT subq1.pk AS pk1 FROM (
+            //    ( SELECT t1.pk  FROM tb AS t1 )
+            //    UNION ALL
+            //    ( SELECT t1.pk  FROM tb AS t1  ORDER BY t1.pk ))
+            //    subq1
+            //WHERE subq1.pk <> (
+            //    SELECT t1.pk  FROM tb AS t1  ORDER BY t1.pk LIMIT 1
+            //) ORDER BY 1 LIMIT 1 ;
+            continue;
+        }
+        std::shared_ptr<ColumnPredicate> pred =
+                _comparison.create_predicate(ctx.predicate->column_id(), ctx.col_name,
+                                             ctx.col_data_type, _orderby_extrem, false);
 
-    // update _predictate
-    int32_t col_unique_id = _tablet_schema->column(col_name).unique_id();
-    const TabletColumn& column = _tablet_schema->column_by_uid(col_unique_id);
-    uint32_t index = _tablet_schema->field_index(col_unique_id);
-    auto val = _get_value_fn(_orderby_extrem);
-    std::unique_ptr<ColumnPredicate> pred {nullptr};
-    if (is_reverse) {
-        // For DESC sort, create runtime predicate col_name >= min_top_value
-        // since values that < min_top_value are less than any value in current topn values
-        pred.reset(create_comparison_predicate<PredicateType::GE>(column, index, val, false,
-                                                                  _predicate_arena.get()));
-    } else {
-        // For ASC  sort, create runtime predicate col_name <= max_top_value
-        // since values that > min_top_value are large than any value in current topn values
-        pred.reset(create_comparison_predicate<PredicateType::LE>(column, index, val, false,
-                                                                  _predicate_arena.get()));
+        // For NULLS FIRST, wrap a AcceptNullPredicate to return true for NULL
+        // since ORDER BY ASC/DESC should get NULL first but pred returns NULL
+        // and NULL in where predicate will be treated as FALSE
+        if (_nulls_first) {
+            pred = AcceptNullPredicate::create_shared(pred);
+        }
+
+        ((SharedPredicate*)ctx.predicate.get())->set_nested(pred);
     }
-
-    // For NULLS FIRST, wrap a AcceptNullPredicate to return true for NULL
-    // since ORDER BY ASC/DESC should get NULL first but pred returns NULL
-    // and NULL in where predicate will be treated as FALSE
-    if (_nulls_first) {
-        pred = AcceptNullPredicate::create_unique(pred.release());
-    }
-    _predictate.reset(pred.release());
-
     return Status::OK();
 }
 
-} // namespace vectorized
 } // namespace doris

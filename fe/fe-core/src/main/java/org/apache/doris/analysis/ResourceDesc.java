@@ -20,10 +20,10 @@ package org.apache.doris.analysis;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.load.EtlJobType;
 
 import com.google.common.collect.Maps;
+import com.google.gson.annotations.SerializedName;
 
 import java.util.Map;
 
@@ -38,14 +38,14 @@ import java.util.Map;
 //   "spark.yarn.queue" = "queue0"
 // )
 public class ResourceDesc {
+    @SerializedName("nm")
     protected String name;
+    @SerializedName("prop")
     protected Map<String, String> properties;
     /**
      * TODO(tsy): transfer to LoadType
      */
     protected EtlJobType etlJobType;
-
-    protected LoadType loadType;
 
     // Only used for recovery
     public ResourceDesc() {
@@ -79,17 +79,7 @@ public class ResourceDesc {
             throw new AnalysisException("Resource does not exist. name: " + getName());
         }
         if (resource.getType() == Resource.ResourceType.SPARK) {
-            etlJobType = EtlJobType.SPARK;
+            throw new AnalysisException("Spark Resource is no longer supported");
         }
-    }
-
-    public String toSql() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("WITH RESOURCE '").append(name).append("'");
-        if (properties != null && !properties.isEmpty()) {
-            PrintableMap<String, String> printableMap = new PrintableMap<>(properties, " = ", true, false, true);
-            sb.append(" (").append(printableMap.toString()).append(")");
-        }
-        return sb.toString();
     }
 }

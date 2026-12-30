@@ -19,54 +19,39 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.telemetry.Telemetry;
-import org.apache.doris.thrift.FrontendService;
+import org.apache.doris.common.LoadException;
+import org.apache.doris.common.UserException;
+import org.apache.doris.resource.BackendSelection;
+import org.apache.doris.resource.BackendSelectionManager;
+import org.apache.doris.thrift.TGroupCommitInfo;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
-import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.thrift.TStatusCode;
 
-import com.google.common.collect.ImmutableMap;
-import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.context.Context;
-import io.opentelemetry.context.Scope;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.thrift.TException;
-import org.apache.thrift.transport.TTransportException;
 
-import java.nio.ByteBuffer;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
-public class MasterOpExecutor {
+/**
+ * MasterOpExecutor is used to send request to Master FE.
+ * It is inherited from FEOpExecutor. The difference is that MasterOpExecutor may need to wait the journal being
+ * synced before returning.
+ */
+public class MasterOpExecutor extends FEOpExecutor {
     private static final Logger LOG = LogManager.getLogger(MasterOpExecutor.class);
-
-    private static final float RPC_TIMEOUT_COEFFICIENT = 1.2f;
-
-    private final OriginStatement originStmt;
-    private final ConnectContext ctx;
-    private TMasterOpResult result;
-
-    private int waitTimeoutMs;
-    // the total time of thrift connectTime add readTime and writeTime
-    private int thriftTimeoutMs;
-
-    private boolean shouldNotRetry;
+    private final int journalWaitTimeoutMs;
 
     public MasterOpExecutor(OriginStatement originStmt, ConnectContext ctx, RedirectStatus status, boolean isQuery) {
-        this.originStmt = originStmt;
-        this.ctx = ctx;
+        super(new TNetworkAddress(ctx.getEnv().getMasterHost(), ctx.getEnv().getMasterRpcPort()),
+                originStmt, ctx, isQuery);
         if (status.isNeedToWaitJournalSync()) {
-            this.waitTimeoutMs = (int) (ctx.getExecTimeout() * 1000 * RPC_TIMEOUT_COEFFICIENT);
+            this.journalWaitTimeoutMs = (int) (ctx.getExecTimeoutS() * 1000 * RPC_TIMEOUT_COEFFICIENT);
         } else {
-            this.waitTimeoutMs = 0;
+            this.journalWaitTimeoutMs = 0;
         }
-        this.thriftTimeoutMs = (int) (ctx.getExecTimeout() * 1000 * RPC_TIMEOUT_COEFFICIENT);
-        // if isQuery=false, we shouldn't retry twice when catch exception because of Idempotency
-        this.shouldNotRetry = !isQuery;
     }
 
     /**
@@ -76,197 +61,130 @@ public class MasterOpExecutor {
         this(null, ctx, RedirectStatus.FORWARD_WITH_SYNC, true);
     }
 
+    @Override
     public void execute() throws Exception {
-        Span forwardSpan =
-                ctx.getTracer().spanBuilder("forward").setParent(Context.current())
-                        .startSpan();
-        try (Scope ignored = forwardSpan.makeCurrent()) {
-            result = forward(buildStmtForwardParams());
-        } catch (Exception e) {
-            forwardSpan.recordException(e);
-            throw e;
-        } finally {
-            forwardSpan.end();
-        }
+        super.execute();
         waitOnReplaying();
     }
 
-    public void syncJournal() throws Exception {
-        result = forward(buildSyncJournalParmas());
+    @Override
+    public void cancel() throws Exception {
+        super.cancel();
         waitOnReplaying();
     }
 
     private void waitOnReplaying() throws DdlException {
         LOG.info("forwarding to master get result max journal id: {}", result.maxJournalId);
-        ctx.getEnv().getJournalObservable().waitOn(result.maxJournalId, waitTimeoutMs);
+        ctx.getEnv().getJournalObservable().waitOn(result.maxJournalId, journalWaitTimeoutMs);
     }
 
-    // Send request to Master
-    private TMasterOpResult forward(TMasterOpRequest params) throws Exception {
-        if (!ctx.getEnv().isReady()) {
-            throw new Exception("Node catalog is not ready, please wait for a while.");
-        }
-        String masterHost = ctx.getEnv().getMasterHost();
-        int masterRpcPort = ctx.getEnv().getMasterRpcPort();
-        TNetworkAddress thriftAddress = new TNetworkAddress(masterHost, masterRpcPort);
+    public void syncJournal() throws Exception {
+        result = forward(buildSyncJournalParams());
+        waitOnReplaying();
+    }
 
-        FrontendService.Client client;
+    public long getGroupCommitLoadBeId(long tableId, String cluster) throws Exception {
+        result = forward(buildGetGroupCommitLoadBeIdParmas(tableId, cluster));
+        checkGroupCommitResult(result, "failed to select backend for group commit");
+        return result.groupCommitLoadBeId;
+    }
+
+    public static void checkGroupCommitResult(TMasterOpResult result, String operation) throws LoadException {
+        if (result.getStatusCode() != TStatusCode.OK.getValue() || result.isSetErrMessage()) {
+            String message = result.getErrMessage();
+            throw new LoadException(message == null || message.isEmpty()
+                    ? operation + ", status code: " + result.getStatusCode() : message);
+        }
+    }
+
+    public TMasterOpResult syncJournalAndGetGroupCommitTableStatus(String db, String table, int timeoutMs)
+            throws UserException {
+        if (timeoutMs <= 0) {
+            throw new LoadException("Timed out checking Group Commit planning metadata");
+        }
+        TMasterOpRequest params = buildSyncJournalParams().setDb(db)
+                .setGroupCommitInfo(new TGroupCommitInfo().setTableName(table).setCheckTableBlocked(true));
+        long start = System.nanoTime();
+        thriftTimeoutMs = timeoutMs;
+        TMasterOpResult response;
         try {
-            client = ClientPool.frontendPool.borrowObject(thriftAddress, thriftTimeoutMs);
+            response = forward(params);
         } catch (Exception e) {
-            // may throw NullPointerException. add err msg
-            throw new Exception("Failed to get master client.", e);
+            throw new LoadException(
+                    "Failed to check Group Commit metadata for " + db + "." + table + ": " + e.getMessage(), e);
         }
-        final StringBuilder forwardMsg = new StringBuilder("forward to master FE " + thriftAddress.toString());
-        if (!params.isSyncJournalOnly()) {
-            forwardMsg.append(", statement id: ").append(ctx.getStmtId());
+        // Older masters only acknowledge journal sync and leave statusCode unset.
+        if (!response.isSetStatusCode()) {
+            throw new LoadException("Master did not acknowledge Group Commit plan validation");
         }
-        LOG.info(forwardMsg.toString());
-
-        boolean isReturnToPool = false;
-        try {
-            final TMasterOpResult result = client.forward(params);
-            isReturnToPool = true;
-            return result;
-        } catch (TTransportException e) {
-            // wrap the raw exception.
-            forwardMsg.append(" : failed");
-            Exception exception = new ForwardToMasterException(forwardMsg.toString(), e);
-
-            boolean ok = ClientPool.frontendPool.reopen(client, thriftTimeoutMs);
-            if (!ok) {
-                throw exception;
-            }
-            if (shouldNotRetry || e.getType() == TTransportException.TIMED_OUT) {
-                throw exception;
-            } else {
-                LOG.warn(forwardMsg.append(" twice").toString(), e);
-                try {
-                    TMasterOpResult result = client.forward(params);
-                    isReturnToPool = true;
-                    return result;
-                } catch (TException ex) {
-                    throw exception;
-                }
-            }
-        } finally {
-            if (isReturnToPool) {
-                ClientPool.frontendPool.returnObject(thriftAddress, client);
-            } else {
-                ClientPool.frontendPool.invalidateObject(thriftAddress, client);
-            }
+        if (response.getMaxJournalId() < 0) {
+            throw new LoadException("Master could not determine the Group Commit journal position");
         }
+        if (ctx.getEnv().getReplayedJournalId() < response.getMaxJournalId()) {
+            long remaining = timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            if (remaining <= 0) {
+                throw new LoadException("Timed out syncing Group Commit metadata");
+            }
+            ctx.getEnv().getJournalObservable().waitOn(response.getMaxJournalId(), (int) remaining);
+        }
+        return response;
     }
 
-    private TMasterOpRequest buildStmtForwardParams() {
-        TMasterOpRequest params = new TMasterOpRequest();
-        //node ident
-        params.setClientNodeHost(Env.getCurrentEnv().getSelfNode().getHost());
-        params.setClientNodePort(Env.getCurrentEnv().getSelfNode().getPort());
-        params.setCluster(ctx.getClusterName());
-        params.setSql(originStmt.originStmt);
-        params.setStmtIdx(originStmt.idx);
-        params.setUser(ctx.getQualifiedUser());
-        params.setDefaultCatalog(ctx.getDefaultCatalog());
-        params.setDb(ctx.getDatabase());
-        params.setUserIp(ctx.getRemoteIP());
-        params.setStmtId(ctx.getStmtId());
-        params.setCurrentUserIdent(ctx.getCurrentUserIdentity().toThrift());
-
-        // query options
-        params.setQueryOptions(ctx.getSessionVariable().getQueryOptionVariables());
-        // session variables
-        params.setSessionVariables(ctx.getSessionVariable().getForwardVariables());
-
-        // create a trace carrier
-        Map<String, String> traceCarrier = new HashMap<>();
-        // Inject the request with the current context
-        Telemetry.getOpenTelemetry().getPropagators().getTextMapPropagator()
-                .inject(Context.current(), traceCarrier, (carrier, key, value) -> carrier.put(key, value));
-        // carrier send tracing to master
-        params.setTraceCarrier(traceCarrier);
-
-        if (null != ctx.queryId()) {
-            params.setQueryId(ctx.queryId());
-        }
-        return params;
+    public void updateLoadData(long tableId, long receiveData) throws Exception {
+        result = forward(buildUpdateLoadDataParams(tableId, receiveData));
     }
 
-    private TMasterOpRequest buildSyncJournalParmas() {
+    private TMasterOpRequest buildSyncJournalParams() {
         final TMasterOpRequest params = new TMasterOpRequest();
-        //node ident
+        // node ident
         params.setClientNodeHost(Env.getCurrentEnv().getSelfNode().getHost());
         params.setClientNodePort(Env.getCurrentEnv().getSelfNode().getPort());
         params.setSyncJournalOnly(true);
+        params.setDb(ctx.getDatabase());
+        params.setUser(ctx.getQualifiedUser());
         // just make the protocol happy
-        params.setDb("");
-        params.setUser("");
         params.setSql("");
         return params;
     }
 
-    public ByteBuffer getOutputPacket() {
-        if (result == null) {
-            return null;
-        }
-        return result.packet;
+    private TMasterOpRequest buildGetGroupCommitLoadBeIdParmas(long tableId, String cluster) {
+        final TGroupCommitInfo groupCommitParams = new TGroupCommitInfo();
+        groupCommitParams.setGetGroupCommitLoadBeId(true);
+        groupCommitParams.setGroupCommitLoadTableId(tableId);
+        groupCommitParams.setCluster(cluster);
+        groupCommitParams.setSupportsSelectionErrorResult(true);
+        setGroupCommitLoadSelectionHint(groupCommitParams, ctx);
+        return getMasterOpRequestForGroupCommit(groupCommitParams);
     }
 
-    public TUniqueId getQueryId() {
-        if (result != null && result.isSetQueryId()) {
-            return result.getQueryId();
-        } else {
-            return null;
+    static void setGroupCommitLoadSelectionHint(TGroupCommitInfo groupCommitParams, ConnectContext context) {
+        BackendSelection.SelectionHint decision = BackendSelectionManager.resolveLoadSelectionHint(context);
+        if (decision == null) {
+            return;
         }
+        groupCommitParams.setLoadSelectionPreferredKey(decision.getPreferredKey());
+        groupCommitParams.setLoadSelectionMode(decision.getMode().name());
     }
 
-    public String getProxyStatus() {
-        if (result == null) {
-            return QueryState.MysqlStateType.UNKNOWN.name();
-        }
-        if (!result.isSetStatus()) {
-            return QueryState.MysqlStateType.UNKNOWN.name();
-        } else {
-            return result.getStatus();
-        }
+    private TMasterOpRequest buildUpdateLoadDataParams(long tableId, long receiveData) {
+        final TGroupCommitInfo groupCommitParams = new TGroupCommitInfo();
+        groupCommitParams.setUpdateLoadData(true);
+        groupCommitParams.setTableId(tableId);
+        groupCommitParams.setReceiveData(receiveData);
+        return getMasterOpRequestForGroupCommit(groupCommitParams);
     }
 
-    public ShowResultSet getProxyResultSet() {
-        if (result == null) {
-            return null;
-        }
-        if (result.isSetResultSet()) {
-            return new ShowResultSet(result.resultSet);
-        } else {
-            return null;
-        }
+    private TMasterOpRequest getMasterOpRequestForGroupCommit(TGroupCommitInfo groupCommitParams) {
+        final TMasterOpRequest params = new TMasterOpRequest();
+        // node ident
+        params.setClientNodeHost(Env.getCurrentEnv().getSelfNode().getHost());
+        params.setClientNodePort(Env.getCurrentEnv().getSelfNode().getPort());
+        params.setGroupCommitInfo(groupCommitParams);
+        params.setDb(ctx.getDatabase());
+        params.setUser(ctx.getQualifiedUser());
+        // just make the protocol happy
+        params.setSql("");
+        return params;
     }
 
-    public void setResult(TMasterOpResult result) {
-        this.result = result;
-    }
-
-    public static class ForwardToMasterException extends RuntimeException {
-
-        private static final Map<Integer, String> TYPE_MSG_MAP =
-                ImmutableMap.<Integer, String>builder()
-                        .put(TTransportException.UNKNOWN, "Unknown exception")
-                        .put(TTransportException.NOT_OPEN, "Connection is not open")
-                        .put(TTransportException.ALREADY_OPEN, "Connection has already opened up")
-                        .put(TTransportException.TIMED_OUT, "Connection timeout")
-                        .put(TTransportException.END_OF_FILE, "EOF")
-                        .put(TTransportException.CORRUPTED_DATA, "Corrupted data")
-                        .build();
-
-        private final String msg;
-
-        public ForwardToMasterException(String msg, TTransportException exception) {
-            this.msg = msg + ", cause: " + TYPE_MSG_MAP.get(exception.getType());
-        }
-
-        @Override
-        public String getMessage() {
-            return msg;
-        }
-    }
 }

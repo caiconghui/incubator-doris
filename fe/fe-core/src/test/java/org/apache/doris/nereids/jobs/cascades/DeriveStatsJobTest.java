@@ -20,8 +20,10 @@ package org.apache.doris.nereids.jobs.cascades;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.mysql.privilege.MockedAuth;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -37,14 +39,14 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
-import mockit.Expectations;
-import mockit.Mocked;
 import org.apache.commons.math3.util.Precision;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -53,41 +55,38 @@ import java.util.Optional;
 
 public class DeriveStatsJobTest {
 
-    @Mocked
-    ConnectContext context;
+    ConnectContext context = Mockito.mock(ConnectContext.class);
 
     SlotReference slot1;
 
     @Test
     public void testExecute() throws Exception {
-        LogicalOlapScan olapScan = constructOlapSCan();
-        LogicalAggregate agg = constructAgg(olapScan);
-        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(agg);
-        new DeriveStatsJob(cascadesContext.getMemo().getRoot().getLogicalExpression(),
-                new JobContext(cascadesContext, null, Double.MAX_VALUE)).execute();
-        while (!cascadesContext.getJobPool().isEmpty()) {
-            cascadesContext.getJobPool().pop().execute();
+        try (MockedStatic<ConnectContext> ignored = MockedAuth.mockedConnectContext(context, "root", "192.168.1.1")) {
+            LogicalOlapScan olapScan = constructOlapSCan();
+            LogicalAggregate agg = constructAgg(olapScan);
+            CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(agg);
+            new DeriveStatsJob(cascadesContext.getMemo().getRoot().getLogicalExpression(),
+                    new JobContext(cascadesContext, null)).execute();
+            while (!cascadesContext.getJobPool().isEmpty()) {
+                cascadesContext.getJobPool().pop().execute();
+            }
+            Statistics statistics = cascadesContext.getMemo().getRoot().getStatistics();
+            Assertions.assertNotNull(statistics);
+            Assertions.assertTrue(Precision.equals(1, statistics.getRowCount(), 0.1));
         }
-        Statistics statistics = cascadesContext.getMemo().getRoot().getStatistics();
-        Assertions.assertNotNull(statistics);
-        Assertions.assertTrue(Precision.equals(1, statistics.getRowCount(), 0.1));
     }
 
     private LogicalOlapScan constructOlapSCan() {
         long tableId1 = 0;
-
+        OlapTable table1 = PlanConstructor.newOlapTable(tableId1, "t1", 0);
         List<String> qualifier = ImmutableList.of("test", "t");
         slot1 = new SlotReference(new ExprId(1), "c1", IntegerType.INSTANCE, true, qualifier,
-                    new Column("e", PrimitiveType.INT));
-        new Expectations() {{
-                ConnectContext.get();
-                result = context;
-            }};
+                table1, new Column("e", PrimitiveType.INT),
+                table1, new Column("e", PrimitiveType.INT));
 
-        OlapTable table1 = PlanConstructor.newOlapTable(tableId1, "t1", 0);
         return (LogicalOlapScan) new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), table1,
                 Collections.emptyList()).withGroupExprLogicalPropChildren(Optional.empty(),
-                Optional.of(new LogicalProperties(() -> ImmutableList.of(slot1))), ImmutableList.of());
+                Optional.of(new LogicalProperties(() -> ImmutableList.of(slot1), () -> DataTrait.EMPTY_TRAIT)), ImmutableList.of());
     }
 
     private LogicalAggregate constructAgg(Plan child) {

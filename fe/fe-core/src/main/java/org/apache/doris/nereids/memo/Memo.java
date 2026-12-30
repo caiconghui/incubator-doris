@@ -17,23 +17,29 @@
 
 package org.apache.doris.nereids.memo;
 
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.cost.Cost;
 import org.apache.doris.nereids.cost.CostCalculator;
-import org.apache.doris.nereids.metrics.EventChannel;
-import org.apache.doris.nereids.metrics.EventProducer;
-import org.apache.doris.nereids.metrics.consumer.LogConsumer;
-import org.apache.doris.nereids.metrics.event.GroupMergeEvent;
+import org.apache.doris.nereids.cost.CostWeight;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.properties.RequestPropertyDeriver;
+import org.apache.doris.nereids.rules.exploration.mv.AbstractMaterializedViewRule;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.LeafPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.TableId;
+import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.qe.ConnectContext;
 
@@ -45,14 +51,18 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
 /**
@@ -60,10 +70,15 @@ import javax.annotation.Nullable;
  */
 public class Memo {
     public static final Logger LOG = LogManager.getLogger(Memo.class);
-    // generate group id in memo is better for test, since we can reproduce exactly same Memo.
-    private static final EventProducer GROUP_MERGE_TRACER = new EventProducer(GroupMergeEvent.class,
-            EventChannel.getDefaultChannel().addConsumers(new LogConsumer(GroupMergeEvent.class, EventChannel.LOG)));
-    private static long stateId = 0;
+    private final ConnectContext connectContext;
+    private final CostWeight costWeight;
+    // The key is the query tableId, the value is the refresh version when last refresh, this is needed
+    // because struct info refresh base on target tableId.
+    private final Map<Integer, AtomicInteger> refreshVersion = new HashMap<>();
+    private final Map<Class<? extends AbstractMaterializedViewRule>, Set<Long>> materializationCheckSuccessMap =
+            new LinkedHashMap<>();
+    private final Map<Class<? extends AbstractMaterializedViewRule>, Set<Long>> materializationCheckFailMap =
+            new LinkedHashMap<>();
     private final IdGenerator<GroupId> groupIdGenerator = GroupId.createGenerator();
     private final Map<GroupId, Group> groups = Maps.newLinkedHashMap();
     // we could not use Set, because Set does not have get method.
@@ -72,15 +87,20 @@ public class Memo {
 
     // FOR TEST ONLY
     public Memo() {
-        root = null;
+        this.root = null;
+        this.connectContext = null;
+        this.costWeight = null;
     }
 
-    public Memo(Plan plan) {
-        root = init(plan);
+    public Memo(ConnectContext connectContext, Plan plan) {
+        this(connectContext, plan,
+                connectContext == null ? null : connectContext.getStatementContext().getCostWeight());
     }
 
-    public static long getStateId() {
-        return stateId;
+    public Memo(ConnectContext connectContext, Plan plan, CostWeight costWeight) {
+        this.root = init(plan);
+        this.connectContext = connectContext;
+        this.costWeight = costWeight;
     }
 
     public Group getRoot() {
@@ -111,69 +131,83 @@ public class Memo {
         return groupExpressions.size();
     }
 
-    /** just keep LogicalExpression in Memo. */
-    public void removePhysicalExpression() {
-        groupExpressions.entrySet().removeIf(entry -> entry.getValue().getPlan() instanceof PhysicalPlan);
-
-        Iterator<Map.Entry<GroupId, Group>> iterator = groups.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<GroupId, Group> entry = iterator.next();
-            Group group = entry.getValue();
-
-            group.clearPhysicalExpressions();
-            group.clearLowestCostPlans();
-            group.removeParentPhysicalExpressions();
-            group.setExplored(false);
-
-            if (group.getLogicalExpressions().isEmpty() && group.getPhysicalExpressions().isEmpty()) {
-                iterator.remove();
-            }
-        }
-
-        // logical groupExpression reset ruleMask
-        groupExpressions.values().stream()
-                .filter(groupExpression -> groupExpression.getPlan() instanceof LogicalPlan)
-                .forEach(GroupExpression::clearApplied);
+    /** get the refresh version map*/
+    public Map<Integer, AtomicInteger> getRefreshVersion() {
+        return refreshVersion;
     }
 
-    private Plan skipProject(Plan plan, Group targetGroup) {
-        // Some top project can't be eliminated
-        if (plan instanceof LogicalProject && ((LogicalProject<?>) plan).canEliminate()) {
-            LogicalProject<Plan> logicalProject = (LogicalProject<Plan>) plan;
-            if (targetGroup != root) {
-                if (logicalProject.getOutputSet().equals(logicalProject.child().getOutputSet())) {
-                    return skipProject(logicalProject.child(), targetGroup);
-                }
-            } else {
-                if (logicalProject.getOutput().equals(logicalProject.child().getOutput())) {
-                    return skipProject(logicalProject.child(), targetGroup);
-                }
+    /** return the incremented refresh version for the given commonTableId*/
+    public long incrementAndGetRefreshVersion(int commonTableId) {
+        return refreshVersion.compute(commonTableId, (k, v) -> {
+            if (v == null) {
+                return new AtomicInteger(1);
             }
-        }
-        return plan;
+            v.incrementAndGet();
+            return v;
+        }).get();
     }
 
-    private Plan skipProjectGetChild(Plan plan) {
-        if (plan instanceof LogicalProject) {
-            LogicalProject<Plan> logicalProject = (LogicalProject<Plan>) plan;
-            Plan child = logicalProject.child();
-            if (logicalProject.getOutputSet().equals(child.getOutputSet())) {
-                return skipProjectGetChild(child);
-            }
+    /** return the incremented refresh version for the given relationId set*/
+    public void incrementAndGetRefreshVersion(BitSet commonTableIdSet) {
+        for (int i = commonTableIdSet.nextSetBit(0); i >= 0;
+                i = commonTableIdSet.nextSetBit(i + 1)) {
+            incrementAndGetRefreshVersion(i);
         }
-        return plan;
+    }
+
+    /**
+     * Record materialization check result for performance
+     */
+    public void recordMaterializationCheckResult(Class<? extends AbstractMaterializedViewRule> target,
+            Long checkedMaterializationId, boolean isSuccess) {
+        if (isSuccess) {
+            Set<Long> checkedSet = materializationCheckSuccessMap.get(target);
+            if (checkedSet == null) {
+                checkedSet = new HashSet<>();
+                materializationCheckSuccessMap.put(target, checkedSet);
+            }
+            checkedSet.add(checkedMaterializationId);
+        } else {
+            Set<Long> checkResultSet = materializationCheckFailMap.get(target);
+            if (checkResultSet == null) {
+                checkResultSet = new HashSet<>();
+                materializationCheckFailMap.put(target, checkResultSet);
+            }
+            checkResultSet.add(checkedMaterializationId);
+        }
+    }
+
+    /**
+     * Get the info for materialization context is checked
+     *
+     * @return if true, check successfully, if false check fail, if null not checked
+     */
+    public Boolean materializationHasChecked(Class<? extends AbstractMaterializedViewRule> target,
+            long materializationId) {
+        Set<Long> checkSuccessSet = materializationCheckSuccessMap.get(target);
+        if (checkSuccessSet != null && checkSuccessSet.contains(materializationId)) {
+            return true;
+        }
+        Set<Long> checkFailSet = materializationCheckFailMap.get(target);
+        if (checkFailSet != null && checkFailSet.contains(materializationId)) {
+            return false;
+        }
+        return null;
     }
 
     public int countMaxContinuousJoin() {
         return countGroupJoin(root).second;
     }
 
+    public static int countMaxContinuousJoin(Plan plan) {
+        return countLogicalJoin(plan).second;
+    }
+
     /**
      * return the max continuous join operator
      */
-
     public Pair<Integer, Integer> countGroupJoin(Group group) {
-        GroupExpression logicalExpr = group.getLogicalExpression();
+        GroupExpression logicalExpr = group.getFirstLogicalExpression();
         List<Pair<Integer, Integer>> children = new ArrayList<>();
         for (Group child : logicalExpr.children()) {
             children.add(countGroupJoin(child));
@@ -188,7 +222,7 @@ public class Memo {
         for (Pair<Integer, Integer> child : children) {
             maxJoinCount = Math.max(maxJoinCount, child.second);
         }
-        if (group.getLogicalExpression().getPlan() instanceof LogicalJoin) {
+        if (group.getFirstLogicalExpression().getPlan() instanceof LogicalJoin) {
             for (Pair<Integer, Integer> child : children) {
                 continuousJoinCount += child.first;
             }
@@ -199,18 +233,43 @@ public class Memo {
         return Pair.of(continuousJoinCount, Math.max(continuousJoinCount, maxJoinCount));
     }
 
+    private static Pair<Integer, Integer> countLogicalJoin(Plan plan) {
+        List<Pair<Integer, Integer>> children = new ArrayList<>();
+        for (Plan child : plan.children()) {
+            children.add(countLogicalJoin(child));
+        }
+        if (plan instanceof LogicalProject) {
+            return children.get(0);
+        }
+        int maxJoinCount = 0;
+        int continuousJoinCount = 0;
+        for (Pair<Integer, Integer> child : children) {
+            maxJoinCount = Math.max(maxJoinCount, child.second);
+        }
+        if (plan instanceof LogicalJoin) {
+            for (Pair<Integer, Integer> child : children) {
+                continuousJoinCount += child.first;
+            }
+            continuousJoinCount += 1;
+        }
+        return Pair.of(continuousJoinCount, Math.max(continuousJoinCount, maxJoinCount));
+    }
+
     /**
      * Add plan to Memo.
      */
     public CopyInResult copyIn(Plan plan, @Nullable Group target, boolean rewrite, HashMap<Long, Group> planTable) {
-        CopyInResult result;
         if (rewrite) {
-            result = doRewrite(plan, target);
-        } else {
-            result = doCopyIn(skipProject(plan, target), target, planTable);
+            return doRewrite(plan, target);
         }
-        maybeAddStateId(result);
-        return result;
+        return doCopyIn(plan, target, planTable, false);
+    }
+
+    /**
+     * Add plan to Memo for dphyper.
+     */
+    public CopyInResult copyIn(Plan plan, @Nullable Group target, HashMap<Long, Group> planTable) {
+        return doCopyIn(plan, target, planTable, true);
     }
 
     /**
@@ -224,22 +283,28 @@ public class Memo {
      *                       is the corresponding group expression of the plan
      */
     public CopyInResult copyIn(Plan plan, @Nullable Group target, boolean rewrite) {
-        CopyInResult result;
-        if (rewrite) {
-            result = doRewrite(plan, target);
-        } else {
-            result = doCopyIn(skipProject(plan, target), target, null);
-        }
-        maybeAddStateId(result);
-        return result;
+        return copyIn(plan, target, rewrite, false);
     }
 
-    private void maybeAddStateId(CopyInResult result) {
-        if (ConnectContext.get() != null
-                && ConnectContext.get().getSessionVariable().isEnableNereidsTrace()
-                && result.generateNewExpression) {
-            stateId++;
+    /**
+     * Add plan to Memo.
+     *
+     * @param plan {@link Plan} or {@link Expression} to be added
+     * @param target target group to add node. null to generate new Group
+     * @param rewrite whether to rewrite the node to the target group
+     * @param isInDpHyper whether this copy happens during DPHyp enumeration. During DPHyp
+     *                    the output of a group is only guaranteed to be consistent by its
+     *                    output slot set (nullability may legitimately differ across join
+     *                    orders of outer joins), so the relaxed set-only comparison is used.
+     * @return CopyInResult, in which the generateNewExpression is true if a newly generated
+     *                       groupExpression added into memo, and the correspondingExpression
+     *                       is the corresponding group expression of the plan
+     */
+    public CopyInResult copyIn(Plan plan, @Nullable Group target, boolean rewrite, boolean isInDpHyper) {
+        if (rewrite) {
+            return doRewrite(plan, target);
         }
+        return doCopyIn(plan, target, null, isInDpHyper);
     }
 
     public List<Plan> copyOutAll() {
@@ -292,7 +357,7 @@ public class Memo {
      * @return plan
      */
     public Plan copyOut(Group group, boolean includeGroupExpression) {
-        GroupExpression logicalExpression = group.getLogicalExpression();
+        GroupExpression logicalExpression = group.getFirstLogicalExpression();
         return copyOut(logicalExpression, includeGroupExpression);
     }
 
@@ -314,6 +379,66 @@ public class Memo {
                 : Optional.empty();
 
         return planWithChildren.withGroupExpression(groupExpression);
+    }
+
+    public Plan copyOutBestLogicalPlan() {
+        return copyOutBestLogicalPlan(root, PhysicalProperties.ANY);
+    }
+
+    private Plan copyOutBestLogicalPlan(Group rootGroup, PhysicalProperties physicalProperties) {
+        try {
+            GroupExpression groupExpression = rootGroup.getBestPlan(physicalProperties);
+            if (groupExpression != null) {
+                if ((groupExpression.getPlan() instanceof PhysicalDistribute
+                        && rootGroup.getEnforcerSpecs().containsKey(
+                        ((PhysicalDistribute<?>) groupExpression.getPlan()).getDistributionSpec()))
+                        || rootGroup.getEnforcers().containsKey(groupExpression)) {
+                    rootGroup.addChosenEnforcerId(groupExpression.getId().asInt());
+                    rootGroup.addChosenEnforcerProperties(physicalProperties);
+                } else {
+                    rootGroup.setChosenProperties(physicalProperties);
+                    rootGroup.setChosenGroupExpressionId(groupExpression.getId().asInt());
+                }
+                List<PhysicalProperties> inputPropertiesList =
+                        groupExpression.getInputPropertiesList(physicalProperties);
+                List<Plan> planChildren = Lists.newArrayList();
+                for (int i = 0; i < groupExpression.arity(); i++) {
+                    planChildren.add(copyOutBestLogicalPlan(groupExpression.child(i), inputPropertiesList.get(i)));
+                }
+                Plan bestLogicalPlan = rootGroup.getBestLogicalPlan(groupExpression);
+                if (bestLogicalPlan != null) {
+                    if (bestLogicalPlan instanceof LogicalJoin) {
+                        ((LogicalJoin) bestLogicalPlan).getJoinReorderContext().clear();
+                    }
+                    return bestLogicalPlan.withChildren(planChildren);
+                } else {
+                    Preconditions.checkState(planChildren.size() == 1,
+                            "plan must have only 1 child, plan -> " + planChildren);
+                    if (planChildren.get(0) instanceof LogicalJoin) {
+                        ((LogicalJoin) planChildren.get(0)).getJoinReorderContext().clear();
+                    }
+                    return planChildren.get(0);
+                }
+            } else {
+                Preconditions.checkArgument(!rootGroup.getLogicalExpressions().isEmpty(),
+                        "There should be more than one Logical Expression in Group");
+                groupExpression = rootGroup.getLogicalExpression();
+                int arity = groupExpression.arity();
+                List<Plan> planChildren = new ArrayList<>(arity);
+                for (int i = 0; i < arity; i++) {
+                    planChildren.add(copyOutBestLogicalPlan(groupExpression.child(i), physicalProperties));
+                }
+                if (groupExpression.getPlan() instanceof LogicalJoin) {
+                    ((LogicalJoin) groupExpression.getPlan()).getJoinReorderContext().clear();
+                }
+                return groupExpression.getPlan().withChildren(planChildren);
+            }
+        } catch (Exception e) {
+            if (e instanceof AnalysisException && e.getMessage().contains("Failed to choose best plan")) {
+                throw e;
+            }
+            throw new AnalysisException("Failed to choose best plan: " + e.getMessage(), e);
+        }
     }
 
     /**
@@ -416,14 +541,26 @@ public class Memo {
      * @return a pair, in which the first element is true if a newly generated groupExpression added into memo,
      *         and the second element is a reference of node in Memo
      */
-    private CopyInResult doCopyIn(Plan plan, @Nullable Group targetGroup, @Nullable HashMap<Long, Group> planTable) {
+    private CopyInResult doCopyIn(Plan plan, @Nullable Group targetGroup, @Nullable HashMap<Long, Group> planTable,
+            boolean isInDpHyper) {
         Preconditions.checkArgument(!(plan instanceof GroupPlan), "plan can not be GroupPlan");
         // check logicalproperties, must same output in a Group.
-        if (targetGroup != null && !plan.getLogicalProperties().equals(targetGroup.getLogicalProperties())) {
+        if (targetGroup != null
+                && (isInDpHyper ? !plan.getLogicalProperties().equalsForDpHyper(targetGroup.getLogicalProperties())
+                        : !plan.getLogicalProperties().equals(targetGroup.getLogicalProperties()))) {
             LOG.info("Insert a plan into targetGroup but differ in logicalproperties."
-                            + "\nPlan logicalproperties: {}\n targetGroup logicalproperties: {}",
+                    + "\nPlan logicalproperties: {}\n targetGroup logicalproperties: {}",
                     plan.getLogicalProperties(), targetGroup.getLogicalProperties());
             throw new IllegalStateException("Insert a plan into targetGroup but differ in logicalproperties");
+        }
+        if (connectContext != null
+                && connectContext.getSessionVariable().isEnableMaterializedViewNestRewrite()
+                && plan instanceof LogicalCatalogRelation
+                && ((CatalogRelation) plan).getTable() instanceof MTMV
+                && !plan.getGroupExpression().isPresent()) {
+            TableId mvCommonTableId
+                    = this.connectContext.getStatementContext().getTableId(((CatalogRelation) plan).getTable());
+            incrementAndGetRefreshVersion(mvCommonTableId.asInt());
         }
         Optional<GroupExpression> groupExpr = plan.getGroupExpression();
         if (groupExpr.isPresent()) {
@@ -433,13 +570,14 @@ public class Memo {
         List<Group> childrenGroups = Lists.newArrayList();
         for (int i = 0; i < plan.children().size(); i++) {
             // skip useless project.
-            Plan child = skipProjectGetChild(plan.child(i));
+            Plan child = plan.child(i);
             if (child instanceof GroupPlan) {
                 childrenGroups.add(((GroupPlan) child).getGroup());
             } else if (child.getGroupExpression().isPresent()) {
                 childrenGroups.add(child.getGroupExpression().get().getOwnerGroup());
             } else {
-                childrenGroups.add(doCopyIn(child, null, planTable).correspondingExpression.getOwnerGroup());
+                childrenGroups.add(doCopyIn(child, null, planTable, isInDpHyper)
+                        .correspondingExpression.getOwnerGroup());
             }
         }
         plan = replaceChildrenToGroupPlan(plan, childrenGroups);
@@ -525,20 +663,23 @@ public class Memo {
             return;
         }
         List<GroupExpression> needReplaceChild = Lists.newArrayList();
-        for (GroupExpression parent : source.getParentGroupExpressions()) {
-            if (parent.getOwnerGroup().equals(destination)) {
+        for (GroupExpression dstParent : destination.getParentGroupExpressions()) {
+            if (dstParent.getOwnerGroup().equals(source)) {
                 // cycle, we should not merge
                 return;
             }
-            Group parentOwnerGroup = parent.getOwnerGroup();
-            HashSet<GroupExpression> enforcers = new HashSet<>(parentOwnerGroup.getEnforcers());
-            if (enforcers.contains(parent)) {
+        }
+        for (GroupExpression srcParent : source.getParentGroupExpressions()) {
+            if (srcParent.getOwnerGroup().equals(destination)) {
+                // cycle, we should not merge
+                return;
+            }
+            Group parentOwnerGroup = srcParent.getOwnerGroup();
+            if (parentOwnerGroup.getEnforcers().containsKey(srcParent)) {
                 continue;
             }
-            needReplaceChild.add(parent);
+            needReplaceChild.add(srcParent);
         }
-        GROUP_MERGE_TRACER.log(GroupMergeEvent.of(source, destination, needReplaceChild));
-
         for (GroupExpression reinsertGroupExpr : needReplaceChild) {
             // After change GroupExpression children, hashcode will change, so need to reinsert into map.
             groupExpressions.remove(reinsertGroupExpr);
@@ -598,16 +739,6 @@ public class Memo {
         Group group = new Group(groupIdGenerator.getNextId(), logicalProperties);
         groups.put(group.getGroupId(), group);
         return group;
-    }
-
-    // This function is used to copy new group expression
-    // It's used in DPHyp after construct new group expression
-    public Group copyInGroupExpression(GroupExpression newGroupExpression) {
-        Group newGroup = new Group(groupIdGenerator.getNextId(), newGroupExpression,
-                newGroupExpression.getPlan().getLogicalProperties());
-        groups.put(newGroup.getGroupId(), newGroup);
-        groupExpressions.put(newGroupExpression, newGroupExpression);
-        return newGroup;
     }
 
     private CopyInResult rewriteByNewGroupExpression(Group targetGroup, Plan newPlan,
@@ -704,10 +835,12 @@ public class Memo {
         if (childrenGroups.isEmpty()) {
             return plan;
         }
-        List<Plan> groupPlanChildren = childrenGroups.stream()
-                .map(GroupPlan::new)
-                .collect(ImmutableList.toImmutableList());
-        return plan.withChildren(groupPlanChildren);
+
+        ImmutableList.Builder<Plan> groupPlanChildren = ImmutableList.builderWithExpectedSize(childrenGroups.size());
+        for (Group childrenGroup : childrenGroups) {
+            groupPlanChildren.add(childrenGroup.getGroupPlan());
+        }
+        return plan.withChildren(groupPlanChildren.build());
     }
 
     /*
@@ -777,25 +910,18 @@ public class Memo {
     @Override
     public String toString() {
         StringBuilder builder = new StringBuilder();
-        builder.append("root:").append(getRoot()).append("\n");
+        boolean first = true;
+        Group rootGroup = getRoot();
         for (Group group : groups.values()) {
-            builder.append("\n\n").append(group);
-            builder.append("  stats").append("\n");
-            builder.append(group.getStatistics().detail("    "));
-            builder.append("  lowest Plan(cost, properties, plan, childrenRequires)");
-            group.getAllProperties().forEach(
-                    prop -> {
-                        Optional<Pair<Cost, GroupExpression>> costAndGroupExpression = group.getLowestCostPlan(prop);
-                        if (costAndGroupExpression.isPresent()) {
-                            Cost cost = costAndGroupExpression.get().first;
-                            GroupExpression child = costAndGroupExpression.get().second;
-                            builder.append("\n\n    " + cost.getValue() + " " + prop)
-                                    .append("\n     ").append(child)
-                                    .append("\n     " + child.getInputPropertiesListOrEmpty(prop));
-                        }
-                    }
-            );
-            builder.append("\n");
+            if (!first) {
+                builder.append("\n").append("═══════════════════════════════════════════════════════════").append("\n");
+            }
+            if (group.equals(rootGroup)) {
+                builder.append("\n").append("ROOT ").append(group);
+            } else {
+                builder.append("\n").append(group);
+            }
+            first = false;
         }
         return builder.toString();
     }
@@ -812,71 +938,99 @@ public class Memo {
     public Pair<Long, Double> rank(long n) {
         double threshold = 0.000000001;
         Preconditions.checkArgument(n > 0, "the n %d must be greater than 0 in nthPlan", n);
-        List<Pair<Long, Double>> plans = rankGroup(root, PhysicalProperties.GATHER);
-        plans = plans.stream().filter(
-                p -> !p.second.equals(Double.NaN)
-                        && !p.second.equals(Double.POSITIVE_INFINITY)
-                        && !p.second.equals(Double.NEGATIVE_INFINITY))
+        List<Pair<Long, Cost>> plans = rankGroup(root, PhysicalProperties.GATHER);
+        plans = plans.stream()
+                .filter(p -> Double.isFinite(p.second.getValue()))
                 .collect(Collectors.toList());
         // This is big heap, it always pops the element with larger cost or larger id.
-        PriorityQueue<Pair<Long, Double>> pq = new PriorityQueue<>((l, r) -> Math.abs(l.second - r.second) < threshold
-                ? -Long.compare(l.first, r.first) : -Double.compare(l.second, r.second));
-        for (Pair<Long, Double> p : plans) {
+        PriorityQueue<Pair<Long, Cost>> pq = new PriorityQueue<>((l, r) ->
+                Math.abs(l.second.getValue() - r.second.getValue()) < threshold
+                        ? -Long.compare(l.first, r.first)
+                        : -Double.compare(l.second.getValue(), r.second.getValue()));
+        for (Pair<Long, Cost> p : plans) {
             pq.add(p);
             if (pq.size() > n) {
                 pq.poll();
             }
         }
-        return pq.peek();
+        Preconditions.checkArgument(pq.peek() != null, "rank error because there is no valid plan");
+        return Pair.of(pq.peek().first, pq.peek().second.getValue());
     }
 
-    private List<Pair<Long, Double>> rankGroup(Group group, PhysicalProperties prop) {
-        List<Pair<Long, Double>> res = new ArrayList<>();
-        int prefix = res.size();
-        for (GroupExpression groupExpression : extractGroupExpressionContainsProp(group, prop)) {
-            for (Pair<Long, Double> idCostPair : rankGroupExpression(groupExpression, prop)) {
+    /**
+     * return number of plan that can be ranked
+     */
+    public int getRankSize() {
+        List<Pair<Long, Cost>> plans = rankGroup(root, PhysicalProperties.GATHER);
+        plans = plans.stream().filter(
+                        p -> !p.second.equals(Double.NaN)
+                                && !p.second.equals(Double.POSITIVE_INFINITY)
+                                && !p.second.equals(Double.NEGATIVE_INFINITY))
+                .collect(Collectors.toList());
+        return plans.size();
+    }
+
+    private List<Pair<Long, Cost>> rankGroup(Group group, PhysicalProperties prop) {
+        List<Pair<Long, Cost>> res = new ArrayList<>();
+        int prefix = 0;
+        List<GroupExpression> validGroupExprList = extractGroupExpressionSatisfyProp(group, prop);
+        for (GroupExpression groupExpression : validGroupExprList) {
+            for (Pair<Long, Cost> idCostPair : rankGroupExpression(groupExpression, prop)) {
                 res.add(Pair.of(idCostPair.first + prefix, idCostPair.second));
             }
             prefix = res.size();
+            // avoid ranking all plans
+            if (res.size() > 1e2) {
+                break;
+            }
         }
         return res;
     }
 
-    private List<Pair<Long, Double>> rankGroupExpression(GroupExpression groupExpression,
+    private List<Pair<Long, Cost>> rankGroupExpression(GroupExpression groupExpression,
             PhysicalProperties prop) {
         if (!groupExpression.getLowestCostTable().containsKey(prop)) {
             return new ArrayList<>();
         }
-        List<Pair<Long, Double>> res = new ArrayList<>();
-
-        List<PhysicalProperties> inputProperties = groupExpression.getInputPropertiesList(prop);
+        List<Pair<Long, Cost>> res = new ArrayList<>();
         if (groupExpression.getPlan() instanceof LeafPlan) {
-            res.add(Pair.of(0L, groupExpression.getCostByProperties(prop)));
+            res.add(Pair.of(0L, groupExpression.getCostValueByProperties(prop)));
             return res;
         }
 
-        List<List<Pair<Long, Double>>> children = new ArrayList<>();
-        for (int i = 0; i < inputProperties.size(); i++) {
-            // To avoid reach a circle, we don't allow ranking the same group with the same physical properties.
-            Preconditions.checkArgument(!groupExpression.child(i).equals(groupExpression.getOwnerGroup())
-                    || !prop.equals(inputProperties.get(i)));
-            List<Pair<Long, Double>> idCostPair
-                    = rankGroup(groupExpression.child(i), inputProperties.get(i));
-            children.add(idCostPair);
-        }
-        List<Pair<Long, List<Integer>>> childrenId = new ArrayList<>();
-        permute(children, 0, childrenId, new ArrayList<>());
-        Cost cost = CostCalculator.calculateCost(groupExpression, inputProperties);
-        for (Pair<Long, List<Integer>> c : childrenId) {
-            Cost totalCost = cost;
-            for (int i = 0; i < children.size(); i++) {
-                totalCost = CostCalculator.addChildCost(groupExpression.getPlan(),
-                        totalCost,
-                        groupExpression.child(i).getLowestCostPlan(inputProperties.get(i)).get().first,
-                        i);
+        List<List<PhysicalProperties>> inputPropertiesList = extractInputProperties(groupExpression, prop);
+        for (List<PhysicalProperties> inputProperties : inputPropertiesList) {
+            int prefix = res.size();
+            List<List<Pair<Long, Cost>>> children = new ArrayList<>();
+            for (int i = 0; i < inputProperties.size(); i++) {
+                // To avoid reach a circle, we don't allow ranking the same group with the same physical properties.
+                Preconditions.checkArgument(!groupExpression.child(i).equals(groupExpression.getOwnerGroup())
+                        || !prop.equals(inputProperties.get(i)));
+                List<Pair<Long, Cost>> idCostPair
+                        = rankGroup(groupExpression.child(i), inputProperties.get(i));
+                children.add(idCostPair);
             }
-            res.add(Pair.of(c.first, totalCost.getValue()));
+
+            List<Pair<Long, List<Integer>>> childrenId = new ArrayList<>();
+            permute(children, 0, childrenId, new ArrayList<>());
+            Cost cost = CostCalculator.calculateCost(
+                    connectContext, groupExpression, inputProperties, costWeight);
+            for (Pair<Long, List<Integer>> c : childrenId) {
+                Cost totalCost = cost;
+                for (int i = 0; i < children.size(); i++) {
+                    totalCost = totalCost.add(children.get(i).get(c.second.get(i)).second, costWeight);
+                }
+                if (res.isEmpty()) {
+                    Preconditions.checkArgument(
+                            Math.abs(totalCost.getValue() - groupExpression.getCostByProperties(prop)) < 0.0001,
+                            "Please check operator %s, expected cost %s but found %s",
+                            groupExpression.getPlan().shapeInfo(), totalCost.getValue(),
+                            groupExpression.getCostByProperties(prop));
+                }
+                res.add(Pair.of(prefix + c.first, totalCost));
+            }
         }
+
         return res;
     }
 
@@ -885,7 +1039,7 @@ public class Memo {
      * for children [1, 2] [1, 2, 3]
      * we can get: 0: [1,1] 1:[1, 2] 2:[1, 3] 3:[2, 1] 4:[2, 2] 5:[2, 3]
      */
-    private void permute(List<List<Pair<Long, Double>>> children, int index,
+    private void permute(List<List<Pair<Long, Cost>>> children, int index,
             List<Pair<Long, List<Integer>>> result, List<Integer> current) {
         if (index == children.size()) {
             result.add(Pair.of(getUniqueId(children, current), current));
@@ -905,7 +1059,7 @@ public class Memo {
      * [0, 0]: 0*1 + 0*1*2
      * [0, 1]: 0*1 + 1*1*2
      */
-    private static long getUniqueId(List<List<Pair<Long, Double>>> lists, List<Integer> current) {
+    private static long getUniqueId(List<List<Pair<Long, Cost>>> lists, List<Integer> current) {
         long id = 0;
         long factor = 1;
         for (int i = 0; i < lists.size(); i++) {
@@ -915,55 +1069,152 @@ public class Memo {
         return id;
     }
 
-    private List<GroupExpression> extractGroupExpressionContainsProp(Group group, PhysicalProperties prop) {
-        List<GroupExpression> validExpressions = new ArrayList<>();
+    private List<GroupExpression> extractGroupExpressionSatisfyProp(Group group, PhysicalProperties prop) {
         GroupExpression bestExpr = group.getLowestCostPlan(prop).get().second;
-        validExpressions.add(bestExpr);
-        for (GroupExpression groupExpression : group.getPhysicalExpressions()) {
-            if (!groupExpression.equals(bestExpr) && groupExpression.getLowestCostTable().containsKey(prop)) {
-                validExpressions.add(groupExpression);
-            }
-        }
-        return validExpressions;
+        List<GroupExpression> exprs = Lists.newArrayList(bestExpr);
+        Set<GroupExpression> hasVisited = new HashSet<>();
+        hasVisited.add(bestExpr);
+        Stream.concat(group.getPhysicalExpressions().stream(), group.getEnforcers().keySet().stream())
+                .forEach(groupExpression -> {
+                    if (!groupExpression.getInputPropertiesListOrEmpty(prop).isEmpty()
+                            && !groupExpression.equals(bestExpr) && !hasVisited.contains(groupExpression)) {
+                        hasVisited.add(groupExpression);
+                        exprs.add(groupExpression);
+                    }
+                });
+        return exprs;
     }
 
-    private PhysicalPlan unrankGroup(Group group, PhysicalProperties prop, long rank) {
+    // ----------------------------------------------------------------
+    // extract input properties for a given group expression and required output properties
+    // There are three cases:
+    // 1. If group expression is enforcer, return the input properties of the best expression
+    // 2. If group expression require any, return any input properties
+    // 3. Otherwise, return all input properties that satisfies the required output properties
+    private List<List<PhysicalProperties>> extractInputProperties(GroupExpression groupExpression,
+            PhysicalProperties prop) {
+        List<List<PhysicalProperties>> res = new ArrayList<>();
+        res.add(groupExpression.getInputPropertiesList(prop));
+
+        // return optimized input for enforcer
+        if (groupExpression.getOwnerGroup().getEnforcers().containsKey(groupExpression)) {
+            return res;
+        }
+
+        // return any if exits except RequirePropertiesSupplier and SetOperators
+        // Because PropRegulator could change their input properties
+        RequestPropertyDeriver requestPropertyDeriver = new RequestPropertyDeriver(connectContext, prop);
+        List<List<PhysicalProperties>> requestList = requestPropertyDeriver
+                .getRequestChildrenPropertyList(groupExpression);
+        Optional<List<PhysicalProperties>> any = requestList.stream()
+                .filter(e -> e.stream().allMatch(PhysicalProperties.ANY::equals))
+                .findAny();
+        if (any.isPresent()
+                && !(groupExpression.getPlan() instanceof SetOperation)) {
+            res.clear();
+            res.add(any.get());
+            return res;
+        }
+
+        // return all optimized inputs
+        Set<List<PhysicalProperties>> inputProps = groupExpression.getLowestCostTable().keySet().stream()
+                .filter(physicalProperties -> physicalProperties.satisfy(prop))
+                .map(groupExpression::getInputPropertiesList)
+                .collect(Collectors.toSet());
+        res.addAll(inputProps);
+        return res;
+    }
+
+    private int getGroupSize(Group group, PhysicalProperties prop,
+            Map<GroupExpression, List<List<Integer>>> exprSizeCache) {
+        List<GroupExpression> validGroupExprs = extractGroupExpressionSatisfyProp(group, prop);
+        int groupCount = 0;
+        for (GroupExpression groupExpression : validGroupExprs) {
+            int exprCount = getExprSize(groupExpression, prop, exprSizeCache);
+            groupCount += exprCount;
+            if (groupCount > 1e2) {
+                break;
+            }
+        }
+        return groupCount;
+    }
+
+    // return size for each input properties
+    private int getExprSize(GroupExpression groupExpression, PhysicalProperties properties,
+            Map<GroupExpression, List<List<Integer>>> exprChildSizeCache) {
+        List<List<Integer>> exprCount = new ArrayList<>();
+        if (!groupExpression.getLowestCostTable().containsKey(properties)) {
+            exprCount.add(Lists.newArrayList(0));
+        } else if (groupExpression.getPlan() instanceof LeafPlan) {
+            exprCount.add(Lists.newArrayList(1));
+        } else {
+            List<List<PhysicalProperties>> inputPropertiesList = extractInputProperties(groupExpression, properties);
+            for (List<PhysicalProperties> inputProperties : inputPropertiesList) {
+                List<Integer> groupExprSize = new ArrayList<>();
+                for (int i = 0; i < inputProperties.size(); i++) {
+                    groupExprSize.add(
+                            getGroupSize(groupExpression.child(i), inputProperties.get(i), exprChildSizeCache));
+                }
+                exprCount.add(groupExprSize);
+            }
+        }
+        exprChildSizeCache.put(groupExpression, exprCount);
+        return exprCount.stream()
+                .mapToInt(s -> s.stream().reduce(1, (a, b) -> a * b))
+                .sum();
+    }
+
+    private PhysicalPlan unrankGroup(Group group, PhysicalProperties prop, long rank,
+            Map<GroupExpression, List<List<Integer>>> exprSizeCache) {
         int prefix = 0;
-        for (GroupExpression groupExpression : extractGroupExpressionContainsProp(group, prop)) {
-            List<Pair<Long, Double>> possiblePlans = rankGroupExpression(groupExpression, prop);
-            if (possiblePlans.size() != 0 && rank - prefix <= possiblePlans.get(possiblePlans.size() - 1).first) {
-                return unrankGroupExpression(groupExpression, prop, rank - prefix);
+        for (GroupExpression groupExpression : extractGroupExpressionSatisfyProp(group, prop)) {
+            int exprCount = exprSizeCache.get(groupExpression).stream()
+                    .mapToInt(s -> s.stream().reduce(1, (a, b) -> a * b))
+                    .sum();
+            // rank is start from 0
+            if (exprCount != 0 && rank + 1 - prefix <= exprCount) {
+                return unrankGroupExpression(groupExpression, prop, rank - prefix,
+                        exprSizeCache);
             }
-            prefix += possiblePlans.size();
+            prefix += exprCount;
         }
-        Preconditions.checkArgument(false, "unrank Group error");
-        return null;
+        throw new RuntimeException("the group has no plan for prop %s in rank job");
     }
 
-    private PhysicalPlan unrankGroupExpression(GroupExpression groupExpression,
-            PhysicalProperties prop, long rank) {
+    private PhysicalPlan unrankGroupExpression(GroupExpression groupExpression, PhysicalProperties prop, long rank,
+            Map<GroupExpression, List<List<Integer>>> exprSizeCache) {
         if (groupExpression.getPlan() instanceof LeafPlan) {
-            Preconditions.checkArgument(rank == 0);
+            Preconditions.checkArgument(rank == 0,
+                    "leaf plan's %s rank must be 0 but is %d", groupExpression, rank);
             return ((PhysicalPlan) groupExpression.getPlan()).withPhysicalPropertiesAndStats(
                     groupExpression.getOutputProperties(prop),
                     groupExpression.getOwnerGroup().getStatistics());
         }
-        List<List<Pair<Long, Double>>> children = new ArrayList<>();
-        List<PhysicalProperties> properties = groupExpression.getInputPropertiesList(prop);
-        for (int i = 0; i < properties.size(); i++) {
-            children.add(rankGroup(groupExpression.child(i), properties.get(i)));
-        }
-        List<Long> childrenRanks = extractChildRanks(rank, children);
 
-        List<Plan> childrenPlan = new ArrayList<>();
-        for (int i = 0; i < properties.size(); i++) {
-            childrenPlan.add(unrankGroup(groupExpression.child(i), properties.get(i), childrenRanks.get(i)));
+        List<List<PhysicalProperties>> inputPropertiesList = extractInputProperties(groupExpression, prop);
+        for (int i = 0; i < inputPropertiesList.size(); i++) {
+            List<PhysicalProperties> properties = inputPropertiesList.get(i);
+            List<Integer> childrenSize = exprSizeCache.get(groupExpression).get(i);
+            int count = childrenSize.stream().reduce(1, (a, b) -> a * b);
+            if (rank >= count) {
+                rank -= count;
+                continue;
+            }
+            List<Long> childrenRanks = extractChildRanks(rank, childrenSize);
+            List<Plan> childrenPlan = new ArrayList<>();
+            for (int j = 0; j < properties.size(); j++) {
+                Plan plan = unrankGroup(groupExpression.child(j), properties.get(j),
+                        childrenRanks.get(j), exprSizeCache);
+                Preconditions.checkArgument(plan != null, "rank group get null");
+                childrenPlan.add(plan);
+            }
+
+            Plan plan = groupExpression.getPlan().withChildren(childrenPlan);
+            return ((PhysicalPlan) plan).withPhysicalPropertiesAndStats(
+                    groupExpression.getOutputProperties(prop),
+                    groupExpression.getOwnerGroup().getStatistics());
         }
-        Plan plan = groupExpression.getPlan().withChildren(childrenPlan);
-        PhysicalPlan physicalPlan = ((PhysicalPlan) plan).withPhysicalPropertiesAndStats(
-                groupExpression.getOutputProperties(prop),
-                groupExpression.getOwnerGroup().getStatistics());
-        return physicalPlan;
+        throw new RuntimeException("the groupExpr has no plan for prop in rank job");
     }
 
     /**
@@ -972,20 +1223,20 @@ public class Memo {
      * 1: [1%1, 1%(1*2)]
      * 2: [2%1, 2%(1*2)]
      */
-    private List<Long> extractChildRanks(long rank, List<List<Pair<Long, Double>>> children) {
-        Preconditions.checkArgument(children.size() > 0);
-        int factor = children.get(0).size();
+    private List<Long> extractChildRanks(long rank, List<Integer> childrenSize) {
+        Preconditions.checkArgument(!childrenSize.isEmpty(), "children should not empty in extractChildRanks");
         List<Long> indices = new ArrayList<>();
-        for (int i = 0; i < children.size() - 1; i++) {
+        for (int i = 0; i < childrenSize.size(); i++) {
+            int factor = childrenSize.get(i);
             indices.add(rank % factor);
             rank = rank / factor;
-            factor *= children.get(i + 1).size();
         }
-        indices.add(rank % factor);
         return indices;
     }
 
     public PhysicalPlan unrank(long id) {
-        return unrankGroup(getRoot(), PhysicalProperties.GATHER, id);
+        Map<GroupExpression, List<List<Integer>>> exprSizeCache = new HashMap<>();
+        getGroupSize(getRoot(), PhysicalProperties.GATHER, exprSizeCache);
+        return unrankGroup(getRoot(), PhysicalProperties.GATHER, id, exprSizeCache);
     }
 }

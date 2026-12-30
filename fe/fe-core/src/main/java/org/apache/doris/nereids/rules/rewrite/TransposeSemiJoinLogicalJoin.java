@@ -21,7 +21,6 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.rewrite.TransposeSemiJoinLogicalJoinProject.ContainsType;
 import org.apache.doris.nereids.trees.expressions.ExprId;
-import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.qe.ConnectContext;
@@ -43,8 +42,8 @@ public class TransposeSemiJoinLogicalJoin extends OneRewriteRuleFactory {
                         && (topJoin.left().getJoinType().isInnerJoin()
                         || topJoin.left().getJoinType().isLeftOuterJoin()
                         || topJoin.left().getJoinType().isRightOuterJoin())))
-                .whenNot(topJoin -> topJoin.hasJoinHint() || topJoin.left().hasJoinHint())
-                .whenNot(LogicalJoin::isMarkJoin)
+                .whenNot(topJoin -> topJoin.hasDistributeHint() || topJoin.left().hasDistributeHint())
+                .whenNot(topJoin -> topJoin.isLeadingJoin() || topJoin.left().isLeadingJoin())
                 .then(topSemiJoin -> {
                     LogicalJoin<Plan, Plan> bottomJoin = topSemiJoin.left();
                     Plan a = bottomJoin.left();
@@ -54,7 +53,7 @@ public class TransposeSemiJoinLogicalJoin extends OneRewriteRuleFactory {
                     Set<ExprId> conjunctsIds = topSemiJoin.getConditionExprId();
                     ContainsType containsType = TransposeSemiJoinLogicalJoinProject.containsChildren(conjunctsIds,
                             a.getOutputExprIdSet(), b.getOutputExprIdSet());
-                    if (containsType == ContainsType.ALL) {
+                    if (containsType == ContainsType.ALL || containsType == ContainsType.NONE) {
                         return null;
                     }
                     if (containsType == ContainsType.LEFT) {
@@ -66,7 +65,7 @@ public class TransposeSemiJoinLogicalJoin extends OneRewriteRuleFactory {
                          * A      B                A      C
                          */
                         // RIGHT_OUTER_JOIN should be eliminated in rewrite phase
-                        if (bottomJoin.getJoinType() == JoinType.RIGHT_OUTER_JOIN) {
+                        if (bottomJoin.getJoinType().isRightOuterJoin()) {
                             return null;
                         }
                         Plan newBottomSemiJoin = topSemiJoin.withChildren(a, c);
@@ -80,7 +79,7 @@ public class TransposeSemiJoinLogicalJoin extends OneRewriteRuleFactory {
                          * A      B                       B        C
                          */
                         // LEFT_OUTER_JOIN should be eliminated in rewrite phase
-                        if (bottomJoin.getJoinType() == JoinType.LEFT_OUTER_JOIN) {
+                        if (bottomJoin.getJoinType().isLeftOuterJoin()) {
                             return null;
                         }
                         Plan newBottomSemiJoin = topSemiJoin.withChildren(b, c);

@@ -39,8 +39,9 @@
 
 struct NoCapture {};
 
-/// Tries to capture current stack trace using libunwind or signal context
-/// NOTE: StackTrace calculation is signal safe only if updatePHDRCache() was called beforehand.
+/// Tries to capture current stack trace using libunwind or signal context.
+/// NOTE: Signal-context unwinding must enable ScopedPHDRCacheRead around the libunwind call so an
+/// interrupted thread does not re-enter glibc's loader lock through dl_iterate_phdr.
 class StackTrace {
 public:
     struct Frame {
@@ -73,9 +74,12 @@ public:
     [[nodiscard]] constexpr size_t getSize() const { return size; }
     [[nodiscard]] constexpr size_t getOffset() const { return offset; }
     [[nodiscard]] const FramePointers& getFramePointers() const { return frame_pointers; }
-    [[nodiscard]] std::string toString() const;
+    [[nodiscard]] std::string toString(int start_pointers_index = 0,
+                                       const std::string& dwarf_location_info_mode = "FAST") const;
 
-    static std::string toString(void** frame_pointers, size_t offset, size_t size);
+    static std::string toString(void** frame_pointers, size_t offset, size_t size,
+                                const std::string& dwarf_location_info_mode = "FAST");
+    static void createCache();
     static void dropCache();
     static void symbolize(const FramePointers& frame_pointers, size_t offset, size_t size,
                           StackTrace::Frames& frames);

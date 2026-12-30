@@ -19,24 +19,25 @@ package org.apache.doris.common.util;
 
 import org.apache.doris.common.Pair;
 
-import com.google.common.cache.CacheLoader;
+import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Streams;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
-public abstract class CacheBulkLoader<K, V> extends CacheLoader<K, V> {
+public abstract class CacheBulkLoader<K, V> implements CacheLoader<K, V> {
 
     protected abstract ExecutorService getExecutor();
 
     @Override
-    public Map<K, V> loadAll(Iterable<? extends K> keys)
+    public Map<? extends K, ? extends V> loadAll(Set<? extends K> keys)
                 throws ExecutionException, InterruptedException {
         List<Pair<? extends K, Future<V>>> pList = Streams.stream(keys)
                 .map(key -> Pair.of(key, getExecutor().submit(() -> load(key))))

@@ -23,37 +23,47 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.meta.MetaContext;
+import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 
-import mockit.Expectations;
-import mockit.Injectable;
-import mockit.Mocked;
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.util.List;
 import java.util.Map;
 
 public class LoadManagerTest {
     private LoadManager loadManager;
     private final String fieldName = "idToLoadJob";
     private UserIdentity userInfo = UserIdentity.createAnalyzedUserIdentWithIp("root", "localhost");
+    private int oldStreamingLabelKeepMaxSecond;
+    private int oldLabelNumThreshold;
 
-    @Before
+    @BeforeEach
     public void setUp() throws Exception {
-
+        oldStreamingLabelKeepMaxSecond = Config.streaming_label_keep_max_second;
+        oldLabelNumThreshold = Config.label_num_threshold;
     }
 
-    @After
+    @AfterEach
     public void tearDown() throws Exception {
+        Config.streaming_label_keep_max_second = oldStreamingLabelKeepMaxSecond;
+        Config.label_num_threshold = oldLabelNumThreshold;
         File file = new File("./loadManagerTest");
         if (file.exists()) {
             file.delete();
@@ -61,78 +71,141 @@ public class LoadManagerTest {
     }
 
     @Test
-    public void testSerializationNormal(@Mocked Env env, @Mocked InternalCatalog catalog, @Injectable Database database,
-            @Injectable Table table) throws Exception {
-        new Expectations() {
-            {
-                env.getInternalCatalog();
-                minTimes = 0;
-                result = catalog;
-                catalog.getDbNullable(anyLong);
-                minTimes = 0;
-                result = database;
-                database.getTableNullable(anyLong);
-                minTimes = 0;
-                result = table;
-                table.getName();
-                minTimes = 0;
-                result = "tablename";
-                Env.getCurrentEnvJournalVersion();
-                minTimes = 0;
-                result = FeMetaVersion.VERSION_CURRENT;
-            }
-        };
-
-        loadManager = new LoadManager(new LoadJobScheduler());
-        LoadJob job1 = new InsertLoadJob("job1", 1L, 1L, 1L, System.currentTimeMillis(), "", "", userInfo);
-        Deencapsulation.invoke(loadManager, "addLoadJob", job1);
-
-        File file = serializeToFile(loadManager);
-
-        LoadManager newLoadManager = deserializeFromFile(file);
-
-        Map<Long, LoadJob> loadJobs = Deencapsulation.getField(loadManager, fieldName);
-        Map<Long, LoadJob> newLoadJobs = Deencapsulation.getField(newLoadManager, fieldName);
-        Assert.assertEquals(loadJobs, newLoadJobs);
+    public void testSkipRetiredCopyJournalEntry() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeShort(OperationType.OP_CREATE_LOAD_JOB);
+            Text.writeString(out, "{\"clazz\":\"CopyJob\",\"id\":101,\"jt\":\"COPY\"}");
+        }
+        JournalEntity entry = new JournalEntity();
+        entry.readFields(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+        Env env = Mockito.mock(Env.class);
+        EditLog.loadJournal(env, 1L, entry);
+        Mockito.verify(env, Mockito.never()).getLoadManager();
     }
 
     @Test
-    public void testSerializationWithJobRemoved(@Mocked MetaContext metaContext, @Mocked Env env,
-            @Mocked InternalCatalog catalog, @Injectable Database database, @Injectable Table table) throws Exception {
-        new Expectations() {
-            {
-                env.getInternalCatalog();
-                minTimes = 0;
-                result = catalog;
-                catalog.getDbNullable(anyLong);
-                minTimes = 0;
-                result = database;
-                database.getTableNullable(anyLong);
-                minTimes = 0;
-                result = table;
-                table.getName();
-                minTimes = 0;
-                result = "tablename";
-                Env.getCurrentEnvJournalVersion();
-                minTimes = 0;
-                result = FeMetaVersion.VERSION_CURRENT;
-            }
-        };
+    public void testSkipRetiredCopyInImage() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeInt(2);
+            Text.writeString(out, "{\"clazz\":\"CopyJob\",\"id\":101,\"jt\":\"COPY\"}");
+            Text.writeString(out, "{\"clazz\":\"BrokerLoadJob\",\"id\":102,\"jt\":\"BROKER\","
+                    + "\"st\":\"FINISHED\",\"lb\":\"broker\",\"ft\":" + System.currentTimeMillis() + "}");
+        }
 
-        loadManager = new LoadManager(new LoadJobScheduler());
-        LoadJob job1 = new InsertLoadJob("job1", 1L, 1L, 1L, System.currentTimeMillis(), "", "", userInfo);
-        Deencapsulation.invoke(loadManager, "addLoadJob", job1);
+        LoadManager manager = new LoadManager(new LoadJobScheduler());
+        manager.readFields(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+        Assertions.assertNull(manager.getLoadJob(101));
+        Assertions.assertEquals("broker", manager.getLoadJob(102).getLabel());
+    }
 
-        //make job1 don't serialize
-        Config.streaming_label_keep_max_second = 1;
-        Thread.sleep(2000);
+    @Test
+    public void testSerializationNormal() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        Table table = Mockito.mock(Table.class);
 
-        File file = serializeToFile(loadManager);
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+            envMockedStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            envMockedStatic.when(Env::getCurrentEnvJournalVersion).thenReturn(FeMetaVersion.VERSION_CURRENT);
 
-        LoadManager newLoadManager = deserializeFromFile(file);
-        Map<Long, LoadJob> newLoadJobs = Deencapsulation.getField(newLoadManager, fieldName);
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(database);
+            Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(database);
+            Mockito.when(database.getTableNullable(Mockito.anyLong())).thenReturn(table);
+            Mockito.when(database.getTableOrMetaException(Mockito.anyLong())).thenReturn(table);
+            Mockito.when(table.getName()).thenReturn("tablename");
 
-        Assert.assertEquals(0, newLoadJobs.size());
+            loadManager = new LoadManager(new LoadJobScheduler());
+            LoadJob job1 = new InsertLoadJob("job1", 1L, 1L, 1L, System.currentTimeMillis(), "", "", "", userInfo);
+            Deencapsulation.invoke(loadManager, "addLoadJob", job1);
+
+            File file = serializeToFile(loadManager);
+
+            LoadManager newLoadManager = deserializeFromFile(file);
+
+            Map<Long, LoadJob> loadJobs = Deencapsulation.getField(loadManager, fieldName);
+            Map<Long, LoadJob> newLoadJobs = Deencapsulation.getField(newLoadManager, fieldName);
+            Assertions.assertEquals(loadJobs, newLoadJobs);
+        }
+    }
+
+    @Test
+    public void testSerializationWithJobRemoved() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        Table table = Mockito.mock(Table.class);
+
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+            envMockedStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            envMockedStatic.when(Env::getCurrentEnvJournalVersion).thenReturn(FeMetaVersion.VERSION_CURRENT);
+
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(database);
+            Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(database);
+            Mockito.when(database.getTableNullable(Mockito.anyLong())).thenReturn(table);
+            Mockito.when(database.getTableOrMetaException(Mockito.anyLong())).thenReturn(table);
+            Mockito.when(table.getName()).thenReturn("tablename");
+
+            loadManager = new LoadManager(new LoadJobScheduler());
+            LoadJob job1 = new InsertLoadJob("job1", 1L, 1L, 1L, System.currentTimeMillis(), "", "", "", userInfo);
+            Deencapsulation.invoke(loadManager, "addLoadJob", job1);
+
+            // make job1 don't serialize
+            Config.streaming_label_keep_max_second = 1;
+            Thread.sleep(2000);
+
+            File file = serializeToFile(loadManager);
+
+            LoadManager newLoadManager = deserializeFromFile(file);
+            Map<Long, LoadJob> newLoadJobs = Deencapsulation.getField(newLoadManager, fieldName);
+
+            Assertions.assertEquals(0, newLoadJobs.size());
+        }
+    }
+
+    @Test
+    public void testCleanOverLimitJobs() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        Table table = Mockito.mock(Table.class);
+
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+            envMockedStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            envMockedStatic.when(Env::getCurrentEnvJournalVersion).thenReturn(FeMetaVersion.VERSION_CURRENT);
+
+            Mockito.when(env.getNextId()).thenReturn(1L, 2L);
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(database);
+            Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(database);
+            Mockito.when(database.getTableNullable(Mockito.anyLong())).thenReturn(table);
+            Mockito.when(database.getTableOrMetaException(Mockito.anyLong())).thenReturn(table);
+            Mockito.when(table.getName()).thenReturn("tablename");
+
+            loadManager = new LoadManager(new LoadJobScheduler());
+            LoadJob job1 = new InsertLoadJob("job1", 1L, 1L, 1L, System.currentTimeMillis(), "", "", "", userInfo);
+            Thread.sleep(100);
+            LoadJob job2 = new InsertLoadJob("job2", 1L, 1L, 1L, System.currentTimeMillis(), "", "", "", userInfo);
+            Deencapsulation.invoke(loadManager, "addLoadJob", job2);
+            Deencapsulation.invoke(loadManager, "addLoadJob", job1);
+            Config.label_num_threshold = 1;
+            loadManager.removeOverLimitLoadJob();
+            Map<Long, LoadJob> idToJobs = Deencapsulation.getField(loadManager, fieldName);
+            Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs = Deencapsulation.getField(loadManager,
+                    "dbIdToLabelToLoadJobs");
+            Assertions.assertEquals(1, idToJobs.size());
+            Assertions.assertEquals(1, dbIdToLabelToLoadJobs.size());
+            LoadJob loadJob = idToJobs.get(job2.getId());
+            Assertions.assertEquals("job2", loadJob.getLabel());
+            Assertions.assertNotNull(dbIdToLabelToLoadJobs.get(1L).get("job2"));
+        }
     }
 
     private File serializeToFile(LoadManager loadManager) throws Exception {

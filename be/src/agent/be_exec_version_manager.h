@@ -20,48 +20,80 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <map>
+#include <set>
+#include <string>
+
+#include "common/exception.h"
+#include "common/status.h"
+
 namespace doris {
+
+// Version 8 removed the old implementations of these restricted aggregate functions.
+constexpr inline int SUPPORT_RESTRICTED_AGGREGATES_VERSION = 8;
+constexpr inline int USE_NEW_FIXED_OBJECT_SERIALIZATION_VERSION = 10;
+constexpr inline int SUPPORT_ICEBERG_MERGE_CARDINALITY_VERSION = 11;
+constexpr inline int SUPPORT_ICEBERG_VARIANT_VERSION = 12;
+constexpr inline int SUPPORT_EXTERNAL_TABLE_SINK_HASH_VERSION = 13;
+constexpr inline int SUPPORT_TIMESTAMP_NS_VERSION = 14;
+constexpr inline int SUPPORT_HIVE_OPEN_CSV_VERSION = 15;
+constexpr inline int SUPPORT_PAIMON_WRITE_VERSION = 16;
+constexpr inline int SUPPORT_MAP_AGG_V2_EXACT_FRAME_VERSION = 17;
+constexpr inline int SUPPORT_ICEBERG_TRANSFORM_ROUTING_VERSION = 18;
+constexpr inline int SUPPORT_VARBINARY_SHUFFLE_HASH_VERSION = 19;
+constexpr inline int SUPPORT_LANCE_ROW_LOCATION_VERSION = 20;
+// Versions below 21 retain their existing nullable intermediate column protocols:
+// unary requests with the old V2 flag use native columns; other nullable requests use String.
+// Version 21 unifies the native protocol for unary and variadic nullable aggregation.
+constexpr inline int USE_UNIFIED_NULLABLE_AGGREGATION_VERSION = 21;
 
 class BeExecVersionManager {
 public:
     BeExecVersionManager() = delete;
 
-    static bool check_be_exec_version(int be_exec_version) {
-        if (be_exec_version > max_be_exec_version || be_exec_version < min_be_exec_version) {
-            LOG(WARNING) << fmt::format(
-                    "Received be_exec_version is not supported, be_exec_version={}, "
-                    "min_be_exec_version={}, max_be_exec_version={}, maybe due to FE version not "
-                    "match "
-                    "with BE.",
-                    be_exec_version, min_be_exec_version, max_be_exec_version);
-            return false;
-        }
-        return true;
-    }
+    static Status check_be_exec_version(int be_exec_version);
+
+    static int get_function_compatibility(int be_exec_version, std::string function_name);
+
+    static int get_function_alternative(int be_exec_version, std::string function_name);
+
+    static void check_function_restriction(int be_exec_version, const std::string& function_name);
+
+    static void check_function_compatibility(int current_be_exec_version, int data_be_exec_version,
+                                             std::string function_name);
 
     static int get_newest_version() { return max_be_exec_version; }
+
+    static std::string get_function_suffix(int be_exec_version) {
+        return "_for_old_version_" + std::to_string(be_exec_version);
+    }
+
+    // For example, there are incompatible changes between version=7 and version=6, at this time breaking_old_version is 6.
+    static void registe_old_function_compatibility(int breaking_old_version,
+                                                   std::string function_name) {
+        _function_change_map[function_name].insert(breaking_old_version);
+        register_old_function_alternative(breaking_old_version, function_name);
+    }
+
+    static void register_old_function_alternative(int breaking_old_version,
+                                                  std::string function_name) {
+        _function_alternative_map[function_name].insert(breaking_old_version);
+    }
+
+    static void registe_restrict_function_compatibility(std::string function_name,
+                                                        int first_supported_version) {
+        _function_restrict_map.emplace(function_name, first_supported_version);
+    }
 
 private:
     static const int max_be_exec_version;
     static const int min_be_exec_version;
+    // [function name] -> [breaking change start version]
+    static std::map<std::string, std::set<int>> _function_change_map;
+    // [function name] -> [alternative implementation start version]
+    static std::map<std::string, std::set<int>> _function_alternative_map;
+    // [function name] -> [first BE exec version with the retained implementation]
+    static std::map<std::string, int> _function_restrict_map;
 };
-
-/*
- * When we have some breaking change for execute engine, we should update be_exec_version.
- * 0: not contain be_exec_version.
- * 1: start from doris 1.2
- *    a. remove ColumnString terminating zero.
- *    b. runtime filter use new hash method.
- * 2: start from doris 2.0
- *    a. function month/day/hour/minute/second's return type is changed to smaller type.
- *    b. in order to solve agg of sum/count is not compatibility during the upgrade process
- *    c. change the string hash method in runtime filter
- *    d. elt function return type change to nullable(string)
- *    e. add repeat_max_num in repeat function
- * 3: start from doris 2.1
- *    a. aggregation function do not serialize bitmap to string
-*/
-inline const int BeExecVersionManager::max_be_exec_version = 3;
-inline const int BeExecVersionManager::min_be_exec_version = 0;
 
 } // namespace doris

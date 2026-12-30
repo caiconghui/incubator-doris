@@ -17,41 +17,90 @@
 
 package org.apache.doris.nereids.cost;
 
-import org.apache.doris.qe.ConnectContext;
-
 /**
- * Cost encapsulate the real cost with double type.
- * We do this because we want to customize the operation of adding child cost
- * according different operator
+ * CostV1.
  */
-public interface Cost {
-    double getValue();
+public class Cost {
+    private static final Cost INFINITE = new Cost(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY,
+            Double.POSITIVE_INFINITY,
+            Double.POSITIVE_INFINITY);
+    private static final Cost ZERO = new Cost(0, 0, 0, 0);
+
+    private final double cpuCost;
+    private final double memoryCost;
+    private final double networkCost;
+
+    private final double cost;
 
     /**
-     * This is for calculating the cost in simplifier
+     * Constructor of CostV1.
      */
-    static Cost withRowCount(double rowCount) {
-        if (ConnectContext.get().getSessionVariable().getEnableNewCostModel()) {
-            return new CostV2(0, rowCount, 0);
-        }
-        return new CostV1(rowCount);
+    public Cost(CostWeight costWeight, double cpuCost, double memoryCost, double networkCost) {
+        // TODO: fix stats
+        cpuCost = Double.max(0, cpuCost);
+        memoryCost = Double.max(0, memoryCost);
+        networkCost = Double.max(0, networkCost);
+        this.cpuCost = cpuCost;
+        this.memoryCost = memoryCost;
+        this.networkCost = networkCost;
+
+        this.cost = costWeight.cpuWeight * cpuCost + costWeight.memoryWeight * memoryCost
+                + costWeight.networkWeight * networkCost;
     }
 
-    /**
-     * return zero cost
-     */
-    static Cost zero() {
-        if (ConnectContext.get().getSessionVariable().getEnableNewCostModel()) {
-            return CostV2.zero();
-        }
-        return CostV1.zero();
+    private Cost(double cost, double cpuCost, double memoryCost, double networkCost) {
+        this.cost = cost;
+        this.cpuCost = cpuCost;
+        this.memoryCost = memoryCost;
+        this.networkCost = networkCost;
     }
 
-    static Cost infinite() {
-        if (ConnectContext.get().getSessionVariable().getEnableNewCostModel()) {
-            return CostV2.infinite();
-        }
-        return CostV1.infinite();
+    public static Cost infinite() {
+        return INFINITE;
+    }
+
+    public static Cost zero() {
+        return ZERO;
+    }
+
+    public double getCpuCost() {
+        return cpuCost;
+    }
+
+    public double getMemoryCost() {
+        return memoryCost;
+    }
+
+    public double getNetworkCost() {
+        return networkCost;
+    }
+
+    public double getValue() {
+        return cost;
+    }
+
+    public static Cost of(CostWeight costWeight, double cpuCost, double maxMemory, double networkCost) {
+        return new Cost(costWeight, cpuCost, maxMemory, networkCost);
+    }
+
+    public static Cost ofCpu(CostWeight costWeight, double cpuCost) {
+        return new Cost(costWeight, cpuCost, 0, 0);
+    }
+
+    /** Add another cost and compute the weighted value from the summed components. */
+    public Cost add(Cost other, CostWeight costWeight) {
+        return new Cost(costWeight,
+                cpuCost + other.cpuCost,
+                memoryCost + other.memoryCost,
+                networkCost + other.networkCost);
+    }
+
+    @Override
+    public String toString() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[").append((long) cpuCost).append("/")
+                .append((long) memoryCost).append("/").append((long) networkCost)
+                .append("/").append("]");
+        return sb.toString();
     }
 }
-

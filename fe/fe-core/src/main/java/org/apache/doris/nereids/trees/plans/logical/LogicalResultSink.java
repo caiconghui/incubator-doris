@@ -17,11 +17,14 @@
 
 package org.apache.doris.nereids.trees.plans.logical;
 
+import org.apache.doris.analysis.StmtType;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.PropagateFuncDeps;
 import org.apache.doris.nereids.trees.plans.algebra.Sink;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
@@ -34,7 +37,8 @@ import java.util.Optional;
 /**
  * result sink
  */
-public class LogicalResultSink<CHILD_TYPE extends Plan> extends LogicalSink<CHILD_TYPE> implements Sink {
+public class LogicalResultSink<CHILD_TYPE extends Plan> extends LogicalSink<CHILD_TYPE>
+        implements Sink, PropagateFuncDeps {
 
     public LogicalResultSink(List<NamedExpression> outputExprs, CHILD_TYPE child) {
         super(PlanType.LOGICAL_RESULT_SINK, outputExprs, child);
@@ -50,7 +54,8 @@ public class LogicalResultSink<CHILD_TYPE extends Plan> extends LogicalSink<CHIL
     public LogicalResultSink<Plan> withChildren(List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1,
                 "LogicalResultSink's children size must be 1, but real is %s", children.size());
-        return new LogicalResultSink<>(outputExprs, children.get(0));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalResultSink<>(outputExprs, children.get(0)));
     }
 
     @Override
@@ -60,19 +65,32 @@ public class LogicalResultSink<CHILD_TYPE extends Plan> extends LogicalSink<CHIL
 
     @Override
     public LogicalResultSink<Plan> withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalResultSink<>(outputExprs, groupExpression, Optional.of(getLogicalProperties()), child());
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalResultSink<>(outputExprs, groupExpression, Optional.of(getLogicalProperties()), child()));
     }
 
     @Override
     public LogicalResultSink<Plan> withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1, "LogicalResultSink only accepts one child");
-        return new LogicalResultSink<>(outputExprs, groupExpression, logicalProperties, children.get(0));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalResultSink<>(outputExprs, groupExpression, logicalProperties, children.get(0)));
+    }
+
+    @Override
+    public LogicalResultSink<CHILD_TYPE> withOutputExprs(List<NamedExpression> outputExprs) {
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalResultSink<>(outputExprs, child()));
     }
 
     @Override
     public String toString() {
         return Utils.toSqlString("LogicalResultSink[" + id.asInt() + "]",
                 "outputExprs", outputExprs);
+    }
+
+    @Override
+    public StmtType stmtType() {
+        return StmtType.SELECT;
     }
 }

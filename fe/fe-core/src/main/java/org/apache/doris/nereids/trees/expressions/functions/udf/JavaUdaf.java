@@ -17,29 +17,29 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.udf;
 
-import org.apache.doris.analysis.FunctionName;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.Function.NullableMode;
+import org.apache.doris.catalog.FunctionName;
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.catalog.FunctionVolatility;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.util.URI;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.VirtualSlotReference;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.thrift.TFunctionBinaryType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
@@ -47,10 +47,13 @@ import java.util.stream.Collectors;
  */
 public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSignature, Udf {
     private final String dbName;
-    private final TFunctionBinaryType binaryType;
+    private final long functionId;
+    private final Function.BinaryType binaryType;
     private final FunctionSignature signature;
     private final DataType intermediateType;
     private final NullableMode nullableMode;
+    private final FunctionVolatility volatility;
+    private final VolatileIdentity volatileIdentity;
     private final String objectFile;
     private final String symbol;
     private final String initFn;
@@ -61,22 +64,28 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
     private final String getValueFn;
     private final String removeFn;
     private final String checkSum;
+    private final boolean isStaticLoad;
+    private final long expirationTime;
 
     /**
      * Constructor of UDAF
      */
-    public JavaUdaf(String name, String dbName, TFunctionBinaryType binaryType, FunctionSignature signature,
+    public JavaUdaf(String name, long functionId, String dbName, Function.BinaryType binaryType,
+            FunctionSignature signature,
             DataType intermediateType, NullableMode nullableMode,
-            String objectFile, String symbol,
+            FunctionVolatility volatility, VolatileIdentity volatileIdentity, String objectFile, String symbol,
             String initFn, String updateFn, String mergeFn,
             String serializeFn, String finalizeFn, String getValueFn, String removeFn,
-            boolean isDistinct, String checkSum, Expression... args) {
+            boolean isDistinct, String checkSum, boolean isStaticLoad, long expirationTime, Expression... args) {
         super(name, isDistinct, args);
         this.dbName = dbName;
+        this.functionId = functionId;
         this.binaryType = binaryType;
         this.signature = signature;
         this.intermediateType = intermediateType == null ? signature.returnType : intermediateType;
         this.nullableMode = nullableMode;
+        this.volatility = volatility;
+        this.volatileIdentity = volatileIdentity;
         this.objectFile = objectFile;
         this.symbol = symbol;
         this.initFn = initFn;
@@ -87,11 +96,23 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
         this.getValueFn = getValueFn;
         this.removeFn = removeFn;
         this.checkSum = checkSum;
+        this.isStaticLoad = isStaticLoad;
+        this.expirationTime = expirationTime;
     }
 
     @Override
     public List<FunctionSignature> getSignatures() {
         return ImmutableList.of(signature);
+    }
+
+    @Override
+    public String getDbName() {
+        return dbName;
+    }
+
+    @Override
+    public long getFunctionId() {
+        return functionId;
     }
 
     @Override
@@ -115,9 +136,49 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
     @Override
     public JavaUdaf withDistinctAndChildren(boolean isDistinct, List<Expression> children) {
         Preconditions.checkArgument(children.size() == this.children.size());
-        return new JavaUdaf(getName(), dbName, binaryType, signature, intermediateType, nullableMode,
+        return new JavaUdaf(getName(), functionId, dbName, binaryType, signature, intermediateType, nullableMode,
+                volatility, volatileIdentity, objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn,
+                getValueFn, removeFn, isDistinct, checkSum, isStaticLoad, expirationTime,
+                children.toArray(new Expression[0]));
+    }
+
+    @Override
+    public VolatileIdentity getVolatileIdentity() {
+        return volatileIdentity;
+    }
+
+    @Override
+    public JavaUdaf withIgnoreUniqueId(boolean ignoreUniqueId) {
+        Preconditions.checkState(isVolatile(), "Only volatile Java UDAF can ignore unique id");
+        return new JavaUdaf(getName(), functionId, dbName, binaryType, signature, intermediateType, nullableMode,
+                volatility, volatileIdentity.withIgnoreUniqueId(ignoreUniqueId),
                 objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn, getValueFn, removeFn,
-                isDistinct, checkSum, children.toArray(new Expression[0]));
+                distinct, checkSum, isStaticLoad, expirationTime, children.toArray(new Expression[0]));
+    }
+
+    @Override
+    public JavaUdaf withFreshVolatileIdentity() {
+        if (volatility != FunctionVolatility.VOLATILE) {
+            return this;
+        }
+        return new JavaUdaf(getName(), functionId, dbName, binaryType, signature, intermediateType, nullableMode,
+                volatility, VolatileIdentity.newVolatileIdentity(),
+                objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn, getValueFn, removeFn,
+                distinct, checkSum, isStaticLoad, expirationTime, children.toArray(new Expression[0]));
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (!(o instanceof JavaUdaf)) {
+            return false;
+        }
+        JavaUdaf other = (JavaUdaf) o;
+        return volatileIdentity.equalsByIdentity(other.volatileIdentity, super.equals(o));
+    }
+
+    @Override
+    public int computeHashCode() {
+        return volatileIdentity.hashCodeByIdentity(super.computeHashCode());
     }
 
     /**
@@ -135,20 +196,21 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
                 ? sigBuilder.varArgs(argTypes.toArray(new DataType[0]))
                 : sigBuilder.args(argTypes.toArray(new DataType[0]));
 
-        VirtualSlotReference[] virtualSlots = argTypes.stream()
-                .map(type -> new VirtualSlotReference(type.toString(), type, Optional.empty(),
-                        (shape) -> ImmutableList.of()))
-                .toArray(VirtualSlotReference[]::new);
+        SlotReference[] arguments = argTypes.stream()
+                .map(type -> new SlotReference(type.toString(), type))
+                .toArray(SlotReference[]::new);
 
         DataType intermediateType = null;
         if (aggregate.getIntermediateType() != null) {
             intermediateType = DataType.fromCatalogType(aggregate.getIntermediateType());
         }
 
-        JavaUdaf udaf = new JavaUdaf(fnName, dbName, aggregate.getBinaryType(), sig,
+        JavaUdaf udaf = new JavaUdaf(fnName, aggregate.getId(), dbName, aggregate.getBinaryType(), sig,
                 intermediateType,
                 aggregate.getNullableMode(),
-                aggregate.getLocation().getLocation(),
+                aggregate.getVolatility(),
+                Udf.createVolatileIdentity(aggregate.getVolatility()),
+                aggregate.getLocation() == null ? null : aggregate.getLocation().getLocation(),
                 aggregate.getSymbolName(),
                 aggregate.getInitFnSymbol(),
                 aggregate.getUpdateFnSymbol(),
@@ -159,7 +221,9 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
                 aggregate.getRemoveFnSymbol(),
                 false,
                 aggregate.getChecksum(),
-                virtualSlots);
+                aggregate.isStaticLoad(),
+                aggregate.getExpirationTime(),
+                arguments);
 
         JavaUdafBuilder builder = new JavaUdafBuilder(udaf);
         Env.getCurrentEnv().getFunctionRegistry().addUdf(dbName, fnName, builder);
@@ -179,7 +243,7 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
                     signature.returnType.toCatalogDataType(),
                     signature.hasVarArgs,
                     intermediateType.toCatalogDataType(),
-                    URI.create(objectFile),
+                    objectFile == null ? null : URI.create(objectFile),
                     initFn,
                     updateFn,
                     mergeFn,
@@ -192,9 +256,18 @@ public class JavaUdaf extends AggregateFunction implements ExplicitlyCastableSig
             expr.setBinaryType(binaryType);
             expr.setNullableMode(nullableMode);
             expr.setChecksum(checkSum);
+            expr.setId(functionId);
+            expr.setStaticLoad(isStaticLoad);
+            expr.setExpirationTime(expirationTime);
+            expr.setVolatility(volatility);
             return expr;
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
+    }
+
+    @Override
+    public FunctionVolatility getVolatility() {
+        return volatility;
     }
 }

@@ -23,6 +23,7 @@
 #include <gen_cpp/Metrics_types.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -104,6 +105,7 @@ public:
         int64_t vm_size = 0;
         int64_t vm_peak = 0;
         int64_t vm_rss = 0;
+        int64_t vm_hwm = 0;
     };
 
     static int parse_int(const std::string& state_key);
@@ -116,8 +118,13 @@ public:
     static void refresh_proc_status();
     static void get_proc_status(ProcStatus* out);
     // Return the process actual physical memory in bytes.
-    static inline int64_t get_vm_rss() { return _vm_rss; }
-    static inline std::string get_vm_rss_str() { return _vm_rss_str; }
+    static inline int64_t get_vm_rss() { return _vm_rss.load(std::memory_order_relaxed); }
+    // Formatted from get_vm_rss() on every call, so callers never copy a string that a refresh
+    // is assigning.
+    static std::string get_vm_rss_str();
+    static inline int64_t get_vm_hwm() { return _vm_hwm.load(std::memory_order_relaxed); }
+    static inline int64_t get_vm_size() { return _vm_size.load(std::memory_order_relaxed); }
+    static inline int64_t get_vm_peak() { return _vm_peak.load(std::memory_order_relaxed); }
 
 private:
     // Copy constructor and assignment not allowed
@@ -146,7 +153,7 @@ private:
         // DataSource specific data.  This is used to pull the counter values.
         union {
             // For SYS_PERF_COUNTER. File descriptor where the counter value is stored.
-            int fd;
+            int64_t fd;
             // For PROC_SELF_IO.  Line number from /proc/self/io file with this counter's value
             int proc_io_line_number;
         };
@@ -160,10 +167,13 @@ private:
     std::vector<std::vector<int64_t>> _snapshots;
     // System perf counters can be grouped together.  The OS will update all grouped counters
     // at the same time.  This is useful to better correlate counter values.
-    int _group_fd;
+    int64_t _group_fd;
 
-    static int64_t _vm_rss;
-    static std::string _vm_rss_str;
+    // The memory maintenance thread refreshes these while any other thread may read them.
+    static std::atomic<int64_t> _vm_rss;
+    static std::atomic<int64_t> _vm_hwm;
+    static std::atomic<int64_t> _vm_size;
+    static std::atomic<int64_t> _vm_peak;
 };
 
 } // namespace doris

@@ -19,12 +19,17 @@ package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.annotation.Developing;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.JsonLiteral;
+import org.apache.doris.nereids.types.coercion.PrimitiveType;
+
+import java.util.Optional;
 
 /**
  * Json type in Nereids.
  */
 @Developing
-public class JsonType extends DataType {
+public class JsonType extends PrimitiveType {
 
     public static final JsonType INSTANCE = new JsonType();
 
@@ -64,7 +69,7 @@ public class JsonType extends DataType {
     }
 
     @Override
-    public String toSql() {
-        return "JSON";
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new JsonLiteral("null"));
     }
 }

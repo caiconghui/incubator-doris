@@ -17,14 +17,16 @@
 
 package org.apache.doris.common.util;
 
-import org.junit.Assert;
-import org.junit.Test;
+import org.apache.doris.common.lock.MonitoredReentrantLock;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.TimeUnit;
 
 public class QueryableReentrantLockTest {
 
-    private QueryableReentrantLock lock = new QueryableReentrantLock(true);
+    private MonitoredReentrantLock lock = new MonitoredReentrantLock(true);
 
     @Test
     public void test() throws InterruptedException {
@@ -57,7 +59,7 @@ public class QueryableReentrantLockTest {
                 try {
                     if (!lock.tryLock(1000, TimeUnit.MILLISECONDS)) {
                         Thread owner = lock.getOwner();
-                        Assert.assertEquals("thread1", owner.getName());
+                        Assertions.assertEquals("thread1", owner.getName());
 
                         System.out.println(Util.dumpThread(owner, 10));
 

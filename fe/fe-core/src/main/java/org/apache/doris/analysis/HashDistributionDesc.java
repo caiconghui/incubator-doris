@@ -19,12 +19,11 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DistributionInfo;
-import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
-import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -37,16 +36,15 @@ public class HashDistributionDesc extends DistributionDesc {
 
     public HashDistributionDesc(int numBucket, List<String> distributionColumnNames) {
         super(numBucket);
-        type = DistributionInfoType.HASH;
         this.distributionColumnNames = distributionColumnNames;
     }
 
     public HashDistributionDesc(int numBucket, boolean autoBucket, List<String> distributionColumnNames) {
         super(numBucket, autoBucket);
-        type = DistributionInfoType.HASH;
         this.distributionColumnNames = distributionColumnNames;
     }
 
+    @Override
     public List<String> getDistributionColumnNames() {
         return distributionColumnNames;
     }
@@ -114,22 +112,7 @@ public class HashDistributionDesc extends DistributionDesc {
             boolean find = false;
             for (Column column : columns) {
                 if (column.getName().equalsIgnoreCase(colName)) {
-                    if (column.getType().isScalarType(PrimitiveType.STRING)) {
-                        throw new DdlException("String Type should not be used in distribution column["
-                                + column.getName() + "].");
-                    } else if (column.getType().isArrayType()) {
-                        throw new DdlException("Array Type should not be used in distribution column["
-                                + column.getName() + "].");
-                    } else if (column.getType().isMapType()) {
-                        throw new DdlException("Map Type should not be used in distribution column["
-                                + column.getName() + "].");
-                    } else if (column.getType().isStructType()) {
-                        throw new DdlException("Struct Type should not be used in distribution column["
-                                + column.getName() + "].");
-                    } else if (column.getType().isFloatingPointType()) {
-                        throw new DdlException("Floating point type should not be used in distribution column["
-                                + column.getName() + "].");
-                    }
+                    HashDistributionInfo.checkDistributionColumnType(column.getName(), column.getType());
 
                     // distribution info and base columns persist seperately inside OlapTable, so we need deep copy
                     // to avoid modify table columns also modify columns inside distribution info.
@@ -146,5 +129,10 @@ public class HashDistributionDesc extends DistributionDesc {
         HashDistributionInfo hashDistributionInfo =
                                 new HashDistributionInfo(numBucket, autoBucket, distributionColumns);
         return hashDistributionInfo;
+    }
+
+    @Override
+    public DistributionDescriptor toDistributionDescriptor() {
+        return new DistributionDescriptor(true, this.autoBucket, this.numBucket, this.distributionColumnNames);
     }
 }

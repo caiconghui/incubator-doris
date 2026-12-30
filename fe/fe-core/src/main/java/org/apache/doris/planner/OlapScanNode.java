@@ -17,64 +17,84 @@
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.AggregateInfo;
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.analysis.BaseTableRef;
-import org.apache.doris.analysis.BinaryPredicate;
-import org.apache.doris.analysis.CastExpr;
-import org.apache.doris.analysis.CreateMaterializedViewStmt;
-import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.FunctionCallExpr;
-import org.apache.doris.analysis.InPredicate;
-import org.apache.doris.analysis.IntLiteral;
-import org.apache.doris.analysis.PartitionNames;
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToThriftVisitor;
+import org.apache.doris.analysis.LiteralExpr;
+import org.apache.doris.analysis.MaxLiteral;
+import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.analysis.TableSample;
+import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
-import org.apache.doris.catalog.AggregateType;
-import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnToThrift;
+import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.Index;
+import org.apache.doris.catalog.IndexToThriftConvertor;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.MaterializedIndex;
-import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Partition.PartitionState;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Replica;
-import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.cloud.catalog.CloudReplica;
+import org.apache.doris.cloud.qe.ComputeGroupException;
+import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.util.Util;
+import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.common.util.DebugUtil;
+import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.trees.plans.ScoreRangeInfo;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
+import org.apache.doris.planner.normalize.Normalizer;
+import org.apache.doris.planner.normalize.PartitionRangePredicateNormalizer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.resource.BackendSelection;
+import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.resource.Tag;
-import org.apache.doris.statistics.StatisticalType;
-import org.apache.doris.statistics.StatsDeriveResult;
-import org.apache.doris.statistics.StatsRecursiveDerive;
-import org.apache.doris.statistics.query.StatsDelta;
+import org.apache.doris.resource.computegroup.ComputeGroup;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TChangelogReadColumnMappings;
+import org.apache.doris.thrift.TChangelogReadColumnPair;
+import org.apache.doris.thrift.TChangelogScanType;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TExplainLevel;
+import org.apache.doris.thrift.TExpr;
+import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TNormalizedOlapScanNode;
+import org.apache.doris.thrift.TNormalizedPlanNode;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TOlapTableIndex;
 import org.apache.doris.thrift.TPaloScanRange;
+import org.apache.doris.thrift.TPartitionBoundary;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TPrimitiveType;
@@ -82,40 +102,53 @@ import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TSortInfo;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
-import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 // Full scan of an Olap table.
 public class OlapScanNode extends ScanNode {
     private static final Logger LOG = LogManager.getLogger(OlapScanNode.class);
+    @VisibleForTesting
+    static final String MISSING_RF_BUCKET_METADATA_DEBUG_POINT =
+            "OlapScanNode.setRuntimeFilterBucketPruneParameters.missingBucketMetadata";
 
     // average compression ratio in doris storage engine
     private static final int COMPRESSION_RATIO = 5;
+
+    public static final String OLAP_START_TIMESTAMP = "startTimestamp";
+    public static final String OLAP_END_TIMESTAMP = "endTimestamp";
+    public static final String OLAP_INCREMENT_TYPE = "incrementType";
 
     /*
      * When the field value is ON, the storage engine can return the data directly
      * without pre-aggregation.
      * When the field value is OFF, the storage engine needs to aggregate the data
-     * before returning to scan node.
+     * before returning to scan node. And if the table is an aggregation table,
+     * all key columns need to be read an participate in aggregation.
      * For example:
      * Aggregate table: k1, k2, v1 sum
      * Field value is ON
@@ -129,7 +162,9 @@ public class OlapScanNode extends ScanNode {
      * Query2: select k1, min(v1) from table group by k1
      * This aggregation function in query is min which different from the schema.
      * So the data stored in storage engine need to be merged firstly before
-     * returning to scan node.
+     * returning to scan node. Although we only queried key column k1, key column
+     * k2 still needs to be detected and participate in aggregation to ensure the
+     * results are correct.
      *
      * There are currently two places to modify this variable:
      * 1. The turnOffPreAgg() method of SingleNodePlanner.
@@ -151,25 +186,31 @@ public class OlapScanNode extends ScanNode {
      */
     private boolean isPreAggregation = false;
     private String reasonOfPreAggregation = null;
-    private boolean canTurnOnPreAggr = true;
-    private boolean forceOpenPreAgg = false;
     private OlapTable olapTable = null;
-    private long selectedTabletsNum = 0;
+    private String tableNameInPlan = null;
     private long totalTabletsNum = 0;
     private long selectedIndexId = -1;
-    private int selectedPartitionNum = 0;
+    // Fragment serialization may follow a DDL. Capture physical columns and final slot mappings together.
+    private ScanSchema plannedChangelogSchema;
     private Collection<Long> selectedPartitionIds = Lists.newArrayList();
+
+    private final Map<Long, Long> sqlCachePartitionVersions = Maps.newHashMap();
+    private Map<Long, String> selectedPartitionNames = Collections.emptyMap();
+    // Partition boundaries must come from the same planning snapshot as runtime-filter
+    // partition monotonicity. Thrift serialization can happen after query queueing, when
+    // the catalog may already contain replacement partition IDs.
+    private List<TPartitionBoundary> runtimeFilterPartitionBoundaries;
     private long totalBytes = 0;
+    // tablet id to single replica bytes
+    private Map<Long, Long> tabletBytes = Maps.newLinkedHashMap();
 
     private SortInfo sortInfo = null;
     private Set<Integer> outputColumnUniqueIds = new HashSet<>();
+    private Set<Integer> extraKeyColumnSlotIds = new HashSet<>();
 
     // When scan match sort_info, we can push limit into OlapScanNode.
     // It's limit for scanner instead of scanNode so we add a new limit.
     private long sortLimit = -1;
-
-    private boolean useTopnOpt = false;
-
 
     // List of tablets will be scanned by current olap_scan_node
     private ArrayList<Long> scanTabletIds = Lists.newArrayList();
@@ -177,28 +218,52 @@ public class OlapScanNode extends ScanNode {
     private ArrayList<Long> scanReplicaIds = Lists.newArrayList();
 
     private Set<Long> sampleTabletIds = Sets.newHashSet();
+    private Set<Long> nereidsPrunedTabletIds = Sets.newHashSet();
     private TableSample tableSample;
 
-    private HashSet<Long> scanBackendIds = new HashSet<>();
-
-    private Map<Long, Integer> tabletId2BucketSeq = Maps.newHashMap();
+    // Pack bucket number and sequence into one value to avoid retaining two all-tablet maps.
+    private Map<Long, Long> tabletId2BucketInfo = Maps.newHashMap();
+    private boolean runtimeFilterBucketPruneParametersSet = false;
     // a bucket seq may map to many tablets, and each tablet has a
     // TScanRangeLocations.
     public ArrayListMultimap<Integer, TScanRangeLocations> bucketSeq2locations = ArrayListMultimap.create();
-
-    boolean isFromPrepareStmt = false;
-    // For point query
-    private Map<SlotRef, Expr> pointQueryEqualPredicats;
-    private DescriptorTable descTable;
+    public Map<Integer, Long> bucketSeq2Bytes = Maps.newLinkedHashMap();
 
     private Set<Integer> distributionColumnIds;
 
-    private boolean shouldColoScan = false;
+    private long maxVersion = -1L;
+
+    // Only for debug: restrict tablets to scan.
+    private Set<Long> specifiedTabletIds = Sets.newHashSet();
+    private SortInfo annSortInfo = null;
+    private long annSortLimit = -1;
+
+    private SortInfo scoreSortInfo = null;
+    private long scoreSortLimit = -1;
+    private ScoreRangeInfo scoreRangeInfo = null;
+
+    // cached for prepared statement to quickly prune partition
+    // only used in short circuit plan at present
+    private final PartitionPruneV2ForShortCircuitPlan cachedPartitionPruner =
+                        new PartitionPruneV2ForShortCircuitPlan();
+
+    private BackendSelection.SelectionHint selectionHint;
+    private boolean scanBackendOrderBySelection = false;
+    private long querySelectionPreferredHitTablets;
+    private long querySelectionFallbackTablets;
+
+    private boolean isTopnLazyMaterialize = false;
+    private List<Column> topnLazyMaterializeOutputColumns = new ArrayList<>();
+
+    private Column globalRowIdColumn;
+
+    protected TableScanParams scanParams;
 
     // Constructs node to scan given data files of table 'tbl'.
-    public OlapScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
-        super(id, desc, planNodeName, StatisticalType.OLAP_SCAN_NODE);
+    public OlapScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName, ScanContext scanContext) {
+        super(id, desc, planNodeName, scanContext);
         olapTable = (OlapTable) desc.getTable();
+        tableNameInPlan = olapTable.getName();
         distributionColumnIds = Sets.newTreeSet();
 
         Set<String> distColumnName = getDistributionColumnNames();
@@ -216,70 +281,37 @@ public class OlapScanNode extends ScanNode {
         }
     }
 
-    public void setIsPreAggregation(boolean isPreAggregation, String reason) {
-        this.isPreAggregation = isPreAggregation;
-        this.reasonOfPreAggregation = this.reasonOfPreAggregation == null ? reason :
-                                      this.reasonOfPreAggregation + " " + reason;
-    }
-
 
     public boolean isPreAggregation() {
         return isPreAggregation;
     }
 
-    public boolean getCanTurnOnPreAggr() {
-        return canTurnOnPreAggr;
-    }
-
-    public Set<Long> getSampleTabletIds() {
-        return sampleTabletIds;
-    }
-
-    public HashSet<Long> getScanBackendIds() {
+    public Set<Long> getScanBackendIds() {
         return scanBackendIds;
     }
 
-    public void setSampleTabletIds(List<Long> sampleTablets) {
-        if (sampleTablets != null) {
-            this.sampleTabletIds.addAll(sampleTablets);
-        }
+    public boolean isScanBackendOrderBySelection() {
+        return scanBackendOrderBySelection;
     }
 
     public void setTableSample(TableSample tSample) {
         this.tableSample = tSample;
     }
 
-    public void setCanTurnOnPreAggr(boolean canChangePreAggr) {
-        this.canTurnOnPreAggr = canChangePreAggr;
+    public Set<Integer> getExtraKeyColumnSlotIds() {
+        return extraKeyColumnSlotIds;
     }
 
-    public void closePreAggregation(String reason) {
-        setIsPreAggregation(false, reason);
-        setCanTurnOnPreAggr(false);
+    public void setNereidsPrunedTabletIds(Set<Long> nereidsPrunedTabletIds) {
+        this.nereidsPrunedTabletIds = nereidsPrunedTabletIds;
     }
 
     public long getTotalTabletsNum() {
         return totalTabletsNum;
     }
 
-    public boolean getForceOpenPreAgg() {
-        return forceOpenPreAgg;
-    }
-
     public ArrayList<Long> getScanTabletIds() {
         return scanTabletIds;
-    }
-
-    public void setForceOpenPreAgg(boolean forceOpenPreAgg) {
-        this.forceOpenPreAgg = forceOpenPreAgg;
-    }
-
-    public Integer getSelectedPartitionNum() {
-        return selectedPartitionNum;
-    }
-
-    public Long getSelectedTabletsNum() {
-        return selectedTabletsNum;
     }
 
     public SortInfo getSortInfo() {
@@ -294,20 +326,28 @@ public class OlapScanNode extends ScanNode {
         this.sortLimit = sortLimit;
     }
 
-    public boolean getUseTopnOpt() {
-        return useTopnOpt;
+    public void setScoreSortInfo(SortInfo scoreSortInfo) {
+        this.scoreSortInfo = scoreSortInfo;
     }
 
-    public void setUseTopnOpt(boolean useTopnOpt) {
-        this.useTopnOpt = useTopnOpt;
+    public void setScoreSortLimit(long scoreSortLimit) {
+        this.scoreSortLimit = scoreSortLimit;
+    }
+
+    public void setScoreRangeInfo(ScoreRangeInfo scoreRangeInfo) {
+        this.scoreRangeInfo = scoreRangeInfo;
+    }
+
+    public void setAnnSortInfo(SortInfo annSortInfo) {
+        this.annSortInfo = annSortInfo;
+    }
+
+    public void setAnnSortLimit(long annSortLimit) {
+        this.annSortLimit = annSortLimit;
     }
 
     public Collection<Long> getSelectedPartitionIds() {
         return selectedPartitionIds;
-    }
-
-    public void setTupleIds(ArrayList<TupleId> tupleIds) {
-        this.tupleIds = tupleIds;
     }
 
     // only used for UT and Nereids
@@ -327,235 +367,27 @@ public class OlapScanNode extends ScanNode {
         this.reasonOfPreAggregation = reasonOfPreAggregation;
     }
 
-    /**
-     * The function is used to directly select the index id of the base table as the
-     * selectedIndexId.
-     * It makes sure that the olap scan node must scan the base data rather than
-     * scan the materialized view data.
-     * <p>
-     * This function is mainly used to update stmt.
-     * Update stmt also needs to scan data like normal queries.
-     * But its syntax is different from ordinary queries,
-     * so planner cannot use the logic of query to automatically match the best
-     * index id.
-     * So, here it need to manually specify the index id to scan the base table
-     * directly.
-     */
-    public void useBaseIndexId() {
-        this.selectedIndexId = olapTable.getBaseIndexId();
+    public KeysType getSelectedIndexKeyType() {
+        return selectedIndexId == -1 ? olapTable.getKeysType()
+                : olapTable.getIndexMetaByIndexId(selectedIndexId).getKeysType();
+    }
+
+    public boolean isReadChangelog() {
+        return olapTable instanceof OlapChangelogTableWrapper
+                || parseChangelogScanType(scanParams, olapTable) != TChangelogScanType.NONE
+                || (selectedIndexId != -1 && olapTable.getIndexMetaByIndexId(selectedIndexId).isChangelogIndex());
     }
 
     public long getSelectedIndexId() {
         return selectedIndexId;
     }
 
-    public void ignoreConjuncts(Expr whereExpr) {
-        if (whereExpr == null) {
-            return;
-        }
-        Expr vconjunct = convertConjunctsToAndCompoundPredicate(conjuncts).replaceSubPredicate(whereExpr);
-        conjuncts = splitAndCompoundPredicateToConjuncts(vconjunct).stream().collect(Collectors.toList());
-    }
-
-    /**
-     * This method is mainly used to update scan range info in OlapScanNode by the
-     * new materialized selector.
-     * Situation1:
-     * If the new scan range is same as the old scan range which determined by the
-     * old materialized selector,
-     * the scan range will not be changed.
-     * <p>
-     * Situation2: Scan range is difference. The type of table is duplicated.
-     * The new scan range is used directly.
-     * The reason is that the old selector does not support SPJ<->SPJG, so the
-     * result of old one must be incorrect.
-     * <p>
-     * Situation3: Scan range is difference. The type of table is aggregated.
-     * The new scan range is different from the old one.
-     * If the test_materialized_view is set to true, an error will be reported.
-     * The query will be cancelled.
-     * <p>
-     * Situation4: Scan range is difference. The type of table is aggregated.
-     * `test_materialized_view` is set to false.
-     * The result of the old version selector will be selected. Print the warning
-     * log
-     *
-     * @param selectedIndexId
-     * @param isPreAggregation
-     * @param reasonOfDisable
-     * @throws UserException
-     */
-    public void updateScanRangeInfoByNewMVSelector(long selectedIndexId,
-            boolean isPreAggregation, String reasonOfDisable)
-            throws UserException {
-        if (selectedIndexId == this.selectedIndexId && isPreAggregation == this.isPreAggregation) {
-            return;
-        }
-        StringBuilder stringBuilder = new StringBuilder("The new selected index id ")
-                .append(selectedIndexId)
-                .append(", pre aggregation tag ").append(isPreAggregation)
-                .append(", reason ").append(reasonOfDisable == null ? "null" : reasonOfDisable)
-                .append(". The old selected index id ").append(this.selectedIndexId)
-                .append(" pre aggregation tag ").append(this.isPreAggregation)
-                .append(" reason ").append(this.reasonOfPreAggregation == null ? "null" : this.reasonOfPreAggregation);
-        String scanRangeInfo = stringBuilder.toString();
-        String situation;
-        boolean update;
-        CHECK: { // CHECKSTYLE IGNORE THIS LINE
-            if (olapTable.getKeysType() == KeysType.DUP_KEYS || (olapTable.getKeysType() == KeysType.UNIQUE_KEYS
-                    && olapTable.getEnableUniqueKeyMergeOnWrite())) {
-                situation = "The key type of table is duplicate, or unique key with merge-on-write.";
-                update = true;
-                break CHECK;
-            }
-            if (ConnectContext.get() == null) {
-                situation = "Connection context is null";
-                update = true;
-                break CHECK;
-            }
-            situation = "The key type of table is aggregated.";
-            update = false;
-        } // CHECKSTYLE IGNORE THIS LINE
-
-        if (update) {
-            this.selectedIndexId = selectedIndexId;
-            updateSlotUniqueId();
-            setIsPreAggregation(isPreAggregation, reasonOfDisable);
-            updateColumnType();
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Using the new scan range info instead of the old one. {}, {}",
-                        situation, scanRangeInfo);
-            }
-        } else {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Using the old scan range info instead of the new one. {}, {}",
-                        situation, scanRangeInfo);
-            }
-        }
-    }
-
-    /**
-     * In some situation, the column type between base and mv is different.
-     * If mv selector selects the mv index, the type of column should be changed to
-     * the type of mv column.
-     * For example:
-     * base table: k1 int, k2 int
-     * mv table: k1 int, k2 bigint sum
-     * The type of `k2` column between base and mv is different.
-     * When mv selector selects the mv table to scan, the type of column should be
-     * changed to bigint in here.
-     * Currently, only `SUM` aggregate type could match this changed.
-     */
-    private void updateColumnType() throws UserException {
-        if (selectedIndexId == olapTable.getBaseIndexId()) {
-            return;
-        }
-        MaterializedIndexMeta meta = olapTable.getIndexMetaByIndexId(selectedIndexId);
-        for (SlotDescriptor slotDescriptor : desc.getSlots()) {
-            if (!slotDescriptor.isMaterialized()) {
-                continue;
-            }
-            Column baseColumn = slotDescriptor.getColumn();
-            Preconditions.checkNotNull(baseColumn);
-            Column mvColumn = meta.getColumnByName(baseColumn.getName());
-            if (mvColumn == null) {
-                mvColumn = meta.getColumnByName(CreateMaterializedViewStmt.mvColumnBuilder(baseColumn.getName()));
-            }
-            if (mvColumn == null) {
-                throw new UserException("updateColumnType: Do not found mvColumn=" + baseColumn.getName()
-                        + " from index=" + olapTable.getIndexNameById(selectedIndexId));
-            }
-
-            if (mvColumn.getType() != baseColumn.getType()) {
-                slotDescriptor.setColumn(mvColumn);
-            }
-        }
-    }
-
-    /**
-     * In some situation, we need use mv col unique id , because mv col unique and
-     * base col unique id is different.
-     * For example: select count(*) from table (table has a mv named mv1)
-     * if Optimizer deceide use mv1, we need updateSlotUniqueId.
-     */
-    private void updateSlotUniqueId() throws UserException {
-        if (!olapTable.getEnableLightSchemaChange() || selectedIndexId == olapTable.getBaseIndexId()) {
-            return;
-        }
-        MaterializedIndexMeta meta = olapTable.getIndexMetaByIndexId(selectedIndexId);
-        for (SlotDescriptor slotDescriptor : desc.getSlots()) {
-            if (!slotDescriptor.isMaterialized()) {
-                continue;
-            }
-            Column baseColumn = slotDescriptor.getColumn();
-            Column mvColumn = meta.getColumnByName(baseColumn.getName());
-            if (mvColumn == null) {
-                boolean isBound = false;
-                for (Expr conjunct : conjuncts) {
-                    List<TupleId> tids = Lists.newArrayList();
-                    conjunct.getIds(tids, null);
-                    if (!tids.isEmpty() && conjunct.isBound(slotDescriptor.getId())) {
-                        isBound = true;
-                        break;
-                    }
-                }
-                if (isBound) {
-                    slotDescriptor.setIsMaterialized(false);
-                } else {
-                    throw new UserException("updateSlotUniqueId: Do not found mvColumn=" + baseColumn.getName()
-                            + " from index=" + olapTable.getIndexNameById(selectedIndexId));
-                }
-            } else {
-                slotDescriptor.setColumn(mvColumn);
-            }
-        }
-        LOG.debug("updateSlotUniqueId() slots: {}", desc.getSlots());
-    }
-
     public OlapTable getOlapTable() {
         return olapTable;
     }
 
-    public boolean isDupKeysOrMergeOnWrite() {
-        return olapTable.isDupKeysOrMergeOnWrite();
-    }
-
-    @Override
-    protected String debugString() {
-        MoreObjects.ToStringHelper helper = MoreObjects.toStringHelper(this);
-        helper.addValue(super.debugString());
-        helper.addValue("olapTable=" + olapTable.getName());
-        return helper.toString();
-    }
-
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        super.init(analyzer);
-
-        filterDeletedRows(analyzer);
-        // lazy evaluation, since stmt is a prepared statment
-        isFromPrepareStmt = analyzer.getPrepareStmt() != null;
-        if (!isFromPrepareStmt) {
-            computeColumnFilter();
-            computePartitionInfo();
-        }
-        computeTupleState(analyzer);
-        computeSampleTabletIds();
-
-        /**
-         * Compute InAccurate cardinality before mv selector and tablet pruning.
-         * - Accurate statistical information relies on the selector of materialized
-         * views and bucket reduction.
-         * - However, Those both processes occur after the reorder algorithm is
-         * completed.
-         * - When Join reorder is turned on, the cardinality must be calculated before
-         * the reorder algorithm.
-         * - So only an inaccurate cardinality can be calculated here.
-         */
-        mockRowCountInStatistic();
-        if (analyzer.safeIsEnableJoinReorderBasedCost()) {
-            computeInaccurateCardinality();
-        }
+    public String getTableNameInPlan() {
+        return tableNameInPlan;
     }
 
     /**
@@ -563,6 +395,7 @@ public class OlapScanNode extends ScanNode {
      */
     public void init() throws UserException {
         selectedPartitionNum = selectedPartitionIds.size();
+        snapshotSelectedPartitionNames();
         try {
             createScanRangeLocations();
         } catch (AnalysisException e) {
@@ -570,69 +403,6 @@ public class OlapScanNode extends ScanNode {
         }
     }
 
-    /**
-     * Remove the method after statistics collection is working properly
-     */
-    public void mockRowCountInStatistic() {
-        cardinality = 0;
-        for (long selectedPartitionId : selectedPartitionIds) {
-            final Partition partition = olapTable.getPartition(selectedPartitionId);
-            final MaterializedIndex baseIndex = partition.getBaseIndex();
-            cardinality += baseIndex.getRowCount();
-        }
-    }
-
-    @Override
-    public void finalize(Analyzer analyzer) throws UserException {
-        LOG.debug("OlapScanNode get scan range locations. Tuple: {}", desc);
-        /**
-         * If JoinReorder is turned on, it will be calculated init(), and this value is
-         * not accurate.
-         * In the following logic, cardinality will be accurately calculated again.
-         * So here we need to reset the value of cardinality.
-         */
-        if (analyzer.safeIsEnableJoinReorderBasedCost()) {
-            cardinality = 0;
-        }
-
-        // prepare stmt evaluate lazily in Coordinator execute
-        if (!isFromPrepareStmt) {
-            try {
-                createScanRangeLocations();
-            } catch (AnalysisException e) {
-                throw new UserException(e.getMessage());
-            }
-        }
-
-        // Relatively accurate cardinality according to ScanRange in
-        // getScanRangeLocations
-        computeStats(analyzer);
-        computeNumNodes();
-    }
-
-    public void computeTupleState(Analyzer analyzer) {
-        for (TupleId id : tupleIds) {
-            analyzer.getDescTbl().getTupleDesc(id).computeStat();
-        }
-    }
-
-    @Override
-    public void computeStats(Analyzer analyzer) throws UserException {
-        super.computeStats(analyzer);
-        if (cardinality > 0) {
-            avgRowSize = totalBytes / (float) cardinality * COMPRESSION_RATIO;
-            capCardinalityAtLimit();
-        }
-        // when node scan has no data, cardinality should be 0 instead of a invalid
-        // value after computeStats()
-        cardinality = cardinality == -1 ? 0 : cardinality;
-
-        // update statsDeriveResult for real statistics
-        // After statistics collection is complete, remove the logic
-        if (analyzer.safeIsEnableJoinReorderBasedCost()) {
-            statsDeriveResult = new StatsDeriveResult(cardinality, statsDeriveResult.getSlotIdToColumnStats());
-        }
-    }
 
     @Override
     protected void computeNumNodes() {
@@ -644,29 +414,21 @@ public class OlapScanNode extends ScanNode {
         numNodes = numNodes <= 0 ? 1 : numNodes;
     }
 
-    private void computeInaccurateCardinality() throws UserException {
-        StatsRecursiveDerive.getStatsRecursiveDerive().statsRecursiveDerive(this);
-        cardinality = (long) statsDeriveResult.getRowCount();
-    }
 
-    private Collection<Long> partitionPrune(PartitionInfo partitionInfo,
-            PartitionNames partitionNames) throws AnalysisException {
+    private Collection<Long> partitionPrune(PartitionInfo partitionInfo) throws AnalysisException {
         PartitionPruner partitionPruner = null;
         Map<Long, PartitionItem> keyItemMap;
-        if (partitionNames != null) {
-            keyItemMap = Maps.newHashMap();
-            for (String partName : partitionNames.getPartitionNames()) {
-                Partition partition = olapTable.getPartition(partName, partitionNames.isTemp());
-                if (partition == null) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_SUCH_PARTITION, partName);
-                }
-                keyItemMap.put(partition.getId(), partitionInfo.getItem(partition.getId()));
-            }
-        } else {
-            keyItemMap = partitionInfo.getIdToItem(false);
-        }
-
+        keyItemMap = partitionInfo.getIdToItem(false);
         if (partitionInfo.getType() == PartitionType.RANGE) {
+            if (isPointQuery() && partitionInfo.getPartitionColumns().size() == 1) {
+                // short circuit, a quick path to find partition
+                ColumnRange filterRange = columnNameToRange.get(partitionInfo.getPartitionColumns().get(0).getName());
+                Range<ColumnBound> range = filterRange.getRangeSet().get().span();
+                LiteralExpr lowerBound = range.lowerEndpoint().getValue();
+                LiteralExpr upperBound = range.upperEndpoint().getValue();
+                cachedPartitionPruner.update(keyItemMap);
+                return cachedPartitionPruner.prune(lowerBound, upperBound);
+            }
             partitionPruner = new RangePartitionPrunerV2(keyItemMap,
                     partitionInfo.getPartitionColumns(), columnNameToRange);
         } else if (partitionInfo.getType() == PartitionType.LIST) {
@@ -677,18 +439,37 @@ public class OlapScanNode extends ScanNode {
     }
 
     private Collection<Long> distributionPrune(
-            MaterializedIndex table,
-            DistributionInfo distributionInfo) throws AnalysisException {
+            List<Column> schema,
+            MaterializedIndex index,
+            DistributionInfo distributionInfo,
+            boolean pruneTablesByNereids) throws AnalysisException {
+        if (pruneTablesByNereids) {
+            if (nereidsPrunedTabletIds.isEmpty()) {
+                return null;
+            }
+            // Filter to tablets belonging to this partition. Without this, the caller's
+            // per-partition loop in computeTabletInfo becomes O(partitionNum * globalPrunedSize)
+            // getTablet hash lookups (most returning null), which dominates plan time
+            // when both partition count and pruned tablet count are large.
+            List<Long> result = new ArrayList<>();
+            for (Tablet tablet : index.getTablets()) {
+                long id = tablet.getId();
+                if (nereidsPrunedTabletIds.contains(id)) {
+                    result.add(id);
+                }
+            }
+            return result;
+        }
         DistributionPruner distributionPruner = null;
         switch (distributionInfo.getType()) {
             case HASH: {
                 HashDistributionInfo info = (HashDistributionInfo) distributionInfo;
-                distributionPruner = new HashDistributionPruner(table.getTabletIdsInOrder(),
+                distributionPruner = new HashDistributionPruner(schema, index,
                         info.getDistributionColumns(),
                         columnFilters,
                         info.getBucketNum(),
                         getSelectedIndexId() == olapTable.getBaseIndexId());
-                return distributionPruner.prune();
+                return new ArrayList<>(distributionPruner.prune());
             }
             case RANDOM: {
                 return null;
@@ -699,20 +480,102 @@ public class OlapScanNode extends ScanNode {
         }
     }
 
-    private void addScanRangeLocations(Partition partition,
-            List<Tablet> tablets) throws UserException {
-        long visibleVersion = partition.getVisibleVersion();
-        String visibleVersionStr = String.valueOf(visibleVersion);
-
-        Set<Tag> allowedTags = Sets.newHashSet();
-        boolean needCheckTags = false;
-        if (ConnectContext.get() != null) {
-            allowedTags = ConnectContext.get().getResourceTags();
-            needCheckTags = ConnectContext.get().isResourceTagsSet();
+    // Update the visible version of the scan range locations. for cloud mode. called as the end of
+    // NereidsPlanner.splitFragments
+    public void updateScanRangeVersions(Map<Long, Long> visibleVersionMap) {
+        if (LOG.isDebugEnabled() && ConnectContext.get() != null) {
+            LOG.debug("query id: {}, selectedPartitionIds: {}, visibleVersionMap: {}",
+                    DebugUtil.printId(ConnectContext.get().queryId()), selectedPartitionIds, visibleVersionMap);
         }
+
+        Map<Long, TScanRangeLocations> locationsMap = scanRangeLocations.stream()
+                .collect(Collectors.toMap(loc -> loc.getScanRange().getPaloScanRange().getTabletId(), loc -> loc));
+        for (Long partitionId : selectedPartitionIds) {
+            final Partition partition = olapTable.getPartition(partitionId);
+            final MaterializedIndex selectedTable = olapTable.getPartitionIndex(partition, selectedIndexId);
+            final List<Tablet> tablets = selectedTable.getTablets();
+            Long visibleVersion = visibleVersionMap.get(partitionId);
+            assert visibleVersion != null : "the acquried version is not exists in the visible version map";
+            sqlCachePartitionVersions.put(partitionId, visibleVersion);
+            String visibleVersionStr = String.valueOf(visibleVersion);
+            for (Tablet tablet : tablets) {
+                TScanRangeLocations locations = locationsMap.get(tablet.getId());
+                if (locations == null) {
+                    continue;
+                }
+                TPaloScanRange scanRange = locations.getScanRange().getPaloScanRange();
+                scanRange.setVersion(visibleVersionStr);
+            }
+        }
+        this.maxVersion = visibleVersionMap.values().stream().max(Long::compareTo).orElse(0L);
+    }
+
+    public Long getTabletSingleReplicaSize(Long tabletId) {
+        return tabletBytes.get(tabletId);
+    }
+
+    public Map<Long, Long> getSqlCachePartitionVersions() {
+        return sqlCachePartitionVersions;
+    }
+
+    public long getMaxVersion() {
+        return maxVersion;
+    }
+
+    public void setSpecifiedTabletIds(Set<Long> specifiedTabletIds) {
+        this.specifiedTabletIds = specifiedTabletIds;
+    }
+
+    private void addScanRangeLocations(Partition partition,
+            List<Tablet> tablets, Map<Long, Set<Long>> backendAlivePathHashs) throws UserException {
+        long visibleVersion = Partition.PARTITION_INIT_VERSION;
+
+        // For cloud mode, set scan range visible version in Coordinator.exec so that we could
+        // assign a snapshot version of all partitions.
+        if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
+            visibleVersion = partition.getVisibleVersion();
+        }
+        // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
+        maxVersion = Math.max(maxVersion, visibleVersion);
+        sqlCachePartitionVersions.put(partition.getId(), visibleVersion);
+
+        int useFixReplica = -1;
+        boolean skipMissingVersion = false;
+        ConnectContext context = ConnectContext.get();
+        ComputeGroup computeGroup = null;
+        if (context != null) {
+            computeGroup = context.getComputeGroupSafely();
+            useFixReplica = context.getSessionVariable().useFixReplica;
+            if (useFixReplica == -1
+                    && context.getState().isNereids() && context.getSessionVariable().getEnableQueryCache()) {
+                useFixReplica = 0;
+            }
+            // if use_fix_replica is set to true, set skip_missing_version to false
+            skipMissingVersion = useFixReplica == -1 && context.getSessionVariable().skipMissingVersion;
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("query id: {}, partition id:{} visibleVersion: {}",
+                        DebugUtil.printId(context.queryId()), partition.getId(), visibleVersion);
+            }
+        }
+        boolean isInvalidComputeGroup = ComputeGroup.INVALID_COMPUTE_GROUP.equals(computeGroup);
+        boolean isNotCloudComputeGroup = computeGroup != null && !Config.isCloudMode();
+
+        if (context != null && !Config.isCloudMode() && selectionHint == null) {
+            selectionHint = context.getQueryBackendSelectionDecision();
+        }
+        if (context != null && !Config.isCloudMode() && (skipMissingVersion || useFixReplica >= 0)) {
+            validateRequiredQuerySelection(skipMissingVersion, useFixReplica, selectionHint);
+        }
+
+        ImmutableMap<Long, Backend> allBackends = olapTable.getAllBackendsByAllCluster();
+        long partitionVisibleVersion = visibleVersion;
+        String partitionVisibleVersionStr = fastToString(visibleVersion);
+        // Lazy: resolved on the first CloudReplica that needs it.
+        String cachedClusterId = null;
         for (Tablet tablet : tablets) {
             long tabletId = tablet.getId();
-            if (!Config.recover_with_skip_missing_version.equalsIgnoreCase("disable")) {
+            long tabletVisibleVersion = partitionVisibleVersion;
+            if (skipMissingVersion) {
                 long tabletVersion = -1L;
                 for (Replica replica : tablet.getReplicas()) {
                     if (replica.getVersion() > tabletVersion) {
@@ -722,21 +585,57 @@ public class OlapScanNode extends ScanNode {
                 if (tabletVersion != visibleVersion) {
                     LOG.warn("tablet {} version {} is not equal to partition {} version {}",
                             tabletId, tabletVersion, partition.getId(), visibleVersion);
-                    visibleVersion = tabletVersion;
-                    visibleVersionStr = String.valueOf(visibleVersion);
+                    tabletVisibleVersion = tabletVersion;
+                    maxVersion = Math.max(maxVersion, visibleVersion);
                 }
             }
             TScanRangeLocations locations = new TScanRangeLocations();
             TPaloScanRange paloRange = new TPaloScanRange();
             paloRange.setDbName("");
             paloRange.setSchemaHash("0");
-            paloRange.setVersion(visibleVersionStr);
+            paloRange.setVersion(
+                    tabletVisibleVersion == partitionVisibleVersion
+                            ? partitionVisibleVersionStr
+                            : fastToString(tabletVisibleVersion)
+            );
             paloRange.setVersionHash("");
             paloRange.setTabletId(tabletId);
+            if (olapTable instanceof OlapTableWrapper) {
+                TChangelogScanType changelogScanType =
+                        parseChangelogScanType(scanParams, ((OlapTableWrapper) olapTable).getOriginTable());
+                Pair<Long, Long> update = getPartitionOffset(partition.getId());
+                if (update != null) {
+                    // push down tso range as half-open [startTso, endTso) bounds
+                    if (update.first != null) {
+                        paloRange.setStartTso(update.first);
+                    }
+                    // No end recorded: fall back to the current committed TSO. toExclusiveBound
+                    // returns null for a partition that never got a real TSO (getTso() == -1), in
+                    // which case we leave endTso unset (no upper bound) instead of using -1.
+                    Long endTso = update.second != null
+                            ? update.second : TSOTimestamp.toExclusiveBound(partition.getTso());
+                    if (endTso != null) {
+                        paloRange.setEndTso(endTso);
+                    }
+                }
+                if (changelogScanType != TChangelogScanType.NONE) {
+                    paloRange.setChangelogScanType(changelogScanType);
+                }
+            }
 
             // random shuffle List && only collect one copy
-            List<Replica> replicas = tablet.getQueryableReplicas(visibleVersion);
+            //
+            // ATTN: visibleVersion is not used in cloud mode, see CloudReplica.checkVersionCatchup
+            // for details.
+            List<Replica> replicas = BackendSelectionManager.isRequiredSelection(selectionHint)
+                    ? tablet.getQueryableReplicas(visibleVersion, backendAlivePathHashs, skipMissingVersion, false)
+                    : tablet.getQueryableReplicas(visibleVersion, backendAlivePathHashs, skipMissingVersion);
+            locations.setLocations(new ArrayList<>(replicas.size()));
+            paloRange.setHosts(new ArrayList<>(replicas.size()));
             if (replicas.isEmpty()) {
+                if (context.getSessionVariable().skipBadTablet) {
+                    continue;
+                }
                 LOG.warn("no queryable replica found in tablet {}. visible version {}", tabletId, visibleVersion);
                 StringBuilder sb = new StringBuilder(
                         "Failed to get scan range, no queryable replica found in tablet: " + tabletId);
@@ -749,60 +648,133 @@ public class OlapScanNode extends ScanNode {
                 throw new UserException(sb.toString());
             }
 
-            int useFixReplica = -1;
-            if (ConnectContext.get() != null) {
-                useFixReplica = ConnectContext.get().getSessionVariable().useFixReplica;
-            }
-            if (useFixReplica == -1) {
-                Collections.shuffle(replicas);
+            boolean querySelectionEvaluated = false;
+            if (useFixReplica <= -1) {
+                if (skipMissingVersion) {
+                    List<Replica> orderedReplicas = orderReplicasForQuerySelection(
+                            true, replicas, selectionHint,
+                            replica -> getReplicaLocationTag(replica, allBackends));
+                    querySelectionEvaluated = !Config.isCloudMode();
+                    if (orderedReplicas != replicas) {
+                        replicas = new ArrayList<>(orderedReplicas);
+                        scanBackendOrderBySelection = true;
+                    }
+                } else {
+                    List<Replica> orderedReplicas = orderReplicasForQuerySelection(
+                            false, replicas, selectionHint,
+                            replica -> getReplicaLocationTag(replica, allBackends));
+                    querySelectionEvaluated = shouldApplyQuerySelection(false);
+                    if (orderedReplicas != replicas) {
+                        replicas = new ArrayList<>(orderedReplicas);
+                        scanBackendOrderBySelection = true;
+                    }
+                }
             } else {
-                LOG.debug("use fix replica, value: {}, replica num: {}", useFixReplica, replicas.size());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("use fix replica, value: {}, replica count: {}", useFixReplica, replicas.size());
+                }
                 // sort by replica id
                 replicas.sort(Replica.ID_COMPARATOR);
                 Replica replica = replicas.get(useFixReplica >= replicas.size() ? replicas.size() - 1 : useFixReplica);
-                replicas.clear();
-                replicas.add(replica);
-            }
-            final long coolDownReplicaId = tablet.getCooldownReplicaId();
-            // we prefer to query using cooldown replica to make sure the cache is fully utilized
-            // for example: consider there are 3BEs(A,B,C) and each has one replica for tablet X. and X
-            // is now under cooldown
-            // first time we choose BE A, and A will download data into cache while the other two's cache is empty
-            // second time we choose BE B, this time B will be cached, C is still empty
-            // third time we choose BE C, after this time all replica is cached
-            // but it means we will do 3 S3 IO to get the data which will bring 3 slow query
-            if (-1L != coolDownReplicaId) {
-                final Optional<Replica> replicaOptional = replicas.stream()
-                                .filter(r -> r.getId() == coolDownReplicaId).findAny();
-                replicaOptional.ifPresent(
-                        r -> {
-                            Backend backend = Env.getCurrentSystemInfo()
-                                    .getBackend(r.getBackendId());
-                            if (backend != null && backend.isAlive()) {
-                                replicas.clear();
-                                replicas.add(r);
-                            }
+                if (context.getSessionVariable().fallbackOtherReplicaWhenFixedCorrupt) {
+                    long beId;
+                    if (replica instanceof CloudReplica) {
+                        if (cachedClusterId == null) {
+                            cachedClusterId = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
+                                    .getCurrentClusterId();
                         }
-                );
+                        beId = ((CloudReplica) replica).getBackendIdWithClusterId(cachedClusterId);
+                    } else {
+                        beId = replica.getBackendId();
+                    }
+                    Backend backend = allBackends.get(beId);
+                    // If the fixed replica is bad, then not clear the replicas using random replica
+                    if (backend == null || !backend.isQueryAvailable()) {
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("backend {} not exists or is not query available for replica {}", beId,
+                                    replica.getId());
+                        }
+                        Collections.shuffle(replicas);
+                    } else {
+                        replicas.clear();
+                        replicas.add(replica);
+                    }
+                } else {
+                    replicas.clear();
+                    replicas.add(replica);
+                }
             }
+
+            if (isEnableCooldownReplicaAffinity(context)) {
+                final long coolDownReplicaId = tablet.getCooldownReplicaId();
+                // we prefer to query using cooldown replica to make sure the cache is fully utilized
+                // for example: consider there are 3BEs(A,B,C) and each has one replica for tablet X. and X
+                // is now under cooldown
+                // first time we choose BE A, and A will download data into cache while the other two's cache is empty
+                // second time we choose BE B, this time B will be cached, C is still empty
+                // third time we choose BE C, after this time all replica is cached
+                // but it means we will do 3 S3 IO to get the data which will bring 3 slow query
+                if (-1L != coolDownReplicaId) {
+                    Optional<Replica> replicaOptional = replicas.stream()
+                            .filter(r -> r.getId() == coolDownReplicaId).findAny();
+                    if (replicaOptional.isPresent()) {
+                        Replica replica = replicaOptional.get();
+                        Backend backend = allBackends.get(replica.getBackendIdWithoutException());
+                        if (backend != null && backend.isQueryAvailable()) {
+                            replicas.clear();
+                            replicas.add(replica);
+                        }
+                    }
+                }
+            }
+
             boolean tabletIsNull = true;
             boolean collectedStat = false;
+            boolean clusterException = false;
             List<String> errs = Lists.newArrayList();
+
+            int replicaInTablet = 0;
+            long oneReplicaBytes = 0;
             for (Replica replica : replicas) {
-                Backend backend = Env.getCurrentSystemInfo().getBackend(replica.getBackendId());
-                if (backend == null || !backend.isAlive()) {
-                    LOG.debug("backend {} not exists or is not alive for replica {}", replica.getBackendId(),
-                            replica.getId());
-                    errs.add(replica.getId() + "'s backend " + replica.getBackendId() + " does not exist or not alive");
+                Backend backend = null;
+                long backendId = -1;
+                try {
+                    if (replica instanceof CloudReplica) {
+                        if (cachedClusterId == null) {
+                            cachedClusterId = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
+                                    .getCurrentClusterId();
+                        }
+                        backendId = ((CloudReplica) replica).getBackendIdWithClusterId(cachedClusterId);
+                    } else {
+                        backendId = replica.getBackendId();
+                    }
+                    backend = allBackends.get(backendId);
+                } catch (ComputeGroupException e) {
+                    LOG.warn("failed to get backend {} for replica {}", backendId, replica.getId(), e);
+                    errs.add(e.toString());
+                    clusterException = true;
+                    continue;
+                }
+                if (backend == null || !backend.isQueryAvailable()) {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("backend {} not exists or is not query available for replica {}", backendId,
+                                replica.getId());
+                    }
+                    String err = "replica " + replica.getId() + "'s backend " + backendId
+                            + (backend != null ? " with tag " + backend.getLocationTag() : "")
+                            + " does not exist or is not query available";
+                    errs.add(err);
                     continue;
                 }
                 if (!backend.isMixNode()) {
                     continue;
                 }
-                if (needCheckTags && !allowedTags.isEmpty() && !allowedTags.contains(backend.getLocationTag())) {
+                String beTagName = backend.getLocationTag().value;
+                if (shouldFilterReplicaByResourceTag(isInvalidComputeGroup, isNotCloudComputeGroup,
+                        computeGroup, beTagName)) {
                     String err = String.format(
-                            "Replica on backend %d with tag %s," + " which is not in user's resource tags: %s",
-                            backend.getId(), backend.getLocationTag(), allowedTags);
+                            "Replica on backend %d with tag %s," + " which is not in user's resource tag: %s",
+                            backend.getId(), beTagName, computeGroup.toString());
                     if (LOG.isDebugEnabled()) {
                         LOG.debug(err);
                     }
@@ -812,67 +784,102 @@ public class OlapScanNode extends ScanNode {
                 scanReplicaIds.add(replica.getId());
                 String ip = backend.getHost();
                 int port = backend.getBePort();
-                TScanRangeLocation scanRangeLocation = new TScanRangeLocation(new TNetworkAddress(ip, port));
-                scanRangeLocation.setBackendId(replica.getBackendId());
+                TNetworkAddress networkAddress = new TNetworkAddress(ip, port);
+                TScanRangeLocation scanRangeLocation = new TScanRangeLocation(networkAddress);
+                scanRangeLocation.setBackendId(backendId);
                 locations.addToLocations(scanRangeLocation);
-                paloRange.addToHosts(new TNetworkAddress(ip, port));
+                paloRange.addToHosts(networkAddress);
                 tabletIsNull = false;
 
                 // for CBO
                 if (!collectedStat && replica.getRowCount() != -1) {
-                    totalBytes += replica.getDataSize();
+                    long dataSize = replica.getDataSize();
+                    if (replicaInTablet == 0) {
+                        oneReplicaBytes = dataSize;
+                        tabletBytes.put(tabletId, dataSize);
+                    }
+                    replicaInTablet++;
+                    totalBytes += dataSize;
                     collectedStat = true;
                 }
                 scanBackendIds.add(backend.getId());
+                // For skipping missing version of tablet, we only select the backend with the highest last
+                // success version replica to save as much data as possible.
+                if (skipMissingVersion) {
+                    break;
+                }
+            }
+            if (clusterException) {
+                throw new UserException("tablet " + tabletId + " err: " + Joiner.on(", ").join(errs));
             }
             if (tabletIsNull) {
-                if (Config.recover_with_skip_missing_version.equalsIgnoreCase("ignore_all")) {
-                    continue;
-                } else {
-                    throw new UserException(tabletId + " have no queryable replicas. err: "
-                            + Joiner.on(", ").join(errs));
-                }
+                throw new UserException("tablet " + tabletId + " has no queryable replicas. err: "
+                        + Joiner.on(", ").join(errs));
+            }
+            if (querySelectionEvaluated) {
+                recordQuerySelectionResult(selectionHint, BackendSelectionManager.classifyQuerySelection(
+                        selectionHint, locations.getLocations(),
+                        location -> allBackends.get(location.getBackendId()).getLocationTag()));
             }
             TScanRange scanRange = new TScanRange();
             scanRange.setPaloScanRange(paloRange);
             locations.setScanRange(scanRange);
 
-            bucketSeq2locations.put(tabletId2BucketSeq.get(tabletId), locations);
-
+            addBucketSeqStatsIfNeeded(tabletId, locations, oneReplicaBytes);
             scanRangeLocations.add(locations);
-        }
-
-        if (tablets.size() == 0) {
-            desc.setCardinality(0);
-        } else {
-            desc.setCardinality(cardinality);
         }
     }
 
-    private void computePartitionInfo() throws AnalysisException {
+    private void addBucketSeqStatsIfNeeded(long tabletId, TScanRangeLocations locations, long oneReplicaBytes) {
+        if (!isPointQuery()) {
+            long bucketInfo = Preconditions.checkNotNull(tabletId2BucketInfo.get(tabletId),
+                    "missing bucket metadata for tablet %s", tabletId);
+            int bucketSeq = decodeBucketSeq(bucketInfo);
+            bucketSeq2locations.put(bucketSeq, locations);
+            bucketSeq2Bytes.merge(bucketSeq, oneReplicaBytes, Long::sum);
+        }
+    }
+
+    private String fastToString(long version) {
+        if (version < 10) {
+            return new String(new char[]{(char) ('0' + version)});
+        }
+        char[] chars = new char[24];
+        chars[23] = '0';
+        int index = 23;
+        while (version > 0) {
+            chars[index--] = (char) ('0' + (version % 10));
+            version /= 10;
+        }
+        return new String(chars, index + 1, 23 - index);
+    }
+
+    private Tag getReplicaLocationTag(Replica replica, ImmutableMap<Long, Backend> allBackends) {
+        long backendId = replica.getBackendIdWithoutException();
+        Backend backend = allBackends.get(backendId);
+        return backend == null ? null : backend.getLocationTag();
+    }
+
+    private boolean isEnableCooldownReplicaAffinity(ConnectContext connectContext) {
+        if (connectContext != null) {
+            return connectContext.getSessionVariable().isEnableCooldownReplicaAffinity();
+        }
+        return true;
+    }
+
+    public void computePartitionInfo() throws AnalysisException {
         long start = System.currentTimeMillis();
         // Step1: compute partition ids
-        PartitionNames partitionNames = ((BaseTableRef) desc.getRef()).getPartitionNames();
         PartitionInfo partitionInfo = olapTable.getPartitionInfo();
         if (partitionInfo.getType() == PartitionType.RANGE || partitionInfo.getType() == PartitionType.LIST) {
-            selectedPartitionIds = partitionPrune(partitionInfo, partitionNames);
+            setHasPartitionPredicate(ScanNode.containsPartitionPredicate(
+                    partitionInfo.getPartitionColumns(), desc, conjuncts, partitionInfo));
+            selectedPartitionIds = partitionPrune(partitionInfo);
         } else {
-            selectedPartitionIds = null;
+            setHasPartitionPredicate(false);
+            selectedPartitionIds = olapTable.getPartitionIds();
         }
-
-        if (selectedPartitionIds == null) {
-            selectedPartitionIds = Lists.newArrayList();
-            for (Partition partition : olapTable.getPartitions()) {
-                if (!partition.hasData()) {
-                    continue;
-                }
-                selectedPartitionIds.add(partition.getId());
-            }
-        } else {
-            selectedPartitionIds = selectedPartitionIds.stream()
-                    .filter(id -> olapTable.getPartition(id).hasData())
-                    .collect(Collectors.toList());
-        }
+        selectedPartitionIds = olapTable.selectNonEmptyPartitionIds(selectedPartitionIds, Optional.empty());
         selectedPartitionNum = selectedPartitionIds.size();
 
         for (long id : selectedPartitionIds) {
@@ -882,132 +889,144 @@ public class OlapScanNode extends ScanNode {
                         partition.getName(), "RESTORING");
             }
         }
-        LOG.debug("partition prune cost: {} ms, partitions: {}",
-                (System.currentTimeMillis() - start), selectedPartitionIds);
-    }
-
-    public void selectBestRollupByRollupSelector(Analyzer analyzer) throws UserException {
-        // Step2: select best rollup
-        long start = System.currentTimeMillis();
-        if (olapTable.getKeysType() == KeysType.DUP_KEYS || (olapTable.getKeysType() == KeysType.UNIQUE_KEYS
-                && olapTable.getEnableUniqueKeyMergeOnWrite())) {
-            // This function is compatible with the INDEX selection logic of ROLLUP,
-            // so the Duplicate table here returns base index directly
-            // and the selection logic of materialized view is selected in
-            // "MaterializedViewSelector"
-            selectedIndexId = olapTable.getBaseIndexId();
-            LOG.debug("The best index will be selected later in mv selector");
-            return;
+        snapshotSelectedPartitionNames();
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("partition prune cost: {} ms, partitions: {}",
+                    (System.currentTimeMillis() - start), selectedPartitionIds);
         }
-        final RollupSelector rollupSelector = new RollupSelector(analyzer, desc, olapTable);
-        selectedIndexId = rollupSelector.selectBestRollup(selectedPartitionIds, conjuncts, isPreAggregation);
-        updateSlotUniqueId();
-        LOG.debug("select best roll up cost: {} ms, best index id: {}", (System.currentTimeMillis() - start),
-                selectedIndexId);
     }
 
     @Override
     protected void createScanRangeLocations() throws UserException {
         scanRangeLocations = Lists.newArrayList();
-        if (selectedPartitionIds.size() == 0) {
-            desc.setCardinality(0);
+        querySelectionPreferredHitTablets = 0;
+        querySelectionFallbackTablets = 0;
+        if (selectedPartitionIds.isEmpty()) {
             return;
         }
         Preconditions.checkState(selectedIndexId != -1);
         // compute tablet info by selected index id and selected partition ids
         long start = System.currentTimeMillis();
+        computeSampleTabletIds();
         computeTabletInfo();
-        LOG.debug("distribution prune cost: {} ms", (System.currentTimeMillis() - start));
-    }
-
-    public void setOutputColumnUniqueIds(Set<Integer> outputColumnUniqueIds) {
-        this.outputColumnUniqueIds = outputColumnUniqueIds;
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("distribution prune cost: {} ms", (System.currentTimeMillis() - start));
+        }
     }
 
     /**
-     * First, determine how many rows to sample from each partition according to the number of partitions.
-     * Then determine the number of Tablets to be selected for each partition according to the average number
-     * of rows of Tablet,
-     * If seek is not specified, the specified number of Tablets are pseudo-randomly selected from each partition.
-     * If seek is specified, it will be selected sequentially from the seek tablet of the partition.
-     * And add the manually specified Tablet id to the selected Tablet.
-     * simpleTabletNums = simpleRows / partitionNums / (partitionRows / partitionTabletNums)
+     * Sample some tablets in the selected partition.
+     * If Seek is specified, the tablets sampled each time are the same.
      */
     public void computeSampleTabletIds() {
         if (tableSample == null) {
             return;
         }
         OlapTable olapTable = (OlapTable) desc.getTable();
-        long sampleRows; // The total number of sample rows
-        long hitRows = 1; // The total number of rows hit by the tablet
-        long totalRows = 0; // The total number of partition rows hit
-        long totalTablet = 0; // The total number of tablets in the hit partition
+
+        // 1. Calculate the total number of rows in the selected partition, and sort partition list.
+        long selectedRows = 0;
+        long totalSampleRows = 0;
+        List<Long> selectedPartitionList = new ArrayList<>();
+        Preconditions.checkState(selectedIndexId != -1);
+        for (Long partitionId : selectedPartitionIds) {
+            final Partition partition = olapTable.getPartition(partitionId);
+            final MaterializedIndex selectedIndex = olapTable.getPartitionIndex(partition, selectedIndexId);
+            // selectedIndex is not expected to be null, because MaterializedIndex ids in one rollup's partitions
+            // are all same. skip this partition here.
+            if (selectedIndex != null) {
+                selectedRows += selectedIndex.getRowCount();
+                selectedPartitionList.add(partitionId);
+            }
+        }
+        selectedPartitionList.sort(Comparator.naturalOrder());
+
+        // 2.Sampling is not required in some cases, will not take effect after clear sampleTabletIds.
         if (tableSample.isPercent()) {
-            sampleRows = (long) Math.max(olapTable.getRowCount() * (tableSample.getSampleValue() / 100.0), 1);
+            if (tableSample.getSampleValue() >= 100) {
+                return;
+            }
+            totalSampleRows = (long) Math.max(selectedRows * (tableSample.getSampleValue() / 100.0), 1);
         } else {
-            sampleRows = Math.max(tableSample.getSampleValue(), 1);
+            if (tableSample.getSampleValue() > selectedRows) {
+                return;
+            }
+            totalSampleRows = tableSample.getSampleValue();
         }
 
-        // calculate the number of tablets by each partition
-        long avgRowsPerPartition = sampleRows / Math.max(olapTable.getPartitions().size(), 1);
-
-        for (Partition p : olapTable.getPartitions()) {
-            List<Long> ids = p.getBaseIndex().getTabletIdsInOrder();
-
-            if (ids.isEmpty()) {
+        // 3. Sampling partition. If Seek is specified, the partition will be the same for each sampling.
+        long hitRows = 0; // The number of rows hit by the tablet
+        Set<Long> hitTabletIds = Sets.newHashSet();
+        long partitionSeek = tableSample.getSeek() != -1
+                ? tableSample.getSeek() : (long) (new SecureRandom().nextDouble() * selectedPartitionList.size());
+        for (int i = 0; i < selectedPartitionList.size(); i++) {
+            int seekPid = (int) ((i + partitionSeek) % selectedPartitionList.size());
+            final Partition partition = olapTable.getPartition(selectedPartitionList.get(seekPid));
+            final MaterializedIndex selectedTable = olapTable.getPartitionIndex(partition, selectedIndexId);
+            List<Tablet> tablets = selectedTable.getTablets();
+            if (tablets.isEmpty()) {
                 continue;
             }
 
-            // Skip partitions with row count < row count / 2 expected to be sampled per partition.
-            // It can be expected to sample a smaller number of partitions to avoid uneven distribution
-            // of sampling results.
-            if (p.getBaseIndex().getRowCount() < (avgRowsPerPartition / 2)) {
-                continue;
+            // 4. Calculate the number of rows that need to be sampled in the current partition.
+            long sampleRows = 0; // The number of sample rows in partition
+            if (tableSample.isPercent()) {
+                sampleRows = (long) Math.max(selectedTable.getRowCount() * (tableSample.getSampleValue() / 100.0), 1);
+            } else {
+                sampleRows = (long) Math.max(
+                        tableSample.getSampleValue() * (selectedTable.getRowCount() / selectedRows), 1);
             }
 
-            long avgRowsPerTablet = Math.max(p.getBaseIndex().getRowCount() / ids.size(), 1);
-            long tabletCounts = Math.max(
-                    avgRowsPerPartition / avgRowsPerTablet + (avgRowsPerPartition % avgRowsPerTablet != 0 ? 1 : 0), 1);
-            tabletCounts = Math.min(tabletCounts, ids.size());
-
-            long seek = tableSample.getSeek() != -1
-                    ? tableSample.getSeek() : (long) (Math.random() * ids.size());
-            for (int i = 0; i < tabletCounts; i++) {
-                int seekTid = (int) ((i + seek) % ids.size());
-                sampleTabletIds.add(ids.get(seekTid));
+            // 5. Sampling tablets. If Seek is specified, the same tablet will be sampled each time.
+            long tabletSeek = tableSample.getSeek() != -1
+                    ? tableSample.getSeek() : (long) (new SecureRandom().nextDouble() * tablets.size());
+            for (int j = 0; j < tablets.size(); j++) {
+                int seekTid = (int) ((j + tabletSeek) % tablets.size());
+                Tablet tablet = tablets.get(seekTid);
+                if (!sampleTabletIds.isEmpty() && !sampleTabletIds.contains(tablet.getId())) {
+                    // After PruneOlapScanTablet, sampleTabletIds.size() != 0,
+                    // continue sampling only in sampleTabletIds.
+                    // If it is percentage sample, the number of sampled rows is a percentage of the
+                    // total number of rows, and It is not related to sampleTabletI after PruneOlapScanTablet.
+                    continue;
+                }
+                long tabletRowCount;
+                if (!FeConstants.runningUnitTest) {
+                    tabletRowCount = tablet.getRowCount(true);
+                } else {
+                    tabletRowCount = selectedTable.getRowCount() / tablets.size();
+                }
+                if (tabletRowCount == 0) {
+                    continue;
+                }
+                hitTabletIds.add(tablet.getId());
+                sampleRows -= tabletRowCount;
+                hitRows += tabletRowCount;
+                if (sampleRows <= 0) {
+                    break;
+                }
             }
-
-            hitRows += avgRowsPerTablet * tabletCounts;
-            totalRows += p.getBaseIndex().getRowCount();
-            totalTablet += ids.size();
+            if (hitRows > totalSampleRows) {
+                break;
+            }
         }
-
-        // all hit, direct full
-        if (totalRows < sampleRows) {
-            // can't fill full sample rows
-            sampleTabletIds.clear();
-        } else if (sampleTabletIds.size() == totalTablet) {
-            // TODO add limit
-            sampleTabletIds.clear();
-        } else if (!sampleTabletIds.isEmpty()) {
-            // TODO add limit
+        if (!sampleTabletIds.isEmpty()) {
+            sampleTabletIds.retainAll(hitTabletIds);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("after computeSampleTabletIds, hitRows {}, totalRows {}, selectedTablets {}, sampleRows {}",
+                        hitRows, selectedRows, sampleTabletIds.size(), totalSampleRows);
+            }
+        } else {
+            sampleTabletIds = hitTabletIds;
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("after computeSampleTabletIds, hitRows {}, selectedRows {}, sampleRows {}",
+                        hitRows, selectedRows, totalSampleRows);
+            }
         }
-    }
-
-    public boolean isFromPrepareStmt() {
-        return this.isFromPrepareStmt;
-    }
-
-    public void setPointQueryEqualPredicates(Map<SlotRef, Expr> predicates) {
-        this.pointQueryEqualPredicats = predicates;
-    }
-
-    public Map<SlotRef, Expr> getPointQueryEqualPredicates() {
-        return this.pointQueryEqualPredicats;
     }
 
     public boolean isPointQuery() {
-        return this.pointQueryEqualPredicats != null;
+        return ConnectContext.get().getStatementContext().isShortCircuitQuery();
     }
 
     private void computeTabletInfo() throws UserException {
@@ -1015,91 +1034,114 @@ public class OlapScanNode extends ScanNode {
          * The tablet info could be computed only once.
          * So the scanBackendIds should be empty in the beginning.
          */
-        Preconditions.checkState(scanBackendIds.size() == 0);
-        Preconditions.checkState(scanTabletIds.size() == 0);
+        Preconditions.checkState(scanBackendIds.isEmpty());
+        Preconditions.checkState(scanTabletIds.isEmpty());
+        ConnectContext connectContext = ConnectContext.get();
+        boolean isNereids = connectContext != null && connectContext.getState().isNereids();
+        boolean isPointQuery = connectContext != null
+                && connectContext.getStatementContext() != null
+                && connectContext.getStatementContext().isShortCircuitQuery();
+        ImmutableMap<Long, Backend> allBackends = olapTable.getAllBackendsByAllCluster();
+        Map<Long, Set<Long>> backendAlivePathHashes = isPointQuery
+                ? null : getBackendAlivePathHashes(allBackends.values());
         for (Long partitionId : selectedPartitionIds) {
             final Partition partition = olapTable.getPartition(partitionId);
-            final MaterializedIndex selectedTable = partition.getIndex(selectedIndexId);
+            final MaterializedIndex selectedTable = olapTable.getPartitionIndex(partition, selectedIndexId);
             final List<Tablet> tablets = Lists.newArrayList();
-            final Collection<Long> tabletIds = distributionPrune(selectedTable, partition.getDistributionInfo());
-            LOG.debug("distribution prune tablets: {}", tabletIds);
-            if (tabletIds != null && sampleTabletIds.size() != 0) {
-                tabletIds.retainAll(sampleTabletIds);
-                LOG.debug("after sample tablets: {}", tabletIds);
+            // point query need prune tablets at this place
+            Collection<Long> prunedTabletIds = distributionPrune(olapTable.getSchemaByIndexId(selectedIndexId),
+                    selectedTable, partition.getDistributionInfo(), isNereids && !isPointQuery);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("distribution prune tablets: {}", prunedTabletIds);
             }
-
-            List<Long> allTabletIds = selectedTable.getTabletIdsInOrder();
-            if (tabletIds != null) {
-                for (Long id : tabletIds) {
-                    tablets.add(selectedTable.getTablet(id));
+            if (!sampleTabletIds.isEmpty()) {
+                if (prunedTabletIds != null) {
+                    prunedTabletIds.retainAll(sampleTabletIds);
+                } else {
+                    prunedTabletIds = sampleTabletIds;
                 }
-                scanTabletIds.addAll(tabletIds);
-            } else {
-                tablets.addAll(selectedTable.getTablets());
-                scanTabletIds.addAll(allTabletIds);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("after sample tablets: {}", prunedTabletIds);
+                }
             }
 
-            for (int i = 0; i < allTabletIds.size(); i++) {
-                tabletId2BucketSeq.put(allTabletIds.get(i), i);
+            if (specifiedTabletIds != null && !specifiedTabletIds.isEmpty()) {
+                if (prunedTabletIds != null) {
+                    prunedTabletIds.retainAll(specifiedTabletIds);
+                } else {
+                    prunedTabletIds = new ArrayList<>(specifiedTabletIds);
+                }
+            }
+
+            boolean notExistsSampleAndPrunedTablets = sampleTabletIds.isEmpty() && nereidsPrunedTabletIds.isEmpty();
+            if (prunedTabletIds != null) {
+                for (Long id : prunedTabletIds) {
+                    Tablet tablet = selectedTable.getTablet(id);
+                    if (tablet != null) {
+                        tablets.add(tablet);
+                        scanTabletIds.add(id);
+                    } else if (notExistsSampleAndPrunedTablets) {
+                        // The tabletID specified in query does not exist in this partition, skip scan partition.
+                        throw new IllegalStateException("tablet " + id + " does not exist");
+                    }
+                }
+            } else {
+                for (Tablet tablet : selectedTable.getTablets()) {
+                    tablets.add(tablet);
+                    scanTabletIds.add(tablet.getId());
+                }
+            }
+
+            if (!isPointQuery) {
+                List<Tablet> allTablets = selectedTable.getTablets();
+                int bucketNum = partition.getDistributionInfo().getBucketNum();
+                for (int i = 0; i < allTablets.size(); i++) {
+                    tabletId2BucketInfo.put(allTablets.get(i).getId(), encodeBucketInfo(i, bucketNum));
+                }
             }
 
             totalTabletsNum += selectedTable.getTablets().size();
-            selectedTabletsNum += tablets.size();
-            addScanRangeLocations(partition, tablets);
+            selectedSplitNum += tablets.size();
+            Map<Long, Set<Long>> currentBackendAlivePathHashes = isPointQuery
+                    ? getBackendAlivePathHashes(allBackends, tablets) : backendAlivePathHashes;
+            addScanRangeLocations(partition, tablets, currentBackendAlivePathHashes);
         }
     }
 
-    /**
-     * Check Parent sort node can push down to child olap scan.
-     */
-    public boolean checkPushSort(SortNode sortNode) {
-        // Ensure limit is less then threshold
-        if (sortNode.getLimit() <= 0
-                || sortNode.getLimit() > ConnectContext.get().getSessionVariable().topnOptLimitThreshold) {
-            return false;
+    private static Map<Long, Set<Long>> getBackendAlivePathHashes(Collection<Backend> backends) {
+        Map<Long, Set<Long>> backendAlivePathHashes = Maps.newHashMap();
+        for (Backend backend : backends) {
+            backendAlivePathHashes.put(backend.getId(), getBackendAlivePathHashes(backend));
         }
+        return backendAlivePathHashes;
+    }
 
-        // Ensure all isAscOrder is same, ande length != 0.
-        // Can't be zorder.
-        if (sortNode.getSortInfo().getIsAscOrder().stream().distinct().count() != 1
-                || olapTable.isZOrderSort()) {
-            return false;
-        }
-
-        // Tablet's order by key only can be the front part of schema.
-        // Like: schema: a.b.c.d.e.f.g order by key: a.b.c (no a,b,d)
-        // Do **prefix match** to check if order by key can be pushed down.
-        // olap order by key: a.b.c.d
-        // sort key: (a) (a,b) (a,b,c) (a,b,c,d) is ok
-        //           (a,c) (a,c,d), (a,c,b) (a,c,f) (a,b,c,d,e)is NOT ok
-        List<Expr> sortExprs = sortNode.getSortInfo().getOrigOrderingExprs();
-        List<Boolean> nullsFirsts = sortNode.getSortInfo().getNullsFirst();
-        List<Boolean> isAscOrders = sortNode.getSortInfo().getIsAscOrder();
-        if (sortExprs.size() > olapTable.getDataSortInfo().getColNum()) {
-            return false;
-        }
-        for (int i = 0; i < sortExprs.size(); i++) {
-            // table key.
-            Column tableKey = olapTable.getFullSchema().get(i);
-            // sort slot.
-            Expr sortExpr = sortExprs.get(i);
-            if (sortExpr instanceof SlotRef) {
-                SlotRef slotRef = (SlotRef) sortExpr;
-                if (tableKey.equals(slotRef.getColumn())) {
-                    // ORDER BY DESC NULLS FIRST can not be optimized to only read file tail,
-                    // since NULLS is at file head but data is at tail
-                    if (tableKey.isAllowNull() && nullsFirsts.get(i) && !isAscOrders.get(i)) {
-                        return false;
-                    }
-                } else {
-                    return false;
+    @VisibleForTesting
+    static Map<Long, Set<Long>> getBackendAlivePathHashes(
+            Map<Long, Backend> backends, List<Tablet> tablets) {
+        Map<Long, Set<Long>> backendAlivePathHashes = Maps.newHashMap();
+        for (Tablet tablet : tablets) {
+            for (Replica replica : tablet.getReplicas()) {
+                long backendId = replica.getBackendIdWithoutException();
+                Backend backend = backends.get(backendId);
+                if (backend != null) {
+                    backendAlivePathHashes.computeIfAbsent(
+                            backendId, id -> getBackendAlivePathHashes(backend));
                 }
-            } else {
-                return false;
             }
         }
+        return backendAlivePathHashes;
+    }
 
-        return true;
+    private static Set<Long> getBackendAlivePathHashes(Backend backend) {
+        Map<String, DiskInfo> disks = backend.getDisks();
+        Set<Long> alivePathHashes = Sets.newHashSetWithExpectedSize(disks.size());
+        for (DiskInfo diskInfo : disks.values()) {
+            if (diskInfo.isAlive()) {
+                alivePathHashes.add(diskInfo.getPathHash());
+            }
+        }
+        return alivePathHashes;
     }
 
     /**
@@ -1116,11 +1158,17 @@ public class OlapScanNode extends ScanNode {
         // Lazy evaluation
         selectedIndexId = olapTable.getBaseIndexId();
         // Only key columns
-        computeColumnFilter(olapTable.getBaseSchemaKeyColumns());
+        computeColumnsFilter(olapTable.getBaseSchemaKeyColumns(), olapTable.getPartitionInfo());
         computePartitionInfo();
         scanBackendIds.clear();
+        selectionHint = null;
+        scanBackendOrderBySelection = false;
         scanTabletIds.clear();
+        tabletId2BucketInfo.clear();
         bucketSeq2locations.clear();
+        bucketSeq2Bytes.clear();
+        scanReplicaIds.clear();
+        sampleTabletIds.clear();
         try {
             createScanRangeLocations();
         } catch (AnalysisException e) {
@@ -1129,12 +1177,82 @@ public class OlapScanNode extends ScanNode {
         return scanRangeLocations;
     }
 
-    public void setDescTable(DescriptorTable descTable) {
-        this.descTable = descTable;
+    public static boolean shouldFilterReplicaByResourceTag(boolean isInvalidComputeGroup,
+            boolean isNotCloudComputeGroup, ComputeGroup computeGroup, String beTagName) {
+        return isInvalidComputeGroup
+                || (Config.enable_resource_tag_location_check
+                        && isNotCloudComputeGroup && !computeGroup.containsBackend(beTagName));
     }
 
-    public DescriptorTable getDescTable() {
-        return this.descTable;
+    @VisibleForTesting
+    static boolean shouldApplyQuerySelection(boolean skipMissingVersion) {
+        return !Config.isCloudMode() && !skipMissingVersion;
+    }
+
+    @VisibleForTesting
+    static List<Replica> orderReplicasForQuerySelection(boolean skipMissingVersion, List<Replica> replicas,
+            BackendSelection.SelectionHint hint, Function<Replica, Tag> tagOf)
+            throws UserException {
+        if (skipMissingVersion) {
+            // Sort by replica's last success version, higher success version in the front.
+            replicas.sort(Replica.LAST_SUCCESS_VERSION_COMPARATOR);
+            if (!Config.isCloudMode()) {
+                return BackendSelectionManager.orderQueryCandidatesWithinTies(
+                        hint, replicas, Replica.LAST_SUCCESS_VERSION_COMPARATOR, tagOf);
+            }
+            return replicas;
+        }
+        if (replicas.size() > 1) {
+            Collections.shuffle(replicas);
+        }
+        if (shouldApplyQuerySelection(false)) {
+            return BackendSelectionManager.orderQueryCandidates(hint, replicas, tagOf);
+        }
+        return replicas;
+    }
+
+    @VisibleForTesting
+    static void validateRequiredQuerySelection(boolean skipMissingVersion, int useFixReplica,
+            BackendSelection.SelectionHint hint) throws UserException {
+        if (!BackendSelectionManager.isRequiredSelection(hint)) {
+            return;
+        }
+        if (skipMissingVersion) {
+            throw new UserException("Required backend selection is incompatible with skip_missing_version");
+        }
+        if (useFixReplica >= 0) {
+            throw new UserException("Required backend selection is incompatible with use_fix_replica");
+        }
+    }
+
+    @VisibleForTesting
+    void recordQuerySelectionResult(BackendSelection.SelectionHint hint,
+            BackendSelection.QuerySelectionResult result) {
+        switch (result) {
+            case PREFERRED_HIT:
+                selectionHint = hint;
+                querySelectionPreferredHitTablets++;
+                break;
+            case FALLBACK_PREFERRED_UNAVAILABLE:
+                selectionHint = hint;
+                querySelectionFallbackTablets++;
+                break;
+            case DISABLED:
+                break;
+            default:
+                throw new IllegalStateException("Unknown query selection result: " + result);
+        }
+    }
+
+    @VisibleForTesting
+    String getQuerySelectionExplain(String prefix) {
+        if (querySelectionPreferredHitTablets == 0 && querySelectionFallbackTablets == 0) {
+            return "";
+        }
+        return prefix + "QUERY BACKEND SELECTION: preferred=" + selectionHint.getPreferredKey()
+                + ", mode=" + selectionHint.getMode()
+                + ", preferred_available_tablets=" + querySelectionPreferredHitTablets
+                + ", fallback_preferred_unavailable_tablets=" + querySelectionFallbackTablets + "\n";
     }
 
     @Override
@@ -1155,10 +1273,6 @@ public class OlapScanNode extends ScanNode {
             if (cardinalityAfterFilter != -1) {
                 output.append("\n").append(prefix).append(String.format("afterFilter=%,d", cardinalityAfterFilter));
             }
-            if (!runtimeFilters.isEmpty()) {
-                output.append("\n").append(prefix).append("Apply RFs: ");
-                output.append(getRuntimeFilterExplainString(false, true));
-            }
             if (!conjuncts.isEmpty()) {
                 output.append("\n").append(prefix).append("PREDICATES: ").append(conjuncts.size()).append("\n");
             }
@@ -1170,34 +1284,70 @@ public class OlapScanNode extends ScanNode {
             output.append(", PREAGGREGATION: OFF. Reason: ").append(reasonOfPreAggregation);
         }
         output.append("\n");
+        output.append(getQuerySelectionExplain(prefix));
 
         if (sortColumn != null) {
             output.append(prefix).append("SORT COLUMN: ").append(sortColumn).append("\n");
         }
         if (sortInfo != null) {
             output.append(prefix).append("SORT INFO:\n");
-            sortInfo.getMaterializedOrderingExprs().forEach(expr -> {
-                output.append(prefix).append(prefix).append(expr.toSql()).append("\n");
+            sortInfo.getOrderingExprs().forEach(expr -> {
+                output.append(prefix).append(prefix)
+                        .append(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append("\n");
             });
         }
         if (sortLimit != -1) {
             output.append(prefix).append("SORT LIMIT: ").append(sortLimit).append("\n");
         }
-        if (useTopnOpt) {
-            output.append(prefix).append("TOPN OPT\n");
+        if (scoreSortInfo != null) {
+            output.append(prefix).append("SCORE SORT INFO:\n");
+            scoreSortInfo.getOrderingExprs().forEach(expr -> {
+                output.append(prefix).append(prefix)
+                        .append(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append("\n");
+            });
+        }
+        if (scoreSortLimit != -1) {
+            output.append(prefix).append("SCORE SORT LIMIT: ").append(scoreSortLimit).append("\n");
+        }
+        if (scoreRangeInfo != null) {
+            // The pushed score predicate is no longer among the scan conjuncts.
+            output.append(prefix).append("SCORE RANGE: ").append(scoreRangeInfo.toSql()).append("\n");
+        }
+
+        if (annSortInfo != null) {
+            output.append(prefix).append("ANN SORT INFO:\n");
+            annSortInfo.getOrderingExprs().forEach(expr -> {
+                output.append(prefix).append(prefix)
+                        .append(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append("\n");
+            });
+        }
+        if (annSortLimit != -1) {
+            output.append(prefix).append("ANN SORT LIMIT: ").append(annSortLimit).append("\n");
+        }
+
+        if (useTopnFilter()) {
+            String topnFilterSources = String.join(",",
+                    topnFilterSortNodes.stream()
+                            .map(node -> node.getId().asInt() + "").collect(Collectors.toList()));
+            output.append(prefix).append("TOPN OPT:").append(topnFilterSources).append("\n");
+        }
+        if (!extraKeyColumnSlotIds.isEmpty()) {
+            String extraKeyColumns = extraKeyColumnSlotIds.stream().sorted()
+                    .map(this::getExtraKeyColumnExplainName)
+                    .collect(Collectors.joining(","));
+            output.append(prefix).append("EXTRA KEY COLUMNS: ").append(extraKeyColumns).append("\n");
         }
 
         if (!conjuncts.isEmpty()) {
             Expr expr = convertConjunctsToAndCompoundPredicate(conjuncts);
-            output.append(prefix).append("PREDICATES: ").append(expr.toSql()).append("\n");
-        }
-        if (!runtimeFilters.isEmpty()) {
-            output.append(prefix).append("runtime filters: ");
-            output.append(getRuntimeFilterExplainString(false));
+            output.append(prefix).append("PREDICATES: ")
+                    .append(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append("\n");
         }
 
-        output.append(prefix).append(String.format("partitions=%s/%s, tablets=%s/%s", selectedPartitionNum,
-                olapTable.getPartitions().size(), selectedTabletsNum, totalTabletsNum));
+        String selectedPartitions = getSelectedPartitionNamesForExplain();
+        output.append(prefix).append(String.format("partitions=%s/%s (%s)", selectedPartitionNum,
+                olapTable.getPartitions().size(), selectedPartitions)).append("\n");
+        output.append(prefix).append(String.format("tablets=%s/%s", selectedSplitNum, totalTabletsNum));
         // We print up to 3 tablet, and we print "..." if the number is more than 3
         if (scanTabletIds.size() > 3) {
             List<Long> firstTenTabletIds = scanTabletIds.subList(0, 3);
@@ -1214,129 +1364,181 @@ public class OlapScanNode extends ScanNode {
             output.append(prefix).append("pushAggOp=").append(pushDownAggNoGroupingOp).append("\n");
         }
         if (isPointQuery()) {
-            output.append(prefix).append("SHORT-CIRCUIT");
+            output.append(prefix).append("SHORT-CIRCUIT\n");
+        }
+        if (fragment.useSerialSource(ConnectContext.get())) {
+            output.append(prefix).append("POOLING-SCAN\n");
         }
 
+        printNestedColumns(output, prefix, getTupleDesc());
+
         return output.toString();
+    }
+
+    @VisibleForTesting
+    String getSelectedPartitionNamesForExplain() {
+        return getSelectedPartitionIds().stream().sorted()
+                .map(id -> Preconditions.checkNotNull(selectedPartitionNames.get(id),
+                        "missing snapshotted name for selected partition %d", id))
+                .collect(Collectors.joining(","));
+    }
+
+    private String getExtraKeyColumnExplainName(Integer slotId) {
+        SlotDescriptor extraKeySlot = desc.getSlots().stream()
+                .filter(slot -> slot.getId().asInt() == slotId)
+                .findFirst()
+                .orElse(null);
+        Preconditions.checkNotNull(extraKeySlot, "missing extra key slot %s", slotId);
+        Column column = extraKeySlot.getColumn();
+        Preconditions.checkNotNull(column, "missing column for extra key slot %s", slotId);
+        return column.getName();
     }
 
     @Override
     public int getNumInstances() {
         // In pipeline exec engine, the instance num equals be_num * parallel instance.
         // so here we need count distinct be_num to do the work. make sure get right instance
-        if (ConnectContext.get().getSessionVariable().getEnablePipelineEngine()) {
-            int parallelInstance = ConnectContext.get().getSessionVariable().getParallelExecInstanceNum();
-            long numBackend = scanRangeLocations.stream().flatMap(rangeLoc -> rangeLoc.getLocations().stream())
-                    .map(loc -> loc.backend_id).distinct().count();
-            return (int) (parallelInstance * numBackend);
+        ConnectContext context = ConnectContext.get();
+        if (context != null && context.getSessionVariable().isIgnoreStorageDataDistribution()) {
+            return context.getSessionVariable().getParallelExecInstanceNum(scanContext.getClusterName());
         }
         return scanRangeLocations.size();
     }
 
-    @Override
-    public boolean shouldColoAgg(AggregateInfo aggregateInfo) {
-        distributionColumnIds.clear();
-        if (ConnectContext.get().getSessionVariable().getEnablePipelineEngine()
-                && ConnectContext.get().getSessionVariable().enableColocateScan()) {
-            List<Expr> aggPartitionExprs = aggregateInfo.getInputPartitionExprs();
-            List<SlotDescriptor> slots = desc.getSlots();
-            for (Expr aggExpr : aggPartitionExprs) {
-                if (aggExpr instanceof SlotRef) {
-                    SlotDescriptor slotDesc = ((SlotRef) aggExpr).getDesc();
-                    int columnId = 0;
-                    for (SlotDescriptor slotDescriptor : slots) {
-                        if (slotDescriptor.equals(slotDesc)) {
-                            if (slotDescriptor.getType().isFixedLengthType()
-                                    || slotDescriptor.getType().isStringType()) {
-                                distributionColumnIds.add(columnId);
-                            } else {
-                                return false;
-                            }
-                        }
-                        columnId++;
-                    }
-                }
-            }
-
-            for (int i = 0; i < slots.size(); i++) {
-                if (!distributionColumnIds.contains(i) && (!slots.get(i).getType().isFixedLengthType()
-                        || slots.get(i).getType().isStringType())) {
-                    return false;
-                }
-            }
-
-            return !distributionColumnIds.isEmpty();
+    public int getBucketNum() {
+        // In bucket shuffle join, we have 2 situation.
+        // 1. Only one partition: in this case, we use scanNode.getTotalTabletsNum() to get the right bucket num
+        //    because when table turn on dynamic partition, the bucket number in default distribution info
+        //    is not correct.
+        // 2. Table is colocated: in this case, table could have more than one partition, but all partition's
+        //    bucket number must be same, so we use default bucket num is ok.
+        if (olapTable.isColocateTable()) {
+            return olapTable.getDefaultDistributionInfo().getBucketNum();
         } else {
-            return false;
+            return (int) totalTabletsNum;
         }
     }
 
-    @Override
-    public void setShouldColoScan() {
-        shouldColoScan = true;
+    private static final class ScanSchema {
+        private final List<String> keyColumnNames = new ArrayList<>();
+        private final List<TPrimitiveType> keyColumnTypes = new ArrayList<>();
+        private final List<TColumn> columnsDesc = new ArrayList<>();
+        private final List<TOlapTableIndex> indexDesc = new ArrayList<>();
+        private TChangelogReadColumnMappings changelogMappings;
+        private int schemaVersion;
     }
 
-    @Override
-    public boolean getShouldColoScan() {
-        return shouldColoScan;
+    private ScanSchema buildScanSchema() {
+        ScanSchema schema = new ScanSchema();
+        if (isTopnLazyMaterialize) {
+            Set<String> materializedColumnNames = topnLazyMaterializeOutputColumns.stream()
+                    .map(Column::getName).collect(Collectors.toSet());
+            olapTable.getColumnDesc(selectedIndexId, schema.columnsDesc, schema.keyColumnNames, schema.keyColumnTypes,
+                    materializedColumnNames);
+            schema.columnsDesc.add(ColumnToThrift.toThrift(globalRowIdColumn));
+        } else {
+            olapTable.getColumnDesc(selectedIndexId, schema.columnsDesc, schema.keyColumnNames, schema.keyColumnTypes);
+        }
+
+        // Add virtual column to ColumnsDesc so that backend could
+        // get correct table_schema.
+        for (SlotDescriptor slot : desc.getSlots()) {
+            if (slot.getVirtualColumn() != null) {
+                TColumn tColumn = ColumnToThrift.toThrift(slot.getColumn());
+                schema.columnsDesc.add(tColumn);
+            }
+        }
+
+        for (Index index : olapTable.getIndexes()) {
+            TOlapTableIndex tIndex = IndexToThriftConvertor.toThrift(index, olapTable.getBaseSchema());
+            schema.indexDesc.add(tIndex);
+        }
+
+        if (olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
+            schema.keyColumnNames.clear();
+            schema.keyColumnTypes.clear();
+        }
+        if (olapTable instanceof OlapChangelogTableWrapper) {
+            schema.changelogMappings = buildChangelogReadColumnMappings();
+        }
+        if (selectedIndexId != -1) {
+            schema.schemaVersion = olapTable.getIndexSchemaVersion(selectedIndexId);
+        }
+        return schema;
     }
 
     @Override
     protected void toThrift(TPlanNode msg) {
-        List<String> keyColumnNames = new ArrayList<String>();
-        List<TPrimitiveType> keyColumnTypes = new ArrayList<TPrimitiveType>();
-        List<TColumn> columnsDesc = new ArrayList<TColumn>();
-        olapTable.getColumnDesc(selectedIndexId, columnsDesc, keyColumnNames, keyColumnTypes);
-        List<TOlapTableIndex> indexDesc = Lists.newArrayList();
-
-        // Add extra row id column
-        ArrayList<SlotDescriptor> slots = desc.getSlots();
-        Column lastColumn = slots.get(slots.size() - 1).getColumn();
-        if (lastColumn != null && lastColumn.getName().equalsIgnoreCase(Column.ROWID_COL)) {
-            TColumn tColumn = new TColumn();
-            tColumn.setColumnName(Column.ROWID_COL);
-            tColumn.setColumnType(ScalarType.createStringType().toColumnTypeThrift());
-            tColumn.setAggregationType(AggregateType.REPLACE.toThrift());
-            tColumn.setIsKey(false);
-            tColumn.setIsAllowNull(false);
-            // keep compatibility
-            tColumn.setVisible(false);
-            tColumn.setColUniqueId(Integer.MAX_VALUE);
-            columnsDesc.add(tColumn);
-        }
-
-        for (Index index : olapTable.getIndexes()) {
-            TOlapTableIndex tIndex = index.toThrift();
-            indexDesc.add(tIndex);
-        }
-
+        ScanSchema schema = olapTable instanceof OlapChangelogTableWrapper
+                ? plannedChangelogSchema : buildScanSchema();
         msg.node_type = TPlanNodeType.OLAP_SCAN_NODE;
-        msg.olap_scan_node = new TOlapScanNode(desc.getId().asInt(), keyColumnNames, keyColumnTypes, isPreAggregation);
-        msg.olap_scan_node.setColumnsDesc(columnsDesc);
-        msg.olap_scan_node.setIndexesDesc(indexDesc);
+        msg.olap_scan_node = new TOlapScanNode(desc.getId().asInt(), schema.keyColumnNames,
+                schema.keyColumnTypes, isPreAggregation);
+        msg.olap_scan_node.setColumnsDesc(schema.columnsDesc);
+        msg.olap_scan_node.setIndexesDesc(schema.indexDesc);
+        if (schema.changelogMappings != null) {
+            msg.olap_scan_node.setReadChangelog(true);
+            msg.olap_scan_node.setChangelogColumnMappings(schema.changelogMappings);
+        }
         if (selectedIndexId != -1) {
-            msg.olap_scan_node.setSchemaVersion(olapTable.getIndexSchemaVersion(selectedIndexId));
+            msg.olap_scan_node.setSchemaVersion(schema.schemaVersion);
         }
         if (null != sortColumn) {
             msg.olap_scan_node.setSortColumn(sortColumn);
         }
         if (sortInfo != null) {
             TSortInfo tSortInfo = new TSortInfo(
-                    Expr.treesToThrift(sortInfo.getOrderingExprs()),
+                    ExprToThriftVisitor.treesToThrift(sortInfo.getOrderingExprs()),
                     sortInfo.getIsAscOrder(),
                     sortInfo.getNullsFirst());
-            if (sortInfo.getSortTupleSlotExprs() != null) {
-                tSortInfo.setSortTupleSlotExprs(Expr.treesToThrift(sortInfo.getSortTupleSlotExprs()));
-            }
             msg.olap_scan_node.setSortInfo(tSortInfo);
         }
         if (sortLimit != -1) {
             msg.olap_scan_node.setSortLimit(sortLimit);
         }
-        msg.olap_scan_node.setUseTopnOpt(useTopnOpt);
-        msg.olap_scan_node.setKeyType(olapTable.getKeysType().toThrift());
-        msg.olap_scan_node.setTableName(olapTable.getName());
+        if (scoreSortInfo != null) {
+            TSortInfo tScoreSortInfo = new TSortInfo(
+                    ExprToThriftVisitor.treesToThrift(scoreSortInfo.getOrderingExprs()),
+                    scoreSortInfo.getIsAscOrder(),
+                    scoreSortInfo.getNullsFirst());
+            msg.olap_scan_node.setScoreSortInfo(tScoreSortInfo);
+        }
+        if (scoreSortLimit != -1) {
+            msg.olap_scan_node.setScoreSortLimit(scoreSortLimit);
+        }
+        if (scoreRangeInfo != null) {
+            msg.olap_scan_node.setScoreRangeInfo(scoreRangeInfo.toThrift());
+        }
+        if (annSortInfo != null) {
+            TSortInfo tAnnSortInfo = new TSortInfo(
+                    ExprToThriftVisitor.treesToThrift(annSortInfo.getOrderingExprs()),
+                    annSortInfo.getIsAscOrder(),
+                    annSortInfo.getNullsFirst());
+            msg.olap_scan_node.setAnnSortInfo(tAnnSortInfo);
+        }
+        if (annSortLimit != -1) {
+            msg.olap_scan_node.setAnnSortLimit(annSortLimit);
+        }
+        msg.olap_scan_node.setKeyType(getSelectedIndexKeyType().toThrift());
+        String tableName = olapTable.getName();
+        if (selectedIndexId != -1) {
+            tableName = tableName + "(" + getSelectedIndexName() + ")";
+        }
+        msg.olap_scan_node.setTableName(tableName);
         msg.olap_scan_node.setEnableUniqueKeyMergeOnWrite(olapTable.getEnableUniqueKeyMergeOnWrite());
+
+        // Set MOR value predicate pushdown flag based on session variable
+        if (olapTable.isMorTable() && ConnectContext.get() != null) {
+            String dbName = olapTable.getQualifiedDbName();
+            String tblName = olapTable.getName();
+            boolean enabled = ConnectContext.get().getSessionVariable()
+                    .isMorValuePredicatePushdownEnabled(dbName, tblName);
+            msg.olap_scan_node.setEnableMorValuePredicatePushdown(enabled);
+            if (ConnectContext.get().getSessionVariable()
+                    .isReadMorAsDupEnabled(dbName, tblName)) {
+                msg.olap_scan_node.setReadMorAsDup(true);
+            }
+        }
 
         msg.setPushDownAggTypeOpt(pushDownAggNoGroupingOp);
 
@@ -1346,166 +1548,397 @@ public class OlapScanNode extends ScanNode {
         if (outputColumnUniqueIds != null) {
             msg.olap_scan_node.setOutputColumnUniqueIds(outputColumnUniqueIds);
         }
-
-        if (shouldColoScan) {
-            msg.olap_scan_node.setDistributeColumnIds(new ArrayList<>(distributionColumnIds));
+        if (!extraKeyColumnSlotIds.isEmpty()) {
+            msg.olap_scan_node.setExtraKeyColumnSlotIds(extraKeyColumnSlotIds);
         }
+
+        msg.olap_scan_node.setDistributeColumnIds(new ArrayList<>(distributionColumnIds));
+
+        if (isReadChangelog()) {
+            msg.olap_scan_node.setReadChangelog(true);
+        }
+
+        // Populate partition boundaries for BE-side runtime filter partition pruning.
+        // Only serialize when this scan node actually has at least one runtime
+        // filter whose target expression can drive partition pruning according
+        // to the FE-side classifier, so we don't bloat thrift for tables with
+        // many partitions but no usable RF target.
+        if (hasRfDrivingPartitionPruning()) {
+            setPartitionBoundariesForRuntimeFilter(msg.olap_scan_node);
+        }
+        if (hasRfDrivingBucketPruning()) {
+            setRuntimeFilterBucketPruneParameters();
+        }
+        setScanKeyBucketPruneParameters(msg.olap_scan_node);
+        super.toThrift(msg);
     }
 
-    public void collectColumns(Analyzer analyzer, Set<String> equivalenceColumns, Set<String> unequivalenceColumns) {
-        // 1. Get columns which has predicate on it.
-        for (Expr expr : conjuncts) {
-            if (!isPredicateUsedForPrefixIndex(expr, false)) {
-                continue;
-            }
-            for (SlotDescriptor slot : desc.getMaterializedSlots()) {
-                if (expr.isBound(slot.getId())) {
-                    if (!isEquivalenceExpr(expr)) {
-                        unequivalenceColumns.add(slot.getColumn().getName());
-                    } else {
-                        equivalenceColumns.add(slot.getColumn().getName());
-                    }
-                    break;
-                }
-            }
+    private boolean hasRfDrivingPartitionPruning() {
+        if (selectedPartitionIds == null || selectedPartitionIds.size() < 2) {
+            return false;
         }
-
-        // 2. Equal join predicates when pushing inner child.
-        List<Expr> eqJoinPredicate = analyzer.getEqJoinConjuncts(desc.getId());
-        for (Expr expr : eqJoinPredicate) {
-            if (!isPredicateUsedForPrefixIndex(expr, true)) {
-                continue;
-            }
-            for (SlotDescriptor slot : desc.getMaterializedSlots()) {
-                Preconditions.checkState(expr.getChildren().size() == 2);
-                for (Expr child : expr.getChildren()) {
-                    if (child.isBound(slot.getId())) {
-                        equivalenceColumns.add(slot.getColumn().getName());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    public TupleId getTupleId() {
-        Preconditions.checkNotNull(desc);
-        return desc.getId();
-    }
-
-    private boolean isEquivalenceExpr(Expr expr) {
-        if (expr instanceof InPredicate) {
-            return true;
-        }
-        if (expr instanceof BinaryPredicate) {
-            final BinaryPredicate predicate = (BinaryPredicate) expr;
-            if (predicate.getOp().isEquivalence()) {
+        PlanNodeId myId = this.getId();
+        for (RuntimeFilter rf : runtimeFilters) {
+            if (rf.canPrunePartitionsFor(myId)) {
                 return true;
             }
         }
         return false;
     }
 
-    private boolean isPredicateUsedForPrefixIndex(Expr expr, boolean isJoinConjunct) {
-        if (!(expr instanceof InPredicate)
-                && !(expr instanceof BinaryPredicate)) {
-            return false;
+    /**
+     * Snapshot partition boundaries while the query plan still owns its catalog snapshot.
+     * RuntimeFilterTranslator calls this when a target is classified as capable of
+     * partition pruning. A scan can be targeted by multiple runtime filters, so retain
+     * the first snapshot.
+     */
+    public void snapshotPartitionBoundariesForRuntimeFilter() {
+        if (runtimeFilterPartitionBoundaries != null) {
+            return;
         }
-        if (expr instanceof InPredicate) {
-            return isInPredicateUsedForPrefixIndex((InPredicate) expr);
-        } else if (expr instanceof BinaryPredicate) {
-            if (isJoinConjunct) {
-                return isEqualJoinConjunctUsedForPrefixIndex((BinaryPredicate) expr);
-            } else {
-                return isBinaryPredicateUsedForPrefixIndex((BinaryPredicate) expr);
-            }
-        }
-        return true;
+        runtimeFilterPartitionBoundaries = buildPartitionBoundariesForRuntimeFilter();
     }
 
-    private boolean isEqualJoinConjunctUsedForPrefixIndex(BinaryPredicate expr) {
-        Preconditions.checkArgument(expr.getOp().isEquivalence());
-        if (expr.isAuxExpr()) {
-            return false;
+    @VisibleForTesting
+    void snapshotSelectedPartitionNames() {
+        Map<Long, String> partitionNames = Maps.newHashMapWithExpectedSize(selectedPartitionIds.size());
+        for (Long partitionId : selectedPartitionIds) {
+            Partition partition = Preconditions.checkNotNull(olapTable.getPartition(partitionId),
+                    "missing selected partition %s during planning", partitionId);
+            partitionNames.put(partitionId, partition.getName());
         }
-        for (Expr child : expr.getChildren()) {
-            for (SlotDescriptor slot : desc.getMaterializedSlots()) {
-                if (child.isBound(slot.getId()) && isSlotRefNested(child)) {
-                    return true;
-                }
+        selectedPartitionNames = partitionNames;
+    }
+
+    @VisibleForTesting
+    void setPartitionBoundariesForRuntimeFilter(TOlapScanNode olapScanNode) {
+        Preconditions.checkNotNull(runtimeFilterPartitionBoundaries,
+                "runtime-filter partition boundaries must be snapshotted during planning");
+        if (!runtimeFilterPartitionBoundaries.isEmpty()) {
+            olapScanNode.setPartitionBoundaries(new ArrayList<>(runtimeFilterPartitionBoundaries));
+        }
+    }
+
+    private boolean hasRfDrivingBucketPruning() {
+        PlanNodeId myId = this.getId();
+        for (RuntimeFilter rf : runtimeFilters) {
+            if (rf.canPruneBucketsFor(myId)) {
+                return true;
             }
         }
         return false;
     }
 
-    private boolean isBinaryPredicateUsedForPrefixIndex(BinaryPredicate expr) {
-        if (expr.isAuxExpr() || expr.getOp().isUnequivalence()) {
-            return false;
+    @VisibleForTesting
+    synchronized void setScanKeyBucketPruneParameters(TOlapScanNode node) {
+        ConnectContext context = ConnectContext.get();
+        if (context == null || !context.getSessionVariable().enableScanKeyBucketPrune
+                || isPointQuery() || tableSample != null || scanParams != null
+                || olapTable instanceof OlapTableWrapper
+                || selectedIndexId != olapTable.getBaseIndexId()
+                || olapTable.getPartitionInfo().getType() != PartitionType.UNPARTITIONED
+                || !(olapTable.getDefaultDistributionInfo() instanceof HashDistributionInfo)
+                || olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
+            return;
         }
-        return (isSlotRefNested(expr.getChild(0)) && expr.getChild(1).isConstant())
-                || (isSlotRefNested(expr.getChild(1)) && expr.getChild(0).isConstant());
-    }
-
-    private boolean isInPredicateUsedForPrefixIndex(InPredicate expr) {
-        if (expr.isNotIn()) {
-            return false;
+        List<Column> keys = olapTable.getKeyColumnsByIndexId(selectedIndexId);
+        List<Column> distributionColumns =
+                ((HashDistributionInfo) olapTable.getDefaultDistributionInfo()).getDistributionColumns();
+        if (keys.size() != 1 || distributionColumns.size() != 1
+                || !keys.get(0).equals(distributionColumns.get(0))
+                || !keys.get(0).getType().isVarchar() || keys.get(0).isAllowNull()) {
+            return;
         }
-        return isSlotRefNested(expr.getChild(0)) && expr.isLiteralChildren();
-    }
-
-    private boolean isSlotRefNested(Expr expr) {
-        while (expr instanceof CastExpr) {
-            expr = expr.getChild(0);
-        }
-        return expr instanceof SlotRef;
-    }
-
-    private void filterDeletedRows(Analyzer analyzer) throws AnalysisException {
-        if (!Util.showHiddenColumns() && olapTable.hasDeleteSign() && !ConnectContext.get().getSessionVariable()
-                .skipDeleteSign()) {
-            SlotRef deleteSignSlot = new SlotRef(desc.getAliasAsName(), Column.DELETE_SIGN);
-            deleteSignSlot.analyze(analyzer);
-            deleteSignSlot.getDesc().setIsMaterialized(true);
-            Expr conjunct = new BinaryPredicate(BinaryPredicate.Operator.EQ, deleteSignSlot, new IntLiteral(0));
-            conjunct.analyze(analyzer);
-            conjuncts.add(conjunct);
-            if (!olapTable.getEnableUniqueKeyMergeOnWrite()) {
-                closePreAggregation(Column.DELETE_SIGN + " is used as conjuncts.");
-            }
-        }
-    }
-
-    /*
-     * Although sometimes the scan range only involves one instance,
-     * the data distribution cannot be set to UNPARTITIONED here.
-     * The reason is that @coordinator will not set the scan range for the fragment,
-     * when data partition of fragment is UNPARTITIONED.
-     */
-    public DataPartition constructInputPartitionByDistributionInfo() throws UserException {
-        ColocateTableIndex colocateTableIndex = Env.getCurrentColocateIndex();
-        if ((colocateTableIndex.isColocateTable(olapTable.getId())
-                && !colocateTableIndex.isGroupUnstable(colocateTableIndex.getGroup(olapTable.getId())))
-                || olapTable.getPartitionInfo().getType() == PartitionType.UNPARTITIONED
-                || olapTable.getPartitions().size() == 1) {
-            DistributionInfo distributionInfo = olapTable.getDefaultDistributionInfo();
-            if (!(distributionInfo instanceof HashDistributionInfo)) {
-                return DataPartition.RANDOM;
-            }
-            List<Column> distributeColumns = ((HashDistributionInfo) distributionInfo).getDistributionColumns();
-            List<Expr> dataDistributeExprs = Lists.newArrayList();
-            for (Column column : distributeColumns) {
-                SlotRef slotRef = new SlotRef(desc.getRef().getName(), column.getName());
-                dataDistributeExprs.add(slotRef);
-            }
-            return DataPartition.hashPartitioned(dataDistributeExprs);
-        } else {
-            return DataPartition.RANDOM;
+        setRuntimeFilterBucketPruneParameters();
+        // Missing metadata can deliberately disable attachment (e.g. the debug point).
+        // Do not attest eligibility unless every range has its full bucket ordinal/count.
+        if (scanRangeLocations.stream().allMatch(locations ->
+                locations.getScanRange().getPaloScanRange().isSetBucketNum())) {
+            node.setEnableScanKeyBucketPrune(true);
         }
     }
 
     @VisibleForTesting
-    public String getReasonOfPreAggregation() {
-        return reasonOfPreAggregation;
+    synchronized void setRuntimeFilterBucketPruneParameters() {
+        if (runtimeFilterBucketPruneParametersSet) {
+            return;
+        }
+        long debugMissingTabletId = DebugPointUtil.getDebugParamOrDefault(
+                MISSING_RF_BUCKET_METADATA_DEBUG_POINT, -1L);
+        for (TScanRangeLocations locations : scanRangeLocations) {
+            TPaloScanRange scanRange = locations.getScanRange().getPaloScanRange();
+            Long bucketInfo = tabletId2BucketInfo.get(scanRange.getTabletId());
+            if (scanRange.getTabletId() == debugMissingTabletId) {
+                bucketInfo = null;
+            }
+            if (bucketInfo == null || decodeBucketNum(bucketInfo) <= 0) {
+                LOG.warn("missing bucket metadata for runtime-filter bucket pruning, "
+                                + "scanNode={}, tablet={}; disable pruning for this scan node",
+                        getId(), scanRange.getTabletId());
+                runtimeFilterBucketPruneParametersSet = true;
+                return;
+            }
+        }
+        for (TScanRangeLocations locations : scanRangeLocations) {
+            TPaloScanRange scanRange = locations.getScanRange().getPaloScanRange();
+            long bucketInfo = tabletId2BucketInfo.get(scanRange.getTabletId());
+            scanRange.setBucketSeq(decodeBucketSeq(bucketInfo));
+            scanRange.setBucketNum(decodeBucketNum(bucketInfo));
+        }
+        runtimeFilterBucketPruneParametersSet = true;
+    }
+
+    private static long encodeBucketInfo(int bucketSeq, int bucketNum) {
+        return ((long) bucketNum << Integer.SIZE) | Integer.toUnsignedLong(bucketSeq);
+    }
+
+    private static int decodeBucketSeq(long bucketInfo) {
+        return (int) bucketInfo;
+    }
+
+    private static int decodeBucketNum(long bucketInfo) {
+        return (int) (bucketInfo >>> Integer.SIZE);
+    }
+
+    private List<TPartitionBoundary> buildPartitionBoundariesForRuntimeFilter() {
+        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+        PartitionType partType = partitionInfo.getType();
+        if (partType != PartitionType.RANGE && partType != PartitionType.LIST) {
+            return Collections.emptyList();
+        }
+        List<Column> partColumns = partitionInfo.getPartitionColumns();
+        if (partColumns.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        // Build partition column name → slot ID mapping
+        Map<String, Integer> partColToSlotId = Maps.newHashMap();
+        for (SlotDescriptor slot : desc.getSlots()) {
+            if (slot.getColumn() == null) {
+                continue;
+            }
+            for (Column partCol : partColumns) {
+                if (slot.getColumn().getName().equalsIgnoreCase(partCol.getName())) {
+                    partColToSlotId.put(partCol.getName(), slot.getId().asInt());
+                    break;
+                }
+            }
+        }
+        if (partColToSlotId.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<TPartitionBoundary> boundaries = new ArrayList<>();
+        for (Long partitionId : selectedPartitionIds) {
+            PartitionItem item = partitionInfo.getItem(partitionId);
+            if (item == null) {
+                continue;
+            }
+            if (item instanceof RangePartitionItem) {
+                addRangeBoundaries(boundaries, partitionId, (RangePartitionItem) item,
+                        partColumns, partColToSlotId);
+            } else if (item instanceof ListPartitionItem) {
+                addListBoundaries(boundaries, partitionId, (ListPartitionItem) item,
+                        partColumns, partColToSlotId);
+            }
+        }
+        return boundaries;
+    }
+
+    private void addRangeBoundaries(List<TPartitionBoundary> boundaries, long partitionId,
+            RangePartitionItem rangeItem, List<Column> partColumns,
+            Map<String, Integer> partColToSlotId) {
+        // We always project a (possibly multi-column) RANGE partition onto its
+        // first partition column, since the BE pruner only consumes per-column
+        // boundaries. Projection rules (lex compare semantics):
+        //
+        //   single column [L, U):
+        //       projection = [L, U)              → range_end_inclusive = false
+        //
+        //   multi-column [(L1, L2, ...), (U1, U2, ...)):
+        //       k1 = L1 is reachable (inner tuple can be ≥ (L2, ...))
+        //       k1 ∈ (L1, U1) is fully reachable
+        //       k1 = U1 may be reachable via inner tuple < (U2, ...)
+        //       projection = [L1, U1] (CLOSED both ends, conservative)
+        //                                        → range_end_inclusive = true
+        //
+        // The half-open form [L1, U1) for multi-column would be a strict
+        // UNDER-approximation. Example: partition [(1,1), (1,5)) projects to
+        // {1}, but [1, 1) is empty and would let the BE wrongly prune the
+        // partition for an RF like k1 = 1.
+        String colName = partColumns.get(0).getName();
+        Integer slotId = partColToSlotId.get(colName);
+        if (slotId == null) {
+            return;
+        }
+        com.google.common.collect.Range<PartitionKey> range = rangeItem.getItems();
+        TPartitionBoundary boundary = new TPartitionBoundary();
+        boundary.setPartitionId(partitionId);
+        boundary.setSlotId(slotId);
+        if (range.hasLowerBound() && !range.lowerEndpoint().isMinValue()) {
+            LiteralExpr lower = range.lowerEndpoint().getKeys().get(0);
+            if (!(lower instanceof MaxLiteral)) {
+                boundary.setRangeStart(
+                        ExprToThriftVisitor.treeToThrift(lower).getNodes().get(0));
+            }
+        }
+        if (range.hasUpperBound() && !range.upperEndpoint().isMaxValue()) {
+            LiteralExpr upper = range.upperEndpoint().getKeys().get(0);
+            if (!(upper instanceof MaxLiteral)) {
+                boundary.setRangeEnd(
+                        ExprToThriftVisitor.treeToThrift(upper).getNodes().get(0));
+            }
+        }
+        if (partColumns.size() > 1) {
+            boundary.setRangeEndInclusive(true);
+        }
+        boundaries.add(boundary);
+    }
+
+    private void addListBoundaries(List<TPartitionBoundary> boundaries, long partitionId,
+            ListPartitionItem listItem, List<Column> partColumns,
+            Map<String, Integer> partColToSlotId) {
+        if (listItem.isDefaultPartition()) {
+            return;
+        }
+        List<PartitionKey> partitionKeys = listItem.getItems();
+        // For LIST partitions, emit per-column distinct value sets. NULL keys
+        // are emitted as NULL_LITERAL TExprNode so the BE parser can translate
+        // them into ColumnValueRange::set_contain_null(true) rather than
+        // treating NULL as an ordinary fixed value (which would crash the
+        // typed value extractor in the parser).
+        for (int i = 0; i < partColumns.size(); i++) {
+            String colName = partColumns.get(i).getName();
+            Integer slotId = partColToSlotId.get(colName);
+            if (slotId == null) {
+                continue;
+            }
+            TPartitionBoundary boundary = new TPartitionBoundary();
+            boundary.setPartitionId(partitionId);
+            boundary.setSlotId(slotId);
+            List<TExprNode> listValues = new ArrayList<>(partitionKeys.size());
+            for (PartitionKey pk : partitionKeys) {
+                LiteralExpr literalExpr = pk.getKeys().get(i);
+                if (literalExpr.isNullLiteral()) {
+                    listValues.add(ExprToThriftVisitor.treeToThrift(
+                            NullLiteral.create(literalExpr.getType())).getNodes().get(0));
+                } else {
+                    listValues.add(
+                            ExprToThriftVisitor.treeToThrift(literalExpr).getNodes().get(0));
+                }
+            }
+            boundary.setListValues(listValues);
+            boundaries.add(boundary);
+        }
+    }
+
+    @Override
+    public void normalize(TNormalizedPlanNode normalizedPlan, Normalizer normalizer) {
+        TNormalizedOlapScanNode normalizedOlapScanNode = new TNormalizedOlapScanNode();
+        normalizedOlapScanNode.setTableId(olapTable.getId());
+
+        long selectIndexId = selectedIndexId == -1 ? olapTable.getBaseIndexId() : selectedIndexId;
+        normalizedOlapScanNode.setIndexId(selectIndexId);
+        normalizedOlapScanNode.setIsPreaggregation(isPreAggregation);
+        normalizedOlapScanNode.setSortColumn(sortColumn);
+        normalizedOlapScanNode.setRollupName(olapTable.getIndexNameById(selectIndexId));
+
+        normalizeSchema(normalizedOlapScanNode);
+        normalizeSelectColumns(normalizedOlapScanNode, normalizer);
+
+        normalizedPlan.setNodeType(TPlanNodeType.OLAP_SCAN_NODE);
+        normalizedPlan.setOlapScanNode(normalizedOlapScanNode);
+    }
+
+    private void normalizeSelectColumns(TNormalizedOlapScanNode normalizedOlapScanNode, Normalizer normalizer) {
+        List<SlotDescriptor> slots = tupleIds
+                .stream()
+                .flatMap(tupleId -> normalizer.getDescriptorTable().getTupleDesc(tupleId).getSlots().stream())
+                .collect(Collectors.toList());
+        List<Pair<SlotId, String>> selectColumns = slots.stream()
+                .map(slot -> {
+                    // For variant subcolumns, use the materialized column name (e.g. "data.int_1")
+                    // to distinguish different subcolumns of the same variant column in cache digest.
+                    List<String> subColPath = slot.getSubColLables();
+                    String colName = slot.getColumn().getName();
+                    if (subColPath != null && !subColPath.isEmpty()) {
+                        colName = colName + "." + String.join(".", subColPath);
+                    }
+                    return Pair.of(slot.getId(), colName);
+                })
+                .collect(Collectors.toList());
+        for (Column partitionColumn : olapTable.getPartitionInfo().getPartitionColumns()) {
+            boolean selectPartitionColumn = false;
+            String partitionColumnName = partitionColumn.getName();
+            for (Pair<SlotId, String> selectColumn : selectColumns) {
+                if (selectColumn.second.equalsIgnoreCase(partitionColumnName)) {
+                    selectPartitionColumn = true;
+                    break;
+                }
+            }
+            if (!selectPartitionColumn) {
+                selectColumns.add(Pair.of(new SlotId(-1), partitionColumnName));
+            }
+        }
+
+        selectColumns.sort(Comparator.comparing(Pair::value));
+
+        for (Pair<SlotId, String> selectColumn : selectColumns) {
+            normalizer.normalizeSlotId(selectColumn.first.asInt());
+        }
+
+        normalizedOlapScanNode.setSelectColumns(
+                selectColumns.stream().map(Pair::value).collect(Collectors.toList())
+        );
+    }
+
+    private void normalizeSchema(TNormalizedOlapScanNode normalizedOlapScanNode) {
+        List<Column> columns = selectedIndexId == -1
+                ? olapTable.getBaseSchema() : olapTable.getSchemaByIndexId(selectedIndexId);
+        List<Column> keyColumns = columns.stream().filter(Column::isKey).collect(Collectors.toList());
+
+        normalizedOlapScanNode.setKeyColumnNames(
+                keyColumns.stream()
+                        .map(Column::getName)
+                        .collect(Collectors.toList())
+        );
+
+        normalizedOlapScanNode.setKeyColumnTypes(
+                keyColumns.stream()
+                        .map(column -> column.getDataType().toThrift())
+                        .collect(Collectors.toList())
+        );
+    }
+
+    @Override
+    protected void normalizeConjuncts(TNormalizedPlanNode normalizedPlan, Normalizer normalizer) {
+        List<Expr> normalizedPredicates = new PartitionRangePredicateNormalizer(normalizer, this)
+                .normalize();
+
+        List<TExpr> normalizedConjuncts = normalizeExprs(normalizedPredicates, normalizer);
+        normalizedPlan.setConjuncts(normalizedConjuncts);
+    }
+
+    @Override
+    protected void normalizeProjects(TNormalizedPlanNode normalizedPlanNode, Normalizer normalizer) {
+        List<SlotDescriptor> outputSlots =
+                getOutputTupleIds()
+                        .stream()
+                        .flatMap(tupleId -> normalizer.getDescriptorTable().getTupleDesc(tupleId).getSlots().stream())
+                        .collect(Collectors.toList());
+
+        List<Expr> projectList = this.projectList;
+        if (projectList == null) {
+            projectList = outputSlots.stream().map(SlotRef::new).collect(Collectors.toList());
+        }
+
+        List<TExpr> projectThrift = normalizeProjects(outputSlots, projectList, normalizer);
+        normalizedPlanNode.setProjects(projectThrift);
+    }
+
+    public TupleId getTupleId() {
+        Preconditions.checkNotNull(desc);
+        return desc.getId();
     }
 
     @VisibleForTesting
@@ -1517,8 +1950,22 @@ public class OlapScanNode extends ScanNode {
     public void finalizeForNereids() {
         computeNumNodes();
         computeStatsForNereids();
-        // distributionColumnIds is used for one backend node agg optimization, nereids do not support it.
-        distributionColumnIds.clear();
+        // Update SlotDescriptor before construction of thrift message.
+        int virtualColumnIdx = 0;
+        for (SlotDescriptor slot : desc.getSlots()) {
+            if (slot.getVirtualColumn() != null) {
+                virtualColumnIdx++;
+                // Set the name of virtual column to be unique.
+                Column column = new Column("__DORIS_VIRTUAL_COL__" + virtualColumnIdx, slot.getType());
+                // Just make sure the unique id is not conflict with other columns.
+                column.setUniqueId(Integer.MAX_VALUE - virtualColumnIdx);
+                column.setIsAllowNull(slot.getIsNullable());
+                slot.setColumn(column);
+            }
+        }
+        if (olapTable instanceof OlapChangelogTableWrapper) {
+            plannedChangelogSchema = buildScanSchema();
+        }
     }
 
     private void computeStatsForNereids() {
@@ -1526,7 +1973,7 @@ public class OlapScanNode extends ScanNode {
             avgRowSize = totalBytes / (float) cardinality * COMPRESSION_RATIO;
             capCardinalityAtLimit();
         }
-        // when node scan has no data, cardinality should be 0 instead of a invalid
+        // when node scan has no data, cardinality should be 0 instead of an invalid
         // value after computeStats()
         cardinality = cardinality == -1 ? 0 : cardinality;
     }
@@ -1537,7 +1984,11 @@ public class OlapScanNode extends ScanNode {
                 : Sets.newTreeSet();
     }
 
-    @Override
+    /**
+     * Update required_slots in scan node contexts. This is called after Nereids planner do the projection.
+     * In the projection process, some slots may be removed. So call this to update the slots info.
+     * Currently, it is only used by ExternalFileScanNode, add the interface here to keep the Nereids code clean.
+     */
     public void updateRequiredSlots(PlanTranslatorContext context,
             Set<SlotId> requiredByProjectSlotIdSet) {
         outputColumnUniqueIds.clear();
@@ -1546,42 +1997,131 @@ public class OlapScanNode extends ScanNode {
                 outputColumnUniqueIds.add(slot.getColumn().getUniqueId());
             }
         }
+        // Do not add input slots of virtual columns into outputColumnUniqueIds.
+        // Backend can decide whether the underlying source columns are truly needed
+        // (e.g., ANN distance index-only scan can produce the virtual distance without
+        // reading the source vector column). Keeping only the real projected slots here
+        // avoids forcing unnecessary reads in BE.
     }
 
     @Override
-    public StatsDelta genStatsDelta() throws AnalysisException {
-        return new StatsDelta(Env.getCurrentEnv().getCurrentCatalog().getId(),
-                Env.getCurrentEnv().getCurrentCatalog().getDbOrAnalysisException(
-                        olapTable.getQualifiedDbName()).getId(),
-                olapTable.getId(), selectedIndexId == -1 ? olapTable.getBaseIndexId() : selectedIndexId,
-                scanReplicaIds);
+    public int getScanRangeNum() {
+        return getScanTabletIds().size();
+    }
+
+    public void setIsTopnLazyMaterialize(boolean isTopnLazyMaterialize) {
+        this.isTopnLazyMaterialize = isTopnLazyMaterialize;
+    }
+
+    public void addTopnLazyMaterializeOutputColumns(Column column) {
+        this.topnLazyMaterializeOutputColumns.add(column);
+    }
+
+    public void setGlobalRowIdColumn(Column globalRowIdColumn) {
+        this.globalRowIdColumn = globalRowIdColumn;
     }
 
     @Override
-    public boolean pushDownAggNoGrouping(FunctionCallExpr aggExpr) {
-        KeysType type = getOlapTable().getKeysType();
-        if (type == KeysType.UNIQUE_KEYS || type == KeysType.PRIMARY_KEYS) {
-            return false;
+    public long getCatalogId() {
+        if (olapTable != null) {
+            return olapTable.getCatalogId();
         }
+        return super.getCatalogId();
+    }
 
-        String aggFunctionName = aggExpr.getFnName().getFunction();
-        if (aggFunctionName.equalsIgnoreCase("COUNT") && type != KeysType.DUP_KEYS) {
-            return false;
+    private Pair<Long, Long> getPartitionOffset(Long partitionId) {
+        // unprotected assume partitionId is in SelectedPartitionIds
+        Preconditions.checkArgument(olapTable instanceof OlapTableWrapper, "olapTable is not OlapTableWrapper");
+        return ((OlapTableWrapper) olapTable).getPartitionOffset(partitionId);
+    }
+
+    public void setScanParams(TableScanParams scanParams) {
+        this.scanParams = scanParams;
+    }
+
+    public TableScanParams getScanParams() {
+        return scanParams;
+    }
+
+    public static long parseChangeTimestamp(String ts) {
+        if (ts != null) {
+            long changeTimestamp;
+            if (ts.equals("0")) {
+                changeTimestamp = 0;
+            } else {
+                changeTimestamp = TimeUtils.timeStringToLong(ts);
+            }
+            if (changeTimestamp < 0) {
+                throw new ParseException("Invalid TIMESTAMP format in incr clause: " + ts);
+            }
+            if (changeTimestamp > TSOTimestamp.MAX_PHYSICAL_TIMESTAMP) {
+                throw new ParseException("Timestamp exceeds supported TSO range: " + ts);
+            }
+            return changeTimestamp;
         }
+        throw new ParseException("Invalid timestamp:" + ts);
+    }
 
-        return true;
+    private TChangelogReadColumnMappings buildChangelogReadColumnMappings() {
+        OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
+        TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper.getOriginTable());
+        List<TChangelogReadColumnPair> pairs = new ArrayList<>();
+        if (scanType == TChangelogScanType.DETAIL || scanType == TChangelogScanType.MIN_DELTA) {
+            Map<Integer, SlotDescriptor> slotsByUid = desc.getSlots().stream()
+                    .filter(slot -> slot.getColumn() != null)
+                    .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
+            for (Pair<Column, Column> columns : wrapper.getChangelogReadColumnPairs()) {
+                SlotDescriptor current = slotsByUid.get(columns.first.getUniqueId());
+                SlotDescriptor before = slotsByUid.get(columns.second.getUniqueId());
+                if (scanType == TChangelogScanType.MIN_DELTA || current != null || before != null) {
+                    Preconditions.checkState(current != null && before != null,
+                            "Incomplete changelog pair in final scan tuple: %s", columns.first.getName());
+                    TChangelogReadColumnPair pair = new TChangelogReadColumnPair();
+                    pair.setCurrentSlotId(current.getId().asInt());
+                    pair.setBeforeSlotId(before.getId().asInt());
+                    pairs.add(pair);
+                }
+            }
+        }
+        TChangelogReadColumnMappings mappings = new TChangelogReadColumnMappings();
+        mappings.setPairs(pairs);
+        return mappings;
+    }
+
+    public static TChangelogScanType parseChangelogScanType(TableScanParams scanParams, OlapTable olapTable)
+            throws ParseException {
+        if (scanParams == null) {
+            return TChangelogScanType.NONE;
+        }
+        TChangelogScanType scanType = TChangelogScanType.MIN_DELTA;
+        if (olapTable.getKeysType() == KeysType.DUP_KEYS) {
+            scanType = TChangelogScanType.APPEND_ONLY;
+        }
+        if (scanParams.getMapParams().containsKey(OlapScanNode.OLAP_INCREMENT_TYPE)) {
+            String info = scanParams.getMapParams().get(OlapScanNode.OLAP_INCREMENT_TYPE).toUpperCase();
+            if ("APPEND_ONLY".equals(info) || olapTable.getKeysType() == KeysType.DUP_KEYS) {
+                scanType = TChangelogScanType.APPEND_ONLY;
+            } else if ("MIN_DELTA".equals(info)) {
+                scanType = TChangelogScanType.MIN_DELTA;
+            } else if ("DETAIL".equals(info)) {
+                scanType = TChangelogScanType.DETAIL;
+            } else {
+                throw new ParseException("Unsupported increment type in incr query: " + info);
+            }
+        }
+        return scanType;
     }
 
     @Override
-    public boolean pushDownAggNoGroupingCheckCol(FunctionCallExpr aggExpr, Column col) {
-        KeysType type = getOlapTable().getKeysType();
-
-        // The value column of the agg does not support zone_map index.
-        if (type == KeysType.AGG_KEYS && !col.isKey()) {
-            return false;
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent,
+            LocalExchangeTypeRequire parentRequire) {
+        boolean useSerialSource = fragment != null
+                && fragment.useSerialSource(translatorContext.getConnectContext());
+        if (useSerialSource) {
+            return Pair.of(this, LocalExchangeType.NOOP);
         }
-
-        return true;
+        // Non-pooling OlapScan has bucket distribution — each instance scans specific buckets
+        return Pair.of(this, LocalExchangeType.BUCKET_HASH_SHUFFLE);
     }
 }
-

@@ -19,7 +19,6 @@ package org.apache.doris.system;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.ha.BDBHA;
@@ -47,18 +46,39 @@ public class Frontend implements Writable {
     // used for getIpByHostname
     @SerializedName("editLogPort")
     private int editLogPort;
+    @SerializedName("cloudUniqueId")
+    private volatile String cloudUniqueId;
+
+    // Set on the first FE record only. Sharing OP_ADD_FIRST_FRONTEND makes membership and the
+    // authentication policy one durable bootstrap operation without introducing a journal opcode.
+    @SerializedName("secureInitialization")
+    private boolean secureInitialization;
+
+    public boolean isSecureInitialization() {
+        return secureInitialization;
+    }
+
+    public void setSecureInitialization() {
+        secureInitialization = true;
+    }
+
     private String version;
+    private transient String localResourceGroup = "";
 
     private int queryPort;
     private int rpcPort;
+    private int arrowFlightSqlPort;
 
     private long replayedJournalId;
     private long lastStartupTime;
     private long lastUpdateTime;
+    private long liveSince;
     private String heartbeatErrMsg = "";
     private List<FeDiskInfo> diskInfos;
 
     private boolean isAlive = false;
+
+    private long processUUID = 0;
 
     public Frontend() {
     }
@@ -86,6 +106,10 @@ public class Frontend implements Writable {
         return version;
     }
 
+    public String getLocalResourceGroup() {
+        return localResourceGroup;
+    }
+
     public String getNodeName() {
         return nodeName;
     }
@@ -96,6 +120,10 @@ public class Frontend implements Writable {
 
     public int getRpcPort() {
         return rpcPort;
+    }
+
+    public int getArrowFlightSqlPort() {
+        return arrowFlightSqlPort;
     }
 
     public boolean isAlive() {
@@ -122,12 +150,32 @@ public class Frontend implements Writable {
         return lastStartupTime;
     }
 
+    public long getProcessUUID() {
+        return processUUID;
+    }
+
     public long getLastUpdateTime() {
         return lastUpdateTime;
     }
 
+    public long getLiveSince() {
+        return liveSince;
+    }
+
     public List<FeDiskInfo> getDiskInfos() {
         return diskInfos;
+    }
+
+    public void setCloudUniqueId(String cloudUniqueId) {
+        this.cloudUniqueId = cloudUniqueId;
+    }
+
+    public void setLocalResourceGroup(String localResourceGroup) {
+        this.localResourceGroup = localResourceGroup;
+    }
+
+    public String getCloudUniqueId() {
+        return cloudUniqueId;
     }
 
     /**
@@ -143,22 +191,37 @@ public class Frontend implements Writable {
                 BDBHA bdbha = (BDBHA) Env.getCurrentEnv().getHaProtocol();
                 bdbha.removeUnReadyElectableNode(nodeName, Env.getCurrentEnv().getFollowerCount());
             }
+            if (!isAlive) {
+                liveSince = System.currentTimeMillis();
+            }
+
             isAlive = true;
             version = hbResponse.getVersion();
             queryPort = hbResponse.getQueryPort();
             rpcPort = hbResponse.getRpcPort();
+            arrowFlightSqlPort = hbResponse.getArrowFlightSqlPort();
             replayedJournalId = hbResponse.getReplayedJournalId();
             lastUpdateTime = hbResponse.getHbTime();
             heartbeatErrMsg = "";
             lastStartupTime = hbResponse.getFeStartTime();
             diskInfos = hbResponse.getDiskInfos();
+            if (hbResponse.getLocalResourceGroup() != null) {
+                setLocalResourceGroup(hbResponse.getLocalResourceGroup());
+            }
             isChanged = true;
+            processUUID = hbResponse.getProcessUUID();
         } else {
+            // A non-master node disconnected.
+            // Set startUUID to zero, and be's heartbeat mgr will ignore this hb,
+            // so that its cancel worker will not cancel queries from this fe immediately
+            // until it receives a valid start UUID.
+            processUUID = 0;
             if (isAlive) {
                 isAlive = false;
                 isChanged = true;
             }
             heartbeatErrMsg = hbResponse.getMsg() == null ? "Unknown error" : hbResponse.getMsg();
+            setLocalResourceGroup("");
         }
         return isChanged;
     }
@@ -169,25 +232,7 @@ public class Frontend implements Writable {
         Text.writeString(out, json);
     }
 
-    @Deprecated
-    private void readFields(DataInput in) throws IOException {
-        role = FrontendNodeType.valueOf(Text.readString(in));
-        if (role == FrontendNodeType.REPLICA) {
-            // this is for compatibility.
-            // we changed REPLICA to FOLLOWER
-            role = FrontendNodeType.FOLLOWER;
-        }
-        host = Text.readString(in);
-        editLogPort = in.readInt();
-        nodeName = Text.readString(in);
-    }
-
     public static Frontend read(DataInput in) throws IOException {
-        if (Env.getCurrentEnvJournalVersion() < FeMetaVersion.VERSION_118) {
-            Frontend frontend = new Frontend();
-            frontend.readFields(in);
-            return frontend;
-        }
         String json = Text.readString(in);
         return GsonUtils.GSON.fromJson(json, Frontend.class);
     }
@@ -207,5 +252,9 @@ public class Frontend implements Writable {
 
     public HostInfo toHostInfo() {
         return new HostInfo(host, editLogPort);
+    }
+
+    public boolean isOldStyleNodeName() {
+        return nodeName.equals(host + "_" + editLogPort);
     }
 }

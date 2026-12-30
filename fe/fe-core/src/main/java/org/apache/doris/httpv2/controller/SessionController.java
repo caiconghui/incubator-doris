@@ -18,6 +18,10 @@
 package org.apache.doris.httpv2.controller;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.SchemaTable;
+import org.apache.doris.catalog.Table;
+import org.apache.doris.common.util.HttpURLUtil;
+import org.apache.doris.httpv2.client.InternalHttpClientProvider;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
@@ -31,6 +35,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.springframework.http.ResponseEntity;
@@ -44,43 +49,32 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Collectors;
-import javax.servlet.http.HttpServletRequest;
 
 @RestController
 @RequestMapping("/rest/v1")
 public class SessionController extends RestBaseController {
 
     private static final List<String> SESSION_TABLE_HEADER = Lists.newArrayList();
-
-    private static final List<String> ALL_SESSION_TABLE_HEADER = Lists.newArrayList("FE");
-
     private static final Logger LOG = LogManager.getLogger(SessionController.class);
 
     static {
-        SESSION_TABLE_HEADER.add("Id");
-        SESSION_TABLE_HEADER.add("User");
-        SESSION_TABLE_HEADER.add("Host");
-        SESSION_TABLE_HEADER.add("Cluster");
-        SESSION_TABLE_HEADER.add("Db");
-        SESSION_TABLE_HEADER.add("Command");
-        SESSION_TABLE_HEADER.add("Time");
-        SESSION_TABLE_HEADER.add("State");
-        SESSION_TABLE_HEADER.add("Info");
-        ALL_SESSION_TABLE_HEADER.addAll(SESSION_TABLE_HEADER);
+        Table tbl = SchemaTable.TABLE_MAP.get("processlist");
+        tbl.getBaseSchema().stream().forEach(column -> SESSION_TABLE_HEADER.add(column.getName()));
     }
 
     @RequestMapping(path = "/session/all", method = RequestMethod.GET)
     public Object allSession(HttpServletRequest request) {
         Map<String, Object> result = Maps.newHashMap();
-        result.put("column_names", ALL_SESSION_TABLE_HEADER);
+        result.put("column_names", SESSION_TABLE_HEADER);
         List<Map<String, String>> sessionInfo = Env.getCurrentEnv().getFrontends(null)
                 .stream()
                 .filter(Frontend::isAlive)
                 .map(frontend -> {
                     try {
                         return Env.getCurrentEnv().getSelfNode().getHost().equals(frontend.getHost())
-                            ? getSessionInfo(true)
+                            ? getSessionInfo()
                             : getOtherSessionInfo(request, frontend);
                     } catch (IOException e) {
                         LOG.warn("", e);
@@ -100,22 +94,22 @@ public class SessionController extends RestBaseController {
     public Object session() {
         Map<String, Object> result = Maps.newHashMap();
         result.put("column_names", SESSION_TABLE_HEADER);
-        result.put("rows", getSessionInfo(false));
+        result.put("rows", getSessionInfo());
         ResponseEntity entity = ResponseEntityBuilder.ok(result);
         ((ResponseBody) entity.getBody()).setCount(result.size());
         return entity;
     }
 
-    private List<Map<String, String>> getSessionInfo(boolean showFe) {
+    private List<Map<String, String>> getSessionInfo() {
         List<ConnectContext.ThreadInfo> threadInfos = ExecuteEnv.getInstance().getScheduler()
                 .listConnection("root", false);
         long nowMs = System.currentTimeMillis();
         return threadInfos.stream()
-                .map(info -> info.toRow(nowMs, showFe))
+                .map(info -> info.toRow(-1, nowMs, Optional.empty()))
                 .map(row -> {
                     Map<String, String> record = new HashMap<>();
                     for (int i = 0; i < row.size(); i++) {
-                        record.put(showFe ? ALL_SESSION_TABLE_HEADER.get(i) : SESSION_TABLE_HEADER.get(i), row.get(i));
+                        record.put(SESSION_TABLE_HEADER.get(i), row.get(i));
                     }
                     return record;
                 })
@@ -126,8 +120,9 @@ public class SessionController extends RestBaseController {
                                                           Frontend frontend) throws IOException {
         Map<String, String> header = Maps.newHashMap();
         header.put(NodeAction.AUTHORIZATION, request.getHeader(NodeAction.AUTHORIZATION));
-        String res = HttpUtils.doGet(String.format("http://%s:%s/rest/v1/session",
-                frontend.getHost(), Env.getCurrentEnv().getMasterHttpPort()), header);
+        String res = HttpUtils.doInternalGet(HttpURLUtil.buildInternalFeUrl(
+                frontend.getHost(), "/rest/v1/session", null), header,
+                InternalHttpClientProvider.Target.FE);
         ObjectMapper objectMapper = new ObjectMapper();
         Map<String, Object> jsonMap = objectMapper.readValue(res,
             new TypeReference<Map<String, Object>>() {});

@@ -24,9 +24,9 @@ import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.QuantileStateType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -40,7 +40,7 @@ public class ToQuantileState extends ScalarFunction
         implements BinaryExpression, ExplicitlyCastableSignature, AlwaysNotNullable {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(QuantileStateType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT, FloatType.INSTANCE)
+            FunctionSignature.ret(QuantileStateType.INSTANCE).args(DoubleType.INSTANCE, FloatType.INSTANCE)
     );
 
     /**
@@ -48,6 +48,11 @@ public class ToQuantileState extends ScalarFunction
      */
     public ToQuantileState(Expression arg0, Expression arg1) {
         super("to_quantile_state", arg0, arg1);
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private ToQuantileState(ScalarFunctionParams functionParams) {
+        super(functionParams);
     }
 
     @Override
@@ -63,7 +68,7 @@ public class ToQuantileState extends ScalarFunction
     @Override
     public ToQuantileState withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2);
-        return new ToQuantileState(children.get(0), children.get(1));
+        return new ToQuantileState(getFunctionParams(children));
     }
 
     @Override

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_in_expr", "query") {
+suite("test_in_expr", "query") { // "arrow_flight_sql", groovy not support print arrow array type, throw IndexOutOfBoundsException.
     def nullTableName = "in_expr_test_null"
     def notNullTableName = "in_expr_test_not_null"
 
@@ -113,6 +113,25 @@ suite("test_in_expr", "query") {
     sql """DROP TABLE IF EXISTS ${nullTableName}"""
     sql """DROP TABLE IF EXISTS ${notNullTableName}"""
 
+    sql """DROP TABLE IF EXISTS table_with_null"""
+
+    sql """
+          CREATE TABLE IF NOT EXISTS table_with_null (
+              `id` INT ,
+              `c1` INT
+            ) ENGINE=OLAP
+            DUPLICATE KEY(`id`)
+            DISTRIBUTED BY HASH(`id`) BUCKETS 1
+            PROPERTIES (
+            "replication_allocation" = "tag.location.default: 1",
+            "storage_format" = "V2"
+            );
+    """
+
+    sql """ insert into table_with_null values(1, null); """
+
+    qt_select """ select 0 in (c1, null) from table_with_null;"""
+
     // from https://github.com/apache/doris/issues/19374
     sql """DROP TABLE IF EXISTS t11"""
     sql """
@@ -128,27 +147,8 @@ suite("test_in_expr", "query") {
     qt_select "SELECT  (abs(1)=1) IN (null) FROM t11;"
 
     qt_select """
-    SELECT CASE (TIMESTAMP '1970-12-04 03:51:34' NOT BETWEEN TIMESTAMP '1970-11-11 16:41:26' AND TIMESTAMP 'CURRENT_TIMESTAMP')  WHEN (0.7532032132148743 BETWEEN 0.7817240953445435 AND CAST('.' AS FLOAT) ) THEN (- (- 2093562249))  WHEN CAST((true IN (false)) AS BOOLEAN)  THEN (+ 1351956476) END  FROM t11 WHERE (NULL IN (CASE CAST('-658171195' AS BOOLEAN)   WHEN ((TIMESTAMP '1970-02-25 22:11:59') IS NOT NULL) THEN NULL  WHEN ((true) IS NULL) THEN NULL END )) GROUP BY t11.c0 ORDER BY 1;
+    SELECT CASE (TIMESTAMP '1970-12-04 03:51:34' NOT BETWEEN TIMESTAMP '1970-11-11 16:41:26' AND CURRENT_TIMESTAMP())  WHEN (0.7532032132148743 BETWEEN 0.7817240953445435 AND CAST('.' AS FLOAT) ) THEN (- (- 2093562249))  WHEN CAST((true IN (false)) AS BOOLEAN)  THEN (+ 1351956476) END  FROM t11 WHERE (NULL IN (CASE CAST('-658171195' AS BOOLEAN)   WHEN ((TIMESTAMP '1970-02-25 22:11:59') IS NOT NULL) THEN NULL  WHEN ((true) IS NULL) THEN NULL END )) GROUP BY t11.c0 ORDER BY 1;
     """
-
-    sql " drop table if exists `array_in_test` "
-    sql """
-    CREATE TABLE `array_in_test` (
-        `id` int(11) NULL COMMENT "",
-        `c_array` ARRAY<int(11)> NULL COMMENT ""
-    )
-    DISTRIBUTED BY HASH(`id`) BUCKETS 1
-    PROPERTIES (
-    "replication_allocation" = "tag.location.default: 1"
-    );
-    """
-
-    sql """ INSERT INTO `array_in_test` VALUES (1, [1,2,3,4,5]); """
-
-    test {
-        sql """ select c_array, c_array in (null) from array_in_test; """
-        exception "errCode"
-    }
 
     sql " drop table if exists `json_in_test` "
     sql """

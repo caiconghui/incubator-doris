@@ -21,11 +21,8 @@ import org.apache.doris.analysis.PasswordOptions;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.ErrorCode;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
-import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.base.Joiner;
@@ -35,9 +32,6 @@ import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
@@ -53,7 +47,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  *  FAILED_LOGIN_ATTEMPTS
  *  PASSWORD_LOCK_TIME
  */
-public class PasswordPolicy implements Writable {
+public class PasswordPolicy {
     private static final Logger LOG = LogManager.getLogger(PasswordPolicy.class);
 
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
@@ -66,6 +60,7 @@ public class PasswordPolicy implements Writable {
     private static final String PASSWORD_LOCK_SECONDS = "password_policy.password_lock_seconds";
     private static final String FAILED_LOGIN_COUNTER = "password_policy.failed_login_counter";
     private static final String LOCK_TIME = "password_policy.lock_time";
+    private static final String ACCOUNT_LOCKED = "password_policy.account_locked";
 
     @SerializedName(value = "expirePolicy")
     private ExpirePolicy expirePolicy = new ExpirePolicy();
@@ -84,6 +79,13 @@ public class PasswordPolicy implements Writable {
     public void checkAccountLockedAndPasswordExpiration(UserIdentity curUser) throws AuthenticationException {
         lock.readLock().lock();
         try {
+            // MySQL-compatible ACCOUNT_LOCK: an administrative lock refuses authentication outright.
+            // As in MySQL it is an AUTHENTICATION check only: sessions that already authenticated
+            // are not terminated, and a proxying session is judged by the proxy's own account.
+            if (failedLoginPolicy.isManuallyLocked()) {
+                throw new AuthenticationException(ErrorCode.ERR_ACCOUNT_HAS_BEEN_LOCKED,
+                        curUser.getQualifiedUser(), curUser.getHost());
+            }
             if (expirePolicy.isExpire()) {
                 throw new AuthenticationException(ErrorCode.ERR_MUST_CHANGE_PASSWORD_LOGIN);
             }
@@ -125,6 +127,13 @@ public class PasswordPolicy implements Writable {
             historyPolicy.update(password, passwordOptions.getHistoryPolicy());
             failedLoginPolicy.updateNumFailedLogin(passwordOptions.getLoginAttempts());
             failedLoginPolicy.updatePasswordLockSeconds(passwordOptions.getPasswordLockSecond());
+            // CREATE USER ... ACCOUNT_LOCK | ACCOUNT_UNLOCK (ALTER USER routes the two through
+            // their own AlterUserOpType so they journal as their own operation)
+            if (passwordOptions.getAccountUnlocked() == FailedLoginPolicy.LOCK_ACCOUNT) {
+                failedLoginPolicy.lockAccount();
+            } else if (passwordOptions.getAccountUnlocked() == FailedLoginPolicy.UNLOCK_ACCOUNT) {
+                failedLoginPolicy.unlockAccount();
+            }
         } finally {
             lock.writeLock().unlock();
         }
@@ -139,13 +148,8 @@ public class PasswordPolicy implements Writable {
         }
     }
 
-    @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, GsonUtils.GSON.toJson(this));
-    }
-
-    public static PasswordPolicy read(DataInput in) throws IOException {
-        return GsonUtils.GSON.fromJson(Text.readString(in), PasswordPolicy.class);
+    public ExpirePolicy getExpirePolicy() {
+        return expirePolicy;
     }
 
     public List<List<String>> getInfo() {
@@ -164,9 +168,27 @@ public class PasswordPolicy implements Writable {
     public void unlockAccount() {
         lock.writeLock().lock();
         try {
-            failedLoginPolicy.unlock();
+            failedLoginPolicy.unlockAccount();
         } finally {
             lock.writeLock().unlock();
+        }
+    }
+
+    public void lockAccount() {
+        lock.writeLock().lock();
+        try {
+            failedLoginPolicy.lockAccount();
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public boolean isAccountLocked() {
+        lock.readLock().lock();
+        try {
+            return failedLoginPolicy.isManuallyLocked();
+        } finally {
+            lock.readLock().unlock();
         }
     }
 
@@ -174,7 +196,7 @@ public class PasswordPolicy implements Writable {
      * Password expire policy.
      * If a password is expired, user can no longer login with this password
      */
-    public static class ExpirePolicy implements Writable {
+    public static class ExpirePolicy {
         // -1: default, will use session variable: default_password_lifetime
         // 0: never
         // > 0: seconds
@@ -209,6 +231,10 @@ public class PasswordPolicy implements Writable {
             this.passwordCreateTime = System.currentTimeMillis();
         }
 
+        public void setPasswordCreateTime() {
+            this.passwordCreateTime = System.currentTimeMillis();
+        }
+
         private String expirationSecondsToString() {
             if (expirationSecond == -1) {
                 return "DEFAULT";
@@ -230,21 +256,13 @@ public class PasswordPolicy implements Writable {
             rows.add(row2);
         }
 
-        @Override
-        public void write(DataOutput out) throws IOException {
-            Text.writeString(out, GsonUtils.GSON.toJson(this));
-        }
-
-        public static ExpirePolicy read(DataInput in) throws IOException {
-            return GsonUtils.GSON.fromJson(Text.readString(in), ExpirePolicy.class);
-        }
     }
 
     /**
      * Password history num.
      * The password saved in this policy can not be reused.
      */
-    public static class HistoryPolicy implements Writable {
+    public static class HistoryPolicy {
         public static final int MAX_HISTORY_SIZE = 10;
         public static final int DEFAULT = -1;
         public static final int NO_RESTRICTION = 0;
@@ -336,22 +354,13 @@ public class PasswordPolicy implements Writable {
             rows.add(row1);
             rows.add(row2);
         }
-
-        @Override
-        public void write(DataOutput out) throws IOException {
-            Text.writeString(out, GsonUtils.GSON.toJson(this));
-        }
-
-        public static HistoryPolicy read(DataInput in) throws IOException {
-            return GsonUtils.GSON.fromJson(Text.readString(in), HistoryPolicy.class);
-        }
     }
 
     /**
      * If a user is failed to login for a certain time,
      * the account will be locked for a certain period.
      */
-    public static class FailedLoginPolicy implements Writable {
+    public static class FailedLoginPolicy {
         public static final int DISABLED = 0;
         public static final int UNBOUNDED = -1;
         public static final int LOCK_ACCOUNT = -1;
@@ -374,6 +383,14 @@ public class PasswordPolicy implements Writable {
         // Same as failedLoginCounter, not persist
         public AtomicLong lockTime = new AtomicLong(0);
 
+        // MySQL-compatible ACCOUNT_LOCK: an administrative lock, set by CREATE USER ... ACCOUNT_LOCK
+        // or ALTER USER ... ACCOUNT_LOCK and cleared by ALTER USER ... ACCOUNT_UNLOCK. Unlike the
+        // failed-login lock above it IS persisted (image) and journaled (OP_ALTER_USER), so it
+        // survives a restart and holds on every FE. Absent in images written before this field
+        // (GSON default: false).
+        @SerializedName(value = "manuallyLocked")
+        public boolean manuallyLocked = false;
+
         // Return true if the account is being locked.
         // Return false if nothing happen.
         public boolean onFailedLogin() {
@@ -382,7 +399,11 @@ public class PasswordPolicy implements Writable {
                 return false;
             }
             if (failedLoginCounter.get() >= numFailedLogin) {
-                return true;
+                if (isLocked()) {
+                    return true;
+                }
+                // Lock has expired, reset counter to allow re-locking on new failed attempts
+                unlock();
             }
             if (failedLoginCounter.incrementAndGet() >= numFailedLogin) {
                 lockTime.set(System.currentTimeMillis());
@@ -402,7 +423,8 @@ public class PasswordPolicy implements Writable {
             }
             if (lockTime.get() > 0 && passwordLockSeconds == UNBOUNDED) {
                 // unbounded lock
-                return 0;
+                // Returns 9999 seconds every time instead of 9999 seconds countdown
+                return 9999;
             }
             return Math.max(0, passwordLockSeconds - ((System.currentTimeMillis() - lockTime.get()) / 1000));
         }
@@ -428,13 +450,19 @@ public class PasswordPolicy implements Writable {
             this.lockTime.set(0);
         }
 
-        @Override
-        public void write(DataOutput out) throws IOException {
-            Text.writeString(out, GsonUtils.GSON.toJson(this));
+        public void lockAccount() {
+            this.manuallyLocked = true;
         }
 
-        public static FailedLoginPolicy read(DataInput in) throws IOException {
-            return GsonUtils.GSON.fromJson(Text.readString(in), FailedLoginPolicy.class);
+        // ALTER USER ... ACCOUNT_UNLOCK clears the administrative lock AND the failed-login state,
+        // as MySQL's ACCOUNT UNLOCK resets failed-login tracking too.
+        public void unlockAccount() {
+            this.manuallyLocked = false;
+            unlock();
+        }
+
+        public boolean isManuallyLocked() {
+            return manuallyLocked;
         }
 
         private String passwordLockSecondsToString() {
@@ -469,11 +497,14 @@ public class PasswordPolicy implements Writable {
             List<String> row4 = Lists.newArrayList();
             row4.add(LOCK_TIME);
             row4.add(lockTime.get() == 0 ? "" : TimeUtils.longToTimeString(lockTime.get()));
+            List<String> row5 = Lists.newArrayList();
+            row5.add(ACCOUNT_LOCKED);
+            row5.add(String.valueOf(manuallyLocked));
             rows.add(row1);
             rows.add(row2);
             rows.add(row3);
             rows.add(row4);
+            rows.add(row5);
         }
     }
 }
-

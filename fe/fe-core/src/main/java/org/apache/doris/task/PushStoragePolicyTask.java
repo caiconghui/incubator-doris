@@ -18,9 +18,10 @@
 package org.apache.doris.task;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.Resource.ResourceType;
-import org.apache.doris.datasource.property.constants.S3Properties;
+import org.apache.doris.datasource.storage.S3ThriftAdapter;
 import org.apache.doris.policy.Policy;
 import org.apache.doris.policy.StoragePolicy;
 import org.apache.doris.thrift.TPushStoragePolicyReq;
@@ -62,8 +63,9 @@ public class PushStoragePolicyTask extends AgentTask {
                 StoragePolicy storagePolicy = (StoragePolicy) p;
                 String resourceName = storagePolicy.getStorageResource();
                 Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(resourceName);
-                if (resource == null || resource.getType() != ResourceType.S3) {
-                    LOG.warn("can't find s3 resource by name {}", resourceName);
+                if (resource == null || (resource.getType() != ResourceType.S3
+                        && resource.getType() != ResourceType.HDFS)) {
+                    LOG.warn("can't find s3 resource or hdfs resource by name {}", resourceName);
                     return;
                 }
                 item.setResourceId(resource.getId());
@@ -82,11 +84,18 @@ public class PushStoragePolicyTask extends AgentTask {
         resource.forEach(r -> {
             TStorageResource item = new TStorageResource();
             r.readLock();
-            item.setId(r.getId());
-            item.setName(r.getName());
-            item.setVersion(r.getVersion());
-            item.setS3StorageParam(S3Properties.getS3TStorageParam(r.getCopiedProperties()));
-            r.readUnlock();
+            try {
+                item.setId(r.getId());
+                item.setName(r.getName());
+                item.setVersion(r.getVersion());
+                if (r.getType() == ResourceType.S3) {
+                    item.setS3StorageParam(S3ThriftAdapter.getS3TStorageParam(r.getCopiedProperties()));
+                } else if (r.getType() == ResourceType.HDFS) {
+                    item.setHdfsStorageParam(HdfsResource.generateHdfsParam(r.getCopiedProperties()));
+                }
+            } finally {
+                r.readUnlock();
+            }
             tStorageResources.add(item);
         });
         ret.setResource(tStorageResources);

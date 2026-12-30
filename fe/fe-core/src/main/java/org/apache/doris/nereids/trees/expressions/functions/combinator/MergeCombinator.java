@@ -17,12 +17,20 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.functions.AggStateFunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.ComputeNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
+import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctionParams;
+import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.AggStateType;
@@ -37,28 +45,34 @@ import java.util.Objects;
  * AggState combinator merge
  */
 public class MergeCombinator extends AggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature, ComputeNullable {
+        implements UnaryExpression, ExplicitlyCastableSignature, ComputeNullable, Combinator, RollUpTrait {
 
     private final AggregateFunction nested;
     private final AggStateType inputType;
 
     public MergeCombinator(List<Expression> arguments, AggregateFunction nested) {
-        super(nested.getName() + AggStateFunctionBuilder.MERGE_SUFFIX, arguments);
+        super(nested.getName() + AggCombinerFunctionBuilder.MERGE_SUFFIX, arguments);
 
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
-        inputType = (AggStateType) arguments.get(0).getDataType();
+        this.inputType = (AggStateType) arguments.get(0).getDataType();
+    }
+
+    private MergeCombinator(AggregateFunctionParams functionParams, AggregateFunction nested) {
+        super(functionParams);
+
+        this.nested = Objects.requireNonNull(nested, "nested can not be null");
+        this.inputType = (AggStateType) functionParams.arguments.get(0).getDataType();
     }
 
     @Override
     public MergeCombinator withChildren(List<Expression> children) {
-        return new MergeCombinator(children, nested);
+        return new MergeCombinator(getFunctionParams(children), nested);
     }
 
     @Override
     public List<FunctionSignature> getSignatures() {
-        return nested.getSignatures().stream().map(sig -> {
-            return sig.withArgumentTypes(false, ImmutableList.of(inputType));
-        }).collect(ImmutableList.toImmutableList());
+        // Rebuilding the nested signature can apply the consumer's decimal precision to a stored state.
+        return ImmutableList.of(FunctionSignature.ret(getDataType()).args(inputType));
     }
 
     @Override
@@ -68,9 +82,10 @@ public class MergeCombinator extends AggregateFunction
 
     @Override
     public DataType getDataType() {
-        return nested.getDataType();
+        return inputType.getResultType(nested);
     }
 
+    @Override
     public AggregateFunction getNestedFunction() {
         return nested;
     }
@@ -83,5 +98,30 @@ public class MergeCombinator extends AggregateFunction
     @Override
     public boolean nullable() {
         return nested.nullable();
+    }
+
+    @Override
+    public Function constructRollUp(Expression param, Expression... varParams) {
+        FunctionRegistry functionRegistry = Env.getCurrentEnv().getFunctionRegistry();
+        FunctionBuilder functionBuilder = functionRegistry.findFunctionBuilder(getName(), param);
+        Pair<? extends Expression, ? extends BoundFunction> targetExpressionPair = functionBuilder.build(getName(),
+                param);
+        return (Function) targetExpressionPair.key();
+    }
+
+    @Override
+    public boolean canRollUp() {
+        return false;
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        // A directly nested state retains the original value expressions, so their legality
+        // checks are still meaningful. After a subquery or stored-column boundary, the nested
+        // function is rebuilt with mocked slots from AggStateType; replaying value-expression
+        // checks there would reject valid states whose constants are already serialized.
+        if (getArgument(0) instanceof StateCombinator || getArgument(0) instanceof CombineCombinator) {
+            nested.checkLegalityBeforeTypeCoercion();
+        }
     }
 }

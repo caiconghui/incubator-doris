@@ -17,15 +17,37 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Tablet;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.tso.MasterTsoProvider;
+import org.apache.doris.tso.TSOTimestamp;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Locale;
 
 class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatternMatchSupported {
+
+    private static final long CHANGELOG_REFERENCE_TSO = TSOTimestamp.composePhysicalTimestamp(1700000000001L);
 
     @Override
     protected void runBeforeAll() throws Exception {
@@ -34,9 +56,9 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
 
         createTable("create table test_list_parts(id int, part int not null) "
                 + "partition by list(part) ("
-                + "  partition p1 (('1'), ('4'), ('7')),"
-                + "  partition p2 (('8'), ('9'), ('5')),"
-                + "  partition p3 (('11'), ('0'), ('6'))"
+                + "  partition p1 values in (('1'), ('4'), ('7')),"
+                + "  partition p2 values in (('8'), ('9'), ('5')),"
+                + "  partition p3 values in (('11'), ('0'), ('6'))"
                 + ") "
                 + "distributed by hash(id) "
                 + "properties ('replication_num'='1')");
@@ -153,6 +175,120 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
     }
 
     @Test
+    void testEpochConversionWithTimeZoneAlias() throws Exception {
+        createTable("create table epoch_conversion_alias_prune ("
+                + "epoch_sec bigint not null) "
+                + "partition by range(epoch_sec) ("
+                + "partition p1 values[('1719792000'), ('1721001600')),"
+                + "partition p2 values[('1721001600'), ('1722470400'))"
+                + ") distributed by hash(epoch_sec) buckets 1 "
+                + "properties ('replication_num'='1')");
+
+        String previousTimeZone = connectContext.getSessionVariable().getTimeZone();
+        try {
+            connectContext.getSessionVariable().setTimeZone("CST");
+            test("epoch_conversion_alias_prune", "from_second(epoch_sec) < '2024-07-10 00:00:00'", 1);
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(previousTimeZone);
+        }
+    }
+
+    @Test
+    void testOlapScanPartitionPruneWithTablet() throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("single_not_null");
+        Assertions.assertNotNull(tbl);
+        Tablet tablet1 = tbl.getPartition("p20211122")
+                .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL).iterator().next()
+                .getTablets().iterator().next();
+        Tablet tablet2 = tbl.getPartition("p20211125")
+                .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL).iterator().next()
+                .getTablets().iterator().next();
+
+        test("test.single_not_null", "", String.valueOf(tablet1.getId()), 1);
+        test("test.single_not_null", "", tablet1.getId() + ", " + tablet2.getId(), 2);
+        test("test.single_not_null", "dt in (20211121)", tablet1.getId() + ", " + tablet2.getId(), 1);
+        test("test.single_not_null", "dt in (20211121, 20211124)", tablet1.getId() + ", " + tablet2.getId(), 2);
+        test("test.single_not_null", "dt in (20211121)", String.valueOf(tablet2.getId()), 0);
+        test("test.single_not_null", "", "", 7);
+        test("test.single_not_null", "", String.valueOf(tablet1.getId()), "p20211122", 1);
+        test("test.single_not_null", "", String.valueOf(tablet2.getId()), "p20211122", 0);
+        test("test.single_not_null", "dt in (20211124)", String.valueOf(tablet1.getId()), "p20211122", 0);
+
+    }
+
+    @ParameterizedTest
+    @CsvSource({"RANGE, false", "LIST, false", "RANGE, true", "LIST, true"})
+    void testChangelogTabletPartitionPruning(String partitionType, boolean reuseBaseTablets) throws Exception {
+        String tableName = "test_changelog_tablet_" + partitionType.toLowerCase(Locale.ROOT) + "_" + reuseBaseTablets;
+        String partitions = partitionType.equals("RANGE")
+                ? "partition by range(part) (partition p1 values less than ('10'), "
+                        + "partition p2 values less than ('20')) "
+                : "partition by list(part) (partition p1 values in ('1'), partition p2 values in ('11')) ";
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
+        Config.enable_feature_changelog = true;
+        try {
+            createTable("create table " + tableName + " (id int, part int not null, v int) "
+                    + "duplicate key(id, part) " + partitions
+                    + "distributed by hash(id) buckets 1 "
+                    + "properties ('replication_num'='1', 'changelog.enable'='true')");
+        } finally {
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
+        }
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) db.getTableOrMetaException(tableName);
+        Partition p1 = table.getPartition("p1");
+        Partition p2 = table.getPartition("p2");
+        long changelogIndexId = table.getChangelogIndexMeta().getIndexId();
+        long baseTabletId = p1.getBaseIndex().getTablets().get(0).getId();
+        Assertions.assertNotEquals(baseTabletId, p1.getIndex(changelogIndexId).getTablets().get(0).getId());
+        if (reuseBaseTablets) {
+            // Older metadata has the changelog schema but no separate partition index.
+            table.writeLock();
+            try {
+                p1.deleteRollupIndex(changelogIndexId);
+                p2.deleteRollupIndex(changelogIndexId);
+            } finally {
+                table.writeUnlock();
+            }
+        }
+        long physicalIndexId = reuseBaseTablets ? table.getBaseIndexId() : changelogIndexId;
+        long tablet1 = p1.getIndex(physicalIndexId).getTablets().get(0).getId();
+        long tablet2 = p2.getIndex(physicalIndexId).getTablets().get(0).getId();
+        String incr = "select * from " + tableName + "@incr('incrementType'='DETAIL')";
+        String oneTablet = " tablet(" + tablet1 + ")";
+        String twoTablets = " tablet(" + tablet1 + ", " + tablet2 + ")";
+
+        // No WHERE clause is needed to trigger tablet-based partition pruning.
+        checkSelectedPartitions(incr + oneTablet, changelogIndexId, ImmutableList.of(p1.getId()));
+        checkSelectedPartitions(incr + twoTablets, changelogIndexId, ImmutableList.of(p1.getId(), p2.getId()));
+        checkSelectedPartitions(incr + twoTablets + " where part = 1", changelogIndexId,
+                ImmutableList.of(p1.getId()));
+        checkSelectedPartitions(incr + " partition(p1)" + twoTablets, changelogIndexId,
+                ImmutableList.of(p1.getId()));
+        checkSelectedPartitions(incr + oneTablet + " where part = 11", changelogIndexId, ImmutableList.of());
+        checkSelectedPartitions(incr + " partition(p2)" + oneTablet, changelogIndexId, ImmutableList.of());
+        checkSelectedPartitions(incr + " tablet(" + Long.MAX_VALUE + ")", changelogIndexId, ImmutableList.of());
+        // APPEND_ONLY adds an internal filter even without a user WHERE clause.
+        checkSelectedPartitions(incr.replace("DETAIL", "APPEND_ONLY") + oneTablet, changelogIndexId,
+                ImmutableList.of(p1.getId()));
+        checkSelectedPartitions("select * from " + tableName + " tablet(" + baseTabletId + ")",
+                table.getBaseIndexId(), ImmutableList.of(p1.getId()));
+        if (!reuseBaseTablets) {
+            checkSelectedPartitions(incr + " tablet(" + baseTabletId + ")", changelogIndexId, ImmutableList.of());
+        }
+
+        // EXPLAIN builds scan ranges without waiting for a live changelog visibility fence.
+        try (MockedStatic<MasterTsoProvider> mockedTso = Mockito.mockStatic(MasterTsoProvider.class)) {
+            mockedTso.when(() -> MasterTsoProvider.getCurrentTso(connectContext)).thenReturn(CHANGELOG_REFERENCE_TSO);
+            OlapScanNode scanNode = (OlapScanNode) getSQLPlanner("explain " + incr + oneTablet).getScanNodes().get(0);
+            Assertions.assertEquals(changelogIndexId, scanNode.getSelectedIndexId());
+            Assertions.assertEquals(ImmutableList.of(tablet1), scanNode.getScanTabletIds());
+        }
+    }
+
+    @Test
     void testOlapScanPartitionPruneWithMultiColumnCase() throws Exception {
         createTable("create table testOlapScanPartitionPruneWithMultiColumnCase("
                 + "  id int not null,"
@@ -197,6 +333,28 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
     }
 
     @Test
+    public void prunePartitionWithDefaultPartition() throws Exception {
+        createTable("CREATE TABLE IF NOT EXISTS test_default_in_parts (\n"
+                + "            k1 tinyint NOT NULL, \n"
+                + "            k2 smallint NOT NULL, \n"
+                + "            k3 int NOT NULL, \n"
+                + "            k4 bigint NOT NULL, \n"
+                + "            k5 decimal(9, 3) NOT NULL,\n"
+                + "            k8 double max NOT NULL, \n"
+                + "            k9 float sum NOT NULL ) \n"
+                + "        AGGREGATE KEY(k1,k2,k3,k4,k5)\n"
+                + "        PARTITION BY LIST(k1) ( \n"
+                + "            PARTITION p1 VALUES IN (\"1\",\"2\",\"3\",\"4\"), \n"
+                + "            PARTITION p2 VALUES IN (\"5\",\"6\",\"7\",\"8\"), \n"
+                + "            PARTITION p3 ) \n"
+                + "        DISTRIBUTED BY HASH(k1) BUCKETS 5 properties(\"replication_num\" = \"1\")");
+        test("test_default_in_parts", "k1 = 10", 1);
+        test("test_default_in_parts", "k1 > 5", 2);
+        test("test_default_in_parts", "k1 > 2", 3);
+        test("test_default_in_parts", "(k1 > 1 and k1 < 8)", 3);
+    }
+
+    @Test
     public void prunePartitionWithOrPredicate() {
         test("test_list_parts", "(part = 9 and id <= 500) or (part = 3)", 1);
         test("test_range_parts", "(part = 1 and id <= 500) or (part = 3)", 2);
@@ -206,14 +364,16 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
     public void canNotPruneComplexPredicate() {
         test("test_range_parts", "(part = 10) or (part + id = 1)", 4);
         test("test_range_parts", "(part + id = 1) and (part = 4)", 1);
+        test("test_range_parts", "(part = 2) and (part <> id)", 1);
+        test("test_range_parts", "(part = 2) or (part <> id)", 4);
     }
 
     @Test
     public void pruneMultiColumnListPartition() throws Exception {
         createTable("create table test_multi_list_parts(id int, part1 int not null, part2 varchar(32) not null) "
                 + "partition by list(part1, part2) ("
-                + "  partition p1 (('1', 'd'), ('3', 'a')),"
-                + "  partition p2 (('4', 'c'), ('6', 'f'))"
+                + "  partition p1 values in (('1', 'd'), ('3', 'a')),"
+                + "  partition p2 values in (('4', 'c'), ('6', 'f'))"
                 + ") "
                 + "distributed by hash(id) "
                 + "properties ('replication_num'='1')");
@@ -276,6 +436,34 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
         test("test_basic_agg", "'199.8' like '1%'", 4);
         test("test_basic_agg", " 299.8  like '1%'", 4);
         test("test_basic_agg", "'299.8' like '1%'", 4);
+    }
+
+    @Test
+    void testListPartitionWithMaxValueNotPruned() throws Exception {
+        // Tables created by older versions may contain MAXVALUE in LIST partition values.
+        // Such partition keys cannot be evaluated against the predicate, so the partition
+        // must be kept conservatively instead of being pruned. Bypass the DDL check (which
+        // forbids creating new MAXVALUE LIST partitions) with a debug point.
+        boolean originalEnableDebugPoints = Config.enable_debug_points;
+        Config.enable_debug_points = true;
+        try {
+            DebugPointUtil.addDebugPoint("FE.skipCheckMaxValueInListPartition");
+            createTable("create table test_list_maxvalue(id int, part int not null) "
+                    + "partition by list(part) ("
+                    + "  partition p1 values in (('1'), ('4'), ('7')),"
+                    + "  partition p2 values in ((MAXVALUE))"
+                    + ") "
+                    + "distributed by hash(id) "
+                    + "properties ('replication_num'='1')");
+        } finally {
+            DebugPointUtil.removeDebugPoint("FE.skipCheckMaxValueInListPartition");
+            Config.enable_debug_points = originalEnableDebugPoints;
+        }
+
+        // p1 matches 'part = 1', p2 (MAXVALUE) is kept conservatively.
+        test("test_list_maxvalue", "part = 1", 2);
+        // p1 does not match, but p2 (MAXVALUE) is still kept.
+        test("test_list_maxvalue", "part = 9", 1);
     }
 
     @Test
@@ -364,9 +552,48 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
 
     }
 
+    private PlanChecker parseWithChangelogReference(String sql) {
+        PlanChecker checker = PlanChecker.from(connectContext).parse(sql);
+        // Direct analyzer tests bypass the planner's statement reference initialization.
+        checker.getCascadesContext().getStatementContext().getOrRegisterChangelogReferenceTso(
+                () -> CHANGELOG_REFERENCE_TSO);
+        return checker;
+    }
+
+    private void checkSelectedPartitions(String sql, long indexId, List<Long> partitionIds) {
+        PlanChecker checker = parseWithChangelogReference(sql).analyze().rewrite();
+        if (partitionIds.isEmpty()) {
+            checker.matches(logicalEmptyRelation());
+        } else {
+            checker.matches(logicalOlapScan().when(scan -> {
+                Assertions.assertEquals(indexId, scan.getSelectedIndexId());
+                Assertions.assertEquals(ImmutableSet.copyOf(partitionIds),
+                        ImmutableSet.copyOf(scan.getSelectedPartitionIds()));
+                Assertions.assertEquals(scan.getManuallySpecifiedTabletIds(), scan.getSelectedTabletIds());
+                return true;
+            }));
+        }
+    }
+
     private void test(String table, String filter, int expectScanPartitionNum) {
+        test(table, filter, "", expectScanPartitionNum);
+    }
+
+    private void test(String table, String filter, String tabletsFilter, int expectScanPartitionNum) {
+        test(table, filter, tabletsFilter, "", expectScanPartitionNum);
+    }
+
+    private void test(String table,
+                      String filter,
+                      String tabletsFilter,
+                      String specifiedPartition,
+                      int expectScanPartitionNum) {
         PlanChecker planChecker = PlanChecker.from(connectContext)
-                .analyze("select * from " + table + (filter.isEmpty() ? "" : " where " + filter))
+                .analyze("select * from " + table
+                        + (specifiedPartition.isEmpty() ? "" : String.format(" PARTITION %s", specifiedPartition))
+                        + (tabletsFilter.isEmpty() ? "" : String.format(" tablet(%s)", tabletsFilter))
+                        + (filter.isEmpty() ? "" : " where " + filter)
+                )
                 .rewrite()
                 .printlnTree();
 

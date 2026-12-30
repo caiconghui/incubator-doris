@@ -19,15 +19,17 @@ package org.apache.doris.common.proc;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.DiskUtils;
+import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.service.FeDiskInfo;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService.HostInfo;
+import org.apache.doris.tablefunction.FrontendsTableValuedFunction;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -44,19 +46,6 @@ import java.util.List;
 public class FrontendsProcNode implements ProcNodeInterface {
     private static final Logger LOG = LogManager.getLogger(FrontendsProcNode.class);
 
-    public static final ImmutableList<String> TITLE_NAMES = new ImmutableList.Builder<String>()
-            .add("Name").add("Host").add("EditLogPort").add("HttpPort").add("QueryPort").add("RpcPort")
-            .add("Role").add("IsMaster").add("ClusterId").add("Join").add("Alive")
-            .add("ReplayedJournalId").add("LastStartTime").add("LastHeartbeat")
-            .add("IsHelper").add("ErrMsg").add("Version")
-            .add("CurrentConnected")
-            .build();
-
-    public static final ImmutableList<String> DISK_TITLE_NAMES = new ImmutableList.Builder<String>()
-            .add("Name").add("Host").add("EditLogPort").add("DirType").add("Dir").add("Filesystem")
-            .add("Capacity").add("Used").add("Available").add("UseRate").add("MountOn")
-            .build();
-
     private Env env;
 
     public FrontendsProcNode(Env env) {
@@ -66,7 +55,7 @@ public class FrontendsProcNode implements ProcNodeInterface {
     @Override
     public ProcResult fetchResult() {
         BaseProcResult result = new BaseProcResult();
-        result.setNames(TITLE_NAMES);
+        result.setNames(FrontendsTableValuedFunction.getFrontendsTitleNames());
 
         List<List<String>> infos = Lists.newArrayList();
 
@@ -82,12 +71,29 @@ public class FrontendsProcNode implements ProcNodeInterface {
     public static void getFrontendsInfo(Env env, String detailType, List<List<String>> infos) {
         if (detailType == null) {
             getFrontendsInfo(env, infos);
-        } else if (detailType.equals("disks")) {
+        } else if (detailType.equalsIgnoreCase("disks")) {
             getFrontendsDiskInfo(env, infos);
         }
     }
 
+    public static List<Pair<String, Integer>> getFrontendWithRpcPort(Env env, boolean includeSelf) {
+        List<Pair<String, Integer>> allFe = new ArrayList<>();
+        List<Frontend> frontends = env.getFrontends(null);
+
+        String selfNodeName = env.getNodeName();
+
+        frontends.stream()
+            .filter(fe -> (!fe.getNodeName().equals(selfNodeName) || includeSelf))
+            .map(fe -> Pair.of(fe.getHost(), fe.getRpcPort()))
+                .forEach(allFe::add);
+        return allFe;
+    }
+
     public static void getFrontendsInfo(Env env, List<List<String>> infos) {
+        getFrontendsInfo(env, infos, null);
+    }
+
+    public static void getFrontendsInfo(Env env, List<List<String>> infos, String currentConnectedFeHost) {
         InetSocketAddress master = null;
         try {
             master = env.getHaProtocol().getLeader();
@@ -104,36 +110,46 @@ public class FrontendsProcNode implements ProcNodeInterface {
         // Because the `show frontend` stmt maybe forwarded from other FE.
         // if we only get self node from currrent catalog, the "CurrentConnected" field will always points to Msater FE.
         String selfNode = Env.getCurrentEnv().getSelfNode().getHost();
-        if (ConnectContext.get() != null && !Strings.isNullOrEmpty(ConnectContext.get().getCurrentConnectedFEIp())) {
+        if (!Strings.isNullOrEmpty(currentConnectedFeHost)) {
+            selfNode = currentConnectedFeHost;
+        } else if (ConnectContext.get() != null
+                && !Strings.isNullOrEmpty(ConnectContext.get().getCurrentConnectedFEIp())) {
             selfNode = ConnectContext.get().getCurrentConnectedFEIp();
         }
 
-        for (Frontend fe : env.getFrontends(null /* all */)) {
-
+        List<Frontend> envFes = env.getFrontends(null /* all */);
+        LOG.info("bdbje fes {}, env fes {}", allFe, envFes);
+        for (Frontend fe : envFes) {
             List<String> info = new ArrayList<String>();
             info.add(fe.getNodeName());
             info.add(fe.getHost());
             info.add(Integer.toString(fe.getEditLogPort()));
-            info.add(Integer.toString(Config.http_port));
+            info.add(Integer.toString(HttpURLUtil.getHttpPort()));
 
-            if (fe.getHost().equals(env.getSelfNode().getHost())) {
+            if (fe.getNodeName().equals(env.getNodeName())) {
                 info.add(Integer.toString(Config.query_port));
                 info.add(Integer.toString(Config.rpc_port));
+                info.add(Integer.toString(Config.arrow_flight_sql_port));
             } else {
                 info.add(Integer.toString(fe.getQueryPort()));
                 info.add(Integer.toString(fe.getRpcPort()));
+                info.add(Integer.toString(fe.getArrowFlightSqlPort()));
             }
 
             info.add(fe.getRole().name());
             InetSocketAddress socketAddress = new InetSocketAddress(fe.getHost(), fe.getEditLogPort());
             //An ipv6 address may have different format, so we compare InetSocketAddress objects instead of IP Strings.
             //e.g.  fdbd:ff1:ce00:1c26::d8 and fdbd:ff1:ce00:1c26:0:0:d8
-            info.add(String.valueOf(socketAddress.equals(master)));
+            boolean isMaster = socketAddress.equals(master);
+            if (!isMaster && master == null && fe.getNodeName().equals(env.getNodeName()) && env.isMaster()) {
+                isMaster = true;
+            }
+            info.add(String.valueOf(isMaster));
 
             info.add(Integer.toString(env.getClusterId()));
             info.add(String.valueOf(isJoin(allFe, fe)));
 
-            if (fe.getHost().equals(env.getSelfNode().getHost())) {
+            if (fe.getNodeName().equals(env.getNodeName())) {
                 info.add("true");
                 info.add(Long.toString(env.getEditLog().getMaxJournalId()));
             } else {
@@ -147,9 +163,20 @@ public class FrontendsProcNode implements ProcNodeInterface {
             info.add(fe.getVersion());
             // To indicate which FE we currently connected
             info.add(fe.getHost().equals(selfNode) ? "Yes" : "No");
+            info.add(TimeUtils.longToTimeString(fe.getLiveSince()));
+            info.add(fe.getLocalResourceGroup());
 
             infos.add(info);
         }
+    }
+
+    public static Frontend getCurrentFrontendVersion(Env env) {
+        for (Frontend fe : env.getFrontends(null /* all */)) {
+            if (fe.getNodeName().equals(env.getNodeName())) {
+                return fe;
+            }
+        }
+        return null;
     }
 
     public static void getFrontendsDiskInfo(Env env, List<List<String>> infos) {
@@ -159,7 +186,6 @@ public class FrontendsProcNode implements ProcNodeInterface {
                     List<String> info = new ArrayList<String>();
                     info.add(fe.getNodeName());
                     info.add(fe.getHost());
-                    info.add(Integer.toString(fe.getEditLogPort()));
                     info.add(disk.getDirType());
                     info.add(disk.getDir());
                     info.add(disk.getSpaceInfo().fileSystem);
@@ -180,24 +206,37 @@ public class FrontendsProcNode implements ProcNodeInterface {
     }
 
     private static boolean isJoin(List<InetSocketAddress> allFeHosts, Frontend fe) {
+        String feHost = fe.getHost();
+        int fePort = fe.getEditLogPort();
         for (InetSocketAddress addr : allFeHosts) {
-            if (fe.getEditLogPort() != addr.getPort()) {
+            if (fePort != addr.getPort()) {
                 continue;
             }
-            if (!Strings.isNullOrEmpty(addr.getHostName())) {
-                if (addr.getHostName().equals(fe.getHost())) {
+            if (Config.enable_fqdn_mode) {
+                String hostName = addr.getHostName();
+                if (!Strings.isNullOrEmpty(hostName) && hostName.equals(feHost)) {
                     return true;
                 }
-            }
-            // if hostname of InetSocketAddress is ip, addr.getHostName() may be not equal to fe.getIp()
-            // so we need to compare fe.getIp() with address.getHostAddress()
-            InetAddress address = addr.getAddress();
-            if (null == address) {
-                LOG.warn("Failed to get InetAddress {}", addr);
-                continue;
-            }
-            if (fe.getHost().equals(address.getHostAddress())) {
-                return true;
+                InetAddress address = addr.getAddress();
+                if (address != null && feHost.equals(address.getHostAddress())) {
+                    return true;
+                }
+                if (address == null && !Strings.isNullOrEmpty(hostName) && hostName.equals(feHost)) {
+                    return true;
+                }
+            } else {
+                InetAddress address = addr.getAddress();
+                if (address != null) {
+                    String addrIp = address.getHostAddress();
+                    if (feHost.equals(addrIp)) {
+                        return true;
+                    }
+                } else {
+                    String hostName = addr.getHostName();
+                    if (!Strings.isNullOrEmpty(hostName) && hostName.equals(feHost)) {
+                        return true;
+                    }
+                }
             }
         }
         return false;

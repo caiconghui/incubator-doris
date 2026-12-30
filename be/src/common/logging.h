@@ -60,9 +60,16 @@
 
 #include <fmt/format.h>
 
-#include "util/uid_util.h"
+#include <string>
 
 namespace doris {
+
+// TaggableLogger::tag only needs these declarations; TUs that actually log a
+// TUniqueId/PUniqueId have the full types from their own includes.
+class TUniqueId;
+class PUniqueId;
+std::string print_id(const TUniqueId& id);
+std::string print_id(const PUniqueId& id);
 
 // glog doesn't allow multiple invocations of InitGoogleLogging. This method conditionally
 // calls InitGoogleLogging only if it hasn't been called before.
@@ -71,6 +78,8 @@ bool init_glog(const char* basename);
 // Shuts down the google logging library. Call before exit to ensure that log files are
 // flushed. May only be called once.
 void shutdown_logging();
+
+void update_logging(const std::string& name, const std::string& value);
 
 class TaggableLogger {
 public:
@@ -108,9 +117,28 @@ private:
     google::LogMessage _msg;
 };
 
+// Very very important!!!!
+// Never define LOG_DEBUG or LOG_TRACE. because the tagged logging method will
+// always generated string and then check the log level, its performane is bad.
+// glog's original method will first check log level if it is not satisfied,
+// the log message is not generated.
 #define LOG_INFO TaggableLogger(__FILE__, __LINE__, google::GLOG_INFO)
 #define LOG_WARNING TaggableLogger(__FILE__, __LINE__, google::GLOG_WARNING)
 #define LOG_ERROR TaggableLogger(__FILE__, __LINE__, google::GLOG_ERROR)
 #define LOG_FATAL TaggableLogger(__FILE__, __LINE__, google::GLOG_FATAL)
+
+// Avoid the printed log message is truncated by the glog max log size limit
+#define LOG_LONG_STRING(severity, long_log_str)                                \
+    do {                                                                       \
+        constexpr size_t max_log_size = 30000 - 100;                           \
+        size_t pos = 0;                                                        \
+        size_t total_size = long_log_str.size();                               \
+        size_t tmp_size = std::min(max_log_size, total_size);                  \
+        while (pos < total_size) {                                             \
+            tmp_size = std::min(max_log_size, total_size - pos);               \
+            LOG(severity) << std::string(long_log_str.data() + pos, tmp_size); \
+            pos += tmp_size;                                                   \
+        }                                                                      \
+    } while (0)
 
 } // namespace doris

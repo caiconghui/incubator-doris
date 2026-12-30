@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_aggregate_all_functions") {
+suite("test_aggregate_all_functions", "arrow_flight_sql") {
 
     sql "set batch_size = 4096"
     
@@ -67,7 +67,7 @@ suite("test_aggregate_all_functions") {
 	CREATE TABLE IF NOT EXISTS ${tableName_03} (
 	 `dt` int(11) NULL COMMENT "",
 	 `page` varchar(10) NULL COMMENT "",
-	 `user_id` bitmap BITMAP_UNION NULL COMMENT ""
+	 `user_id` bitmap BITMAP_UNION  COMMENT ""
 	) ENGINE=OLAP
 	AGGREGATE KEY(`dt`, `page`)
 	COMMENT "OLAP"
@@ -83,7 +83,7 @@ suite("test_aggregate_all_functions") {
 	CREATE TABLE IF NOT EXISTS ${tableName_04} (
 	 `dt` int(11) NULL COMMENT "",
 	 `page` varchar(10) NULL COMMENT "",
-	 `user_id_bitmap` bitmap BITMAP_UNION NULL COMMENT "",
+	 `user_id_bitmap` bitmap BITMAP_UNION  COMMENT "",
 	 `user_id_int` int(11) REPLACE NULL COMMENT "",
 	 `user_id_str` string REPLACE NULL COMMENT ""
 	) ENGINE=OLAP
@@ -102,10 +102,20 @@ suite("test_aggregate_all_functions") {
     sql "insert into ${tableName_03} select dt,page,to_bitmap(user_id_int) user_id from ${tableName_04}"
     sql "insert into ${tableName_03} select dt,page,bitmap_hash(user_id_str) user_id from ${tableName_04}"
 
+    if (context.useArrowFlightSql()) {
+        qt_select_all1_arrow "select dt, page, bitmap_to_string(user_id) from pv_bitmap order by 1,2;"
+        qt_select_all2_arrow "select dt, page, bitmap_to_string(user_id) from pv_bitmap where dt = 20220202 order by 1,2;"
+    } else {
+        qt_select_all1 "select *, bitmap_to_string(user_id) from pv_bitmap order by 1,2;"
+        qt_select_all2 "select *, bitmap_to_string(user_id) from pv_bitmap where dt = 20220202 order by 1,2;"
+    }
+
     qt_bitmap_intersect "select dt, bitmap_to_string(bitmap_intersect(user_id_bitmap)) from ${tableName_04} group by dt order by dt"
 
     qt_select4 "select bitmap_union_count(user_id) from  ${tableName_03}"
     qt_select5 "select bitmap_count(bitmap_union(user_id)) FROM ${tableName_03}"
+    qt_select_bitmap_page1 "select bitmap_union_count(user_id) from  ${tableName_03} group by page order by 1;"
+    qt_select_bitmap_page2 "select bitmap_to_string(bitmap_union(user_id)) FROM ${tableName_03} group by page order by 1;"
 
     qt_group_bitmap_xor "select dt, bitmap_to_string(group_bitmap_xor(user_id_bitmap)) from ${tableName_04} group by dt order by dt"
 
@@ -283,6 +293,43 @@ suite("test_aggregate_all_functions") {
     qt_select20 "select id,percentile(level,0.5) from ${tableName_13} group by id order by id"
     qt_select21 "select id,percentile(level,0.55) from ${tableName_13} group by id order by id"
     qt_select22 "select id,percentile(level,0.805) from ${tableName_13} group by id order by id"
+    qt_select20_1 "select id,percentile(level + 0.1,0.5) from ${tableName_13} group by id order by id"
+    qt_select21_1 "select id,percentile(level + 0.1,0.55) from ${tableName_13} group by id order by id"
+    qt_select22_1 "select id,percentile(level + 0.1,0.805) from ${tableName_13} group by id order by id"
+    qt_select22_1_1 "select id,percentile(level + 0.1, null) from ${tableName_13} group by id order by id"
+
+    try {
+        sql "select id,percentile(level + 0.1, -1) from ${tableName_13} group by id order by id"
+    } catch (Exception ex) {
+        assert("${ex}".contains("-1"))
+    }
+    try {
+        sql "select id,percentile(level + 0.1, 3000) from ${tableName_13} group by id order by id"
+    } catch (Exception ex) {
+        assert("${ex}".contains("3000"))
+    }
+
+    sql """
+        drop table if exists percentile_input_no_nullable;
+    """
+    sql """
+        create table percentile_input_no_nullable(a int, b int not null) properties ("replication_num" = "1");
+    """
+    sql """
+        insert into percentile_input_no_nullable values (10, 100), (20,200), (30, 300), (40, 400);
+    """
+
+    try {
+        sql " select percentile(b, -1) from percentile_input_no_nullable;"
+    } catch (Exception ex) {
+        assert("${ex}".contains("-1"))
+    }
+
+    try {
+        sql " select percentile(b, 3000) from percentile_input_no_nullable;"
+    } catch (Exception ex) {
+        assert("${ex}".contains("3000"))
+    }
 
     sql "DROP TABLE IF EXISTS ${tableName_13}"
 
@@ -310,6 +357,18 @@ suite("test_aggregate_all_functions") {
     qt_select26 "select id,PERCENTILE_APPROX(level,0.5,2048) from ${tableName_14} group by id order by id"
     qt_select27 "select id,PERCENTILE_APPROX(level,0.55,2048) from ${tableName_14} group by id order by id"
     qt_select28 "select id,PERCENTILE_APPROX(level,0.805,2048) from ${tableName_14} group by id order by id"
+    qt_select28_1 "select id,PERCENTILE_APPROX(level, null ,2048) from ${tableName_14} group by id order by id"
+
+    try {
+        sql "select id,PERCENTILE_APPROX(level, -1, 2048) from ${tableName_14} group by id order by id"
+    } catch (Exception ex) {
+        assert("${ex}".contains("-1"))
+    }
+    try {
+        sql "select id,PERCENTILE_APPROX(level, 3000 ,2048) from ${tableName_14} group by id order by id"
+    } catch (Exception ex) {
+        assert("${ex}".contains("3000"))
+    }
 
     sql "DROP TABLE IF EXISTS ${tableName_14}"
     
@@ -332,6 +391,7 @@ suite("test_aggregate_all_functions") {
     sql "INSERT INTO ${tableName_15} values(1,10), (2,8), (2,441) ,(1,10) ,(3,29) ,(3,101)"
 
     qt_select29 "select id,stddev(level) from ${tableName_15} group by id order by id"
+    qt_select29 "select id,std(level) from ${tableName_15} group by id order by id"
     qt_select30 "select id,stddev_pop(level) from ${tableName_15} group by id order by id"
 
     sql "DROP TABLE IF EXISTS ${tableName_15}"

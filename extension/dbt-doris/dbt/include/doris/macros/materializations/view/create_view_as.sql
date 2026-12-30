@@ -19,5 +19,5 @@
   {%- set sql_header = config.get('sql_header', none) -%}
 
   {{ sql_header if sql_header is not none }}
-  create view {{ relation }} as {{ sql }};
+  create or replace view {{ relation }} as {{ sql }};
 {%- endmacro %}

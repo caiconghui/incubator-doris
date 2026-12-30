@@ -19,14 +19,12 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.analysis.DistributionDesc;
 import org.apache.doris.analysis.HashDistributionDesc;
+import org.apache.doris.common.DdlException;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -57,42 +55,26 @@ public class HashDistributionInfo extends DistributionInfo {
         return distributionColumns;
     }
 
-    @Override
-    public int getBucketNum() {
-        return bucketNum;
-    }
-
-    @Override
-    public void setBucketNum(int bucketNum) {
-        this.bucketNum = bucketNum;
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-        int columnCount = distributionColumns.size();
-        out.writeInt(columnCount);
-        for (Column column : distributionColumns) {
-            column.write(out);
+    public static void checkDistributionColumnType(String columnName, Type type) throws DdlException {
+        if (type.isArrayType()) {
+            throw new DdlException("Array Type should not be used in distribution column[" + columnName + "].");
         }
-        out.writeInt(bucketNum);
-    }
-
-    @Override
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        int columnCount = in.readInt();
-        for (int i = 0; i < columnCount; i++) {
-            Column column = Column.read(in);
-            distributionColumns.add(column);
+        if (type.isMapType()) {
+            throw new DdlException("Map Type should not be used in distribution column[" + columnName + "].");
         }
-        bucketNum = in.readInt();
-    }
-
-    public static DistributionInfo read(DataInput in) throws IOException {
-        DistributionInfo distributionInfo = new HashDistributionInfo();
-        distributionInfo.readFields(in);
-        return distributionInfo;
+        if (type.isStructType()) {
+            throw new DdlException("Struct Type should not be used in distribution column[" + columnName + "].");
+        }
+        if (type.isJsonbType()) {
+            throw new DdlException("JsonType type should not be used in distribution column[" + columnName + "].");
+        }
+        if (type.isVariantType()) {
+            throw new DdlException("Variant type should not be used in distribution column[" + columnName + "].");
+        }
+        if (type.isFloatingPointType()) {
+            throw new DdlException("Floating point type should not be used in distribution column["
+                    + columnName + "].");
+        }
     }
 
     public boolean sameDistributionColumns(HashDistributionInfo other) {
@@ -138,16 +120,19 @@ public class HashDistributionInfo extends DistributionInfo {
     }
 
     @Override
-    public String toSql(boolean forSync) {
-        StringBuilder builder = new StringBuilder();
-        builder.append("DISTRIBUTED BY HASH(");
-
+    public String getColumnsName() {
         List<String> colNames = Lists.newArrayList();
         for (Column column : distributionColumns) {
             colNames.add("`" + column.getName() + "`");
         }
-        String colList = Joiner.on(", ").join(colNames);
-        builder.append(colList);
+        return Joiner.on(", ").join(colNames);
+    }
+
+    @Override
+    public String toSql(boolean forSync) {
+        StringBuilder builder = new StringBuilder();
+        builder.append("DISTRIBUTED BY HASH(");
+        builder.append(getColumnsName());
 
         if (autoBucket && !forSync) {
             builder.append(") BUCKETS AUTO");
@@ -179,5 +164,9 @@ public class HashDistributionInfo extends DistributionInfo {
 
     public RandomDistributionInfo toRandomDistributionInfo() {
         return new RandomDistributionInfo(bucketNum);
+    }
+
+    public void setDistributionColumns(List<Column> column) {
+        this.distributionColumns = column;
     }
 }

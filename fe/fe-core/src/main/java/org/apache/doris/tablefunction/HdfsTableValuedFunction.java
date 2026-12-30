@@ -18,16 +18,12 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
-import org.apache.doris.analysis.ExportStmt;
 import org.apache.doris.analysis.StorageBackend.StorageType;
-import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.util.URI;
+import org.apache.doris.common.FeConstants;
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.thrift.TFileType;
 
-import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Maps;
-import org.apache.commons.collections.map.CaseInsensitiveMap;
 import org.apache.log4j.LogManager;
 import org.apache.log4j.Logger;
 
@@ -39,53 +35,31 @@ import java.util.Map;
  */
 public class HdfsTableValuedFunction extends ExternalFileTableValuedFunction {
     public static final Logger LOG = LogManager.getLogger(HdfsTableValuedFunction.class);
-
     public static final String NAME = "hdfs";
-    public static final String HDFS_URI = "uri";
-    // simple or kerberos
 
-    private static final ImmutableSet<String> LOCATION_PROPERTIES = new ImmutableSet.Builder<String>()
-            .add(HDFS_URI)
-            .add(HdfsResource.HADOOP_SECURITY_AUTHENTICATION)
-            .add(HdfsResource.HADOOP_FS_NAME)
-            .add(HdfsResource.HADOOP_USER_NAME)
-            .add(HdfsResource.HADOOP_KERBEROS_PRINCIPAL)
-            .add(HdfsResource.HADOOP_KERBEROS_KEYTAB)
-            .add(HdfsResource.HADOOP_SHORT_CIRCUIT)
-            .add(HdfsResource.HADOOP_SOCKET_PATH)
-            .build();
+    public HdfsTableValuedFunction(Map<String, String> properties) throws AnalysisException {
+        init(properties);
+    }
 
-    private URI hdfsUri;
-    private String filePath;
-
-    public HdfsTableValuedFunction(Map<String, String> params) throws AnalysisException {
-        Map<String, String> fileParams = new CaseInsensitiveMap();
-        locationProperties = Maps.newHashMap();
-        for (String key : params.keySet()) {
-            if (FILE_FORMAT_PROPERTIES.contains(key.toLowerCase())) {
-                fileParams.put(key, params.get(key));
-            } else {
-                // because HADOOP_FS_NAME contains upper and lower case
-                if (HdfsResource.HADOOP_FS_NAME.equalsIgnoreCase(key)) {
-                    locationProperties.put(HdfsResource.HADOOP_FS_NAME, params.get(key));
-                } else {
-                    locationProperties.put(key, params.get(key));
-                }
-            }
-        }
-        if (params.containsKey(PATH_PARTITION_KEYS)) {
-            fileParams.put(PATH_PARTITION_KEYS, params.get(PATH_PARTITION_KEYS));
+    private void init(Map<String, String> properties) throws AnalysisException {
+        // 1. analyze common properties
+        Map<String, String> props = super.parseCommonProperties(properties);
+        // 2. analyze uri
+        try {
+            this.storageAdapter = StorageAdapter.of(props);
+            backendConnectProperties.putAll(storageAdapter.getBackendConfigProperties());
+            String uri = storageAdapter.validateAndGetUri(props);
+            filePath = storageAdapter.validateAndNormalizeUri(uri);
+        } catch (RuntimeException e) {
+            // legacy wrapped checked UserException here; the facade throws unchecked, keep the
+            // same user-facing AnalysisException classification and message shape
+            throw new AnalysisException("Failed check storage props, " + e.getMessage(), e);
         }
 
-        if (!locationProperties.containsKey(HDFS_URI)) {
-            throw new AnalysisException(String.format("Configuration '%s' is required.", HDFS_URI));
+        if (!FeConstants.runningUnitTest) {
+            // 4. parse file
+            parseFile();
         }
-        ExportStmt.checkPath(locationProperties.get(HDFS_URI), StorageType.HDFS);
-        hdfsUri = URI.create(locationProperties.get(HDFS_URI));
-        filePath = locationProperties.get(HdfsResource.HADOOP_FS_NAME) + hdfsUri.getPath();
-
-        parseProperties(fileParams);
-        parseFile();
     }
 
     // =========== implement abstract methods of ExternalFileTableValuedFunction =================
@@ -102,7 +76,7 @@ public class HdfsTableValuedFunction extends ExternalFileTableValuedFunction {
 
     @Override
     public BrokerDesc getBrokerDesc() {
-        return new BrokerDesc("HdfsTvfBroker", StorageType.HDFS, locationProperties);
+        return new BrokerDesc("HdfsTvfBroker", StorageType.HDFS, processedParams);
     }
 
     // =========== implement abstract methods of TableValuedFunctionIf =================

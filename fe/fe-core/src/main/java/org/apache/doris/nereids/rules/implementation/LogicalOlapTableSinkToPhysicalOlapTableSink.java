@@ -36,10 +36,15 @@ public class LogicalOlapTableSinkToPhysicalOlapTableSink extends OneImplementati
             return new PhysicalOlapTableSink<>(
                     sink.getDatabase(),
                     sink.getTargetTable(),
-                    sink.getPartitionIds(),
                     sink.getCols(),
-                    ctx.connectContext.getSessionVariable().isEnableSingleReplicaInsert(),
+                    sink.getPartitionIds(),
+                    sink.getOutputExprs(),
                     sink.isPartialUpdate(),
+                    sink.getPartialUpdateNewRowPolicy(),
+                    sink.getDmlCommandType(),
+                    sink.getPartitionExprList(),
+                    sink.getSyncMvWhereClauses(),
+                    sink.getTargetTableSlots(),
                     Optional.empty(),
                     sink.getLogicalProperties(),
                     sink.child());

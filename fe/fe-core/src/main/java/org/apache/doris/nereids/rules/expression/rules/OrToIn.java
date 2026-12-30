@@ -17,133 +17,439 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.analyzer.Unbound;
+import org.apache.doris.nereids.rules.expression.ExpressionRewrite;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteRule;
-import org.apache.doris.nereids.rules.expression.rules.OrToIn.OrToInContext;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.CompoundPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
-import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Or;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableList.Builder;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Set;
 
 /**
- * Used to convert multi equalTo which has same slot and compare to a literal of disjunction to a InPredicate so that
- * it could be push down to storage engine.
- * example:
- * col1 = 1 or col1 = 2 or col1 = 3 and (col2 = 4)
- * col1 = 1 and col1 = 3 and col2 = 3 or col2 = 4
- * (col1 = 1 or col1 = 2) and  (col2 = 3 or col2 = 4)
- * <p>
- * would be converted to:
- * col1 in (1, 2) or col1 = 3 and (col2 = 4)
- * col1 = 1 and col1 = 3 and col2 = 3 or col2 = 4
- * (col1 in (1, 2) and (col2 in (3, 4)))
- * The generic type declaration and the overridden 'rewrite' function in this class may appear unconventional
- * because we need to maintain a map passed between methods in this class. But the owner of this module prohibits
- * adding any additional rule-specific fields to the default ExpressionRewriteContext. However, the entire expression
- * rewrite framework always passes an ExpressionRewriteContext of type context to all rules.
+ * Do NOT use this rule in ExpressionOptimization
+ * apply this rule on filter expressions in extract mode,
+ * on other expressions in replace mode
+ *
  */
-public class OrToIn extends DefaultExpressionRewriter<OrToInContext> implements
-        ExpressionRewriteRule<ExpressionRewriteContext> {
-
-    public static final OrToIn INSTANCE = new OrToIn();
-
-    private static final int REWRITE_OR_TO_IN_PREDICATE_THRESHOLD = 2;
-
-    @Override
-    public Expression rewrite(Expression expr, ExpressionRewriteContext ctx) {
-        return expr.accept(this, new OrToInContext());
+public class OrToIn {
+    /**
+     * case 1: from (a=1 and b=1) or (a=2), "a in (1, 2)" is inferred,
+     * inferred expr is not equivalent to the original expr
+     * - replaceMode: output origin expr
+     * - extractMode: output a in (1, 2) and  (a=1 and b=1) or (a=2)
+     *
+     * case 2: from (a=1) or (a=2), "a in (1,2)" is inferred, the inferred expr is equivalent to the original expr
+     * - replaceMode/extractMode: output a in (1, 2)
+     *
+     * case 3 (extractMode only): the candidate slot is also referenced by sibling conjuncts of the same disjunct,
+     * e.g. "(a=1 and b=1) or (a in (2, 3) and ((a=2 and c=1) or (a=3 and c=2)))".
+     * - replaceMode: output origin expr
+     * - extractMode: output a in (1, 2, 3) and (origin expr)
+     *
+     * extractMode only used for filter, the inferred In-predicate could be pushed down.
+     */
+    public enum Mode {
+        replaceMode,
+        extractMode
     }
 
-    @Override
-    public Expression visitCompoundPredicate(CompoundPredicate compoundPredicate, OrToInContext context) {
-        if (compoundPredicate instanceof And) {
-            return compoundPredicate.withChildren(compoundPredicate.child(0).accept(new OrToIn(),
-                            new OrToInContext()),
-                    compoundPredicate.child(1).accept(new OrToIn(),
-                            new OrToInContext()));
-        }
-        List<Expression> expressions = ExpressionUtils.extractDisjunction(compoundPredicate);
-        for (Expression expression : expressions) {
-            if (expression instanceof EqualTo) {
-                addSlotToLiteralMap((EqualTo) expression, context);
-            }
-        }
-        List<Expression> rewrittenOr = new ArrayList<>();
-        for (Map.Entry<NamedExpression, Set<Literal>> entry : context.slotNameToLiteral.entrySet()) {
-            Set<Literal> literals = entry.getValue();
-            if (literals.size() >= REWRITE_OR_TO_IN_PREDICATE_THRESHOLD) {
-                InPredicate inPredicate = new InPredicate(entry.getKey(), ImmutableList.copyOf(entry.getValue()));
-                rewrittenOr.add(inPredicate);
-            }
-        }
-        for (Expression expression : expressions) {
-            if (!ableToConvertToIn(expression, context)) {
-                rewrittenOr.add(expression);
-            }
-        }
+    public static final OrToIn EXTRACT_MODE_INSTANCE = new OrToIn(Mode.extractMode);
+    public static final OrToIn REPLACE_MODE_INSTANCE = new OrToIn(Mode.replaceMode);
 
-        return ExpressionUtils.or(rewrittenOr);
-    }
+    private final Mode mode;
 
-    private void addSlotToLiteralMap(EqualTo equal, OrToInContext context) {
-        Expression left = equal.left();
-        Expression right = equal.right();
-        if (left instanceof NamedExpression && right instanceof Literal) {
-            addSlotToLiteral((NamedExpression) left, (Literal) right, context);
-        }
-        if (right instanceof NamedExpression && left instanceof Literal) {
-            addSlotToLiteral((NamedExpression) right, (Literal) left, context);
-        }
-    }
-
-    private boolean ableToConvertToIn(Expression expression, OrToInContext context) {
-        if (!(expression instanceof EqualTo)) {
-            return false;
-        }
-        EqualTo equalTo = (EqualTo) expression;
-        Expression left = equalTo.left();
-        Expression right = equalTo.right();
-        NamedExpression namedExpression = null;
-        if (left instanceof NamedExpression && right instanceof Literal) {
-            namedExpression = (NamedExpression) left;
-        }
-        if (right instanceof NamedExpression && left instanceof Literal) {
-            namedExpression = (NamedExpression) right;
-        }
-        return namedExpression != null
-                && findSizeOfLiteralThatEqualToSameSlotInOr(namedExpression, context)
-                >= REWRITE_OR_TO_IN_PREDICATE_THRESHOLD;
-    }
-
-    public void addSlotToLiteral(NamedExpression namedExpression, Literal literal, OrToInContext context) {
-        Set<Literal> literals = context.slotNameToLiteral.computeIfAbsent(namedExpression, k -> new HashSet<>());
-        literals.add(literal);
-    }
-
-    public int findSizeOfLiteralThatEqualToSameSlotInOr(NamedExpression namedExpression, OrToInContext context) {
-        return context.slotNameToLiteral.getOrDefault(namedExpression, Collections.emptySet()).size();
+    public OrToIn(Mode mode) {
+        this.mode = mode;
     }
 
     /**
-     * Context of OrToIn
+     * simplify and then rewrite
      */
-    public static class OrToInContext {
-        public final Map<NamedExpression, Set<Literal>> slotNameToLiteral = new HashMap<>();
+    public Expression rewriteTree(Expression expr, ExpressionRewriteContext context) {
+        if (!expr.containsType(Or.class, InPredicate.class)) {
+            return expr;
+        }
+        ExpressionRewriteRule<ExpressionRewriteContext> simplify = ExpressionRewrite.bottomUp(SimplifyRange.INSTANCE);
+        expr = simplify.rewrite(expr, context);
+        return rewriteTree(expr);
+    }
 
+    /**
+     * rewrite tree
+     */
+    public Expression rewriteTree(Expression expr) {
+        List<Expression> children = expr.children();
+        if (children.isEmpty()) {
+            return expr;
+        }
+
+        Builder<Expression> newChildrenBuilder = ImmutableList.builderWithExpectedSize(children.size());
+        for (Expression child : children) {
+            newChildrenBuilder.add(rewriteTree(child));
+        }
+        List<Expression> newChildren = newChildrenBuilder.build();
+        if (expr instanceof And) {
+            // filter out duplicated conjunct
+            // example: OrToInTest.testDeDup()
+            Set<Expression> dedupSet = new LinkedHashSet<>();
+            for (Expression newChild : newChildren) {
+                dedupSet.addAll(ExpressionUtils.extractConjunction(newChild));
+            }
+            newChildren = Lists.newArrayList(dedupSet);
+        }
+        if (expr instanceof CompoundPredicate && newChildren.size() == 1) {
+            // (a=1) and (a=1)
+            // after rewrite, newChildren=[(a=1)]
+            expr = newChildren.get(0);
+        } else {
+            expr = expr.withChildren(newChildren);
+        }
+        if (expr instanceof Or) {
+            expr = rewrite((Or) expr);
+        }
+        return expr;
+    }
+
+    private Expression rewrite(Or or) {
+        Pair<Expression, Expression> pair = extractCommonConjunct(or);
+        Expression result = tryToRewriteIn(pair.second);
+        if (pair.first != null) {
+            result = new And(pair.first, result);
+        }
+        return result;
+    }
+
+    private Expression tryToRewriteIn(Expression or) {
+        List<Expression> disjuncts = ExpressionUtils.extractDisjunction(or);
+        for (Expression disjunct : disjuncts) {
+            if (!hasInOrEqualChildren(disjunct)) {
+                return or;
+            }
+        }
+
+        Map<Expression, Set<Literal>> candidates = getCandidates(disjuncts.get(0));
+        if (candidates.isEmpty()) {
+            return or;
+        }
+
+        // verify each candidate
+        for (int i = 1; i < disjuncts.size(); i++) {
+            Map<Expression, Set<Literal>> otherCandidates = getCandidates(disjuncts.get(i));
+            if (otherCandidates.isEmpty()) {
+                return or;
+            }
+            candidates = mergeCandidates(candidates, otherCandidates);
+            if (candidates.isEmpty()) {
+                return or;
+            }
+        }
+        if (!candidates.isEmpty()) {
+            Expression conjunct = candidatesToFinalResult(candidates);
+            boolean keep = keepOriginalOrExpression(disjuncts);
+            if (keep) {
+                if (mode == Mode.extractMode) {
+                    return new And(conjunct, or);
+                } else {
+                    return or;
+                }
+            } else {
+                return conjunct;
+            }
+        }
+        return or;
+    }
+
+    private boolean keepOriginalOrExpression(List<Expression> disjuncts) {
+        for (Expression disjunct : disjuncts) {
+            List<Expression> conjuncts = ExpressionUtils.extractConjunction(disjunct);
+            if (conjuncts.size() > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Map<Expression, Set<Literal>> mergeCandidates(
+            Map<Expression, Set<Literal>> a,
+            Map<Expression, Set<Literal>> b) {
+        Map<Expression, Set<Literal>> result = new LinkedHashMap<>();
+        for (Expression expr : a.keySet()) {
+            Set<Literal> otherLiterals = b.get(expr);
+            if (otherLiterals != null) {
+                Set<Literal> literals = a.get(expr);
+                literals.addAll(otherLiterals);
+                if (!literals.isEmpty()) {
+                    result.put(expr, literals);
+                }
+            }
+        }
+        return result;
+    }
+
+    private Expression candidatesToFinalResult(Map<Expression, Set<Literal>> candidates) {
+        Builder<Expression> result = ImmutableList.builderWithExpectedSize(candidates.size());
+        for (Entry<Expression, Set<Literal>> entry : candidates.entrySet()) {
+            result.add(ExpressionUtils.toInPredicateOrEqualTo(entry.getKey(), entry.getValue()));
+        }
+        return ExpressionUtils.and(result.build());
+    }
+
+    /*
+       it is not necessary to rewrite "a like 'xyz' or a=1 or a=2" to "a like 'xyz' or a in (1, 2)",
+       because we cannot push "a in (1, 2)" into storage layer
+     */
+    private boolean hasInOrEqualChildren(Expression disjunct) {
+        List<Expression> conjuncts = ExpressionUtils.extractConjunction(disjunct);
+        for (Expression conjunct : conjuncts) {
+            if (conjunct instanceof EqualTo || conjunct instanceof InPredicate) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // conjuncts.get(idx) has different input slots
+    private boolean independentConjunct(int idx, List<Expression> conjuncts) {
+        Expression conjunct = conjuncts.get(idx);
+        Set<Slot> targetSlots = conjunct.getInputSlots();
+        if (conjuncts.size() == 1) {
+            return true;
+        }
+        for (int i = 0; i < conjuncts.size(); i++) {
+            if (i != idx) {
+                Set<Slot> otherInput = Sets.newHashSet();
+                otherInput.addAll(conjuncts.get(i).getInputSlots());
+                otherInput.retainAll(targetSlots);
+                if (!otherInput.isEmpty()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether conjuncts.get(idx) may contribute an "X = literal" / "X IN (literals)" candidate.
+     *
+     * Replace mode may substitute the inferred In-predicate for the original OR, so it keeps the
+     * historical requirement that the candidate does not share input slots with sibling conjuncts.
+     *
+     * Extract mode never drops the original OR, it only appends "X IN (union of literals)". When X is a
+     * plain slot (deterministic, evaluated once per row), every disjunct implies its own top-level
+     * "X = c" / "X IN (...)", so the whole OR implies "X IN (union)" no matter whether X is also
+     * referenced by sibling conjuncts. Under three-valued logic "X IN (union) AND or" is equivalent to
+     * "or": or=TRUE implies X IN (union)=TRUE, and X IN (union)=FALSE implies every disjunct is FALSE.
+     * A typical shape where the independence check blocks a useful pushdown:
+     *   (spm='a' AND ...) OR (... AND spm IN ('c','d') AND ((spm='c' AND ...) OR (spm='d' AND ...)))
+     * Here "spm IN ('c','d')" was inferred from the inner OR, which is kept and still references spm.
+     */
+    private boolean isCandidateConjunct(int idx, List<Expression> conjuncts) {
+        if (mode == Mode.extractMode && isSlotCompareWithLiterals(conjuncts.get(idx))) {
+            return true;
+        }
+        return independentConjunct(idx, conjuncts);
+    }
+
+    private static boolean isSlotCompareWithLiterals(Expression conjunct) {
+        if (conjunct instanceof EqualTo) {
+            EqualTo eq = (EqualTo) conjunct;
+            return (eq.left() instanceof Slot && eq.right() instanceof Literal
+                            && isInferenceSafeScalarType(eq.left())
+                            && isInferenceSafeScalarType(eq.right()))
+                    || (eq.right() instanceof Slot && eq.left() instanceof Literal
+                            && isInferenceSafeScalarType(eq.right())
+                            && isInferenceSafeScalarType(eq.left()));
+        }
+        if (conjunct instanceof InPredicate) {
+            InPredicate inPredicate = (InPredicate) conjunct;
+            if (!(inPredicate.getCompareExpr() instanceof Slot)
+                    || !isInferenceSafeScalarType(inPredicate.getCompareExpr())) {
+                return false;
+            }
+            for (Expression option : inPredicate.getOptions()) {
+                if (!(option instanceof Literal) || !isInferenceSafeScalarType(option)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether the type of expr admits the relaxation.
+     *
+     * Both sides are inspected when possible: the slot decides how "=" is evaluated and the literal
+     * decides what IN puts into its hash set, so a type is only safe when neither side vetoes it.
+     */
+    private static boolean isInferenceSafeScalarType(Expression expr) {
+        if (expr instanceof Unbound) {
+            // UnboundSlot throws on getDataType(). Planning always binds slots before this rule
+            // runs, so an unknown type only shows up in unit tests; do not let it veto.
+            return true;
+        }
+        return isInferenceSafeScalarType(expr.getDataType());
+    }
+
+    /**
+     * Whether "X = c" and "X IN (c1, c2, ...)" agree for this type, which the three-valued
+     * argument above depends on.
+     *
+     * Only plain scalar types are accepted. Complex types (ARRAY/STRUCT/MAP) are excluded because
+     * their IN is executed by FunctionCollectionIn, which drops the null map of the left column
+     * instead of propagating it. "a IN ([1], [2])" then returns a non-null FALSE for a NULL row
+     * where "a = [1]" returns NULL, so "a IN (...) AND or" is no longer equivalent to "or" and a
+     * NULL-sensitive parent (IS NULL / NOT / CASE / ...) changes the query result. Equality on a
+     * nullable ARRAY is also legal in Doris, so the shape is reachable in practice.
+     *
+     * Floating point is excluded as a precaution: "X = c" and the hash-based IN may disagree on
+     * -0.0 and NaN, which would break the "or=TRUE implies X IN (union)=TRUE" direction.
+     *
+     * Rejecting a type is never a loss: the conjunct simply falls back to independentConjunct()
+     * and gets exactly the pre-change behavior.
+     */
+    private static boolean isInferenceSafeScalarType(DataType type) {
+        return type.isIntegralType() // TINYINT / SMALLINT / INT / BIGINT / LARGEINT
+                || type.isDecimalLikeType() // DECIMALV2 / DECIMALV3
+                || type.isDateLikeType() // DATE / DATETIME / DATEV2 / DATETIMEV2 / TIMESTAMP_NS / TIMESTAMPTZ
+                || type.isTimeType() // TIMEV2
+                || type.isStringLikeType() // CHAR / VARCHAR / STRING
+                || type.isBooleanType();
+    }
+
+    /**
+     * Register "compareExpr -> literals" as a candidate of the current disjunct.
+     *
+     * A second candidate for the same compareExpr (e.g. "A=1 and A in (1, 2)") is a pattern for the
+     * SimplifyRange rule, so OrToIn gives up on that expression. Historically that was done by clearing
+     * every candidate of the disjunct and stopping, which was harmless because the independence check
+     * never let two conjuncts on the same slot get here. The shared-slot relaxation makes it reachable,
+     * and clearing everything would also throw away unrelated slots (e.g. "b = 10" in
+     * "b = 10 and a = 1 and a in (1, 2)"), losing an inference that existed before the relaxation.
+     * So only the conflicting compareExpr is dropped, and it is remembered in {@code conflicted} so that
+     * a third conjunct on it cannot bring it back. Dropping a candidate only weakens the appended
+     * In-predicate, never its correctness.
+     */
+    private static void addCandidate(Map<Expression, Set<Literal>> candidates, Set<Expression> conflicted,
+            Expression compareExpr, Set<Literal> literals) {
+        if (conflicted.contains(compareExpr)) {
+            return;
+        }
+        if (!candidates.containsKey(compareExpr)) {
+            candidates.put(compareExpr, literals);
+            return;
+        }
+        candidates.remove(compareExpr);
+        conflicted.add(compareExpr);
+    }
+
+    private Map<Expression, Set<Literal>> getCandidates(Expression disjunct) {
+        List<Expression> conjuncts = ExpressionUtils.extractConjunction(disjunct);
+        Map<Expression, Set<Literal>> candidates = new LinkedHashMap<>();
+        Set<Expression> conflicted = new HashSet<>();
+        // collect candidates from the first disjunction
+        for (int idx = 0; idx < conjuncts.size(); idx++) {
+            if (!isCandidateConjunct(idx, conjuncts)) {
+                continue;
+            }
+            // find pattern: A=1 / A in (1, 2, 3 ...)
+            // candidates: A->[1] / A -> [1, 2, 3, ...]
+            Expression conjunct = conjuncts.get(idx);
+            Expression compareExpr = null;
+            if (conjunct instanceof EqualTo) {
+                EqualTo eq = (EqualTo) conjunct;
+                Literal literal = null;
+                if (!(eq.left() instanceof Literal) && eq.right() instanceof Literal) {
+                    compareExpr = eq.left();
+                    literal = (Literal) eq.right();
+                } else if (!(eq.right() instanceof Literal) && eq.left() instanceof Literal) {
+                    compareExpr = eq.right();
+                    literal = (Literal) eq.left();
+                }
+                if (compareExpr != null) {
+                    Set<Literal> literals = Sets.newHashSet();
+                    literals.add(literal);
+                    addCandidate(candidates, conflicted, compareExpr, literals);
+                }
+            } else if (conjunct instanceof InPredicate) {
+                InPredicate inPredicate = (InPredicate) conjunct;
+                Set<Literal> literalOptions = new LinkedHashSet<>();
+                boolean allLiteralOpts = true;
+                for (Expression opt : inPredicate.getOptions()) {
+                    if (opt instanceof Literal) {
+                        literalOptions.add((Literal) opt);
+                    } else {
+                        allLiteralOpts = false;
+                        break;
+                    }
+                }
+
+                if (allLiteralOpts) {
+                    addCandidate(candidates, conflicted, inPredicate.getCompareExpr(), literalOptions);
+                }
+            }
+        }
+        return candidates;
+    }
+
+    /**
+     * (a and b and ...) or (a and c and ...)
+     * =>
+     * a and [(b and ...) or (c and ...)]
+     * extract the common part: a
+     * and remaining part (b and ...) or (c and ...)
+     * @returns Pair (common, remaining)
+     */
+    private Pair<Expression, Expression> extractCommonConjunct(Or or) {
+        List<Expression> disjuncts = ExpressionUtils.extractDisjunction(or);
+        List<List<Expression>> conjunctsList = Lists.newArrayList();
+        for (Expression disjunct : disjuncts) {
+            conjunctsList.add(ExpressionUtils.extractConjunction(disjunct));
+        }
+        List<Expression> commons = Lists.newArrayList();
+        for (Expression a : conjunctsList.get(0)) {
+            boolean isCommon = true;
+            for (int i = 1; i < disjuncts.size(); i++) {
+                if (!conjunctsList.get(i).contains(a)) {
+                    isCommon = false;
+                    break;
+                }
+            }
+            if (isCommon) {
+                commons.add(a);
+            }
+        }
+        if (!commons.isEmpty()) {
+            List<Expression> remainPart = Lists.newArrayList();
+            for (int i = 0; i < disjuncts.size(); i++) {
+                conjunctsList.get(i).removeAll(commons);
+                remainPart.add(ExpressionUtils.and(conjunctsList.get(i)));
+            }
+            Expression remainOr = ExpressionUtils.or(remainPart);
+            return Pair.of(ExpressionUtils.and(commons), remainOr);
+        } else {
+            return Pair.of(null, or);
+        }
     }
 }

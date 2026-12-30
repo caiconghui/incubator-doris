@@ -18,12 +18,19 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFrontendsMetadataParams;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TMetadataType;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
@@ -44,26 +51,34 @@ public class FrontendsTableValuedFunction extends MetadataTableValuedFunction {
             new Column("HttpPort", ScalarType.createStringType()),
             new Column("QueryPort", ScalarType.createStringType()),
             new Column("RpcPort", ScalarType.createStringType()),
+            new Column("ArrowFlightSqlPort", ScalarType.createStringType()),
             new Column("Role", ScalarType.createStringType()),
             new Column("IsMaster", ScalarType.createStringType()),
             new Column("ClusterId", ScalarType.createStringType()),
             new Column("Join", ScalarType.createStringType()),
             new Column("Alive", ScalarType.createStringType()),
             new Column("ReplayedJournalId", ScalarType.createStringType()),
+            new Column("LastStartTime", ScalarType.createStringType()),
             new Column("LastHeartbeat", ScalarType.createStringType()),
             new Column("IsHelper", ScalarType.createStringType()),
             new Column("ErrMsg", ScalarType.createStringType()),
             new Column("Version", ScalarType.createStringType()),
-            new Column("CurrentConnected", ScalarType.createStringType()));
-
+            new Column("CurrentConnected", ScalarType.createStringType()),
+            new Column("LiveSince", ScalarType.createStringType()),
+            new Column("LocalResourceGroup", ScalarType.createStringType())
+    );
     private static final ImmutableMap<String, Integer> COLUMN_TO_INDEX;
+    private static final ImmutableList<String> TITLE_NAMES;
 
     static {
         ImmutableMap.Builder<String, Integer> builder = new ImmutableMap.Builder();
+        ImmutableList.Builder<String> immutableListBuilder = ImmutableList.builder();
         for (int i = 0; i < SCHEMA.size(); i++) {
             builder.put(SCHEMA.get(i).getName().toLowerCase(), i);
+            immutableListBuilder.add(SCHEMA.get(i).getName());
         }
         COLUMN_TO_INDEX = builder.build();
+        TITLE_NAMES = immutableListBuilder.build();
     }
 
     public static Integer getColumnIndexFromColumnName(String columnName) {
@@ -74,6 +89,12 @@ public class FrontendsTableValuedFunction extends MetadataTableValuedFunction {
         if (params.size() != 0) {
             throw new AnalysisException("frontends table-valued-function does not support any params");
         }
+        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+                InternalCatalog.INTERNAL_CATALOG_NAME, InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT)) {
+            String message = ErrorCode.ERR_DB_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.SELECT.getPrivs().toString(), InfoSchemaDb.DATABASE_NAME);
+            throw new AnalysisException(message);
+        }
     }
 
     @Override
@@ -82,11 +103,16 @@ public class FrontendsTableValuedFunction extends MetadataTableValuedFunction {
     }
 
     @Override
-    public TMetaScanRange getMetaScanRange() {
+    public TMetaScanRange getMetaScanRange(List<String> requiredFileds) {
         TMetaScanRange metaScanRange = new TMetaScanRange();
         metaScanRange.setMetadataType(TMetadataType.FRONTENDS);
         TFrontendsMetadataParams frontendsMetadataParams = new TFrontendsMetadataParams();
-        frontendsMetadataParams.setClusterName("");
+        String currentConnectedFe = Env.getCurrentEnv().getSelfNode().getHost();
+        if (ConnectContext.get() != null
+                && !Strings.isNullOrEmpty(ConnectContext.get().getCurrentConnectedFEIp())) {
+            currentConnectedFe = ConnectContext.get().getCurrentConnectedFEIp();
+        }
+        frontendsMetadataParams.setCurrentConnectedFeHost(currentConnectedFe);
         metaScanRange.setFrontendsParams(frontendsMetadataParams);
         return metaScanRange;
     }
@@ -100,5 +126,11 @@ public class FrontendsTableValuedFunction extends MetadataTableValuedFunction {
     public List<Column> getTableColumns() throws AnalysisException {
         return SCHEMA;
     }
-}
 
+    /**
+     * unify title names for frontends function and show frontends command
+     */
+    public static ImmutableList<String> getFrontendsTitleNames() {
+        return TITLE_NAMES;
+    }
+}

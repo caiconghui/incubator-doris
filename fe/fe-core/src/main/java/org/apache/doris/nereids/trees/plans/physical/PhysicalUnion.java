@@ -18,21 +18,30 @@
 package org.apache.doris.nereids.trees.plans.physical;
 
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.properties.UnionDataTraitUtils;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.algebra.ShuffleType;
 import org.apache.doris.nereids.trees.plans.algebra.Union;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Physical Union.
@@ -42,32 +51,38 @@ public class PhysicalUnion extends PhysicalSetOperation implements Union {
     // in doris, we use union node to present one row relation
     private final List<List<NamedExpression>> constantExprsList;
 
+    /** PhysicalUnion */
     public PhysicalUnion(Qualifier qualifier,
-                         List<NamedExpression> outputs,
-                         List<List<NamedExpression>> constantExprsList,
-                         LogicalProperties logicalProperties,
-                         List<Plan> inputs) {
-        super(PlanType.PHYSICAL_UNION, qualifier, outputs, logicalProperties, inputs);
+            List<NamedExpression> outputs,
+            List<List<SlotReference>> childrenOutputs,
+            List<List<NamedExpression>> constantExprsList,
+            LogicalProperties logicalProperties,
+            List<Plan> children) {
+        super(PlanType.PHYSICAL_UNION, qualifier, outputs, childrenOutputs, logicalProperties, children);
         this.constantExprsList = ImmutableList.copyOf(
                 Objects.requireNonNull(constantExprsList, "constantExprsList should not be null"));
     }
 
+    /** PhysicalUnion */
     public PhysicalUnion(Qualifier qualifier,
-                         List<NamedExpression> outputs,
-                         List<List<NamedExpression>> constantExprsList,
-                         Optional<GroupExpression> groupExpression,
-                         LogicalProperties logicalProperties,
-                         List<Plan> inputs) {
-        super(PlanType.PHYSICAL_UNION, qualifier, outputs, groupExpression, logicalProperties, inputs);
+            List<NamedExpression> outputs,
+            List<List<SlotReference>> childrenOutputs,
+            List<List<NamedExpression>> constantExprsList,
+            Optional<GroupExpression> groupExpression,
+            LogicalProperties logicalProperties,
+            List<Plan> children) {
+        super(PlanType.PHYSICAL_UNION, qualifier, outputs, childrenOutputs,
+                groupExpression, logicalProperties, children);
         this.constantExprsList = ImmutableList.copyOf(
                 Objects.requireNonNull(constantExprsList, "constantExprsList should not be null"));
     }
 
+    /** PhysicalUnion */
     public PhysicalUnion(Qualifier qualifier, List<NamedExpression> outputs,
-                         List<List<NamedExpression>> constantExprsList,
-                         Optional<GroupExpression> groupExpression, LogicalProperties logicalProperties,
-                         PhysicalProperties physicalProperties, Statistics statistics, List<Plan> inputs) {
-        super(PlanType.PHYSICAL_UNION, qualifier, outputs,
+            List<List<SlotReference>> childrenOutputs, List<List<NamedExpression>> constantExprsList,
+            Optional<GroupExpression> groupExpression, LogicalProperties logicalProperties,
+            PhysicalProperties physicalProperties, Statistics statistics, List<Plan> inputs) {
+        super(PlanType.PHYSICAL_UNION, qualifier, outputs, childrenOutputs,
                 groupExpression, logicalProperties, physicalProperties, statistics, inputs);
         this.constantExprsList = ImmutableList.copyOf(
                 Objects.requireNonNull(constantExprsList, "constantExprsList should not be null"));
@@ -84,40 +99,99 @@ public class PhysicalUnion extends PhysicalSetOperation implements Union {
 
     @Override
     public String toString() {
-        return Utils.toSqlString("PhysicalUnion" + getGroupIdWithPrefix(),
+        return Utils.toSqlString("PhysicalUnion" + "[" + id.asInt() + "]" + getGroupIdWithPrefix(),
+                "stats", statistics,
                 "qualifier", qualifier,
-                "constantExprsList", constantExprsList,
-                "stats", statistics);
+                "outputs", outputs,
+                "regularChildrenOutputs", regularChildrenOutputs,
+                "constantExprsList", constantExprsList);
+    }
+
+    @Override
+    public String shapeInfo() {
+        ConnectContext context = ConnectContext.get();
+        if (context != null
+                && context.getSessionVariable().getDetailShapePlanNodesSet().contains(getClass().getSimpleName())) {
+            StringBuilder builder = new StringBuilder();
+
+            boolean ignoreDistribute = ConnectContext.get() != null
+                    && ConnectContext.get().getSessionVariable().getIgnoreShapePlanNodes()
+                    .contains(PhysicalDistribute.class.getSimpleName());
+
+            ShuffleType shuffleType = shuffleType();
+            if (!ignoreDistribute && shuffleType != ShuffleType.shuffle) {
+                builder.append("[").append(shuffleType).append("]");
+            }
+
+            builder.append(getClass().getSimpleName());
+            builder.append("(constantExprsList=");
+            builder.append(constantExprsList.stream()
+                    .map(exprs -> exprs.stream().map(Expression::shapeInfo)
+                            .collect(Collectors.joining(", ", "[", "]")))
+                    .collect(Collectors.joining(", ", "[", "]")));
+            builder.append(")");
+            return builder.toString();
+        } else {
+            return super.shapeInfo();
+        }
     }
 
     @Override
     public PhysicalUnion withChildren(List<Plan> children) {
-        return new PhysicalUnion(qualifier, outputs, constantExprsList, getLogicalProperties(), children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalUnion(qualifier, outputs,
+                regularChildrenOutputs, constantExprsList, groupExpression,
+                getLogicalProperties(), children));
     }
 
     @Override
     public PhysicalUnion withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new PhysicalUnion(qualifier, outputs, constantExprsList, groupExpression,
-                getLogicalProperties(), children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalUnion(qualifier, outputs,
+                regularChildrenOutputs, constantExprsList,
+                groupExpression, getLogicalProperties(), children));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new PhysicalUnion(qualifier, outputs, constantExprsList, groupExpression,
-                logicalProperties.get(), children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalUnion(qualifier, outputs,
+                regularChildrenOutputs, constantExprsList,
+                groupExpression, logicalProperties.get(), children));
     }
 
     @Override
     public PhysicalUnion withPhysicalPropertiesAndStats(
             PhysicalProperties physicalProperties, Statistics statistics) {
-        return new PhysicalUnion(qualifier, outputs, constantExprsList, Optional.empty(),
-                getLogicalProperties(), physicalProperties, statistics, children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalUnion(qualifier, outputs,
+                regularChildrenOutputs, constantExprsList,
+                groupExpression, getLogicalProperties(), physicalProperties, statistics, children));
     }
 
     @Override
     public PhysicalUnion resetLogicalProperties() {
-        return new PhysicalUnion(qualifier, outputs, constantExprsList, Optional.empty(),
-                null, physicalProperties, statistics, children);
+        return rebuildKeepingStates(this,
+                new PhysicalUnion(qualifier, outputs, regularChildrenOutputs, constantExprsList,
+                Optional.empty(), null, physicalProperties, statistics, children));
+    }
+
+    @Override
+    public void computeUnique(DataTrait.Builder builder) {
+        if (qualifier == Qualifier.DISTINCT) {
+            builder.addUniqueSlot(ImmutableSet.copyOf(getOutput()));
+        }
+    }
+
+    @Override
+    public void computeUniform(DataTrait.Builder builder) {
+        // don't propagate uniform slots
+    }
+
+    @Override
+    public void computeEqualSet(DataTrait.Builder builder) {
+        UnionDataTraitUtils.computeEqualSet(this, this, builder);
+    }
+
+    @Override
+    public void computeFd(DataTrait.Builder builder) {
+        // don't generate
     }
 }

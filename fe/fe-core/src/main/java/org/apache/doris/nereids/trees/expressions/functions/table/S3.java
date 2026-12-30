@@ -19,47 +19,77 @@ package org.apache.doris.nereids.trees.expressions.functions.table;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.TVFProperties;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.trees.plans.logical.SupportPruneNestedColumn;
+import org.apache.doris.nereids.trees.plans.logical.SupportPruneNestedColumnFormats;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
-import org.apache.doris.statistics.Statistics;
 import org.apache.doris.tablefunction.S3TableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
+import org.apache.doris.thrift.TBrokerFileStatus;
 
-import java.util.HashMap;
+import com.google.common.collect.ImmutableList;
+
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** s3 */
-public class S3 extends TableValuedFunction {
-    public S3(TVFProperties properties) {
+public class S3 extends TableValuedFunction implements SupportPruneNestedColumn {
+    private final List<TBrokerFileStatus> fileStatuses;
+
+    public S3(Properties properties) {
+        this(properties, null);
+    }
+
+    // Task-only inputs must not register another SQL function overload.
+    private S3(Properties properties, List<TBrokerFileStatus> fileStatuses) {
         super("s3", properties);
+        this.fileStatuses = fileStatuses == null ? null : ImmutableList.copyOf(fileStatuses);
+    }
+
+    public static S3 withFiles(Properties properties, List<TBrokerFileStatus> fileStatuses) {
+        return new S3(properties, fileStatuses);
+    }
+
+    /** Task-selected files without triggering schema discovery; null for an ordinary SQL TVF. */
+    public List<TBrokerFileStatus> getFileStatuses() {
+        return fileStatuses;
+    }
+
+    @Override
+    protected boolean extraEquals(Expression that) {
+        return super.extraEquals(that) && Objects.equals(fileStatuses, ((S3) that).fileStatuses);
+    }
+
+    @Override
+    public int computeHashCode() {
+        return Objects.hash(super.computeHashCode(), fileStatuses);
     }
 
     @Override
     public FunctionSignature customSignature() {
-        return FunctionSignature.of(AnyDataType.INSTANCE_WITHOUT_INDEX, (List) getArgumentsTypes());
+        return FunctionSignature.of(AnyDataType.INSTANCE_WITHOUT_INDEX, getArgumentsTypes());
     }
 
     @Override
     protected TableValuedFunctionIf toCatalogFunction() {
         try {
             Map<String, String> arguments = getTVFProperties().getMap();
-            return new S3TableValuedFunction(arguments);
+            return new S3TableValuedFunction(arguments, fileStatuses);
         } catch (Throwable t) {
-            throw new AnalysisException("Can not build S3TableValuedFunction by "
-                + this + ": " + t.getMessage(), t);
+            throw new AnalysisException("Can not build s3(): " + t.getMessage(), t);
         }
-    }
-
-    @Override
-    public Statistics computeStats(List<Slot> slots) {
-        return new Statistics(0, new HashMap<>());
     }
 
     @Override
     public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
         return visitor.visitS3(this, context);
+    }
+
+    @Override
+    public boolean supportPruneNestedColumn() {
+        return SupportPruneNestedColumnFormats.supportFormat(getTVFProperties());
     }
 }

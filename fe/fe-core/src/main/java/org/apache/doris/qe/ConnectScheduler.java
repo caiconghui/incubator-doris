@@ -17,22 +17,19 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.catalog.Env;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
-import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.qe.ConnectContext.ThreadInfo;
 
-import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TimerTask;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,16 +39,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 // TODO(zhaochun): We should consider if the number of local file connection can >= maximum connections later.
 public class ConnectScheduler {
     private static final Logger LOG = LogManager.getLogger(ConnectScheduler.class);
-    private final int maxConnections;
-    private final AtomicInteger numberConnection;
     private final AtomicInteger nextConnectionId;
-    private final Map<Integer, ConnectContext> connectionMap = Maps.newConcurrentMap();
-    private final Map<String, AtomicInteger> connByUser = Maps.newConcurrentMap();
-    private final ExecutorService executor = ThreadPoolManager.newDaemonCacheThreadPool(
-            Config.max_connection_scheduler_threads_num, "connect-scheduler-pool", true);
-
-    // valid trace id -> query id
-    private final Map<String, TUniqueId> traceId2QueryId = Maps.newConcurrentMap();
+    // Every connection of every protocol: see ConnectPoolMgr.
+    private final ConnectPoolMgr connectPoolMgr;
 
     // Use a thread to check whether connection is timeout. Because
     // 1. If use a scheduler, the task maybe a huge number when query is messy.
@@ -60,21 +50,23 @@ public class ConnectScheduler {
     private final ScheduledExecutorService checkTimer = ThreadPoolManager.newDaemonScheduledThreadPool(1,
             "connect-scheduler-check-timer", true);
 
-    public ConnectScheduler(int maxConnections) {
-        this.maxConnections = maxConnections;
-        numberConnection = new AtomicInteger(0);
+    /**
+     * @param maxConnections       the pool's limit, {@code qe_max_connection}
+     * @param flightMaxConnections the Arrow Flight SQL sub-quota, {@code arrow_flight_max_connections};
+     *                             negative is half of {@code maxConnections}
+     */
+    public ConnectScheduler(int maxConnections, int flightMaxConnections) {
         nextConnectionId = new AtomicInteger(0);
+        this.connectPoolMgr = new ConnectPoolMgr(maxConnections, flightMaxConnections);
         checkTimer.scheduleAtFixedRate(new TimeoutChecker(), 0, 1000L, TimeUnit.MILLISECONDS);
     }
 
-    private class TimeoutChecker extends TimerTask {
-        @Override
-        public void run() {
-            long now = System.currentTimeMillis();
-            for (ConnectContext connectContext : connectionMap.values()) {
-                connectContext.checkTimeout(now);
-            }
-        }
+    public ConnectScheduler(int maxConnections) {
+        this(maxConnections, Config.arrow_flight_max_connections);
+    }
+
+    public ConnectPoolMgr getConnectPoolMgr() {
+        return connectPoolMgr;
     }
 
     // submit one MysqlContext to this scheduler.
@@ -85,76 +77,65 @@ public class ConnectScheduler {
             return false;
         }
         context.setConnectionId(nextConnectionId.getAndAdd(1));
+        context.resetLoginTime();
         return true;
-    }
-
-    // Register one connection with its connection id.
-    public boolean registerConnection(ConnectContext ctx) {
-        if (numberConnection.incrementAndGet() > maxConnections) {
-            numberConnection.decrementAndGet();
-            return false;
-        }
-        // Check user
-        connByUser.putIfAbsent(ctx.getQualifiedUser(), new AtomicInteger(0));
-        AtomicInteger conns = connByUser.get(ctx.getQualifiedUser());
-        if (conns.incrementAndGet() > ctx.getEnv().getAuth().getMaxConn(ctx.getQualifiedUser())) {
-            conns.decrementAndGet();
-            numberConnection.decrementAndGet();
-            return false;
-        }
-        connectionMap.put(ctx.getConnectionId(), ctx);
-        return true;
-    }
-
-    public void unregisterConnection(ConnectContext ctx) {
-        ctx.closeTxn();
-        if (connectionMap.remove(ctx.getConnectionId()) != null) {
-            AtomicInteger conns = connByUser.get(ctx.getQualifiedUser());
-            if (conns != null) {
-                conns.decrementAndGet();
-            }
-            numberConnection.decrementAndGet();
-        }
     }
 
     public ConnectContext getContext(int connectionId) {
-        return connectionMap.get(connectionId);
+        return connectPoolMgr.getContext(connectionId);
     }
 
-    public void cancelQuery(String queryId) {
-        for (ConnectContext ctx : connectionMap.values()) {
-            TUniqueId qid = ctx.queryId();
-            if (qid != null && DebugUtil.printId(qid).equals(queryId)) {
-                ctx.cancelQuery();
-                break;
-            }
-        }
+    /** The Arrow Flight SQL session registered under this peer identity (bearer token), or null. */
+    public ConnectContext getContextWithPeerIdentity(String peerIdentity) {
+        return connectPoolMgr.getContextWithPeerIdentity(peerIdentity);
+    }
+
+    public ConnectContext getContextWithQueryId(String queryId) {
+        return connectPoolMgr.getContextWithQueryId(queryId);
+    }
+
+    public boolean cancelQuery(String queryId, Status cancelReason) {
+        return connectPoolMgr.cancelQuery(queryId, cancelReason);
     }
 
     public int getConnectionNum() {
-        return numberConnection.get();
+        return connectPoolMgr.getConnectionNum();
     }
 
-    public List<ConnectContext.ThreadInfo> listConnection(String user, boolean isFull) {
-        List<ConnectContext.ThreadInfo> infos = Lists.newArrayList();
-        for (ConnectContext ctx : connectionMap.values()) {
-            // Check auth
-            if (!ctx.getQualifiedUser().equals(user) && !Env.getCurrentEnv().getAccessManager()
-                    .checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
-                continue;
-            }
-
-            infos.add(ctx.toThreadInfo(isFull));
-        }
-        return infos;
+    public List<ThreadInfo> listConnection(String user, boolean isFull) {
+        return connectPoolMgr.listConnection(user, isFull);
     }
 
-    public void putTraceId2QueryId(String traceId, TUniqueId queryId) {
-        traceId2QueryId.put(traceId, queryId);
+    // used for thrift
+    public List<List<String>> listConnectionForRpc(UserIdentity userIdentity, boolean isShowFullSql,
+            Optional<String> timeZone) {
+        return connectPoolMgr.listConnectionForRpc(userIdentity, isShowFullSql, timeZone);
     }
 
     public String getQueryIdByTraceId(String traceId) {
-        TUniqueId queryId = traceId2QueryId.get(traceId);
-        return queryId == null ? "" : DebugUtil.printId(queryId);
+        return connectPoolMgr.getQueryIdByTraceId(traceId);
+    }
+
+    public void removeOldTraceId(String traceId) {
+        connectPoolMgr.removeTraceId(traceId);
+    }
+
+    public Map<Integer, ConnectContext> getConnectionMap() {
+        return connectPoolMgr.getConnectionMap();
+    }
+
+    public Map<String, AtomicInteger> getUserConnectionMap() {
+        return connectPoolMgr.getUserConnectionMap();
+    }
+
+    private class TimeoutChecker extends TimerTask {
+        @Override
+        public void run() {
+            try {
+                connectPoolMgr.timeoutChecker(System.currentTimeMillis());
+            } catch (Throwable t) {
+                LOG.warn("failed to check connection timeout", t);
+            }
+        }
     }
 }

@@ -105,13 +105,115 @@ suite("add_table_policy_by_modify_partition") {
     // OK
     assertEquals(alter_table_partition_try_again_result.size(), 1);
 
+    try_sql """
+    CREATE STORAGE POLICY IF NOT EXISTS tmp2
+        PROPERTIES(
+        "storage_resource" = "test_modify_partition_table_use_resource",
+        "cooldown_datetime" = "$cooldownTime"
+        );
+    """
+    sql """ALTER STORAGE POLICY tmp2 PROPERTIES("cooldown_datetime" = "$cooldownTime")"""
+
+    try_sql """
+        CREATE RESOURCE IF NOT EXISTS "test_modify_partition_table_use_resource_diff"
+        PROPERTIES(
+            "type"="s3",
+            "AWS_REGION" = "bj",
+            "AWS_ENDPOINT" = "bj.s3.comaaaa",
+            "AWS_ROOT_PATH" = "path/to/rootaaaa",
+            "AWS_SECRET_KEY" = "aaaa",
+            "AWS_ACCESS_KEY" = "bbba",
+            "AWS_BUCKET" = "test-bucket-diff",
+            "s3_validity_check" = "false"
+        );
+    """
+    try_sql """
+        CREATE STORAGE POLICY IF NOT EXISTS created_create_table_partition_alter_policy_diff
+        PROPERTIES(
+        "storage_resource" = "test_modify_partition_table_use_resource_diff",
+        "cooldown_datetime" = "$cooldownTime"
+        );
+    """
+    sql """ALTER STORAGE POLICY created_create_table_partition_alter_policy_diff PROPERTIES("cooldown_datetime" = "$cooldownTime")"""
+    assertEquals(storage_exist.call("created_create_table_partition_alter_policy_diff"), true)
+
+    def partitionsAfterSetPolicy = sql_return_maparray """
+    show partitions from create_table_partition
+    """
+    for (def par in partitionsAfterSetPolicy) {
+        assertTrue(par.RemoteStoragePolicy == "created_create_table_partition_alter_policy")
+    }
+
+    test {
+        sql """
+        ALTER TABLE create_table_partition MODIFY PARTITION (*) SET("storage_policy"="created_create_table_partition_alter_policy_diff");
+        """
+        exception "currently do not support change origin storage policy to another one with different resource"
+    }
+
+    def partitionsAfterFailedAlter = sql_return_maparray """
+    show partitions from create_table_partition
+    """
+    for (def par in partitionsAfterFailedAlter) {
+        assertTrue(par.RemoteStoragePolicy == "created_create_table_partition_alter_policy")
+    }
+
+    def alter_table_partition_same_resource_result = try_sql """
+        ALTER TABLE create_table_partition MODIFY PARTITION (*) SET("storage_policy"="tmp2");
+    """
+    assertEquals(alter_table_partition_same_resource_result.size(), 1);
+
+    def partitionsAfterSameResourceAlter = sql_return_maparray """
+    show partitions from create_table_partition
+    """
+    for (def par in partitionsAfterSameResourceAlter) {
+        assertTrue(par.RemoteStoragePolicy == "tmp2")
+    }
+
+    sql """
+    CREATE TABLE create_table_partion_use_created_policy_test
+    (
+    k1 DATE,
+    k2 INT,
+    V1 VARCHAR(2048) REPLACE
+    ) PARTITION BY RANGE (k1) (
+    PARTITION p1 VALUES LESS THAN ("2022-01-01") ("storage_policy" = "tmp2" ,"replication_num"="1"),
+    PARTITION p2 VALUES LESS THAN ("2022-02-01") ("storage_policy" = "tmp2" ,"replication_num"="1")
+    ) DISTRIBUTED BY HASH(k2) BUCKETS 1 
+    PROPERTIES (
+    "replication_allocation" = "tag.location.default: 1",
+    "storage_policy" = "created_create_table_partition_alter_policy"
+    );
+    """
+
+    // Test that the partition's specified policy would be covered by the table's policy
+    def partitions = sql_return_maparray """
+    show partitions from create_table_partion_use_created_policy_test
+    """
+
+    for (def par in partitions) {
+        assertTrue(par.RemoteStoragePolicy == "created_create_table_partition_alter_policy")
+    }
+
     sql """
     DROP TABLE IF EXISTS create_table_partition;
+    """
+    sql """
+    DROP TABLE IF EXISTS create_table_partion_use_created_policy_test;
     """
     sql """
     DROP STORAGE POLICY created_create_table_partition_alter_policy
     """
     sql """
+    DROP STORAGE POLICY created_create_table_partition_alter_policy_diff
+    """
+    sql """
+    DROP STORAGE POLICY tmp2
+    """
+    sql """
     DROP RESOURCE test_modify_partition_table_use_resource
+    """
+    sql """
+    DROP RESOURCE test_modify_partition_table_use_resource_diff
     """
 }

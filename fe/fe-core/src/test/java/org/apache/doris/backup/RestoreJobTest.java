@@ -17,43 +17,56 @@
 
 package org.apache.doris.backup;
 
-import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
+import org.apache.doris.catalog.AggStateType;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MarkedCountDownLatch;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import mockit.Delegate;
-import mockit.Expectations;
-import mockit.Injectable;
-import mockit.Mock;
-import mockit.MockUp;
-import mockit.Mocked;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Adler32;
@@ -71,14 +84,15 @@ public class RestoreJobTest {
 
     private long repoId = 20000;
 
-    @Mocked
-    private Env env;
-    @Mocked
-    private InternalCatalog catalog;
+    private Env env = Mockito.mock(Env.class);
+    private InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
 
     private MockBackupHandler backupHandler;
 
     private MockRepositoryMgr repoMgr;
+
+    public RestoreJobTest() throws UserException {
+    }
 
     // Thread is not mockable in Jmockit, use subclass instead
     private final class MockBackupHandler extends BackupHandler {
@@ -104,18 +118,19 @@ public class RestoreJobTest {
         }
     }
 
-    @Mocked
-    private EditLog editLog;
-    @Mocked
-    private SystemInfoService systemInfoService;
+    private EditLog editLog = Mockito.mock(EditLog.class);
+    private SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
 
-    @Injectable
-    private Repository repo = new Repository(repoId, "repo", false, "bos://my_repo",
-            FileSystemFactory.get("broker", StorageBackend.StorageType.BROKER, Maps.newHashMap()));
+    private Repository repo = Mockito.spy(new Repository(repoId, "repo", false, "bos://my_repo",
+            StorageAdapter.ofBroker("broker", Maps.newHashMap())));
 
     private BackupMeta backupMeta;
 
-    @Before
+    private MockedStatic<Env> mockedEnvStatic;
+    @SuppressWarnings("rawtypes")
+    private MockedConstruction<MarkedCountDownLatch> mockedMarkedCountDownLatch;
+
+    @BeforeEach
     public void setUp() throws Exception {
         db = CatalogMocker.mockDb();
         backupHandler = new MockBackupHandler(env);
@@ -123,88 +138,46 @@ public class RestoreJobTest {
 
         Deencapsulation.setField(env, "backupHandler", backupHandler);
 
-        new Expectations() {
-            {
-                env.getInternalCatalog();
-                minTimes = 0;
-                result = catalog;
+        mockedEnvStatic = Mockito.mockStatic(Env.class);
+        mockedEnvStatic.when(Env::getCurrentEnvJournalVersion).thenReturn(FeConstants.meta_version);
+        mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfoService);
 
-                catalog.getDbNullable(anyLong);
-                minTimes = 0;
-                result = db;
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
+        Mockito.when(env.getNextId()).thenAnswer(inv -> id.getAndIncrement());
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
 
-                Env.getCurrentEnvJournalVersion();
-                minTimes = 0;
-                result = FeConstants.meta_version;
+        Mockito.doAnswer(inv -> {
+            List<Long> beIds = Lists.newArrayList();
+            beIds.add(CatalogMocker.BACKEND1_ID);
+            beIds.add(CatalogMocker.BACKEND2_ID);
+            beIds.add(CatalogMocker.BACKEND3_ID);
+            return beIds;
+        }).when(systemInfoService).selectBackendIdsForReplicaCreation(
+                Mockito.any(ReplicaAllocation.class),
+                Mockito.anyMap(),
+                Mockito.any(TStorageMedium.class),
+                Mockito.eq(false),
+                Mockito.eq(true));
 
-                env.getNextId();
-                minTimes = 0;
-                result = id.getAndIncrement();
+        Mockito.doAnswer(inv -> {
+            BackupJob job = inv.getArgument(0);
+            System.out.println("log backup job: " + job);
+            return null;
+        }).when(editLog).logBackupJob(Mockito.any(BackupJob.class));
 
-                env.getEditLog();
-                minTimes = 0;
-                result = editLog;
+        Mockito.doReturn(Status.OK).when(repo).upload(Mockito.anyString(), Mockito.anyString());
+        Mockito.doAnswer(inv -> {
+            List<BackupMeta> metas = inv.getArgument(1);
+            metas.add(backupMeta);
+            return Status.OK;
+        }).when(repo).getSnapshotMetaFile(Mockito.eq(label), Mockito.anyList(), Mockito.eq(-1));
 
-                Env.getCurrentSystemInfo();
-                minTimes = 0;
-                result = systemInfoService;
-            }
-        };
-
-        new Expectations() {
-            {
-                systemInfoService.selectBackendIdsForReplicaCreation((ReplicaAllocation) any, (TStorageMedium) any,
-                        false, true);
-                minTimes = 0;
-                result = new Delegate() {
-                    public synchronized List<Long> selectBackendIdsForReplicaCreation(
-                            ReplicaAllocation replicaAlloc, String clusterName, TStorageMedium medium) {
-                        List<Long> beIds = Lists.newArrayList();
-                        beIds.add(CatalogMocker.BACKEND1_ID);
-                        beIds.add(CatalogMocker.BACKEND2_ID);
-                        beIds.add(CatalogMocker.BACKEND3_ID);
-                        return beIds;
-                    }
-                };
-            }
-        };
-
-        new Expectations() {
-            {
-                editLog.logBackupJob((BackupJob) any);
-                minTimes = 0;
-                result = new Delegate() {
-                    public void logBackupJob(BackupJob job) {
-                        System.out.println("log backup job: " + job);
-                    }
-                };
-            }
-        };
-
-        new Expectations() {
-            {
-                repo.upload(anyString, anyString);
-                result = Status.OK;
-                minTimes = 0;
-
-                List<BackupMeta> backupMetas = Lists.newArrayList();
-                repo.getSnapshotMetaFile(label, backupMetas, -1);
-                minTimes = 0;
-                result = new Delegate() {
-                    public Status getSnapshotMetaFile(String label, List<BackupMeta> backupMetas) {
-                        backupMetas.add(backupMeta);
-                        return Status.OK;
-                    }
-                };
-            }
-        };
-
-        new MockUp<MarkedCountDownLatch>() {
-            @Mock
-            boolean await(long timeout, TimeUnit unit) {
-                return true;
-            }
-        };
+        mockedMarkedCountDownLatch = Mockito.mockConstruction(MarkedCountDownLatch.class,
+                Mockito.withSettings().defaultAnswer(Mockito.CALLS_REAL_METHODS),
+                (mock, context) -> {
+                    Mockito.doReturn(true).when(mock).await(Mockito.anyLong(), Mockito.any(TimeUnit.class));
+                });
 
         // gen BackupJobInfo
         jobInfo = new BackupJobInfo();
@@ -232,7 +205,7 @@ public class RestoreJobTest {
 
                 for (Tablet tablet : index.getTablets()) {
                     List<String> files = Lists.newArrayList(tablet.getId() + ".dat",
-                            tablet.getId() + ".idx",  tablet.getId() + ".hdr");
+                            tablet.getId() + ".idx", tablet.getId() + ".hdr");
                     BackupTabletInfo tabletInfo = new BackupTabletInfo(tablet.getId(), files);
                     idxInfo.sortedTabletInfoList.add(tabletInfo);
                 }
@@ -240,15 +213,48 @@ public class RestoreJobTest {
         }
 
         // drop this table, cause we want to try restoring this table
-        db.dropTable(expectedRestoreTbl.getName());
+        db.unregisterTable(expectedRestoreTbl.getName());
 
         job = new RestoreJob(label, "2018-01-01 01:01:01", db.getId(), db.getFullName(), jobInfo, false,
-                new ReplicaAllocation((short) 3), 100000, -1, false, false, false, env, repo.getId());
+                new ReplicaAllocation((short) 3), 100000, -1, false, false, false, false, false, false, false, false,
+                env, repo.getId());
 
         List<Table> tbls = Lists.newArrayList();
         List<Resource> resources = Lists.newArrayList();
         tbls.add(expectedRestoreTbl);
         backupMeta = new BackupMeta(tbls, resources);
+    }
+
+    @AfterEach
+    public void tearDown() {
+        if (mockedEnvStatic != null) {
+            mockedEnvStatic.close();
+        }
+        if (mockedMarkedCountDownLatch != null) {
+            mockedMarkedCountDownLatch.close();
+        }
+    }
+
+    @Test
+    public void testRestoreAggStateSignatures() {
+        mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
+        Mockito.when(env.getFunctionRegistry()).thenReturn(new FunctionRegistry());
+        OlapTable legacy = tableWithStateInRollup(10L, null);
+        OlapTable narrow = tableWithStateInRollup(20L, ScalarType.createDecimalV3Type(38, 2));
+        OlapTable wide = tableWithStateInRollup(30L, ScalarType.createDecimalV3Type(76, 2));
+        Assertions.assertEquals(RestoreJob.aggStateSignatures(legacy), RestoreJob.aggStateSignatures(narrow));
+        Assertions.assertNotEquals(RestoreJob.aggStateSignatures(legacy), RestoreJob.aggStateSignatures(wide));
+        Assertions.assertNotEquals(RestoreJob.aggStateSignatures(narrow), RestoreJob.aggStateSignatures(wide));
+    }
+
+    private OlapTable tableWithStateInRollup(long rollupId, Type resultType) {
+        AggStateType state = new AggStateType("sum", true, Lists.newArrayList(ScalarType.createDecimalV3Type(18, 2)),
+                Lists.newArrayList(false), resultType);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getIndexNameToId()).thenReturn(Map.of("base", 1L, "rollup", rollupId));
+        Mockito.when(table.getSchemaByIndexId(1L, true)).thenReturn(Lists.newArrayList(new Column("k", Type.INT)));
+        Mockito.when(table.getSchemaByIndexId(rollupId, true)).thenReturn(Lists.newArrayList(new Column("s", state)));
+        return table;
     }
 
     @Test
@@ -272,4 +278,85 @@ public class RestoreJobTest {
         System.out.println("tbl signature: " + tbl.getSignature(BackupHandler.SIGNATURE_VERSION, partNames));
     }
 
+    @Test
+    public void testSerialization() throws IOException, AnalysisException {
+        // 1. Write objects to file
+        final Path path = Files.createTempFile("restoreJob", "tmp");
+        DataOutputStream out = new DataOutputStream(Files.newOutputStream(path));
+
+        job.write(out);
+        out.flush();
+        out.close();
+
+        // 2. Read objects from file
+        DataInputStream in = new DataInputStream(Files.newInputStream(path));
+
+        RestoreJob job2 = RestoreJob.read(in);
+
+        Assertions.assertEquals(job.getJobId(), job2.getJobId());
+        Assertions.assertEquals(job.getDbId(), job2.getDbId());
+        Assertions.assertEquals(job.getCreateTime(), job2.getCreateTime());
+        Assertions.assertEquals(job.getType(), job2.getType());
+
+        // 3. delete files
+        in.close();
+        Files.delete(path);
+    }
+
+    @Test
+    public void testResetPartitionVisibleAndNextVersionForRestore() throws Exception {
+        long visibleVersion = 1234;
+        long remotePartId = 123;
+        String partName = "p20240723";
+        MaterializedIndex index = new MaterializedIndex();
+        Partition remotePart = new Partition(remotePartId, partName, index, new HashDistributionInfo());
+        remotePart.setVisibleVersionAndTime(visibleVersion, 0);
+        remotePart.setNextVersion(visibleVersion + 10);
+
+        OlapTable localTbl = new OlapTable();
+        localTbl.setPartitionInfo(new PartitionInfo(PartitionType.RANGE));
+        OlapTable remoteTbl = new OlapTable();
+        remoteTbl.addPartition(remotePart);
+        remoteTbl.setPartitionInfo(new PartitionInfo(PartitionType.RANGE));
+
+        ReplicaAllocation alloc = new ReplicaAllocation();
+        job.resetPartitionForRestore(localTbl, remoteTbl, partName, alloc);
+
+        Partition localPart = remoteTbl.getPartition(partName);
+        Assertions.assertEquals(localPart.getVisibleVersion(), visibleVersion);
+        Assertions.assertEquals(localPart.getNextVersion(), visibleVersion + 1);
+    }
+
+    @Test
+    public void testNonAtomicForceReplaceNormalizedOnReplay() throws Exception {
+        RestoreJob nonAtomicJob = new RestoreJob(label, "2018-01-01 01:01:01", db.getId(), db.getFullName(),
+                jobInfo, false, new ReplicaAllocation((short) 3), 100000, -1, false, false, false, false,
+                false, false, false /* isAtomicRestore */, true /* isForceReplace */, env, 20000L);
+        Assertions.assertFalse(nonAtomicJob.isForceReplace);
+
+        Path path = Files.createTempFile("restoreJobForceReplace", "tmp");
+        try {
+            try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+                nonAtomicJob.write(out);
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+                RestoreJob replayed = RestoreJob.read(in);
+                Assertions.assertFalse(replayed.isAtomicRestore);
+                Assertions.assertFalse(replayed.isForceReplace);
+            }
+
+            // Legacy job persisted before normalization with raw force_replace=true and atomic_restore=false.
+            nonAtomicJob.properties.put("force_replace", "true");
+            try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+                nonAtomicJob.write(out);
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+                RestoreJob replayedLegacy = RestoreJob.read(in);
+                Assertions.assertFalse(replayedLegacy.isAtomicRestore);
+                Assertions.assertFalse(replayedLegacy.isForceReplace);
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
 }

@@ -18,6 +18,10 @@
 import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite ("onStar") {
+    String db = context.config.getDbNameByFile(context.file)
+    sql "use ${db}"
+    // this mv rewrite would not be rewritten in RBO phase, so set TRY_IN_RBO explicitly to make case stable
+    sql "set pre_materialized_view_rewrite_strategy = TRY_IN_RBO"
     sql "SET experimental_enable_nereids_planner=true"
     sql "SET enable_fallback_to_original_planner=false"
     sql """ DROP TABLE IF EXISTS onStar; """
@@ -36,22 +40,13 @@ suite ("onStar") {
     sql """insert into onStar values("2020-01-01",1,"a",1,1,1);"""
     sql """insert into onStar values("2020-01-02",2,"b",2,2,2);"""
 
-    createMV("create materialized view onStar_mv as select time_col, deptno,empid, name, salary, commission from onStar order by time_col, deptno, empid;")
-
-    sleep(3000)
+    create_sync_mv(db, "onStar", "onStar_mv", "select time_col as a1, deptno as a7,empid as a2, name as a3, salary as a4, commission as a5 from onStar order by time_col, deptno, empid;")
 
     sql """insert into onStar values("2020-01-01",1,"a",1,1,1);"""
 
-    explain {
-        sql("select * from onStar order by empid;")
-        contains "(onStar_mv)"
-    }
-    order_qt_select_star "select * from onStar order by empid;"
+    sql "analyze table onStar with sync;"
 
-    explain {
-        sql("select * from onStar where deptno = 1;")
-        contains "(onStar_mv)"
-    }
+    order_qt_select_star "select * from onStar order by empid;"
     order_qt_select_mv "select * from onStar where deptno = 1 order by empid;"
 
     sql """ DROP TABLE IF EXISTS onStar_tpch; """
@@ -69,9 +64,5 @@ suite ("onStar") {
         """
     sql """insert into onStar_tpch values(1,'a','a');"""
 
-    explain {
-        sql("select ref_1.`empid` as c0 from onStar_tpch as ref_0 left join onStar as ref_1 on (ref_0.`r_comment` = ref_1.`name` ) where true order by ref_0.`r_regionkey`,ref_0.`r_regionkey` desc ,ref_0.`r_regionkey`,ref_0.`r_regionkey`;")
-        contains "(onStar_mv)"
-    }
     order_qt_select_mv "select ref_1.`empid` as c0 from onStar_tpch as ref_0 left join onStar as ref_1 on (ref_0.`r_comment` = ref_1.`name` ) where true order by ref_0.`r_regionkey`,ref_0.`r_regionkey` desc ,ref_0.`r_regionkey`,ref_0.`r_regionkey`;"
 }

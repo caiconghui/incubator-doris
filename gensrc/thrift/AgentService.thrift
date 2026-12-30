@@ -42,22 +42,93 @@ struct TTabletSchema {
     14: optional i32 version_col_idx = -1
     15: optional bool is_dynamic_schema = false // deprecated
     16: optional bool store_row_column = false
-    17: optional bool enable_single_replica_compaction = false
+    // 17: deprecated enable_single_replica_compaction
     18: optional bool skip_write_index_on_load = false
+    19: optional list<i32> cluster_key_uids
+    // col unique id for row store column
+    20: optional list<i32> row_store_col_cids
+    21: optional i64 row_store_page_size = 16384
+    22: optional bool variant_enable_flatten_nested = false
+    23: optional i64 storage_page_size = 65536
+    24: optional i64 storage_dict_page_size = 262144
+    25: optional list<Types.TColumnGroup> seq_map
+    26: optional i32 commit_tso_col_idx = -1
+    27: optional i32 row_lsn_col_idx = -1
+    31: optional i32 ttl_col_idx = -1
+    32: optional i64 row_ttl_duration_us = -1
+    // Fixed UTC offset for temporal row TTL in [-43200, 50400].
+    // UTC, direct expiration and non-TTL schemas use 0.
+    33: optional i32 row_ttl_time_zone_offset_seconds = 0
+    34: optional bool variant_escape_dots_in_keys
 }
 
 // this enum stands for different storage format in src_backends
 // V1 for Segment-V1
 // V2 for Segment-V2
 enum TStorageFormat {
-    DEFAULT,
-    V1,
-    V2
+    DEFAULT = 0,
+    V1 = 1,
+    V2 = 2,
+    // V3 stands externalized column meta (CMO)
+    V3 = 3
+}
+
+enum TEncryptionAlgorithm {
+    PLAINTEXT = 0,
+    AES256 = 1,
+    SM4 = 2
 }
 
 enum TTabletType {
     TABLET_TYPE_DISK = 0,
     TABLET_TYPE_MEMORY = 1
+}
+
+enum TTabletRole {
+    TABLET_ROLE_DATA = 0,
+    // ATTN(changelog-rename): formerly "TABLET_ROLE_ROW_BINLOG"
+    TABLET_ROLE_CHANGELOG = 1
+}
+
+enum TObjStorageType {
+    UNKNOWN = 0,
+    AWS = 1,
+    AZURE = 2,
+    BOS = 3,
+    COS = 4,
+    OBS = 5,
+    OSS = 6,
+    GCP = 7,
+    TOS = 8
+}
+
+enum TCredProviderType {
+    // used for creating different credentials provider when creating s3client
+    DEFAULT = 0,  // DefaultAWSCredentialsProviderChain
+    SIMPLE = 1,  // SimpleAWSCredentialsProvider, corresponding to (ak, sk)
+    INSTANCE_PROFILE = 2,  // InstanceProfileCredentialsProvider
+    ENV = 3,  // EnvironmentAWSCredentialsProvider
+    SYSTEM_PROPERTIES = 4,  // SystemPropertiesCredentialsProvider
+    WEB_IDENTITY = 5,  // STSAssumeRoleWebIdentityCredentialsProvider
+    CONTAINER = 6,  // GeneralHTTPCredentialsProvider, for ECS task roles and EKS Pod Identity
+    ANONYMOUS = 7  // AnonymousAWSCredentialsProvider
+}
+
+enum TGcpCredentialProviderType {
+    DEFAULT = 0,
+    COMPUTE_ENGINE = 1
+}
+
+struct TGcpCredential {
+    1: optional TGcpCredentialProviderType credential_provider_type
+    2: optional string impersonation_service_account
+}
+
+// Keep this struct aligned with ObjectStoreCredentialPB. Append new fields with
+// new IDs; validation rejects multiple provider credentials and ensures the
+// selected credential matches TS3StorageParam.provider.
+struct TCredential {
+    1: optional TGcpCredential gcp_credential
 }
 
 struct TS3StorageParam {
@@ -71,6 +142,13 @@ struct TS3StorageParam {
     8: optional string root_path
     9: optional string bucket
     10: optional bool use_path_style = false
+    11: optional string token
+    12: optional TObjStorageType provider
+
+    13: optional TCredProviderType cred_provider_type
+    14: optional string role_arn  // aws assumed role's arn
+    15: optional string external_id  // aws assumed role's external_id if configure
+    16: optional TCredential credential
 }
 
 struct TStoragePolicy {
@@ -87,6 +165,7 @@ struct TStorageResource {
     2: optional string name
     3: optional i64 version // alter version
     4: optional TS3StorageParam s3_storage_param
+    5: optional PlanNodes.THdfsParams hdfs_storage_param
     // more storage resource type
 }
 
@@ -94,6 +173,33 @@ struct TPushStoragePolicyReq {
     1: optional list<TStoragePolicy> storage_policy
     2: optional list<TStorageResource> resource
     3: optional list<i64> dropped_storage_policy
+}
+
+enum TIndexPolicyType {
+    ANALYZER,
+    TOKENIZER,
+    TOKEN_FILTER,
+    CHAR_FILTER,
+    NORMALIZER
+}
+
+struct TIndexPolicy {
+    1: optional i64 id
+    2: optional string name
+    3: optional TIndexPolicyType type
+    4: optional map<string, string> properties
+}
+
+struct TPushIndexPolicyReq {
+    1: optional list<TIndexPolicy> index_policys
+    2: optional list<i64> dropped_index_policys
+}
+
+struct TCleanTrashReq {}
+
+struct TCleanUDFCacheReq {
+    1: optional string function_signature //function_name(arg_type)
+    2: optional i64 function_id // function id for cleaning cached library files
 }
 
 enum TCompressionType {
@@ -108,12 +214,35 @@ enum TCompressionType {
     LZ4HC = 8
 }
 
+// Enumerates the storage formats for inverted indexes in src_backends.
+// This enum is used to distinguish between different organizational methods
+// of inverted index data, affecting how the index is stored and accessed.
+enum TInvertedIndexStorageFormat {
+    DEFAULT = 0, // Default format, unspecified storage method.
+    V1 = 1,      // Index per idx: Each index is stored separately based on its identifier.
+    V2 = 2       // Segment id per idx: Indexes are organized based on segment identifiers, grouping indexes by their associated segment.
+}
+
+enum TBinlogFormat {
+    STATEMENT_AND_SNAPSHOT = 0,
+    // ATTN(changelog-rename): formerly "ROW"
+    CHANGELOG = 1
+}
 
 struct TBinlogConfig {
     1: optional bool enable;
     2: optional i64 ttl_seconds;
     3: optional i64 max_bytes;
     4: optional i64 max_history_nums;
+    5: optional TBinlogFormat binlog_format;
+    6: optional bool need_historical_value;
+    // Monotonic FE-journaled generation; reject delayed changelog retention updates.
+    7: optional i64 config_version;
+}
+
+struct TRowTtlConfig {
+    1: optional i64 duration_us = -1
+    2: optional i64 config_version = 0
 }
 
 struct TCreateTabletReq {
@@ -145,8 +274,20 @@ struct TCreateTabletReq {
     21: optional TBinlogConfig binlog_config
     22: optional string compaction_policy = "size_based"
     23: optional i64 time_series_compaction_goal_size_mbytes = 1024
-    24: optional i64 time_series_compaction_file_count_threshold = 2000
+    24: optional i64 time_series_compaction_file_count_threshold = 1000
     25: optional i64 time_series_compaction_time_threshold_seconds = 3600
+    26: optional i64 time_series_compaction_empty_rowsets_threshold = 5
+    27: optional i64 time_series_compaction_level_threshold = 1
+    28: optional TInvertedIndexStorageFormat inverted_index_storage_format = TInvertedIndexStorageFormat.DEFAULT // Deprecated
+    29: optional Types.TInvertedIndexFileStorageFormat inverted_index_file_storage_format = Types.TInvertedIndexFileStorageFormat.V2
+    30: optional TEncryptionAlgorithm tde_algorithm
+    31: optional i32 vertical_compaction_num_columns_per_group = 5
+    32: optional TTabletRole tablet_role = TTabletRole.TABLET_ROLE_DATA
+    33: optional TRowTtlConfig row_ttl_config
+
+    // For cloud
+    1000: optional bool is_in_memory = false
+    1001: optional bool is_persistent = false
 }
 
 struct TDropTabletReq {
@@ -189,6 +330,13 @@ struct TAlterTabletReqV2 {
     9: optional Descriptors.TDescriptorTable desc_tbl
     10: optional list<Descriptors.TColumn> columns
     11: optional i32 be_exec_version = 0
+    12: optional PaloInternalService.TQueryGlobals query_globals
+    13: optional PaloInternalService.TQueryOptions query_options
+
+    // For cloud
+    1000: optional i64 job_id
+    1001: optional i64 expiration
+    1002: optional string storage_vault_id
 }
 
 struct TAlterInvertedIndexReq {
@@ -202,6 +350,7 @@ struct TAlterInvertedIndexReq {
     8: optional list<Descriptors.TColumn> columns
     9: optional i64 job_id
     10: optional i64 expiration
+    11: optional i32 schema_version
 }
 
 struct TTabletGcBinlogInfo {
@@ -247,6 +396,9 @@ struct TPushReq {
     14: optional PlanNodes.TBrokerScanRange broker_scan_range
     15: optional Descriptors.TDescriptorTable desc_tbl
     16: optional list<Descriptors.TColumn> columns_desc
+    17: optional string storage_vault_id
+    18: optional i32 schema_version
+    19: optional list<Descriptors.TOlapTableIndex> index_list;
 }
 
 struct TCloneReq {
@@ -255,13 +407,15 @@ struct TCloneReq {
     3: required list<Types.TBackend> src_backends
     4: optional Types.TStorageMedium storage_medium
     // these are visible version(hash) actually
-    5: optional Types.TVersion committed_version
+    5: optional Types.TVersion version
     6: optional Types.TVersionHash committed_version_hash // Deprecated
     7: optional i32 task_version;
     8: optional i64 src_path_hash;
     9: optional i64 dest_path_hash;
     10: optional i32 timeout_s;
     11: optional Types.TReplicaId replica_id = 0
+    12: optional i64 partition_id
+    13: optional i64 table_id = -1
 }
 
 struct TCompactionReq {
@@ -321,6 +475,7 @@ struct TDownloadReq {
     5: optional Types.TStorageBackendType storage_backend = Types.TStorageBackendType.BROKER
     6: optional string location // root path
     7: optional list<TRemoteTabletSnapshot> remote_tablet_snapshots
+    8: optional string vault_id // for cloud restore
 }
 
 struct TSnapshotRequest {
@@ -339,10 +494,14 @@ struct TSnapshotRequest {
     11: optional Types.TVersion start_version
     12: optional Types.TVersion end_version
     13: optional bool is_copy_binlog
+    14: optional Types.TTabletId ref_tablet_id
 }
 
 struct TReleaseSnapshotRequest {
     1: required string snapshot_path
+    2: optional Types.TTabletId tablet_id
+    // indicates the job is completed or cancelled
+    3: optional bool is_job_completed
 }
 
 struct TClearRemoteFileReq {
@@ -354,6 +513,7 @@ struct TPartitionVersionInfo {
     1: required Types.TPartitionId partition_id
     2: required Types.TVersion version
     3: required Types.TVersionHash version_hash // Deprecated
+    4: optional i64 commit_tso = -1
 }
 
 struct TMoveDirReq {
@@ -365,7 +525,7 @@ struct TMoveDirReq {
 }
 
 enum TAgentServiceVersion {
-    V1
+    V1 = 0
 }
 
 struct TPublishVersionRequest {
@@ -373,6 +533,30 @@ struct TPublishVersionRequest {
     2: required list<TPartitionVersionInfo> partition_version_infos
     // strict mode means BE will check tablet missing version
     3: optional bool strict_mode = false
+    // for delta rows statistics to exclude rollup tablets
+    4: optional set<Types.TTabletId> base_tablet_ids
+    // Snapshots from this write transaction, keyed by each entry's source index.
+    5: optional list<Descriptors.TChangelogIndexWriteSnapshot> changelog_column_mappings
+}
+
+struct TVisibleVersionReq {
+    1: optional map<Types.TPartitionId, Types.TVersion> partition_version
+}
+
+struct TCalcDeleteBitmapPartitionInfo {
+    1: required Types.TPartitionId partition_id
+    2: required Types.TVersion version
+    3: required list<Types.TTabletId> tablet_ids
+    4: optional list<i64> base_compaction_cnts
+    5: optional list<i64> cumulative_compaction_cnts
+    6: optional list<i64> cumulative_points
+    7: optional list<i64> sub_txn_ids
+    8: optional list<i64> tablet_states
+}
+
+struct TCalcDeleteBitmapRequest {
+    1: required Types.TTransactionId transaction_id
+    2: required list<TCalcDeleteBitmapPartitionInfo> partitions;
 }
 
 struct TClearAlterTaskRequest {
@@ -393,9 +577,9 @@ struct TRecoverTabletReq {
 }
 
 enum TTabletMetaType {
-    PARTITIONID,
-    INMEMORY,
-    BINLOG_CONFIG
+    PARTITIONID = 0,
+    INMEMORY = 1,
+    BINLOG_CONFIG = 2
 }
 
 struct TTabletMetaInfo {
@@ -412,6 +596,13 @@ struct TTabletMetaInfo {
     11: optional i64 time_series_compaction_goal_size_mbytes
     12: optional i64 time_series_compaction_file_count_threshold
     13: optional i64 time_series_compaction_time_threshold_seconds
+    // 14: deprecated enable_single_replica_compaction
+    15: optional bool skip_write_index_on_load
+    16: optional bool disable_auto_compaction
+    17: optional i64 time_series_compaction_empty_rowsets_threshold
+    18: optional i64 time_series_compaction_level_threshold
+    19: optional i32 vertical_compaction_num_columns_per_group
+    20: optional TRowTtlConfig row_ttl_config
 }
 
 struct TUpdateTabletMetaInfoReq {
@@ -433,6 +624,14 @@ struct TCooldownConf {
 
 struct TPushCooldownConfReq {
     1: required list<TCooldownConf> cooldown_confs
+}
+
+// Request to make temporary cloud rowsets visible
+struct TMakeCloudTmpRsVisibleRequest {
+    1: required i64 txn_id
+    2: required list<Types.TTabletId> tablet_ids // tablets on this BE involved in the transaction
+    3: required map<Types.TPartitionId, Types.TVersion> partition_version_map
+    4: optional i64 version_update_time_ms
 }
 
 struct TAgentTaskRequest {
@@ -470,6 +669,14 @@ struct TAgentTaskRequest {
     31: optional TPushStoragePolicyReq push_storage_policy_req
     32: optional TAlterInvertedIndexReq alter_inverted_index_req
     33: optional TGcBinlogReq gc_binlog_req
+    34: optional TCleanTrashReq clean_trash_req
+    35: optional TVisibleVersionReq visible_version_req
+    36: optional TCleanUDFCacheReq clean_udf_cache_req
+    37: optional TPushIndexPolicyReq push_index_policy_req
+
+    // For cloud
+    1000: optional TCalcDeleteBitmapRequest calc_delete_bitmap_req
+    1001: optional TMakeCloudTmpRsVisibleRequest make_cloud_tmp_rs_visible_req
 }
 
 struct TAgentResult {
@@ -489,7 +696,7 @@ struct TTopicItem {
 }
 
 enum TTopicType {
-    RESOURCE
+    RESOURCE = 0
 }
 
 struct TTopicUpdate {
@@ -502,4 +709,3 @@ struct TAgentPublishRequest {
     1: required TAgentServiceVersion protocol_version
     2: required list<TTopicUpdate> updates
 }
-

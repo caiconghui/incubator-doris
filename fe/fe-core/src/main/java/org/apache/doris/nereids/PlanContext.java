@@ -17,12 +17,15 @@
 
 package org.apache.doris.nereids;
 
+import org.apache.doris.nereids.cost.CostWeight;
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.properties.DistributionSpecReplicated;
+import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.model.Statistics;
 
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -32,57 +35,82 @@ import java.util.List;
  * Inspired by GPORCA-CExpressionHandle.
  */
 public class PlanContext {
-
-    private List<Statistics> childrenStats = new ArrayList<>();
-    private Statistics planStats;
-    private final int arity;
-    private boolean isBroadcastJoin = false;
+    private final ConnectContext connectContext;
+    private final GroupExpression groupExpression;
+    private final boolean isBroadcastJoin;
+    private boolean isBucketedAggFusion = false;
+    private final CostWeight costWeight;
 
     /**
      * Constructor for PlanContext.
      */
-    public PlanContext(GroupExpression groupExpression) {
-        this.arity = groupExpression.arity();
-        if (groupExpression.getOwnerGroup() == null) {
-            return;
-        }
-        planStats = groupExpression.getOwnerGroup().getStatistics();
-        childrenStats = new ArrayList<>(groupExpression.arity());
-        for (int i = 0; i < groupExpression.arity(); i++) {
-            childrenStats.add(groupExpression.childStatistics(i));
+    public PlanContext(ConnectContext connectContext, GroupExpression groupExpression,
+            List<PhysicalProperties> childrenProperties) {
+        this(connectContext, groupExpression, childrenProperties, null);
+    }
+
+    /** Constructor for cost calculation with the statement-scoped weight snapshot. */
+    public PlanContext(ConnectContext connectContext, GroupExpression groupExpression,
+            List<PhysicalProperties> childrenProperties, CostWeight costWeight) {
+        this.connectContext = connectContext;
+        this.groupExpression = groupExpression;
+        this.costWeight = costWeight;
+        if (childrenProperties.size() >= 2
+                && childrenProperties.get(1).getDistributionSpec() instanceof DistributionSpecReplicated) {
+            isBroadcastJoin = true;
+        } else {
+            isBroadcastJoin = false;
         }
     }
 
-    public PlanContext(Statistics planStats, Statistics... childrenStats) {
-        this.planStats = planStats;
-        this.childrenStats = Arrays.asList(childrenStats);
-        this.arity = this.childrenStats.size();
+    public SessionVariable getSessionVariable() {
+        return connectContext.getSessionVariable();
     }
 
-    public void setBroadcastJoin() {
-        isBroadcastJoin = true;
+    public CostWeight getCostWeight() {
+        return costWeight;
     }
 
     public boolean isBroadcastJoin() {
         return isBroadcastJoin;
     }
 
+    public void setBucketedAggFusion() {
+        isBucketedAggFusion = true;
+    }
+
+    public boolean isBucketedAggFusion() {
+        return isBucketedAggFusion;
+    }
+
     public int arity() {
-        return arity;
+        return groupExpression.arity();
     }
 
     public Statistics getStatisticsWithCheck() {
-        return planStats;
+        return groupExpression.getOwnerGroup().getStatistics();
+    }
+
+    public boolean isStatsReliable() {
+        return groupExpression.getOwnerGroup().isStatsReliable();
     }
 
     /**
      * Get child statistics.
      */
     public Statistics getChildStatistics(int index) {
-        return childrenStats.get(index);
+        return groupExpression.childStatistics(index);
     }
 
-    public List<Statistics> getChildrenStatistics() {
-        return childrenStats;
+    public StatementContext getStatementContext() {
+        return connectContext.getStatementContext();
+    }
+
+    public ConnectContext getConnectContext() {
+        return connectContext;
+    }
+
+    public GroupExpression getGroupExpression() {
+        return groupExpression;
     }
 }

@@ -22,6 +22,9 @@ suite("test_index_change_4") {
     def delta_time = 1000
     def alter_res = "null"
     def useTime = 0
+
+    sql "set enable_add_index_for_new_data = true"
+
     def wait_for_build_index_on_partition_finish = { table_name, OpTimeout ->
         for(int t = delta_time; t <= OpTimeout; t += delta_time){
             alter_res = sql """SHOW BUILD INDEX WHERE TableName = "${table_name}";"""
@@ -34,6 +37,7 @@ suite("test_index_change_4") {
                 }
             }
             if (finished_num == expected_finished_num) {
+                sleep(10000)
                 logger.info(table_name + " all build index jobs finished, detail: " + alter_res)
                 break
             }
@@ -42,7 +46,7 @@ suite("test_index_change_4") {
         }
         assertTrue(useTime <= OpTimeout, "wait_for_latest_build_index_on_partition_finish timeout")
     }
-    
+
     def tableName = "test_index_change_4"
 
     sql """ DROP TABLE IF EXISTS ${tableName} """
@@ -64,27 +68,27 @@ suite("test_index_change_4") {
     sql """ INSERT INTO ${tableName} VALUES
          (1, '2017-10-01', 'Beijing China', 10, 1, 'Software Developer')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (2, '2017-10-01', 'Beijing China', 10, 1, 'Communication Engineer')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (3, '2017-10-01', 'Shanghai China', 10, 1, 'electrical engineer')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (4, '2017-10-02', 'Beijing China', 10, 0, 'Both a teacher and a scientist')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (5, '2017-10-02', 'Shenzhen China', 10, 1, 'teacher')
         """
-    
+
     sql """ INSERT INTO ${tableName} VALUES
          (6, '2017-10-03', 'Hongkong China', 10, 1, 'Architectural designer')
         """
-    
+
     qt_select1 """ SELECT * FROM ${tableName} t ORDER BY user_id,date,city,age,sex; """
     qt_select2 """ SELECT * FROM ${tableName} t WHERE city MATCH 'beijing' ORDER BY user_id; """
     qt_select3 """ SELECT * FROM ${tableName} t WHERE city MATCH 'beijing' and sex = 1 ORDER BY user_id; """
@@ -94,12 +98,18 @@ suite("test_index_change_4") {
 
     // drop inverted index idx_user_id, idx_note
     sql """ DROP INDEX idx_user_id ON ${tableName} """
+    wait_for_last_build_index_finish(tableName, timeout)
     sql """ DROP INDEX idx_note ON ${tableName} """
+    wait_for_last_build_index_finish(tableName, timeout)
     // create inverted index idx_city
-    sql """ CREATE INDEX idx_note ON ${tableName}(`note`) USING INVERTED PROPERTIES("parser"="english") """
+    sql """ CREATE INDEX idx_note ON ${tableName}(`note`) using inverted properties("support_phrase" = "true", "parser" = "english", "lower_case" = "true") """
+    wait_for_last_col_change_finish(tableName, timeout)
     // build index
-    sql """ BUILD INDEX idx_note ON ${tableName} """
-    wait_for_build_index_on_partition_finish(tableName, timeout)
+
+    if (!isCloudMode()) {
+        build_index_on_table("idx_note", tableName)
+        wait_for_last_build_index_finish(tableName, timeout)
+    }
 
     def show_result = sql "show index from ${tableName}"
     logger.info("show index from " + tableName + " result: " + show_result)

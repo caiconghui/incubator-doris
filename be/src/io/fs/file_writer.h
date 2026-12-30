@@ -17,54 +17,104 @@
 
 #pragma once
 
+#include <future>
 #include <memory>
 
 #include "common/status.h"
-#include "gutil/macros.h"
+#include "io/cache/file_cache_common.h"
 #include "io/fs/file_reader_writer_fwd.h"
-#include "io/fs/file_system.h"
+#include "io/fs/packed_slice_location.h"
 #include "io/fs/path.h"
 #include "util/slice.h"
 
-namespace doris {
-namespace io {
+namespace doris::io {
+class FileSystem;
+struct FileCacheAllocatorBuilder;
+struct EncryptionInfo;
+
+// Only affects remote file writers
+struct FileWriterOptions {
+    // S3 committer will start multipart uploading all files on BE side,
+    // and then complete multipart upload these files on FE side.
+    // If you do not complete multi parts of a file, the file will not be visible.
+    // So in this way, the atomicity of a single file can be guaranteed. But it still cannot
+    // guarantee the atomicity of multiple files.
+    // Because hive committers have best-effort semantics,
+    // this shortens the inconsistent time window.
+    bool used_by_s3_committer = false;
+    bool write_file_cache = false;
+    bool allow_adaptive_file_cache_write = true;
+    bool is_cold_data = false;
+    bool sync_file_data = true;              // Whether flush data into storage system
+    uint64_t file_cache_expiration_time = 0; // Absolute time, 0 means no TTL
+    uint64_t approximate_bytes_to_write = 0; // Approximate bytes to write, used for file cache
+};
+
+struct AsyncCloseStatusPack {
+    std::promise<Status> promise;
+    std::future<Status> future;
+};
 
 class FileWriter {
 public:
-    FileWriter(Path&& path, FileSystemSPtr fs) : _path(std::move(path)), _fs(fs) {}
+    enum class State : uint8_t {
+        OPENED = 0,
+        ASYNC_CLOSING,
+        CLOSED,
+    };
+    FileWriter() = default;
     virtual ~FileWriter() = default;
 
-    DISALLOW_COPY_AND_ASSIGN(FileWriter);
+    FileWriter(const FileWriter&) = delete;
+    const FileWriter& operator=(const FileWriter&) = delete;
 
     // Normal close. Wait for all data to persist before returning.
-    virtual Status close() = 0;
+    // If there is no data appended, an empty file will be persisted.
+    virtual Status close(bool non_block = false) = 0;
 
-    // Abnormal close and remove this file.
-    virtual Status abort() = 0;
+    // Non-blocking probe for a previous close(true).
+    // OK means close finished successfully. NeedSendAgain means close is still running.
+    // Other errors mean close finished with error or the writer does not support this API.
+    // NOTE: This method consumes the async close result when it is ready. The caller must
+    // use it as the only completion path for that async close; mixing it with close(false)
+    // or another try_finish_close consumer is not supported.
+    virtual Status try_finish_close() {
+        return Status::NotSupported("try_finish_close is not supported");
+    }
+
+    // Persist appended data while keeping the file open for further appends.
+    // WAL writers must allow append during sync. The caller serializes sync calls and close.
+    virtual Status sync() { return Status::NotSupported("sync is not supported"); }
 
     Status append(const Slice& data) { return appendv(&data, 1); }
 
     virtual Status appendv(const Slice* data, size_t data_cnt) = 0;
 
-    virtual Status write_at(size_t offset, const Slice& data) = 0;
+    virtual const Path& path() const = 0;
 
-    // Call this method when there is no more data to write.
-    // FIXME(cyx): Does not seem to be an appropriate interface for file system?
-    virtual Status finalize() = 0;
+    virtual size_t bytes_appended() const = 0;
 
-    const Path& path() const { return _path; }
+    virtual State state() const = 0;
 
-    size_t bytes_appended() const { return _bytes_appended; }
+    // Gets the location of this file's slice in the packed file. Must be called after the writer
+    // is closed. An empty packed_file_path means the file is not in a packed file. Writers that
+    // wrap another writer must forward this call, so callers never need to downcast to
+    // PackedFileWriter.
+    virtual Status get_packed_slice_location(PackedSliceLocation* location) const {
+        *location = PackedSliceLocation {};
+        return Status::OK();
+    }
 
-    FileSystemSPtr fs() const { return _fs; }
+    FileCacheAllocatorBuilder* cache_builder() const {
+        return _cache_builder == nullptr ? nullptr : _cache_builder.get();
+    }
 
 protected:
-    Path _path;
-    size_t _bytes_appended = 0;
-    FileSystemSPtr _fs;
-    bool _closed = false;
-    bool _opened = false;
+    // Defined in file_writer.cpp so the block file cache headers stay out of this header.
+    void init_cache_builder(const FileWriterOptions* opts, const Path& path);
+
+    std::unique_ptr<FileCacheAllocatorBuilder> _cache_builder =
+            nullptr; // nullptr if disable write file cache
 };
 
-} // namespace io
-} // namespace doris
+} // namespace doris::io

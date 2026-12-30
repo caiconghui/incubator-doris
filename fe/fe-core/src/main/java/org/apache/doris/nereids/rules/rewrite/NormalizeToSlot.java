@@ -21,6 +21,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 
@@ -28,19 +29,21 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
-import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
-/** NormalizeToSlot */
+/**
+ * NormalizeToSlot
+ */
 public interface NormalizeToSlot {
 
-    /** NormalizeSlotContext */
+    /**
+     * NormalizeSlotContext
+     */
     class NormalizeToSlotContext {
         private final Map<Expression, NormalizeToSlotTriplet> normalizeToSlotMap;
 
@@ -48,13 +51,24 @@ public interface NormalizeToSlot {
             this.normalizeToSlotMap = normalizeToSlotMap;
         }
 
+        public Map<Expression, NormalizeToSlotTriplet> getNormalizeToSlotMap() {
+            return normalizeToSlotMap;
+        }
+
+        public NormalizeToSlotContext mergeContext(NormalizeToSlotContext context) {
+            Map<Expression, NormalizeToSlotTriplet> newMap = Maps.newHashMap();
+            newMap.putAll(this.normalizeToSlotMap);
+            newMap.putAll(context.getNormalizeToSlotMap());
+            return new NormalizeToSlotContext(newMap);
+        }
+
         /**
          * build normalization context by follow step.
-         *   1. collect all exists alias by input parameters existsAliases build a reverted map: expr -> alias
-         *   2. for all input source expressions, use existsAliasMap to construct triple:
-         *     origin expr, pushed expr and alias to replace origin expr,
-         *     see more detail in {@link NormalizeToSlotTriplet}
-         *   3. construct a map: original expr -> triple constructed by step 2
+         * 1. collect all exists alias by input parameters existsAliases build a reverted map: expr -> alias
+         * 2. for all input source expressions, use existsAliasMap to construct triple:
+         * origin expr, pushed expr and alias to replace origin expr,
+         * see more detail in {@link NormalizeToSlotTriplet}
+         * 3. construct a map: original expr -> triple constructed by step 2
          */
         public static NormalizeToSlotContext buildContext(
                 Set<Alias> existsAliases, Collection<? extends Expression> sourceExpressions) {
@@ -64,13 +78,18 @@ public interface NormalizeToSlot {
             for (Alias existsAlias : existsAliases) {
                 existsAliasMap.put(existsAlias.child(), existsAlias);
             }
-
             for (Expression expression : sourceExpressions) {
                 if (normalizeToSlotMap.containsKey(expression)) {
                     continue;
                 }
-                NormalizeToSlotTriplet normalizeToSlotTriplet =
-                        NormalizeToSlotTriplet.toTriplet(expression, existsAliasMap.get(expression));
+                Alias alias = null;
+                // consider projects: c1, c1 as a1. we should push down both of them,
+                // so we could not replace c1 with c1 as a1.
+                // use null as alias for SlotReference to avoid replace it by another alias of it.
+                if (!(expression instanceof SlotReference)) {
+                    alias = existsAliasMap.get(expression);
+                }
+                NormalizeToSlotTriplet normalizeToSlotTriplet = NormalizeToSlotTriplet.toTriplet(expression, alias);
                 normalizeToSlotMap.put(expression, normalizeToSlotTriplet);
             }
             return new NormalizeToSlotContext(normalizeToSlotMap);
@@ -96,22 +115,36 @@ public interface NormalizeToSlot {
          */
         public <E extends Expression> List<E> normalizeToUseSlotRef(Collection<E> expressions,
                 BiFunction<NormalizeToSlotContext, Expression, Expression> customNormalize) {
-            return expressions.stream()
-                    .map(expr -> (E) expr.rewriteDownShortCircuit(child -> {
-                        Expression newChild = customNormalize.apply(this, child);
-                        if (newChild != null && newChild != child) {
-                            return newChild;
-                        }
-                        NormalizeToSlotTriplet normalizeToSlotTriplet = normalizeToSlotMap.get(child);
-                        return normalizeToSlotTriplet == null ? child : normalizeToSlotTriplet.remainExpr;
-                    })).collect(ImmutableList.toImmutableList());
+            ImmutableList.Builder<E> result = ImmutableList.builderWithExpectedSize(expressions.size());
+            for (E expr : expressions) {
+                Expression rewriteExpr = expr.rewriteDownShortCircuit(child -> {
+                    Expression newChild = customNormalize.apply(this, child);
+                    if (newChild != null && newChild != child) {
+                        return newChild;
+                    }
+                    NormalizeToSlotTriplet normalizeToSlotTriplet = normalizeToSlotMap.get(child);
+                    return normalizeToSlotTriplet == null ? child : normalizeToSlotTriplet.remainExpr;
+                });
+                if (rewriteExpr instanceof Alias) {
+                    Alias alias = (Alias) rewriteExpr;
+                    if (alias.child() instanceof SlotReference
+                            && alias.getExprId().equals(((SlotReference) alias.child()).getExprId())) {
+                        // alias k1#1 as k1#1  -->  k1#1
+                        rewriteExpr = alias.child();
+                    }
+                }
+                result.add((E) rewriteExpr);
+            }
+            return result.build();
         }
 
         public <E extends Expression> List<E> normalizeToUseSlotRefWithoutWindowFunction(
                 Collection<E> expressions) {
-            return expressions.stream()
-                    .map(e -> (E) e.accept(NormalizeWithoutWindowFunction.INSTANCE, normalizeToSlotMap))
-                    .collect(Collectors.toList());
+            ImmutableList.Builder<E> normalized = ImmutableList.builderWithExpectedSize(expressions.size());
+            for (E expression : expressions) {
+                normalized.add((E) expression.accept(NormalizeWithoutWindowFunction.INSTANCE, normalizeToSlotMap));
+            }
+            return normalized.build();
         }
 
         /**
@@ -121,13 +154,15 @@ public interface NormalizeToSlot {
          * bottom: k1#0, (k2#1 + 1) AS (k2 + 1)#2;
          */
         public Set<NamedExpression> pushDownToNamedExpression(Collection<? extends Expression> needToPushExpressions) {
-            return needToPushExpressions.stream()
-                    .map(expr -> {
-                        NormalizeToSlotTriplet normalizeToSlotTriplet = normalizeToSlotMap.get(expr);
-                        return normalizeToSlotTriplet == null
-                                ? (NamedExpression) expr
-                                : normalizeToSlotTriplet.pushedExpr;
-                    }).collect(ImmutableSet.toImmutableSet());
+            ImmutableSet.Builder<NamedExpression> result
+                    = ImmutableSet.builderWithExpectedSize(needToPushExpressions.size());
+            for (Expression expr : needToPushExpressions) {
+                NormalizeToSlotTriplet normalizeToSlotTriplet = normalizeToSlotMap.get(expr);
+                result.add(normalizeToSlotTriplet == null
+                        ? (NamedExpression) expr
+                        : normalizeToSlotTriplet.pushedExpr);
+            }
+            return result.build();
         }
     }
 
@@ -145,8 +180,9 @@ public interface NormalizeToSlot {
 
         @Override
         public Expression visit(Expression expr, Map<Expression, NormalizeToSlotTriplet> replaceMap) {
-            if (replaceMap.containsKey(expr)) {
-                return replaceMap.get(expr).remainExpr;
+            NormalizeToSlotTriplet triplet = replaceMap.get(expr);
+            if (triplet != null) {
+                return triplet.remainExpr;
             }
             return super.visit(expr, replaceMap);
         }
@@ -154,10 +190,12 @@ public interface NormalizeToSlot {
         @Override
         public Expression visitWindow(WindowExpression windowExpression,
                 Map<Expression, NormalizeToSlotTriplet> replaceMap) {
-            if (replaceMap.containsKey(windowExpression)) {
-                return replaceMap.get(windowExpression).remainExpr;
+            NormalizeToSlotTriplet triplet = replaceMap.get(windowExpression);
+            if (triplet != null) {
+                return triplet.remainExpr;
             }
-            List<Expression> newChildren = new ArrayList<>();
+            ImmutableList.Builder<Expression> newChildren =
+                    ImmutableList.builderWithExpectedSize(windowExpression.arity());
             Expression function = super.visit(windowExpression.getFunction(), replaceMap);
             newChildren.add(function);
             boolean hasNewChildren = function != windowExpression.getFunction();
@@ -175,11 +213,19 @@ public interface NormalizeToSlot {
                 }
                 newChildren.add(newChild);
             }
-            return hasNewChildren ? windowExpression.withChildren(newChildren) : windowExpression;
+            if (!hasNewChildren) {
+                return windowExpression;
+            }
+            if (windowExpression.getWindowFrame().isPresent()) {
+                newChildren.add(windowExpression.getWindowFrame().get());
+            }
+            return windowExpression.withChildren(newChildren.build());
         }
     }
 
-    /** NormalizeToSlotTriplet */
+    /**
+     * NormalizeToSlotTriplet
+     */
     class NormalizeToSlotTriplet {
         // which expression need to normalized to slot?
         // e.g. `a + 1`
@@ -213,7 +259,7 @@ public interface NormalizeToSlot {
                 return new NormalizeToSlotTriplet(expression, namedExpression.toSlot(), namedExpression);
             }
 
-            Alias alias = new Alias(expression, expression.toSql());
+            Alias alias = new Alias(expression);
             return new NormalizeToSlotTriplet(expression, alias.toSlot(), alias);
         }
     }

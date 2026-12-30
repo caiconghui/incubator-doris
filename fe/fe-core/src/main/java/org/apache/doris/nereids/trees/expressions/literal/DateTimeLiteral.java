@@ -19,94 +19,48 @@ package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.util.TimeZoneParser;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.TimeStampNsType;
+import org.apache.doris.nereids.types.TimeStampTzType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.coercion.DateLikeType;
 import org.apache.doris.nereids.util.DateUtils;
+import org.apache.doris.nereids.util.StandardDateFormat;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.format.DateTimeParseException;
-import java.time.format.ResolverStyle;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
-import java.util.Collections;
-import java.util.List;
+import java.time.temporal.TemporalQueries;
 import java.util.Objects;
-import java.util.regex.Pattern;
 
 /**
  * date time literal.
  */
 public class DateTimeLiteral extends DateLiteral {
-    protected static DateTimeFormatter DATE_TIME_FORMATTER_TO_HOUR = null;
-    protected static DateTimeFormatter DATE_TIME_FORMATTER_TO_MINUTE = null;
-    protected static DateTimeFormatter DATE_TIME_FORMATTER_TWO_DIGIT = null;
-    protected static DateTimeFormatter DATETIMEKEY_FORMATTER = null;
-    protected static DateTimeFormatter DATE_TIME_FORMATTER_TO_MICRO_SECOND = null;
-    protected static List<DateTimeFormatter> formatterList = null;
+    public static final DateTimeLiteral MIN_DATETIME = new DateTimeLiteral(0000, 1, 1, 0, 0, 0);
+    public static final DateTimeLiteral MAX_DATETIME = new DateTimeLiteral(9999, 12, 31, 23, 59, 59);
     protected static final int MAX_MICROSECOND = 999999;
 
-    private static final DateTimeLiteral MIN_DATETIME = new DateTimeLiteral(0000, 1, 1, 0, 0, 0);
-    private static final DateTimeLiteral MAX_DATETIME = new DateTimeLiteral(9999, 12, 31, 23, 59, 59);
-
     private static final Logger LOG = LogManager.getLogger(DateTimeLiteral.class);
-
-    private static final Pattern HAS_OFFSET_PART = Pattern.compile("[\\+\\-]\\d{2}:\\d{2}");
 
     protected long hour;
     protected long minute;
     protected long second;
     protected long microSecond;
-
-    static {
-        try {
-            DATE_TIME_FORMATTER = DateUtils.formatBuilder("%Y-%m-%d %H:%i:%s")
-                    .toFormatter().withResolverStyle(ResolverStyle.STRICT);
-            DATE_TIME_FORMATTER_TO_HOUR = DateUtils.formatBuilder("%Y-%m-%d %H")
-                    .toFormatter().withResolverStyle(ResolverStyle.STRICT);
-            DATE_TIME_FORMATTER_TO_MINUTE = DateUtils.formatBuilder("%Y-%m-%d %H:%i")
-                    .toFormatter().withResolverStyle(ResolverStyle.STRICT);
-            DATE_TIME_FORMATTER_TWO_DIGIT = DateUtils.formatBuilder("%y-%m-%d %H:%i:%s")
-                    .toFormatter().withResolverStyle(ResolverStyle.STRICT);
-
-            DATETIMEKEY_FORMATTER = DateUtils.formatBuilder("%Y%m%d%H%i%s")
-                    .toFormatter().withResolverStyle(ResolverStyle.STRICT);
-
-            DATE_TIME_FORMATTER_TO_MICRO_SECOND = new DateTimeFormatterBuilder()
-                    .appendPattern("uuuu-MM-dd HH:mm:ss")
-                    .appendFraction(ChronoField.MICRO_OF_SECOND, 0, 6, true)
-                    .toFormatter()
-                    .withResolverStyle(ResolverStyle.STRICT);
-
-            formatterList = Lists.newArrayList(
-                    DateUtils.formatBuilder("%Y%m%d").appendLiteral('T').appendPattern("HHmmss")
-                            .appendFraction(ChronoField.MICRO_OF_SECOND, 0, 6, true)
-                            .toFormatter().withResolverStyle(ResolverStyle.STRICT),
-                    DateUtils.formatBuilder("%Y%m%d").appendLiteral('T').appendPattern("HHmmss")
-                            .appendFraction(ChronoField.MICRO_OF_SECOND, 0, 6, false)
-                            .toFormatter().withResolverStyle(ResolverStyle.STRICT),
-                    DateUtils.formatBuilder("%Y%m%d%H%i%s")
-                            .appendFraction(ChronoField.MICRO_OF_SECOND, 0, 6, true)
-                            .toFormatter().withResolverStyle(ResolverStyle.STRICT),
-                    DateUtils.formatBuilder("%Y%m%d%H%i%s")
-                            .appendFraction(ChronoField.MICRO_OF_SECOND, 0, 6, false)
-                            .toFormatter().withResolverStyle(ResolverStyle.STRICT),
-                    DATETIMEKEY_FORMATTER, DATEKEY_FORMATTER);
-        } catch (AnalysisException e) {
-            LOG.error("invalid date format", e);
-            System.exit(-1);
-        }
-    }
 
     public DateTimeLiteral(String s) {
         this(DateTimeType.INSTANCE, s);
@@ -148,136 +102,146 @@ public class DateTimeLiteral extends DateLiteral {
     }
 
     @Override
-    protected void init(String s) throws AnalysisException {
+    public boolean isMidnight() {
+        return hour == 0 && minute == 0 && second == 0 && microSecond == 0;
+    }
+
+    /**
+     * determine scale by datetime string
+     */
+    public static int determineScale(String s) {
+        if (!s.contains("-") && !s.contains(":")) {
+            return 0;
+        }
+        // means basic format with timezone
+        if (s.indexOf("-") == s.lastIndexOf("-") && s.indexOf(":") == s.lastIndexOf(":")) {
+            return 0;
+        }
+        s = normalize(s).get();
+        if (s.length() <= 19 || s.charAt(19) != '.') {
+            return 0;
+        }
+        // from index 19 find the index of first char which is not digit
+        int scale = 0;
+        for (int i = 20; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) {
+                break;
+            }
+            scale++;
+        }
+        // trim the tailing zero
+        for (int i = 19 + scale; i >= 19; i--) {
+            if (s.charAt(i) != '0') {
+                break;
+            }
+            scale--;
+        }
+        return scale;
+    }
+
+    /** parseDateTimeLiteral */
+    public static Result<DateTimeLiteral, AnalysisException> parseDateTimeLiteral(String s, boolean isV2) {
+        // Use the constructors so casts and inferred literals round before zone lookup.
         try {
-            TemporalAccessor dateTime = null;
-            int offset = 0;
-            // parse timezone
-            if (haveTimeZoneOffset(s) || haveTimeZoneName(s)) {
-                String tzString = new String();
-                if (haveTimeZoneName(s)) { // GMT, UTC+8, Z[, CN, Asia/Shanghai]
-                    int split = getTimeZoneSplitPos(s);
-                    Preconditions.checkArgument(split > 0);
-                    tzString = s.substring(split);
-                    s = s.substring(0, split);
-                } else { // +04:30
-                    Preconditions.checkArgument(s.charAt(s.length() - 6) == '-' || s.charAt(s.length() - 6) == '+');
-                    tzString = s.substring(s.length() - 6);
-                    s = s.substring(0, s.length() - 6);
-                }
-                ZoneId zone = ZoneId.of(tzString);
-                ZoneId dorisZone = DateUtils.getTimeZone();
-                offset = dorisZone.getRules().getOffset(java.time.Instant.now()).getTotalSeconds()
-                        - zone.getRules().getOffset(java.time.Instant.now()).getTotalSeconds();
-            }
+            return Result.ok(isV2 ? new DateTimeV2Literal(s) : new DateTimeLiteral(s));
+        } catch (AnalysisException e) {
+            return Result.err(() -> e);
+        }
+    }
 
-            if (!s.contains("-")) {
-                // handle format like 20210106, but should not handle 2021-1-6
-                boolean parsed = false;
-                for (DateTimeFormatter formatter : formatterList) {
-                    try {
-                        dateTime = formatter.parse(s);
-                        parsed = true;
-                        break;
-                    } catch (DateTimeParseException ex) {
-                        // ignore
-                    }
-                }
-                if (!parsed) {
-                    throw new AnalysisException("datetime literal [" + s + "] is invalid");
-                }
-            } else {
-                String[] datePart = s.contains(" ") ? s.split(" ")[0].split("-") : s.split("-");
-                DateTimeFormatterBuilder builder = new DateTimeFormatterBuilder();
-                if (datePart.length != 3) {
-                    throw new AnalysisException("datetime literal [" + s + "] is invalid");
-                }
-                for (int i = 0; i < datePart.length; i++) {
-                    switch (i) {
-                        case 0:
-                            if (datePart[i].length() == 2) {
-                                // If year is represented by two digits, number bigger than 70 will be prefixed
-                                // with 19 otherwise 20. e.g. 69 -> 2069, 70 -> 1970.
-                                builder.appendValueReduced(ChronoField.YEAR, 2, 2, 1970);
-                            } else {
-                                builder.appendPattern(String.join("", Collections.nCopies(datePart[i].length(), "u")));
-                            }
-                            break;
-                        case 1:
-                            builder.appendPattern(String.join("", Collections.nCopies(datePart[i].length(), "M")));
-                            break;
-                        case 2:
-                            builder.appendPattern(String.join("", Collections.nCopies(datePart[i].length(), "d")));
-                            break;
-                        default:
-                            throw new AnalysisException("two many parts in date format " + s);
-                    }
-                    if (i < datePart.length - 1) {
-                        builder.appendLiteral("-");
-                    }
-                }
-                if (s.contains(" ")) {
-                    builder.appendLiteral(" ");
-                }
-                String[] timePart = s.contains(" ") ? s.split(" ")[1].split(":") : new String[]{};
-                for (int i = 0; i < timePart.length; i++) {
-                    switch (i) {
-                        case 0:
-                            builder.appendPattern(String.join("", Collections.nCopies(timePart[i].length(), "H")));
-                            break;
-                        case 1:
-                            builder.appendPattern(String.join("", Collections.nCopies(timePart[i].length(), "m")));
-                            break;
-                        case 2:
-                            builder.appendPattern(String.join("", Collections.nCopies(timePart[i].contains(".")
-                                    ? timePart[i].split("\\.")[0].length() : timePart[i].length(), "s")));
-                            if (timePart[i].contains(".")) {
-                                builder.appendFraction(ChronoField.MICRO_OF_SECOND, 0, 6, true);
-                            }
-                            break;
-                        default:
-                            throw new AnalysisException("too many parts in time format " + s);
-                    }
-                    if (i < timePart.length - 1) {
-                        builder.appendLiteral(":");
-                    }
-                }
-                // The default resolver style is 'SMART', which parses "2022-06-31" as "2022-06-30"
-                // and does not throw an exception. 'STRICT' is used here.
-                DateTimeFormatter formatter = builder.toFormatter().withResolverStyle(ResolverStyle.STRICT);
-                dateTime = formatter.parse(s);
-            }
+    protected void roundMicroSecond(int scale) {
+        Preconditions.checkArgument(scale >= 0 && scale <= DateTimeV2Type.MAX_SCALE,
+                "invalid datetime v2 scale: %s", scale);
+        double factor = Math.pow(10, 6 - scale);
 
-            year = DateUtils.getOrDefault(dateTime, ChronoField.YEAR);
-            month = DateUtils.getOrDefault(dateTime, ChronoField.MONTH_OF_YEAR);
-            day = DateUtils.getOrDefault(dateTime, ChronoField.DAY_OF_MONTH);
-            hour = DateUtils.getOrDefault(dateTime, ChronoField.HOUR_OF_DAY);
-            minute = DateUtils.getOrDefault(dateTime, ChronoField.MINUTE_OF_HOUR);
-            second = DateUtils.getOrDefault(dateTime, ChronoField.SECOND_OF_MINUTE);
-            microSecond = DateUtils.getOrDefault(dateTime, ChronoField.MICRO_OF_SECOND);
+        this.microSecond = Math.round(this.microSecond / factor) * (int) factor;
 
-            if (offset != 0) {
-                DateTimeLiteral result = (DateTimeLiteral) this.plusSeconds(offset);
-                this.second = result.second;
-                this.minute = result.minute;
-                this.hour = result.hour;
-                this.day = result.day;
-                this.month = result.month;
-                this.year = result.year;
-            }
+        if (this.microSecond >= 1000000) {
+            LocalDateTime localDateTime = DateUtils.getTime(StandardDateFormat.DATE_TIME_FORMATTER_TO_MICRO_SECOND,
+                    getStringValue()).plusSeconds(1);
+            this.year = localDateTime.getYear();
+            this.month = localDateTime.getMonthValue();
+            this.day = localDateTime.getDayOfMonth();
+            this.hour = localDateTime.getHour();
+            this.minute = localDateTime.getMinute();
+            this.second = localDateTime.getSecond();
+            this.microSecond -= 1000000;
+        }
+        if (checkRange() || checkDate(year, month, day)) {
+            // may fallback to legacy planner. make sure the behaviour of rounding is same.
+            throw new AnalysisException("datetime literal [" + toString() + "] is out of range");
+        }
+    }
 
-        } catch (Exception ex) {
-            throw new AnalysisException("datetime literal [" + s + "] is invalid");
+    protected void init(String s) throws AnalysisException {
+        TemporalAccessor temporal = parseDateTime(s, 7,
+                this.dataType instanceof TimeStampTzType
+                        ? TimeZoneParser.Usage.TIMESTAMPTZ
+                        : TimeZoneParser.Usage.DATETIME).get();
+
+        year = DateUtils.getOrDefault(temporal, ChronoField.YEAR);
+        month = DateUtils.getOrDefault(temporal, ChronoField.MONTH_OF_YEAR);
+        day = DateUtils.getOrDefault(temporal, ChronoField.DAY_OF_MONTH);
+        hour = DateUtils.getOrDefault(temporal, ChronoField.HOUR_OF_DAY);
+        minute = DateUtils.getOrDefault(temporal, ChronoField.MINUTE_OF_HOUR);
+        second = DateUtils.getOrDefault(temporal, ChronoField.SECOND_OF_MINUTE);
+
+        ZoneId zoneId = temporal.query(TemporalQueries.zone());
+        int scale = DateTimeV2Type.MAX_SCALE;
+        if (this.dataType instanceof TimeStampTzType) {
+            scale = ((TimeStampTzType) this.dataType).getScale();
+        } else if (this.dataType instanceof DateTimeV2Type) {
+            scale = ((DateTimeV2Type) this.dataType).getScale();
+        }
+        // Keep the target digits and one rounding digit. At scale 0, .4999996
+        // must round to zero, not to .500000 and then to one second.
+        long nanoSecond = DateUtils.getOrDefault(temporal, ChronoField.NANO_OF_SECOND);
+        long factor = (long) Math.pow(10, DateUtils.NANOSECOND_SCALE - scale - 1);
+        nanoSecond = nanoSecond / factor * factor;
+        microSecond = nanoSecond / 100L;
+        // Microseconds have 7 digits.
+        long sevenDigit = microSecond % 10;
+        microSecond = microSecond / 10;
+        if (sevenDigit >= 5) {
+            DateTimeLiteral result;
+            result = this.plusMicroSeconds(1);
+            this.second = result.second;
+            this.minute = result.minute;
+            this.hour = result.hour;
+            this.day = result.day;
+            this.month = result.month;
+            this.year = result.year;
+            this.microSecond = result.microSecond;
         }
 
-        if (checkRange() || checkDate()) {
+        // A carry can leave the gap. For example, 02:59:59.9999996 becomes 03:00
+        // in New York on 2024-03-10. Resolve the zone only after this carry.
+        if (zoneId != null) {
+            roundMicroSecond(scale);
+            ZoneId outputZone = this.dataType instanceof TimeStampTzType ? ZoneOffset.UTC : DateUtils.getTimeZone();
+            LocalDateTime converted = LocalDateTime.ofInstant(
+                    DateUtils.convertLocalToInstant(toJavaDateType(), zoneId), outputZone);
+            this.year = converted.getYear();
+            this.month = converted.getMonthValue();
+            this.day = converted.getDayOfMonth();
+            this.hour = converted.getHour();
+            this.minute = converted.getMinute();
+            this.second = converted.getSecond();
+        }
+
+        if (checkRange(year, month, day) || checkDate(year, month, day)) {
             throw new AnalysisException("datetime literal [" + s + "] is out of range");
         }
     }
 
-    @Override
-    protected boolean checkRange() {
-        return super.checkRange() || hour > MAX_DATETIME.getHour() || minute > MAX_DATETIME.getMinute()
+    // When performing addition or subtraction with MicroSeconds, the precision must be set to 6 to display it
+    // completely. use multiplyExact to be aware of multiplication overflow possibility.
+    public DateTimeLiteral plusMicroSeconds(long microSeconds) {
+        return fromJavaDateType(toJavaDateType().plusNanos(Math.multiplyExact(microSeconds, 1000L)), 6);
+    }
+
+    public boolean checkRange() {
+        return checkRange(year, month, day) || hour > MAX_DATETIME.getHour() || minute > MAX_DATETIME.getMinute()
                 || second > MAX_DATETIME.getSecond() || microSecond > MAX_MICROSECOND;
     }
 
@@ -291,24 +255,135 @@ public class DateTimeLiteral extends DateLiteral {
         return (year * 10000 + month * 100 + day) * 1000000L + hour * 10000 + minute * 100 + second;
     }
 
+    public long timePartToMicroSecond() {
+        return ((hour * 60L + minute) * 60L + second) * 1000L * 1000L + microSecond;
+    }
+
+    @Override
+    public long getTimePartInNanoseconds() {
+        return timePartToMicroSecond() * 1000L;
+    }
+
+    @Override
+    public long getFractionalSecondInNanoseconds() {
+        // Legacy DATETIME has second precision. Some protocol/cast paths retain an internal
+        // microsecond payload, but it must not make two DATETIME values compare differently.
+        return dataType instanceof DateTimeType ? 0 : microSecond * 1000L;
+    }
+
     @Override
     public double getDouble() {
         return (double) getValue();
     }
 
     @Override
-    public String toSql() {
-        return toString();
+    public String computeToSql() {
+        return "'" + getStringValue() + "'";
     }
 
     @Override
     public String toString() {
-        return String.format("%04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, minute, second);
+        return getStringValue();
     }
 
     @Override
     public String getStringValue() {
+        if (0 <= year && year <= 9999 && 0 <= month && month <= 99 && 0 <= day && day <= 99
+                && 0 <= hour && hour <= 99 && 0 <= minute && minute <= 99 && 0 <= second && second <= 99) {
+            char[] format = new char[] {
+                    '0', '0', '0', '0', '-', '0', '0', '-', '0', '0', ' ', '0', '0', ':', '0', '0', ':', '0', '0'};
+            int offset = 3;
+            long year = this.year;
+            while (year > 0) {
+                format[offset--] = (char) ('0' + (year % 10));
+                year /= 10;
+            }
+
+            offset = 6;
+            long month = this.month;
+            while (month > 0) {
+                format[offset--] = (char) ('0' + (month % 10));
+                month /= 10;
+            }
+
+            offset = 9;
+            long day = this.day;
+            while (day > 0) {
+                format[offset--] = (char) ('0' + (day % 10));
+                day /= 10;
+            }
+
+            offset = 12;
+            long hour = this.hour;
+            while (hour > 0) {
+                format[offset--] = (char) ('0' + (hour % 10));
+                hour /= 10;
+            }
+
+            offset = 15;
+            long minute = this.minute;
+            while (minute > 0) {
+                format[offset--] = (char) ('0' + (minute % 10));
+                minute /= 10;
+            }
+
+            offset = 18;
+            long second = this.second;
+            while (second > 0) {
+                format[offset--] = (char) ('0' + (second % 10));
+                second /= 10;
+            }
+            return String.valueOf(format);
+        }
         return String.format("%04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, minute, second);
+    }
+
+    @Override
+    protected String castValueToString() {
+        return getStringValue();
+    }
+
+    @Override
+    protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
+        if (this.dataType.equals(targetType)) {
+            return this;
+        }
+        if (targetType.isIntegralType()) {
+            if (targetType.isBigIntType()) {
+                return new BigIntLiteral(getValue());
+            } else if (targetType.isLargeIntType()) {
+                return new LargeIntLiteral(new BigInteger(String.valueOf(getValue())));
+            } else {
+                throw new AnalysisException("DateTime can not cast to " + targetType);
+            }
+        } else if (targetType.isDateV2Type()) {
+            return new DateV2Literal(year, month, day);
+        } else if (targetType.isDateType()) {
+            return new DateLiteral(year, month, day);
+        } else if (targetType instanceof TimeStampNsType) {
+            try {
+                return new TimeStampNsLiteral(year, month, day, hour, minute, second,
+                        microSecond * 1000);
+            } catch (AnalysisException e) {
+                throw new CastException(e.getMessage(), e);
+            }
+        } else if (targetType.isDateTimeV2Type()) {
+            // High scale datetime to low scale datetime may overflow.
+            try {
+                return new DateTimeV2Literal((DateTimeV2Type) targetType,
+                        year, month, day, hour, minute, second, microSecond);
+            } catch (AnalysisException e) {
+                throw new CastException(e.getMessage(), e);
+            }
+        } else if (targetType.isTimeType()) {
+            return new TimeV2Literal((int) hour, (int) minute, (int) second, (int) microSecond,
+                    ((TimeV2Type) targetType).getScale(), false);
+        } else if (targetType.isFloatType()) {
+            return new FloatLiteral(getValue());
+        } else if (targetType.isDoubleType()) {
+            return new DoubleLiteral(getValue());
+        }
+        return super.uncheckedCastTo(targetType);
     }
 
     @Override
@@ -316,28 +391,32 @@ public class DateTimeLiteral extends DateLiteral {
         return new org.apache.doris.analysis.DateLiteral(year, month, day, hour, minute, second, Type.DATETIME);
     }
 
-    public Expression plusYears(int years) {
-        return fromJavaDateType(DateUtils.getTime(DATE_TIME_FORMATTER, getStringValue()).plusYears(years));
+    public Expression plusDays(long days) {
+        return fromJavaDateType(toJavaDateType().plusDays(days), 0);
     }
 
-    public Expression plusMonths(int months) {
-        return fromJavaDateType(DateUtils.getTime(DATE_TIME_FORMATTER, getStringValue()).plusMonths(months));
+    public Expression plusMonths(long months) {
+        return fromJavaDateType(toJavaDateType().plusMonths(months), 0);
     }
 
-    public Expression plusDays(int days) {
-        return fromJavaDateType(DateUtils.getTime(DATE_TIME_FORMATTER, getStringValue()).plusDays(days));
+    public Expression plusWeeks(long weeks) {
+        return fromJavaDateType(toJavaDateType().plusWeeks(weeks), 0);
     }
 
-    public Expression plusHours(int hours) {
-        return fromJavaDateType(DateUtils.getTime(DATE_TIME_FORMATTER, getStringValue()).plusHours(hours));
+    public Expression plusYears(long years) {
+        return fromJavaDateType(toJavaDateType().plusYears(years), 0);
     }
 
-    public Expression plusMinutes(int minutes) {
-        return fromJavaDateType(DateUtils.getTime(DATE_TIME_FORMATTER, getStringValue()).plusMinutes(minutes));
+    public Expression plusHours(long hours) {
+        return fromJavaDateType(toJavaDateType().plusHours(hours), 0);
+    }
+
+    public Expression plusMinutes(long minutes) {
+        return fromJavaDateType(toJavaDateType().plusMinutes(minutes), 0);
     }
 
     public Expression plusSeconds(long seconds) {
-        return fromJavaDateType(DateUtils.getTime(DATE_TIME_FORMATTER, getStringValue()).plusSeconds(seconds));
+        return fromJavaDateType(toJavaDateType().plusSeconds(seconds), 0);
     }
 
     public long getHour() {
@@ -370,36 +449,14 @@ public class DateTimeLiteral extends DateLiteral {
 
     public LocalDateTime toJavaDateType() {
         return LocalDateTime.of(((int) getYear()), ((int) getMonth()), ((int) getDay()),
-                ((int) getHour()), ((int) getMinute()), ((int) getSecond()));
+                ((int) getHour()), ((int) getMinute()), ((int) getSecond()), (int) getMicroSecond() * 1000);
     }
 
-    public static Expression fromJavaDateType(LocalDateTime dateTime) {
-        return isDateOutOfRange(dateTime)
-                ? new NullLiteral(DateTimeType.INSTANCE)
-                : new DateTimeLiteral(dateTime.getYear(), dateTime.getMonthValue(), dateTime.getDayOfMonth(),
+    public static DateTimeLiteral fromJavaDateType(LocalDateTime dateTime, int precision) {
+        if (isDateOutOfRange(dateTime)) {
+            throw new AnalysisException("datetime out of range: " + dateTime.toString());
+        }
+        return new DateTimeLiteral(dateTime.getYear(), dateTime.getMonthValue(), dateTime.getDayOfMonth(),
                         dateTime.getHour(), dateTime.getMinute(), dateTime.getSecond());
-    }
-
-    private static boolean haveTimeZoneOffset(String arg) {
-        Preconditions.checkArgument(arg.length() > 6);
-        return HAS_OFFSET_PART.matcher(arg.substring(arg.length() - 6)).matches();
-    }
-
-    private static boolean haveTimeZoneName(String arg) {
-        for (char ch : arg.toCharArray()) {
-            if (Character.isUpperCase(ch) && ch != 'T') {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static int getTimeZoneSplitPos(String arg) {
-        int split = arg.length() - 1;
-        for (; !Character.isAlphabetic(arg.charAt(split)); split--) {
-        } // skip +8 of UTC+8
-        for (; split >= 0 && (Character.isUpperCase(arg.charAt(split)) || arg.charAt(split) == '/'); split--) {
-        }
-        return split + 1;
     }
 }

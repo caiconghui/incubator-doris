@@ -38,12 +38,6 @@ public class AlterDatabasePropertyInfo implements Writable {
     @SerializedName(value = "properties")
     private Map<String, String> properties;
 
-    public AlterDatabasePropertyInfo() {
-        // for persist
-        this.dbName = "";
-        this.properties = null;
-    }
-
     public AlterDatabasePropertyInfo(long dbId, String dbName, Map<String, String> properties) {
         this.dbId = dbId;
         this.dbName = dbName;

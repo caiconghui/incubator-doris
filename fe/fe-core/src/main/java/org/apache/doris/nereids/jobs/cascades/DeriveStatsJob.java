@@ -22,14 +22,13 @@ import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.JobType;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
-import org.apache.doris.nereids.metrics.EventChannel;
-import org.apache.doris.nereids.metrics.EventProducer;
-import org.apache.doris.nereids.metrics.consumer.LogConsumer;
-import org.apache.doris.nereids.metrics.event.StatsStateEvent;
+import org.apache.doris.nereids.stats.HboStatsCalculator;
 import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.plans.algebra.Project;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.model.Statistics;
 
 import java.util.HashMap;
 import java.util.List;
@@ -39,9 +38,6 @@ import java.util.Map;
  * Job to derive stats for {@link GroupExpression} in {@link org.apache.doris.nereids.memo.Memo}.
  */
 public class DeriveStatsJob extends Job {
-    private static final EventProducer STATS_STATE_TRACER = new EventProducer(
-            StatsStateEvent.class,
-            EventChannel.getDefaultChannel().addConsumers(new LogConsumer(StatsStateEvent.class, EventChannel.LOG)));
     private final GroupExpression groupExpression;
     private boolean deriveChildren;
 
@@ -72,7 +68,6 @@ public class DeriveStatsJob extends Job {
         if (groupExpression.isStatDerived() || groupExpression.isUnused()) {
             return;
         }
-        countJobExecutionTimesOfGroupExpressions(groupExpression);
         if (!deriveChildren && groupExpression.arity() > 0) {
             pushJob(new DeriveStatsJob(groupExpression, true, context, cteIdToStats));
 
@@ -101,20 +96,33 @@ public class DeriveStatsJob extends Job {
                 }
             }
         } else {
-            StatsCalculator statsCalculator = StatsCalculator.estimate(groupExpression,
-                    context.getCascadesContext().getConnectContext().getSessionVariable().getForbidUnknownColStats(),
-                    context.getCascadesContext().getConnectContext().getTotalColumnStatisticMap(),
-                    context.getCascadesContext().getConnectContext().getSessionVariable().isPlayNereidsDump(),
-                    cteIdToStats,
-                    context.getCascadesContext());
-            STATS_STATE_TRACER.log(StatsStateEvent.of(groupExpression,
-                    groupExpression.getOwnerGroup().getStatistics()));
-            if (ConnectContext.get().getSessionVariable().isEnableMinidump()
-                    && !ConnectContext.get().getSessionVariable().isPlayNereidsDump()) {
-                context.getCascadesContext().getConnectContext().getTotalColumnStatisticMap()
-                    .putAll(statsCalculator.getTotalColumnStatisticMap());
-                context.getCascadesContext().getConnectContext().getTotalHistogramMap()
-                    .putAll(statsCalculator.getTotalHistogramMap());
+            ConnectContext connectContext = context.getCascadesContext().getConnectContext();
+            SessionVariable sessionVariable = connectContext.getSessionVariable();
+            boolean isHboEnabled = sessionVariable.isEnableHboOptimization();
+            StatsCalculator statsCalculator;
+            if (isHboEnabled) {
+                statsCalculator = new HboStatsCalculator(groupExpression,
+                        sessionVariable.getForbidUnknownColStats(),
+                        cteIdToStats,
+                        context.getCascadesContext());
+                statsCalculator.estimate();
+            } else {
+                statsCalculator = new StatsCalculator(groupExpression,
+                        sessionVariable.getForbidUnknownColStats(),
+                        cteIdToStats,
+                        context.getCascadesContext());
+                statsCalculator.estimate();
+            }
+
+            if (groupExpression.getPlan() instanceof Project) {
+                // In the context of reorder join, when a new plan is generated, it may include a project operation.
+                // In this case, the newly generated join root and the original join root will no longer be in the
+                // same group. To avoid inconsistencies in the statistics between these two groups, we keep the
+                // child group's row count unchanged when the parent group expression is a project operation.
+                double parentRowCount = groupExpression.getOwnerGroup().getStatistics().getRowCount();
+                groupExpression.children().forEach(g -> g.setStatistics(
+                        g.getStatistics().withRowCountAndEnforceValid(parentRowCount))
+                );
             }
         }
     }

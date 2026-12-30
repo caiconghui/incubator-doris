@@ -19,13 +19,17 @@ package org.apache.doris.metric;
 
 import java.util.concurrent.atomic.DoubleAdder;
 
+/**
+ * A counter of a quantity with a fractional part, such as a total in seconds, which a LongCounterMetric would have to
+ * round each addition of.
+ */
 public class DoubleCounterMetric extends CounterMetric<Double> {
 
     public DoubleCounterMetric(String name, MetricUnit unit, String description) {
         super(name, unit, description);
     }
 
-    private DoubleAdder value = new DoubleAdder();
+    private final DoubleAdder value = new DoubleAdder();
 
     @Override
     public void increase(Double delta) {
@@ -34,6 +38,6 @@ public class DoubleCounterMetric extends CounterMetric<Double> {
 
     @Override
     public Double getValue() {
-        return value.doubleValue();
+        return value.sum();
     }
 }

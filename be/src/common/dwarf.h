@@ -347,13 +347,13 @@ private:
         std::string_view debugLineStr_;         // DWARF 5        /// NOLINT
 
         // Header
-        uint16_t version_;                     /// NOLINT
-        uint8_t minLength_;                    /// NOLINT
-        bool defaultIsStmt_;                   /// NOLINT
-        int8_t lineBase_;                      /// NOLINT
-        uint8_t lineRange_;                    /// NOLINT
-        uint8_t opcodeBase_;                   /// NOLINT
-        const uint8_t* standardOpcodeLengths_; /// NOLINT
+        uint16_t version_;                               /// NOLINT
+        uint8_t minLength_;                              /// NOLINT
+        bool defaultIsStmt_;                             /// NOLINT
+        int8_t lineBase_;                                /// NOLINT
+        uint8_t lineRange_;                              /// NOLINT
+        uint8_t opcodeBase_;                             /// NOLINT
+        const uint8_t* standardOpcodeLengths_ = nullptr; /// NOLINT
 
         // 6.2.4 The Line Number Program Header.
         struct {
@@ -398,6 +398,9 @@ private:
                                             std::optional<uint64_t> base_addr_cu,
                                             std::vector<CallLocation>& locations,
                                             const size_t max_size) const;
+
+    std::string_view getFunctionNameFromDie(const CompilationUnit& srcu, uint64_t die_offset,
+                                            bool& die_for_inline_broken) const;
 
     // Read an abbreviation from a std::string_view, return true if at end; remove_prefix section
     static bool readAbbreviation(std::string_view& section, DIEAbbreviation& abbr);

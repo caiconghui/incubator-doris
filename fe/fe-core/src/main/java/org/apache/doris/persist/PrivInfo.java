@@ -22,8 +22,6 @@ import org.apache.doris.analysis.ResourcePattern;
 import org.apache.doris.analysis.TablePattern;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.analysis.WorkloadGroupPattern;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.mysql.privilege.ColPrivilegeKey;
@@ -54,6 +52,8 @@ public class PrivInfo implements Writable {
     private byte[] passwd;
     @SerializedName(value = "role")
     private String role;
+    @SerializedName(value = "comment")
+    private String comment;
     @SerializedName(value = "colPrivileges")
     private Map<ColPrivilegeKey, Set<String>> colPrivileges;
     @SerializedName(value = "passwordOptions")
@@ -62,6 +62,33 @@ public class PrivInfo implements Writable {
     @SerializedName(value = "roles")
     private List<String> roles;
 
+    @SerializedName(value = "userId")
+    private String userId;
+
+    @SerializedName(value = "authIntegration")
+    private String authIntegration;
+    @SerializedName(value = "authIdentity")
+    private String authIdentity;
+
+    public String getAuthIntegration() {
+        return authIntegration;
+    }
+
+    public String getAuthIdentity() {
+        return authIdentity;
+    }
+
+    public void setAuthenticationBinding(String integration, String identity) {
+        authIntegration = integration;
+        authIdentity = identity;
+    }
+
+    // MySQL-compatible "RETAIN CURRENT PASSWORD" on a password change: keep
+    // the previous password valid as the secondary password. Absent in
+    // journals written before this feature (GSON default: false).
+    @SerializedName(value = "retainPasswd")
+    private boolean retainPasswd;
+
     private PrivInfo() {
 
     }
@@ -69,6 +96,19 @@ public class PrivInfo implements Writable {
     // For create user/set password/create role/drop role
     public PrivInfo(UserIdentity userIdent, PrivBitSet privs, byte[] passwd, String role,
             PasswordOptions passwordOptions) {
+        this(userIdent, privs, passwd, role, passwordOptions, null, null);
+    }
+
+    // For set password with the MySQL-compatible RETAIN CURRENT PASSWORD
+    // clause (DISCARD OLD PASSWORD journals via AlterUserOperationLog instead)
+    public PrivInfo(UserIdentity userIdent, PrivBitSet privs, byte[] passwd, String role,
+            PasswordOptions passwordOptions, boolean retainPasswd) {
+        this(userIdent, privs, passwd, role, passwordOptions, null, null);
+        this.retainPasswd = retainPasswd;
+    }
+
+    public PrivInfo(UserIdentity userIdent, PrivBitSet privs, byte[] passwd, String role,
+            PasswordOptions passwordOptions, String comment, String userId) {
         this.userIdent = userIdent;
         this.tblPattern = null;
         this.resourcePattern = null;
@@ -76,6 +116,13 @@ public class PrivInfo implements Writable {
         this.passwd = passwd;
         this.role = role;
         this.passwordOptions = passwordOptions;
+        this.comment = comment;
+        this.userId = userId;
+    }
+
+    public PrivInfo(String role, String comment) {
+        this.role = role;
+        this.comment = comment;
     }
 
     // For grant/revoke
@@ -144,8 +191,20 @@ public class PrivInfo implements Writable {
         return passwd;
     }
 
+    public boolean isRetainPasswd() {
+        return retainPasswd;
+    }
+
     public String getRole() {
         return role;
+    }
+
+    public String getComment() {
+        return comment;
+    }
+
+    public String getUserId() {
+        return userId;
     }
 
     public PasswordOptions getPasswordOptions() {
@@ -161,48 +220,11 @@ public class PrivInfo implements Writable {
     }
 
     public static PrivInfo read(DataInput in) throws IOException {
-        if (Env.getCurrentEnvJournalVersion() < FeMetaVersion.VERSION_113) {
-            PrivInfo info = new PrivInfo();
-            info.readFields(in);
-            return info;
-        } else {
-            return GsonUtils.GSON.fromJson(Text.readString(in), PrivInfo.class);
-        }
+        return GsonUtils.GSON.fromJson(Text.readString(in), PrivInfo.class);
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
         Text.writeString(out, GsonUtils.GSON.toJson(this));
-    }
-
-    @Deprecated
-    private void readFields(DataInput in) throws IOException {
-        if (in.readBoolean()) {
-            userIdent = UserIdentity.read(in);
-        }
-
-        if (in.readBoolean()) {
-            tblPattern = TablePattern.read(in);
-        }
-
-        if (in.readBoolean()) {
-            resourcePattern = ResourcePattern.read(in);
-        }
-
-        if (in.readBoolean()) {
-            privs = PrivBitSet.read(in);
-        }
-
-        if (in.readBoolean()) {
-            int passwordLen = in.readInt();
-            passwd = new byte[passwordLen];
-            in.readFully(passwd);
-        }
-
-        if (in.readBoolean()) {
-            role = Text.readString(in);
-        }
-
-        passwordOptions = PasswordOptions.UNSET_OPTION;
     }
 }

@@ -18,18 +18,20 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.LiteralExpr;
+import org.apache.doris.analysis.LiteralExprUtils;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.trees.expressions.Cast;
-import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
-import org.apache.doris.statistics.ColumnStatistic;
-import org.apache.doris.statistics.ColumnStatisticBuilder;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.ColumnStatisticBuilder;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Preconditions;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
  * table: T(A, B)
@@ -55,26 +57,23 @@ import com.google.common.base.Preconditions;
  * for other expressions(except cast), we also need to adjust their input column stats.
  *
  */
-public class ColumnStatsAdjustVisitor extends ExpressionVisitor<ColumnStatistic, Statistics> {
-    @Override
-    public ColumnStatistic visit(Expression expr, Statistics context) {
-        expr.children().forEach(child -> child.accept(this, context));
-        return null;
-    }
+public class ColumnStatsAdjustVisitor extends DefaultExpressionVisitor<ColumnStatistic, Statistics> {
+
+    private static final Logger LOG = LogManager.getLogger(ColumnStatsAdjustVisitor.class);
 
     @Override
     public ColumnStatistic visitCast(Cast cast, Statistics context) {
         ColumnStatistic colStats = context.findColumnStatistics(cast);
 
-        if (colStats != null) {
+        if (colStats != null && colStats.minExpr != null && colStats.maxExpr != null) {
             try {
                 DataType childNereidsType = cast.child().getDataType();
                 if (childNereidsType instanceof CharacterType) {
                     Type childCatalogType = childNereidsType.toCatalogDataType();
-                    LiteralExpr childMinExpr = LiteralExpr.create(colStats.minExpr.getStringValue(),
+                    LiteralExpr childMinExpr = LiteralExprUtils.createLiteral(colStats.minExpr.getStringValue(),
                             childCatalogType);
                     double childMinValue = Literal.of(childMinExpr.getStringValue()).getDouble();
-                    LiteralExpr childMaxExpr = LiteralExpr.create(colStats.maxExpr.getStringValue(),
+                    LiteralExpr childMaxExpr = LiteralExprUtils.createLiteral(colStats.maxExpr.getStringValue(),
                             childCatalogType);
                     double childMaxValue = Literal.of(childMaxExpr.getStringValue()).getDouble();
                     ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats);
@@ -88,7 +87,7 @@ public class ColumnStatsAdjustVisitor extends ExpressionVisitor<ColumnStatistic,
                     context.addColumnStats(cast.child(), colStats);
                 }
             } catch (Exception e) {
-                e.printStackTrace();
+                LOG.info("error", e);
                 Preconditions.checkArgument(false, "type conversion failed");
             }
         }

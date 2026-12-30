@@ -17,142 +17,73 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.DdlException;
-import org.apache.doris.metric.Metric;
-import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mtmv.MTMVUtils.JobState;
-import org.apache.doris.mtmv.metadata.ChangeMTMVJob;
-import org.apache.doris.mtmv.metadata.MTMVJob;
-import org.apache.doris.mtmv.metadata.MTMVTask;
-import org.apache.doris.utframe.TestWithFeService;
+import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.Config;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.job.extensions.mtmv.MTMVJob;
+import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
+import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
+import org.apache.doris.job.manager.JobManager;
+import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
+import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
-import java.util.Collections;
-import java.util.List;
-
-public class MTMVJobManagerTest extends TestWithFeService {
-
-    @Test
-    public void testSampleCase() throws DdlException {
-        String jobName = "testSampleCaseJob";
-        String mvName = "testSampleCaseMv";
-        MTMVJobManager jobManager = Env.getCurrentEnv().getMTMVJobManager();
-        MTMVJob job = MTMVUtilsTest.createDummyJob(mvName, jobName);
-        jobManager.createJob(job, false);
-        Assertions.assertNotNull(jobManager.getJob(job.getName()));
-        MTMVJob resultJob = jobManager.getJob(jobName);
-        Assertions.assertEquals(JobState.ACTIVE, resultJob.getState());
-        long jobId = resultJob.getId();
-        ChangeMTMVJob changeMTMVJob = new ChangeMTMVJob(jobId, JobState.PAUSE);
-        resultJob.updateJob(changeMTMVJob, false);
-        resultJob = jobManager.getJob(jobName);
-        Assertions.assertEquals(jobName, resultJob.getName());
-        Assertions.assertEquals(JobState.PAUSE, resultJob.getState());
-        jobManager.dropJobs(Collections.singletonList(jobId), false);
-        Assertions.assertNull(jobManager.getJob(jobName));
-    }
+public class MTMVJobManagerTest {
 
     @Test
-    public void testSchedulerJob() throws DdlException, InterruptedException {
-        String jobName = "testSchedulerJob";
-        String mvName = "testSchedulerJobMv";
-        MTMVJobManager jobManager = Env.getCurrentEnv().getMTMVJobManager();
-        MTMVJob job = MTMVUtilsTest.createSchedulerJob(mvName, jobName);
-        jobManager.createJob(job, false);
-        Assertions.assertNotNull(jobManager.getJob(jobName));
-        while (jobManager.getTaskManager().getHistoryTasksByJobName(jobName).isEmpty()) {
-            Thread.sleep(1000L);
-            System.out.println("Loop    once");
-        }
-        Assertions.assertTrue(jobManager.getTaskManager().getHistoryTasksByJobName(jobName).size() > 0);
-    }
+    public void testRefreshMTMVPassesCurrentComputeGroupToTaskContext() throws Exception {
+        String originCloudUniqueId = Config.cloud_unique_id;
+        ConnectContext previousContext = ConnectContext.get();
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            Config.cloud_unique_id = "test_cloud";
+            Env env = Mockito.mock(Env.class);
+            InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
+            Database db = Mockito.mock(Database.class);
+            MTMV mtmv = Mockito.mock(MTMV.class);
+            MTMVJob job = Mockito.mock(MTMVJob.class);
+            JobManager jobManager = Mockito.mock(JobManager.class);
 
-    @Test
-    public void testOnceJob() throws DdlException, InterruptedException {
-        String jobName = "testOnceJob";
-        String mvName = "testOnceJobMv";
-        MTMVJobManager jobManager = Env.getCurrentEnv().getMTMVJobManager();
-        MTMVJob job = MTMVUtilsTest.createOnceJob(mvName, jobName);
-        jobManager.createJob(job, false);
-        Assertions.assertNotNull(jobManager.getJob(jobName));
-        while (!jobManager.getJob(jobName).getState().equals(JobState.COMPLETE)) {
-            Thread.sleep(1000L);
-            System.out.println("Loop    once");
-        }
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedEnv.when(Env::getCurrentInternalCatalog).thenReturn(internalCatalog);
+            Mockito.when(internalCatalog.getDbOrDdlException("db1")).thenReturn(db);
+            Mockito.when(db.getTableOrMetaException(Mockito.eq("mv1"), Mockito.eq(TableType.MATERIALIZED_VIEW)))
+                    .thenReturn(mtmv);
+            Mockito.when(env.getJobManager()).thenReturn(jobManager);
+            Mockito.when(jobManager.getJob(mtmv.getId())).thenReturn(job);
+            Mockito.when(job.getJobId()).thenReturn(100L);
 
-        Assertions.assertEquals(1, jobManager.getTaskManager().getHistoryTasksByJobName(jobName).size());
-        Assertions.assertEquals(1,
-                jobManager.getTaskManager().showTasks(MTMVUtilsTest.dbName, mvName).size());
+            ConnectContext ctx = new ConnectContext();
+            ctx.setCloudCluster("cg1");
+            ctx.setThreadLocalInfo();
 
-        // verify job meta
-        MTMVJob metaJob = jobManager.getJob(jobName);
-        List<String> jobRow = metaJob.toStringRow();
-        Assertions.assertEquals(13, jobRow.size());
-        // index 1: Name
-        Assertions.assertEquals(jobName, jobRow.get(1));
-        // index 2: TriggerMode
-        Assertions.assertEquals("ONCE", jobRow.get(2));
-        // index 3: Schedule
-        Assertions.assertEquals("NULL", jobRow.get(3));
-        // index 4: DBName
-        Assertions.assertEquals(MTMVUtilsTest.dbName, jobRow.get(4));
-        // index 5: MVName
-        Assertions.assertEquals(mvName, jobRow.get(5));
-        // index 6: Query
-        Assertions.assertEquals("", jobRow.get(6));
-        // index 7: User
-        Assertions.assertEquals("root", jobRow.get(7));
-        // index 8: RetryPolicy
-        Assertions.assertEquals("NEVER", jobRow.get(8));
-        // index 9: State
-        Assertions.assertEquals("COMPLETE", jobRow.get(9));
+            RefreshMTMVInfo info = new RefreshMTMVInfo(new TableNameInfo("db1", "mv1"),
+                    Lists.newArrayList("p1"), RefreshMode.AUTO);
+            new MTMVJobManager().refreshMTMV(info);
 
-        // verify task meta
-        MTMVTask metaTask = jobManager.getTaskManager().getHistoryTasksByJobName(jobName).get(0);
-        List<String> taskRow = metaTask.toStringRow();
-        Assertions.assertEquals(14, taskRow.size());
-        // index 1: JobName
-        Assertions.assertEquals(jobName, taskRow.get(1));
-        // index 2: DBName
-        Assertions.assertEquals(MTMVUtilsTest.dbName, taskRow.get(2));
-        // index 3: MVName
-        Assertions.assertEquals(mvName, taskRow.get(3));
-        // index 4: Query
-        Assertions.assertEquals("", taskRow.get(4));
-        // index 5: User
-        Assertions.assertEquals("root", taskRow.get(5));
-        // index 6: Priority
-        Assertions.assertEquals("0", taskRow.get(6));
-        // index 7: RetryTimes
-        Assertions.assertEquals("0", taskRow.get(7));
-        // index 8: State
-        Assertions.assertEquals("FAILURE", taskRow.get(8));
-        // index 9: Message
-        Assertions.assertEquals("", taskRow.get(9));
-        // index 10: ErrorCode
-        //Assertions.assertEquals("0", taskRow.get(10));
-    }
-
-    @Test
-    public void testMetrics() {
-        int jobMetricCount = 0;
-        int taskMetricCount = 0;
-        List<Metric> metrics = MetricRepo.DORIS_METRIC_REGISTER.getMetrics();
-        for (Metric metric : metrics) {
-            if (metric.getName().startsWith("mtmv")) {
-                if (metric.getName().equals("mtmv_job")) {
-                    jobMetricCount++;
-                } else if (metric.getName().equals("mtmv_task")) {
-                    taskMetricCount++;
-                } else {
-                    Assertions.fail();
-                }
+            ArgumentCaptor<MTMVTaskContext> captor = ArgumentCaptor.forClass(MTMVTaskContext.class);
+            Mockito.verify(jobManager).triggerJob(Mockito.eq(100L), captor.capture());
+            MTMVTaskContext taskContext = captor.getValue();
+            Assertions.assertEquals(MTMVTaskTriggerMode.MANUAL, taskContext.getTriggerMode());
+            Assertions.assertEquals(Lists.newArrayList("p1"), taskContext.getPartitions());
+            Assertions.assertFalse(taskContext.isComplete());
+            Assertions.assertEquals("cg1", taskContext.getComputeGroup());
+        } finally {
+            Config.cloud_unique_id = originCloudUniqueId;
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
             }
         }
-        Assertions.assertEquals(2, jobMetricCount);
-        Assertions.assertEquals(4, taskMetricCount);
     }
 }

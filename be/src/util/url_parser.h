@@ -17,7 +17,7 @@
 
 #pragma once
 
-#include "vec/common/string_ref.h"
+#include "core/string_ref.h"
 
 namespace doris {
 class StringSearch;
@@ -66,6 +66,16 @@ public:
     static StringRef extract_url(StringRef url, StringRef name);
 
 private:
+    // Locates the query component of url and stores it in query. The query component starts
+    // right after the first '?' and ends before the '#' that starts the fragment (if any).
+    // Returns false when url has no query component, which is also the case when the first
+    // '#' comes before the first '?' because the '?' then belongs to the fragment.
+    static bool find_query_component(const StringRef& url, StringRef* query);
+
+    // Returns the authority component of url, which has already had its protocol stripped.
+    // The authority ends at the first '/', '?' or '#'.
+    static StringRef find_authority(const StringRef& protocol_end);
+
     // Constants representing parts of a URL.
     static const StringRef _s_url_authority;
     static const StringRef _s_url_file;

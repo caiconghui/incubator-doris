@@ -20,8 +20,8 @@
 
 #include <stddef.h>
 
-#include "vec/common/string_ref.h"
-#include "vec/runtime/vdatetime_value.h"
+#include "core/string_ref.h"
+#include "core/value/vdatetime_value.h"
 
 namespace doris {
 // This class is unused.  It contains static (compile time) asserts.
@@ -31,7 +31,7 @@ class UnusedClass {
 private:
     static_assert(sizeof(StringRef) == 16);
     static_assert(offsetof(StringRef, size) == 8);
-    static_assert(sizeof(doris::vectorized::VecDateTimeValue) == 8);
+    static_assert(sizeof(doris::VecDateTimeValue) == 8);
 };
 
 } // namespace doris

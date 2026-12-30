@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "multi_table_pipe.h"
+#include "io/fs/multi_table_pipe.h"
 
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
@@ -27,11 +27,13 @@
 #include <type_traits>
 
 #include "common/status.h"
-#include "runtime/client_cache.h"
+#include "load/stream_load/new_load_stream_mgr.h"
+#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/runtime_state.h"
-#include "runtime/stream_load/new_load_stream_mgr.h"
+#include "util/client_cache.h"
+#include "util/debug_points.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/thrift_util.h"
 #include "util/time.h"
@@ -60,9 +62,9 @@ Status MultiTablePipe::append_json(const char* data, size_t size) {
 }
 
 KafkaConsumerPipePtr MultiTablePipe::get_pipe_by_table(const std::string& table) {
-    auto pipe = _planned_pipes.find(table);
-    DCHECK(pipe != _planned_pipes.end());
-    return pipe->second;
+    auto pair = _planned_tables.find(table);
+    DCHECK(pair != _planned_tables.end());
+    return std::static_pointer_cast<io::KafkaConsumerPipe>(pair->second->pipe);
 }
 
 static std::string_view get_first_part(const char* dat, char delimiter) {
@@ -77,15 +79,15 @@ static std::string_view get_first_part(const char* dat, char delimiter) {
 }
 
 Status MultiTablePipe::finish() {
-    for (auto& pair : _planned_pipes) {
-        RETURN_IF_ERROR(pair.second->finish());
+    for (auto& pair : _planned_tables) {
+        RETURN_IF_ERROR(pair.second->pipe->finish());
     }
     return Status::OK();
 }
 
 void MultiTablePipe::cancel(const std::string& reason) {
-    for (auto& pair : _planned_pipes) {
-        pair.second->cancel(reason);
+    for (auto& pair : _planned_tables) {
+        pair.second->pipe->cancel(reason);
     }
 }
 
@@ -95,184 +97,203 @@ std::string MultiTablePipe::parse_dst_table(const char* data, size_t size) {
 
 Status MultiTablePipe::dispatch(const std::string& table, const char* data, size_t size,
                                 AppendFunc cb) {
-    if (size == 0 || strlen(data) == 0) {
-        LOG(WARNING) << "empty data for table: " << table;
+    if (size == 0) {
+        LOG(WARNING) << "empty data for table: " << table << ", ctx: " << _ctx->brief();
         return Status::InternalError("empty data");
     }
     KafkaConsumerPipePtr pipe = nullptr;
-    auto iter = _planned_pipes.find(table);
-    if (iter != _planned_pipes.end()) {
-        pipe = iter->second;
+    auto iter = _planned_tables.find(table);
+    if (iter != _planned_tables.end()) {
+        pipe = std::static_pointer_cast<io::KafkaConsumerPipe>(iter->second->pipe);
         RETURN_NOT_OK_STATUS_WITH_WARN((pipe.get()->*cb)(data, size),
                                        "append failed in planned kafka pipe");
     } else {
-        iter = _unplanned_pipes.find(table);
-        if (iter == _unplanned_pipes.end()) {
+        iter = _unplanned_tables.find(table);
+        if (iter == _unplanned_tables.end()) {
+            std::shared_ptr<StreamLoadContext> ctx =
+                    std::make_shared<StreamLoadContext>(doris::ExecEnv::GetInstance());
+            ctx->id = UniqueId::gen_uid();
             pipe = std::make_shared<io::KafkaConsumerPipe>();
-            LOG(INFO) << "create new unplanned pipe: " << pipe.get();
-            _unplanned_pipes.emplace(table, pipe);
+            ctx->pipe = pipe;
+#ifndef BE_TEST
+            RETURN_NOT_OK_STATUS_WITH_WARN(
+                    doris::ExecEnv::GetInstance()->new_load_stream_mgr()->put(ctx->id, ctx),
+                    "put stream load ctx error");
+#endif
+            _unplanned_tables.emplace(table, ctx);
+            LOG(INFO) << "create new unplanned table ctx, table: " << table
+                      << "load id: " << ctx->id << ", txn id: " << _ctx->txn_id;
         } else {
-            pipe = iter->second;
+            pipe = std::static_pointer_cast<io::KafkaConsumerPipe>(iter->second->pipe);
         }
-        RETURN_NOT_OK_STATUS_WITH_WARN((pipe.get()->*cb)(data, size),
-                                       "append failed in unplanned kafka pipe");
 
+        // It is necessary to determine whether the sum of pipe_current_capacity and size is greater than pipe_max_capacity,
+        // otherwise the following situation may occur:
+        // the pipe is full but still cannot trigger the request and exec plan condition,
+        // causing one stream multi table load can not finish
         ++_unplanned_row_cnt;
-        size_t threshold = config::multi_table_batch_plan_threshold;
-        if (_unplanned_row_cnt >= threshold) {
-            LOG(INFO) << fmt::format("unplanned row cnt={} reach threshold={}, plan them",
-                                     _unplanned_row_cnt, threshold);
+        auto pipe_current_capacity = pipe->current_capacity();
+        auto pipe_max_capacity = pipe->max_capacity();
+        if (_unplanned_row_cnt >= _row_threshold ||
+            _unplanned_tables.size() >= _wait_tables_threshold ||
+            pipe_current_capacity + size > pipe_max_capacity) {
+            LOG(INFO) << fmt::format(
+                                 "unplanned row cnt={} reach row_threshold={} or "
+                                 "wait_plan_table_threshold={}, or the sum of "
+                                 "pipe_current_capacity {} "
+                                 "and size {} is greater than pipe_max_capacity {}, "
+                                 "plan them",
+                                 _unplanned_row_cnt, _row_threshold, _wait_tables_threshold,
+                                 pipe_current_capacity, size, pipe_max_capacity)
+                      << ", ctx: " << _ctx->brief();
             Status st = request_and_exec_plans();
             _unplanned_row_cnt = 0;
             if (!st.ok()) {
                 return st;
             }
         }
+
+        RETURN_NOT_OK_STATUS_WITH_WARN((pipe.get()->*cb)(data, size),
+                                       "append failed in unplanned kafka pipe");
     }
+
     return Status::OK();
 }
 
 #ifndef BE_TEST
 Status MultiTablePipe::request_and_exec_plans() {
-    if (_unplanned_pipes.empty()) {
+    if (_unplanned_tables.empty()) {
         return Status::OK();
     }
 
-    // get list of table names in unplanned pipes
-    std::vector<std::string> tables;
     fmt::memory_buffer log_buffer;
     log_buffer.clear();
-    fmt::format_to(log_buffer, "request plans for {} tables: [ ", _unplanned_pipes.size());
-    for (auto& pair : _unplanned_pipes) {
-        tables.push_back(pair.first);
+    fmt::format_to(log_buffer, "request plans for {} tables: [ ", _unplanned_tables.size());
+    for (auto& pair : _unplanned_tables) {
         fmt::format_to(log_buffer, "{} ", pair.first);
     }
     fmt::format_to(log_buffer, "]");
     LOG(INFO) << fmt::to_string(log_buffer);
 
-    TStreamLoadPutRequest request;
-    set_request_auth(&request, _ctx->auth);
-    request.db = _ctx->db;
-    request.table_names = tables;
-    request.__isset.table_names = true;
-    request.txnId = _ctx->txn_id;
-    request.formatType = _ctx->format;
-    request.__set_compress_type(_ctx->compress_type);
-    request.__set_header_type(_ctx->header_type);
-    request.__set_loadId(_ctx->id.to_thrift());
-    request.fileType = TFileType::FILE_STREAM;
-    request.__set_thrift_rpc_timeout_ms(config::thrift_rpc_timeout_ms);
-    // no need to register new_load_stream_mgr coz it is already done in routineload submit task
-
-    // plan this load
-    ExecEnv* exec_env = doris::ExecEnv::GetInstance();
-    TNetworkAddress master_addr = exec_env->master_info()->network_address;
-    int64_t stream_load_put_start_time = MonotonicNanos();
-    RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-            master_addr.hostname, master_addr.port,
-            [&request, this](FrontendServiceConnection& client) {
-                client->streamLoadMultiTablePut(_ctx->multi_table_put_result, request);
-            }));
-    _ctx->stream_load_put_cost_nanos = MonotonicNanos() - stream_load_put_start_time;
-
-    Status plan_status(Status::create(_ctx->multi_table_put_result.status));
-    if (!plan_status.ok()) {
-        LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status << _ctx->brief();
-        return plan_status;
-    }
-
     Status st;
-    if (_ctx->multi_table_put_result.__isset.params &&
-        !_ctx->multi_table_put_result.__isset.pipeline_params) {
-        st = exec_plans(exec_env, _ctx->multi_table_put_result.params);
-    } else if (!_ctx->multi_table_put_result.__isset.params &&
-               _ctx->multi_table_put_result.__isset.pipeline_params) {
-        st = exec_plans(exec_env, _ctx->multi_table_put_result.pipeline_params);
-    } else {
-        return Status::Aborted("too many or too few params are set in multi_table_put_result.");
-    }
+    for (auto& pair : _unplanned_tables) {
+        TStreamLoadPutRequest request;
+        set_request_auth(&request, _ctx->auth);
+        std::vector<std::string> tables;
+        tables.push_back(pair.first);
+        request.db = _ctx->db;
+        request.table_names = tables;
+        request.__isset.table_names = true;
+        request.txnId = _ctx->txn_id;
+        request.formatType = _ctx->format;
+        request.__set_compress_type(_ctx->compress_type);
+        request.__set_header_type(_ctx->header_type);
+        request.__set_loadId((pair.second->id).to_thrift());
+        request.fileType = TFileType::FILE_STREAM;
+        request.__set_thrift_rpc_timeout_ms(config::thrift_rpc_timeout_ms);
+        request.__set_memtable_on_sink_node(_ctx->memtable_on_sink_node);
+        request.__set_user(_ctx->qualified_user);
+        request.__set_cloud_cluster(_ctx->cloud_cluster);
+        request.__set_max_filter_ratio(1.0);
+        // no need to register new_load_stream_mgr coz it is already done in routineload submit task
 
+        // plan this load
+        ExecEnv* exec_env = doris::ExecEnv::GetInstance();
+        TNetworkAddress master_addr = exec_env->cluster_info()->master_fe_addr;
+        int64_t stream_load_put_start_time = MonotonicNanos();
+        RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
+                master_addr.hostname, master_addr.port,
+                [&request, this](FrontendServiceConnection& client) {
+                    client->streamLoadMultiTablePut(_ctx->multi_table_put_result, request);
+                }));
+        _ctx->stream_load_put_cost_nanos = MonotonicNanos() - stream_load_put_start_time;
+
+        Status plan_status(Status::create(_ctx->multi_table_put_result.status));
+        if (!plan_status.ok()) {
+            LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status << _ctx->brief();
+            return plan_status;
+        }
+
+        if (_ctx->multi_table_put_result.__isset.pipeline_params) {
+            st = exec_plans(exec_env, _ctx->multi_table_put_result.pipeline_params);
+        } else {
+            return Status::Aborted("too many or too few params are set in multi_table_put_result.");
+        }
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    _unplanned_tables.clear();
     return st;
 }
 
-template <typename ExecParam>
-Status MultiTablePipe::exec_plans(ExecEnv* exec_env, std::vector<ExecParam> params) {
+Status MultiTablePipe::exec_plans(ExecEnv* exec_env,
+                                  const std::vector<TPipelineFragmentParams>& params) {
     // put unplanned pipes into planned pipes and clear unplanned pipes
-    for (auto& pipe : _unplanned_pipes) {
-        _ctx->table_list.push_back(pipe.first);
-        _planned_pipes.emplace(pipe.first, pipe.second);
+    for (auto& pair : _unplanned_tables) {
+        _ctx->table_list.push_back(pair.first);
+        _planned_tables.emplace(pair.first, pair.second);
     }
     LOG(INFO) << fmt::format("{} tables plan complete, planned table cnt={}, returned plan cnt={}",
-                             _unplanned_pipes.size(), _planned_pipes.size(), params.size());
-    _unplanned_pipes.clear();
+                             _unplanned_tables.size(), _planned_tables.size(), params.size())
+              << ", ctx: " << _ctx->brief();
 
-    _inflight_plan_cnt += params.size();
     for (auto& plan : params) {
+        DBUG_EXECUTE_IF("MultiTablePipe.exec_plans.failed",
+                        { return Status::Aborted("MultiTablePipe.exec_plans.failed"); });
         if (!plan.__isset.table_name ||
-            _planned_pipes.find(plan.table_name) == _planned_pipes.end()) {
+            _unplanned_tables.find(plan.table_name) == _unplanned_tables.end()) {
             return Status::Aborted("Missing vital param: table_name");
         }
 
-        if constexpr (std::is_same_v<ExecParam, TExecPlanFragmentParams>) {
-            putPipe(plan.params.fragment_instance_id, _planned_pipes[plan.table_name]);
-            LOG(INFO) << "fragment_instance_id=" << plan.params.fragment_instance_id
-                      << " table=" << plan.table_name;
-        } else if constexpr (std::is_same_v<ExecParam, TPipelineFragmentParams>) {
-            auto pipe_id = calculate_pipe_id(plan.query_id, plan.fragment_id);
-            putPipe(pipe_id, _planned_pipes[plan.table_name]);
-            LOG(INFO) << "pipe_id=" << pipe_id << "table=" << plan.table_name;
-        } else {
-            LOG(WARNING) << "illegal exec param type, need `TExecPlanFragmentParams` or "
-                            "`TPipelineFragmentParams`, will crash";
-            CHECK(false);
-        }
+        _inflight_cnt++;
+        TPipelineFragmentParamsList mocked;
+        RETURN_IF_ERROR(exec_env->fragment_mgr()->exec_plan_fragment(
+                plan, QuerySource::ROUTINE_LOAD,
+                [this, plan](RuntimeState* state, Status* status) {
+                    DCHECK(state);
+                    auto pair = _planned_tables.find(plan.table_name);
+                    if (pair == _planned_tables.end()) {
+                        LOG(WARNING) << "failed to get ctx, table: " << plan.table_name;
+                    } else {
+                        doris::ExecEnv::GetInstance()->new_load_stream_mgr()->remove(
+                                pair->second->id);
+                    }
 
-        exec_env->fragment_mgr()->exec_plan_fragment(plan, [this](RuntimeState* state,
-                                                                  Status* status) {
-            {
-                std::lock_guard<std::mutex> l(_tablet_commit_infos_lock);
-                _tablet_commit_infos.insert(_tablet_commit_infos.end(),
-                                            state->tablet_commit_infos().begin(),
-                                            state->tablet_commit_infos().end());
-            }
-            _number_total_rows += state->num_rows_load_total();
-            _number_loaded_rows += state->num_rows_load_success();
-            _number_filtered_rows += state->num_rows_load_filtered();
-            _number_unselected_rows += state->num_rows_load_unselected();
+                    {
+                        std::lock_guard<std::mutex> l(_tablet_commit_infos_lock);
+                        auto commit_infos = state->tablet_commit_infos();
+                        _tablet_commit_infos.insert(_tablet_commit_infos.end(),
+                                                    commit_infos.begin(), commit_infos.end());
+                    }
+                    _number_total_rows += state->num_rows_load_total();
+                    _number_loaded_rows += state->num_rows_load_success();
+                    _number_filtered_rows += state->num_rows_load_filtered();
+                    _number_unselected_rows += state->num_rows_load_unselected();
 
-            // check filtered ratio for this plan fragment
-            int64_t num_selected_rows =
-                    state->num_rows_load_total() - state->num_rows_load_unselected();
-            if (num_selected_rows > 0 &&
-                (double)state->num_rows_load_filtered() / num_selected_rows >
-                        _ctx->max_filter_ratio) {
-                *status = Status::InternalError("too many filtered rows");
-            }
-            if (_number_filtered_rows > 0 && !state->get_error_log_file_path().empty()) {
-                _ctx->error_url = to_load_error_http_path(state->get_error_log_file_path());
-            }
+                    // if any of the plan fragment exec failed, set the status to the first failed plan
+                    {
+                        std::lock_guard<std::mutex> l(_callback_lock);
+                        if (!state->get_error_log_file_path().empty()) {
+                            _ctx->error_url =
+                                    to_load_error_http_path(state->get_error_log_file_path());
+                        }
+                        if (!state->get_first_error_msg().empty()) {
+                            _ctx->first_error_msg = state->get_first_error_msg();
+                        }
+                        if (!status->ok()) {
+                            LOG(WARNING) << "plan fragment exec failed. errmsg=" << *status
+                                         << _ctx->brief();
+                            _status = *status;
+                        }
+                    }
 
-            // if any of the plan fragment exec failed, set the status to the first failed plan
-            if (!status->ok()) {
-                LOG(WARNING) << "plan fragment exec failed. errmsg=" << *status << _ctx->brief();
-                _status = *status;
-            }
-
-            --_inflight_plan_cnt;
-            if (_inflight_plan_cnt == 0 && is_consume_finished()) {
-                _ctx->number_total_rows = _number_total_rows;
-                _ctx->number_loaded_rows = _number_loaded_rows;
-                _ctx->number_filtered_rows = _number_filtered_rows;
-                _ctx->number_unselected_rows = _number_unselected_rows;
-                _ctx->commit_infos = _tablet_commit_infos;
-                LOG(INFO) << "all plan for multi-table load complete. number_total_rows="
-                          << _ctx->number_total_rows
-                          << " number_loaded_rows=" << _ctx->number_loaded_rows
-                          << " number_filtered_rows=" << _ctx->number_filtered_rows
-                          << " number_unselected_rows=" << _ctx->number_unselected_rows;
-                _ctx->promise.set_value(_status); // when all done, finish the routine load task
-            }
-        });
+                    auto inflight_cnt = _inflight_cnt.fetch_sub(1);
+                    if (inflight_cnt == 1 && is_consume_finished()) {
+                        _handle_consumer_finished();
+                    }
+                },
+                mocked));
     }
 
     return Status::OK();
@@ -281,54 +302,48 @@ Status MultiTablePipe::exec_plans(ExecEnv* exec_env, std::vector<ExecParam> para
 #else
 Status MultiTablePipe::request_and_exec_plans() {
     // put unplanned pipes into planned pipes
-    for (auto& pipe : _unplanned_pipes) {
-        _planned_pipes.emplace(pipe.first, pipe.second);
+    for (auto& pipe : _unplanned_tables) {
+        _planned_tables.emplace(pipe.first, pipe.second);
     }
     LOG(INFO) << fmt::format("{} tables plan complete, planned table cnt={}",
-                             _unplanned_pipes.size(), _planned_pipes.size());
-    _unplanned_pipes.clear();
+                             _unplanned_tables.size(), _planned_tables.size());
+    _unplanned_tables.clear();
     return Status::OK();
 }
 
-template <typename ExecParam>
-Status MultiTablePipe::exec_plans(ExecEnv* exec_env, std::vector<ExecParam> params) {
+Status MultiTablePipe::exec_plans(ExecEnv* exec_env,
+                                  const std::vector<TPipelineFragmentParams>& params) {
     return Status::OK();
 }
 
 #endif
 
-Status MultiTablePipe::putPipe(const TUniqueId& pipe_id, std::shared_ptr<io::StreamLoadPipe> pipe) {
-    std::lock_guard<std::mutex> l(_pipe_map_lock);
-    auto it = _pipe_map.find(pipe_id);
-    if (it != std::end(_pipe_map)) {
-        return Status::InternalError("id already exist");
-    }
-    _pipe_map.emplace(pipe_id, pipe);
-    return Status::OK();
-}
+void MultiTablePipe::_handle_consumer_finished() {
+    _ctx->number_total_rows = _number_total_rows;
+    _ctx->number_loaded_rows = _number_loaded_rows;
+    _ctx->number_filtered_rows = _number_filtered_rows;
+    _ctx->number_unselected_rows = _number_unselected_rows;
+    _ctx->commit_infos = _tablet_commit_infos;
 
-std::shared_ptr<io::StreamLoadPipe> MultiTablePipe::getPipe(const TUniqueId& pipe_id) {
-    std::lock_guard<std::mutex> l(_pipe_map_lock);
-    auto it = _pipe_map.find(pipe_id);
-    if (it == std::end(_pipe_map)) {
-        return std::shared_ptr<io::StreamLoadPipe>(nullptr);
+    // remove ctx to avoid memory leak.
+    for (const auto& pair : _planned_tables) {
+        if (pair.second) {
+            doris::ExecEnv::GetInstance()->new_load_stream_mgr()->remove(pair.second->id);
+        }
     }
-    return it->second;
-}
-
-void MultiTablePipe::removePipe(const TUniqueId& pipe_id) {
-    std::lock_guard<std::mutex> l(_pipe_map_lock);
-    auto it = _pipe_map.find(pipe_id);
-    if (it != std::end(_pipe_map)) {
-        _pipe_map.erase(it);
-        VLOG_NOTICE << "remove stream load pipe: " << pipe_id;
+    for (const auto& pair : _unplanned_tables) {
+        if (pair.second) {
+            doris::ExecEnv::GetInstance()->new_load_stream_mgr()->remove(pair.second->id);
+        }
     }
-}
 
-template Status MultiTablePipe::exec_plans(ExecEnv* exec_env,
-                                           std::vector<TExecPlanFragmentParams> params);
-template Status MultiTablePipe::exec_plans(ExecEnv* exec_env,
-                                           std::vector<TPipelineFragmentParams> params);
+    LOG(INFO) << "all plan for multi-table load complete. number_total_rows="
+              << _ctx->number_total_rows << " number_loaded_rows=" << _ctx->number_loaded_rows
+              << " number_filtered_rows=" << _ctx->number_filtered_rows
+              << " number_unselected_rows=" << _ctx->number_unselected_rows
+              << ", ctx: " << _ctx->brief();
+    _ctx->load_status_promise.set_value(_status); // when all done, finish the routine load task
+}
 
 } // namespace io
 } // namespace doris

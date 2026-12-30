@@ -26,12 +26,12 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
-
-import com.google.common.collect.ImmutableList;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -49,16 +49,21 @@ public class InnerJoinLeftAssociateProject extends OneExplorationRuleFactory {
 
     @Override
     public Rule build() {
-        return innerLogicalJoin(group(), logicalProject(innerLogicalJoin()))
-                .when(InnerJoinLeftAssociate::checkReorder)
-                .whenNot(join -> join.hasJoinHint() || join.right().child().hasJoinHint())
-                .whenNot(join -> join.isMarkJoin() || join.right().child().isMarkJoin())
-                .when(join -> join.right().isAllSlots())
-                .then(topJoin -> {
-                    LogicalJoin<GroupPlan, GroupPlan> bottomJoin = topJoin.right().child();
-                    GroupPlan a = topJoin.left();
-                    GroupPlan b = bottomJoin.left();
-                    GroupPlan c = bottomJoin.right();
+        return logicalProject(innerLogicalJoin(group(), logicalProject(innerLogicalJoin()))
+                .when(topJoin -> checkReorder(topJoin))
+                .whenNot(join -> join.hasDistributeHint() || join.right().child().hasDistributeHint()))
+                .then(topProject -> {
+                    LogicalJoin<GroupPlan, LogicalProject<LogicalJoin<GroupPlan, GroupPlan>>> topJoin
+                            = topProject.child();
+                    Optional<LogicalProject<LogicalJoin<Plan, Plan>>>
+                            normalizedProject = ProjectJoinReorderHelper.normalize(topJoin.right());
+                    if (!normalizedProject.isPresent()) {
+                        return null;
+                    }
+                    LogicalJoin<Plan, Plan> bottomJoin = normalizedProject.get().child();
+                    Plan a = topJoin.left();
+                    Plan b = bottomJoin.left();
+                    Plan c = bottomJoin.right();
                     Set<ExprId> cExprIdSet = c.getOutputExprIdSet();
 
                     // Split condition
@@ -77,21 +82,33 @@ public class InnerJoinLeftAssociateProject extends OneExplorationRuleFactory {
 
                     // new join.
                     LogicalJoin<Plan, Plan> newBottomJoin = topJoin.withConjunctsChildren(
-                            newBottomHashConjuncts, newBottomOtherConjuncts, a, b);
+                            newBottomHashConjuncts, newBottomOtherConjuncts, a, b, null);
 
                     // new Project.
-                    Set<ExprId> topUsedExprIds = new HashSet<>(topJoin.getOutputExprIdSet());
+                    Set<ExprId> topUsedExprIds = new HashSet<>();
+                    topProject.getProjects().forEach(expr -> topUsedExprIds.addAll(expr.getInputSlotExprIds()));
                     newTopHashConjuncts.forEach(expr -> topUsedExprIds.addAll(expr.getInputSlotExprIds()));
                     newTopOtherConjuncts.forEach(expr -> topUsedExprIds.addAll(expr.getInputSlotExprIds()));
                     Plan left = CBOUtils.newProject(topUsedExprIds, newBottomJoin);
-                    Plan right = CBOUtils.newProject(topUsedExprIds, c);
+                    Plan right = CBOUtils.newProjectIfNeeded(topUsedExprIds, c);
 
                     LogicalJoin<Plan, Plan> newTopJoin = bottomJoin.withConjunctsChildren(
-                            newTopHashConjuncts, newTopOtherConjuncts, left, right);
-                    InnerJoinLeftAssociate.setNewBottomJoinReorder(newBottomJoin, bottomJoin);
-                    InnerJoinLeftAssociate.setNewTopJoinReorder(newTopJoin, topJoin);
+                            newTopHashConjuncts, newTopOtherConjuncts, left, right, null);
+                    newTopJoin.getJoinReorderContext().setHasLeftAssociate(true);
 
-                    return CBOUtils.projectOrSelf(ImmutableList.copyOf(topJoin.getOutput()), newTopJoin);
-                }).toRule(RuleType.LOGICAL_INNER_JOIN_LEFT_ASSOCIATIVE);
+                    return topProject.withChildren(newTopJoin);
+                }).toRule(RuleType.LOGICAL_INNER_JOIN_LEFT_ASSOCIATIVE_PROJECT);
+    }
+
+    /** Check JoinReorderContext. */
+    public static boolean checkReorder(LogicalJoin<GroupPlan, ? extends Plan> topJoin) {
+        if (topJoin.isLeadingJoin()
+                || JoinExchangeBothProject.isChildLeadingJoin(topJoin.right())) {
+            return false;
+        }
+        return !topJoin.getJoinReorderContext().hasCommute()
+                && !topJoin.getJoinReorderContext().hasLeftAssociate()
+                && !topJoin.getJoinReorderContext().hasRightAssociate()
+                && !topJoin.getJoinReorderContext().hasExchange();
     }
 }

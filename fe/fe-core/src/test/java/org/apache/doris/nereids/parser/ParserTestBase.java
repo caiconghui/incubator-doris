@@ -20,11 +20,35 @@ package org.apache.doris.nereids.parser;
 import org.apache.doris.nereids.util.ExpressionParseChecker;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanParseChecker;
+import org.apache.doris.qe.ConnectContext;
+
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 /**
  * Base class to check SQL parsing result.
  */
 public abstract class ParserTestBase implements MemoPatternMatchSupported {
+
+    private static MockedStatic<ConnectContext> mockedStaticCtx;
+
+    @BeforeAll
+    public static void init() {
+        ConnectContext ctx = new ConnectContext();
+        mockedStaticCtx = Mockito.mockStatic(ConnectContext.class, Mockito.CALLS_REAL_METHODS);
+        mockedStaticCtx.when(ConnectContext::get).thenReturn(ctx);
+    }
+
+    @AfterAll
+    public static void tearDownParserTestBase() {
+        if (mockedStaticCtx != null) {
+            mockedStaticCtx.close();
+            mockedStaticCtx = null;
+        }
+    }
+
     public PlanParseChecker parsePlan(String sql) {
         return new PlanParseChecker(sql);
     }
@@ -32,4 +56,5 @@ public abstract class ParserTestBase implements MemoPatternMatchSupported {
     public ExpressionParseChecker parseExpression(String sql) {
         return new ExpressionParseChecker(sql);
     }
+
 }

@@ -17,10 +17,9 @@
 
 #pragma once
 
+#include <memory>
 #include <mutex>
 #include <vector>
-
-#include "util/spinlock.h"
 
 namespace doris {
 
@@ -30,31 +29,48 @@ namespace doris {
 class ObjectPool {
 public:
     ObjectPool() = default;
-
+    ObjectPool(const ObjectPool&) = delete;
+    void operator=(const ObjectPool&) = delete;
     ~ObjectPool() { clear(); }
 
     template <class T>
     T* add(T* t) {
         // TODO: Consider using a lock-free structure.
-        std::lock_guard<SpinLock> l(_lock);
+        // Take ownership before locking or growing the registry. If registration
+        // fails, unlock first and then destroy the unregistered object.
+        std::unique_ptr<T> owner(t);
+        std::lock_guard<std::mutex> l(_lock);
+#ifdef BE_TEST
+        if (_before_register) {
+            _before_register();
+        }
+#endif
         _objects.emplace_back(Element {t, [](void* obj) { delete reinterpret_cast<T*>(obj); }});
-        return t;
+        return owner.release();
     }
 
     template <class T>
     T* add_array(T* t) {
-        std::lock_guard<SpinLock> l(_lock);
+        std::unique_ptr<T[]> owner(t);
+        std::lock_guard<std::mutex> l(_lock);
+#ifdef BE_TEST
+        if (_before_register) {
+            _before_register();
+        }
+#endif
         _objects.emplace_back(Element {t, [](void* obj) { delete[] reinterpret_cast<T*>(obj); }});
-        return t;
+        return owner.release();
     }
 
     void clear() {
-        std::lock_guard<SpinLock> l(_lock);
+        std::lock_guard<std::mutex> l(_lock);
         // reverse delete object to make sure the obj can
         // safe access the member object construt early by
         // object pool
-        for (auto obj = _objects.rbegin(); obj != _objects.rend(); obj++) {
-            obj->delete_fn(obj->obj);
+        // NOTE: keep <ranges> out of this widely-included header: doris_be_test
+        // builds with -fno-access-control, which libc++'s <ranges> rejects.
+        for (auto it = _objects.rbegin(); it != _objects.rend(); ++it) {
+            it->delete_fn(it->obj);
         }
         _objects.clear();
     }
@@ -65,25 +81,25 @@ public:
     }
 
     uint64_t size() {
-        std::lock_guard<SpinLock> l(_lock);
+        std::lock_guard<std::mutex> l(_lock);
         return _objects.size();
     }
 
 private:
-    ObjectPool(const ObjectPool&) = delete;
-    void operator=(const ObjectPool&) = delete;
-
+#ifdef BE_TEST
+    inline static thread_local void (*_before_register)() = nullptr;
+#endif
     /// A generic deletion function pointer. Deletes its first argument.
     using DeleteFn = void (*)(void*);
 
     /// For each object, a pointer to the object and a function that deletes it.
     struct Element {
-        void* obj;
+        void* obj = nullptr;
         DeleteFn delete_fn;
     };
 
     std::vector<Element> _objects;
-    SpinLock _lock;
+    std::mutex _lock;
 };
 
 } // namespace doris

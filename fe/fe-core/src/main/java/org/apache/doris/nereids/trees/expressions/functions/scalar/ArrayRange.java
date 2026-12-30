@@ -23,7 +23,9 @@ import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.TimeStampNsType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -40,7 +42,15 @@ public class ArrayRange extends ScalarFunction
             FunctionSignature.ret(ArrayType.of(IntegerType.INSTANCE)).args(IntegerType.INSTANCE),
             FunctionSignature.ret(ArrayType.of(IntegerType.INSTANCE)).args(IntegerType.INSTANCE, IntegerType.INSTANCE),
             FunctionSignature.ret(ArrayType.of(IntegerType.INSTANCE))
-                    .args(IntegerType.INSTANCE, IntegerType.INSTANCE, IntegerType.INSTANCE)
+                    .args(IntegerType.INSTANCE, IntegerType.INSTANCE, IntegerType.INSTANCE),
+            FunctionSignature.ret(ArrayType.of(TimeStampNsType.INSTANCE))
+                    .args(TimeStampNsType.INSTANCE, TimeStampNsType.INSTANCE),
+            FunctionSignature.ret(ArrayType.of(DateTimeV2Type.WILDCARD))
+                    .args(DateTimeV2Type.WILDCARD, DateTimeV2Type.WILDCARD),
+            FunctionSignature.ret(ArrayType.of(TimeStampNsType.INSTANCE))
+                    .args(TimeStampNsType.INSTANCE, TimeStampNsType.INSTANCE, IntegerType.INSTANCE),
+            FunctionSignature.ret(ArrayType.of(DateTimeV2Type.WILDCARD))
+                    .args(DateTimeV2Type.WILDCARD, DateTimeV2Type.WILDCARD, IntegerType.INSTANCE)
     );
 
     /**
@@ -64,6 +74,11 @@ public class ArrayRange extends ScalarFunction
         super("array_range", arg0, arg1, arg2);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private ArrayRange(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     /**
      * withChildren.
      */
@@ -72,13 +87,7 @@ public class ArrayRange extends ScalarFunction
         Preconditions.checkArgument(children.size() == 1
                 || children.size() == 2
                 || children.size() == 3);
-        if (children.size() == 1) {
-            return new ArrayRange(children.get(0));
-        } else if (children.size() == 2) {
-            return new ArrayRange(children.get(0), children.get(1));
-        } else {
-            return new ArrayRange(children.get(0), children.get(1), children.get(2));
-        }
+        return new ArrayRange(getFunctionParams(children));
     }
 
     @Override

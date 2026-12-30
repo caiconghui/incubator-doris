@@ -21,14 +21,36 @@
 #include <thrift/transport/TTransportException.h>
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
+#include <memory>
 #include <string>
 #include <thread>
 
-#include "gutil/strings/substitute.h"
+#include "absl/strings/substitute.h"
+#include "util/client_connection_provider.h"
+#include "util/private_rpc_tls.h"
 
 namespace doris {
 
+ThriftClientImpl::ThriftClientImpl(const std::string& ipaddress, int port)
+        : ThriftClientImpl(ipaddress, port, true) {}
+
+ThriftClientImpl::ThriftClientImpl(const std::string& ipaddress, int port, bool internal_rpc)
+        : _ipaddress(ipaddress),
+          _port(port),
+          _socket(client::create_thrift_client_socket(
+                  ipaddress, port,
+                  internal_rpc ? client::RpcPurpose::INTERNAL_RPC
+                               : client::RpcPurpose::EXTERNAL_SERVICE)) {}
+
+void ThriftClientImpl::set_peer_hostname(const std::string& hostname) {
+    rpc_tls::set_peer_hostname(_socket.get(), hostname);
+}
+
 Status ThriftClientImpl::open() {
+    if (!_socket) {
+        return Status::RpcError("socket not created");
+    }
+
     try {
         if (!_transport->isOpen()) {
             _transport->open();
@@ -43,8 +65,8 @@ Status ThriftClientImpl::open() {
         // In certain cases in which the remote host is overloaded, this failure can
         // happen quite frequently. Let's print this error message without the stack
         // trace as there aren't many callers of this function.
-        const std::string& err_msg = strings::Substitute("Couldn't open transport for $0:$1 ($2)",
-                                                         ipaddress(), port(), e.what());
+        const std::string& err_msg = absl::Substitute("Couldn't open transport for $0:$1 ($2)",
+                                                      ipaddress(), port(), e.what());
         VLOG_CRITICAL << err_msg;
         return Status::RpcError(err_msg);
     }

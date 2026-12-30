@@ -27,7 +27,9 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
@@ -51,15 +53,31 @@ public class AvgDistinctToSumDivCount extends OneRewriteRuleFactory {
                             .stream()
                             .filter(function -> function instanceof Avg && function.isDistinct())
                             .collect(ImmutableMap.toImmutableMap(function -> function, function -> {
+                                Expression argument = ((Avg) function).child();
+                                // AVG(BIGINT) accumulates in LARGEINT, while SUM(BIGINT) accumulates
+                                // in BIGINT. Preserve AVG's wider accumulator when decomposing it.
+                                if (argument.getDataType().isBigIntType()) {
+                                    argument = TypeCoercionUtils.castIfNotSameType(
+                                            argument, LargeIntType.INSTANCE);
+                                }
                                 Sum sum = (Sum) TypeCoercionUtils.processBoundFunction(
-                                        new Sum(true, ((Avg) function).isAlwaysNullable(), ((Avg) function).child()));
+                                        new Sum(true, ((Avg) function).isAlwaysNullable(), false,
+                                                argument));
                                 Count count = (Count) TypeCoercionUtils.processBoundFunction(
-                                        new Count(true, ((Avg) function).child()));
-                                return TypeCoercionUtils.processDivide(new Divide(sum, count));
+                                        new Count(true, argument));
+                                Expression divide = TypeCoercionUtils.castIfNotSameType(TypeCoercionUtils.processDivide(
+                                        new Divide(sum, count)), function.getDataType());
+                                if (!function.nullable() && divide.nullable()) {
+                                    // add NonNullable to ensure the result of divide is not nullable,
+                                    // otherwise AdjustNullable rule will throw exception
+                                    return new NonNullable(divide);
+                                } else {
+                                    return divide;
+                                }
                             }));
                     if (!avgToSumDivCount.isEmpty()) {
                         List<NamedExpression> newOutput = agg.getOutputExpressions().stream()
-                                .map(expr -> (NamedExpression) ExpressionUtils.replace(expr, avgToSumDivCount))
+                                .map(expr -> ExpressionUtils.replaceNameExpression(expr, avgToSumDivCount))
                                 .collect(ImmutableList.toImmutableList());
                         return new LogicalAggregate<>(agg.getGroupByExpressions(), newOutput, agg.child());
                     } else {
@@ -69,4 +87,3 @@ public class AvgDistinctToSumDivCount extends OneRewriteRuleFactory {
         );
     }
 }
-

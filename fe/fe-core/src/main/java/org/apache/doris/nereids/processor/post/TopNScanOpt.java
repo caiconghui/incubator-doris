@@ -18,101 +18,74 @@
 package org.apache.doris.nereids.processor.post;
 
 import org.apache.doris.nereids.CascadesContext;
-import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.processor.post.TopnFilterPushDownVisitor.PushDownContext;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.SortPhase;
-import org.apache.doris.nereids.trees.plans.algebra.Filter;
-import org.apache.doris.nereids.trees.plans.algebra.OlapScan;
-import org.apache.doris.nereids.trees.plans.algebra.Project;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalDeferMaterializeTopN;
+import org.apache.doris.nereids.trees.plans.algebra.TopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
-import org.apache.doris.qe.ConnectContext;
-
-import com.google.common.collect.ImmutableList;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.Utils;
 
 /**
  * topN opt
  * refer to:
  * <a href="https://github.com/apache/doris/pull/15558">...</a>
  * <a href="https://github.com/apache/doris/pull/15663">...</a>
+ *
+ * // [deprecated] only support simple case: select ... from tbl [where ...] order by ... limit ...
  */
 
 public class TopNScanOpt extends PlanPostProcessor {
-
     @Override
     public PhysicalTopN<? extends Plan> visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
-        Plan child = topN.child().accept(this, ctx);
-        topN = rewriteTopN(topN);
-        if (child != topN.child()) {
-            topN.withChildren(child);
+        topN.child().accept(this, ctx);
+        if (checkTopN(topN)) {
+            TopnFilterPushDownVisitor pusher = new TopnFilterPushDownVisitor(ctx.getTopnFilterContext());
+            TopnFilterPushDownVisitor.PushDownContext pushdownContext = new PushDownContext(topN,
+                    topN.getOrderKeys().get(0).getExpr(),
+                    topN.getOrderKeys().get(0).isNullFirst(), checkStrictTopN(topN));
+            pusher.pushDown(topN.child(), pushdownContext);
         }
         return topN;
     }
 
-    @Override
-    public Plan visitPhysicalDeferMaterializeTopN(PhysicalDeferMaterializeTopN<? extends Plan> topN,
-            CascadesContext context) {
-        Plan child = topN.child().accept(this, context);
-        if (child != topN.child()) {
-            topN = topN.withChildren(ImmutableList.of(child));
-        }
-        PhysicalTopN<? extends Plan> rewrittenTopN = rewriteTopN(topN.getPhysicalTopN());
-        if (topN.getPhysicalTopN() != rewrittenTopN) {
-            topN = topN.withPhysicalTopN(rewrittenTopN);
-        }
-        return topN;
+    // Strict eligibility refines the existing filter; multiple keys still get inclusive bounds.
+    static boolean checkStrictTopN(TopN topN) {
+        return topN instanceof PhysicalTopN
+                && ((PhysicalTopN<?>) topN).getSortPhase() == SortPhase.LOCAL_SORT
+                && topN.getOrderKeys().size() == 1
+                && topN.getOrderKeys().get(0).getExpr() instanceof Slot
+                && isSupportedTopNRuntimeFilterType(topN.getOrderKeys().get(0).getExpr().getDataType())
+                && topN.getLimit() > 0 && topN.getOffset() >= 0
+                && !Utils.addOverflows(topN.getLimit(), topN.getOffset());
     }
 
-    private PhysicalTopN<? extends Plan> rewriteTopN(PhysicalTopN<? extends Plan> topN) {
-        Plan child = topN.child();
+    private boolean checkTopN(PhysicalTopN<?> topN) {
         if (topN.getSortPhase() != SortPhase.LOCAL_SORT) {
-            return topN;
-        }
-        if (topN.getOrderKeys().isEmpty()) {
-            return topN;
+            return false;
         }
 
-        // topn opt
-        long topNOptLimitThreshold = getTopNOptLimitThreshold();
-        if (topNOptLimitThreshold == -1 || topN.getLimit() > topNOptLimitThreshold) {
-            return topN;
-        }
-        // if firstKey's column is not present, it means the firstKey is not an original column from scan node
-        // for example: "select cast(k1 as INT) as id from tbl1 order by id limit 2;" the firstKey "id" is
-        // a cast expr which is not from tbl1 and its column is not present.
-        // On the other hand "select k1 as id from tbl1 order by id limit 2;" the firstKey "id" is just an alias of k1
-        // so its column is present which is valid for topN optimize
-        // see Alias::toSlot() method to get how column info is passed around by alias of slotReference
-        Expression firstKey = topN.getOrderKeys().get(0).getExpr();
-        if (!firstKey.isColumnFromTable()) {
-            return topN;
-        }
-        if (firstKey.getDataType().isStringLikeType()
-                || firstKey.getDataType().isFloatType()
-                || firstKey.getDataType().isDoubleType()) {
-            return topN;
+        if (topN.getOrderKeys().isEmpty()
+                || AbstractRuntimeFilterPushDownVisitor.hasSensitiveExpressions(topN)) {
+            return false;
         }
 
-        OlapScan olapScan;
-        while (child instanceof Project || child instanceof Filter) {
-            child = child.child(0);
-        }
-        if (!(child instanceof OlapScan)) {
-            return topN;
-        }
-        olapScan = (OlapScan) child;
+        DataType firstKeyType = topN.getOrderKeys().get(0).getExpr().getDataType();
 
-        if (olapScan.getTable().isDupKeysOrMergeOnWrite()) {
-            return topN.withEnableRuntimeFilter(true);
-        }
-
-        return topN;
+        return isSupportedTopNRuntimeFilterType(firstKeyType);
     }
 
-    private long getTopNOptLimitThreshold() {
-        if (ConnectContext.get() != null && ConnectContext.get().getSessionVariable() != null) {
-            return ConnectContext.get().getSessionVariable().topnOptLimitThreshold;
-        }
-        return -1;
+    private static boolean isSupportedTopNRuntimeFilterType(DataType dataType) {
+        return dataType.isBooleanType()
+                || dataType.isIntegralType()
+                || dataType.isDecimalLikeType()
+                || dataType.isStringLikeType()
+                || dataType.isDateLikeType()
+                || dataType.isTimeType()
+                || dataType.isIPType()
+                || dataType.isUuidType()
+                || dataType.isVarBinaryType();
     }
+
 }

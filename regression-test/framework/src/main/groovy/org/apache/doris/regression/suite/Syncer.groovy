@@ -20,10 +20,12 @@ package org.apache.doris.regression.suite
 import com.google.common.collect.Maps
 import com.google.gson.Gson
 import org.apache.doris.regression.Config
+import org.apache.doris.regression.json.PartitionData
 import org.apache.doris.regression.json.PartitionRecords
 import org.apache.doris.regression.suite.client.BackendClientImpl
 import org.apache.doris.regression.suite.client.FrontendClientImpl
 import org.apache.doris.regression.util.SyncerUtils
+import org.apache.doris.regression.util.S3RepoValidate
 import org.apache.doris.thrift.TBeginTxnResult
 import org.apache.doris.thrift.TBinlog
 import org.apache.doris.regression.json.BinlogData
@@ -38,6 +40,7 @@ import org.apache.doris.thrift.TNetworkAddress
 import org.apache.doris.thrift.TRestoreSnapshotResult
 import org.apache.doris.thrift.TStatus
 import org.apache.doris.thrift.TStatusCode
+import org.apache.doris.thrift.TSubTxnInfo
 import org.apache.doris.thrift.TTabletCommitInfo
 import org.apache.doris.thrift.TUniqueId
 import org.apache.thrift.transport.TTransportException
@@ -55,7 +58,7 @@ class Syncer {
 
     Syncer(Suite suite, Config config) {
         this.suite = suite
-        context = new SyncerContext(suite.context.dbName, config)
+        context = new SyncerContext(suite, suite.context.dbName, config)
     }
 
     enum ccrCluster {
@@ -63,8 +66,15 @@ class Syncer {
         TARGET
     }
 
-    private Boolean checkBinlog(TBinlog binlog, String table, Boolean update) {
+    Boolean checkEnableFeatureBinlog() {
+        List<List<Object>> rows = suite.sql("SHOW FRONTEND CONFIG LIKE \"%%enable_feature_binlog%%\"")
+        if (rows.size() >= 1 && (rows[0][0] as String).contains("enable_feature_binlog")) {
+            return (rows[0][1] as String) == "true"
+        }
+        return false
+    }
 
+    private Boolean checkBinlog(TBinlog binlog, String table, Boolean update) {
         // step 1: check binlog availability
         if (binlog == null) {
             return false
@@ -107,7 +117,14 @@ class Syncer {
                 Gson gson = new Gson()
                 context.lastBinlog = gson.fromJson(data, BinlogData.class)
                 logger.info("Source lastBinlog: ${context.lastBinlog}")
-
+                if (context.lastBinlog.stids != null) {
+                    context.sourceSubTxnIds = context.lastBinlog.stids as List
+                }
+                logger.info("source subTxnIds: ${context.sourceSubTxnIds}")
+                context.txnInsert = context.sourceSubTxnIds.size() > 0
+                context.targetSubTxnIds.clear()
+                context.sourceToTargetSubTxnId.clear()
+                context.subTxnInfos.clear()
                 return getSourceMeta(table)
             }
         } else {
@@ -130,7 +147,36 @@ class Syncer {
                     case TStatusCode.BINLOG_TOO_OLD_COMMIT_SEQ:
                     case TStatusCode.OK:
                         if (result.isSetBinlogs()) {
-                            binlog = result.getBinlogs().first()
+                            List<TBinlog> binlogs = result.getBinlogs()
+                            // Prefer a binlog that contains tableRecords for requested table to avoid NPE on ingest
+                            if (update && binlogs != null && !binlogs.isEmpty()) {
+                                Long preferTableId = -1
+                                if (!table.isEmpty() && context.sourceTableMap.containsKey(table)) {
+                                    preferTableId = context.sourceTableMap.get(table).id
+                                }
+                                for (TBinlog b : binlogs) {
+                                    if (!b.isSetData()) {
+                                        continue
+                                    }
+                                    try {
+                                        Gson gson = new Gson()
+                                        BinlogData parsed = gson.fromJson(b.getData(), BinlogData.class)
+                                        if (parsed != null && parsed.tableRecords != null) {
+                                            if (preferTableId == -1 || parsed.tableRecords.containsKey(preferTableId)) {
+                                                binlog = b
+                                                break
+                                            }
+                                        }
+                                    } catch (Throwable t) {
+                                        // fallback to default first binlog if parsing fails
+                                    }
+                                }
+                                if (binlog == null) {
+                                    binlog = binlogs.first()
+                                }
+                            } else if (binlogs != null && !binlogs.isEmpty()) {
+                                binlog = binlogs.first()
+                            }
                         }
                         break
                     case TStatusCode.BINLOG_DISABLE:
@@ -199,6 +245,20 @@ class Syncer {
         if (isCheckedOK && result.isSetTxnId()) {
             logger.info("Begin transaction id is ${result.getTxnId()}")
             context.txnId = result.getTxnId()
+            if (result.getSubTxnIds() != null) {
+                context.targetSubTxnIds.addAll(result.getSubTxnIds())
+            }
+            if (context.targetSubTxnIds.size() != context.sourceSubTxnIds.size()) {
+                logger.error("source subTxnIds size is not equal to target subTxnIds size, " +
+                        "source: ${context.sourceSubTxnIds}, target: ${context.targetSubTxnIds}")
+                isCheckedOK = false
+            }
+            if (isCheckedOK) {
+                for (int i = 0; i < context.sourceSubTxnIds.size(); ++i) {
+                    context.sourceToTargetSubTxnId.put(context.sourceSubTxnIds[i], context.targetSubTxnIds[i])
+                }
+            }
+            logger.info("sourceToTargetSubTxnId: ${context.sourceToTargetSubTxnId}")
         } else {
             logger.error("Begin transaction txnId is unset!")
             isCheckedOK = false
@@ -342,20 +402,133 @@ class Syncer {
         return isCheckedOK
     }
 
-    Boolean checkSnapshotFinish() {
-        String checkSQL = "SHOW BACKUP FROM " + context.db
-        List<Object> row = suite.sql(checkSQL)[0]
-        logger.info("Now row is ${row}")
+    Boolean checkSnapshotFinish(String dbName = null) {
+        if (dbName == null) {
+            dbName = context.db
+        }
+        String checkSQL = "SHOW BACKUP FROM ${dbName}"
+        def records = suite.sql(checkSQL)
+        def allDone = true
+        for (def row in records) {
+            logger.info("BACKUP row is ${row}")
+            String state = (row[3] as String);
+            if (state != "FINISHED" && state != "CANCELLED") {
+                allDone = false
+            }
+        }
+        allDone
+    }
 
-        return (row[3] as String) == "FINISHED"
+    void waitSnapshotFinish(String dbName = null) {
+        int count = 0;
+        while (!checkSnapshotFinish(dbName)) {
+            if (++count >= 600) {  // 30min
+                logger.error('BACKUP task is timeouted')
+                throw new Exception("BACKUP task is timeouted after 30mins")
+            }
+            Thread.sleep(3000)
+        }
+    }
+
+    String getSnapshotTimestamp(String repoName, String snapshotName) {
+        def filterShowSnapshot = { records, name ->
+            for (def row in records) {
+                logger.info("Snapshot row is ${row}")
+                if (row[0] == name && row[1] != "null") {
+                    return row
+                }
+            }
+            null
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            def result = suite.sql "SHOW SNAPSHOT ON ${repoName}"
+            def snapshot = filterShowSnapshot(result, snapshotName)
+            if (snapshot != null) {
+                return snapshot[1].split('\n').last()
+            }
+            Thread.sleep(3000);
+        }
+        null
+    }
+
+    Boolean checkAllRestoreFinish(String dbName = null) {
+        if (dbName == null) {
+            dbName = context.db
+        }
+        String checkSQL = "SHOW RESTORE FROM ${dbName}"
+        def records = suite.sql(checkSQL)
+        def allDone = true
+        for (def row in records) {
+            logger.info("Restore row is ${row}")
+            String state = row[4]
+            if (state != "FINISHED" && state != "CANCELLED") {
+                allDone = false
+            }
+        }
+        allDone
+    }
+
+    Boolean checkRestoreError(String dbName = null, String message = null) {
+        if (dbName == null) {
+            dbName = context.db
+        }
+        String checkSQL = "SHOW RESTORE FROM ${dbName}"
+        def records = suite.sql(checkSQL)
+        def haveError = false
+        def expectMessage = (message == null)
+        for (def row in records) {
+            logger.info("Restore row is ${row}")
+            String mess = row[19]
+            haveError = mess != "[OK]"
+            if (haveError && message != null) {
+                expectMessage = mess.contains(message)
+            }
+        }
+        (haveError && expectMessage)
+    }
+
+    void waitRestoreError(String dbName = null, String message = null) {
+        int count = 0;
+        while (!checkRestoreError(dbName, message)) {
+            if (++count >= 600) {  // 30min
+                logger.error('RESTORE task is timeouted')
+                throw new Exception("RESTORE task is timeouted after 30mins")
+            }
+            Thread.sleep(3000)
+        }
+    }
+
+    void waitAllRestoreFinish(String dbName = null) {
+        int count = 0;
+        while (!checkAllRestoreFinish(dbName)) {
+            if (++count >= 600) {  // 30min
+                logger.error('RESTORE task is timeouted')
+                throw new Exception("RESTORE task is timeouted after 30mins")
+            }
+            Thread.sleep(3000)
+        }
     }
 
     Boolean checkRestoreFinish() {
         String checkSQL = "SHOW RESTORE FROM TEST_" + context.db
-        List<Object> row = suite.sql(checkSQL)[0]
+        int size = suite.sql(checkSQL).size()
+        logger.info("Now size is ${size}")
+        List<Object> row = suite.sql(checkSQL)[size-1]
         logger.info("Now row is ${row}")
 
         return (row[4] as String) == "FINISHED"
+    }
+
+    void waitTargetRestoreFinish() {
+        int count = 0;
+        while (!checkRestoreFinish()) {
+            if (++count >= 600) {  // 30min
+                logger.error('target RESTORE task is timeouted')
+                throw new Exception("target RESTORE task is timeouted after 30mins")
+            }
+            Thread.sleep(3000)
+        }
     }
 
     Boolean checkGetSnapshot() {
@@ -373,6 +546,8 @@ class Syncer {
                             logger.error("TGetSnapshotResult meta is unset.")
                         } else if (!result.isSetJobInfo()) {
                             logger.error("TGetSnapshotResult job info is unset.")
+                        } else if (!result.isSetExpiredAt()) {
+                            logger.error("TGetSnapshotResult expiredAt is unset.")
                         } else {
                             isCheckedOK = true
                         }
@@ -494,8 +669,8 @@ class Syncer {
         if (context.sourceDbId == -1) {
             sqlInfo = suite.sql(baseSQL + "'")
             for (List<Object> row : sqlInfo) {
-                String[] dbName = (row[1] as String).split(":")
-                if (dbName[1] == context.db) {
+                String dbName = (row[1] as String)
+                if (dbName == context.db) {
                     context.sourceDbId = row[0] as Long
                     break
                 }
@@ -516,8 +691,8 @@ class Syncer {
         if (context.targetDbId == -1) {
             sqlInfo = suite.target_sql(baseSQL + "'")
             for (List<Object> row : sqlInfo) {
-                String[] dbName = (row[1] as String).split(":")
-                if (dbName[1] == "TEST_" + context.db) {
+                String dbName = (row[1] as String)
+                if (dbName == "TEST_" + context.db) {
                     context.targetDbId = row[0] as Long
                     break
                 }
@@ -559,9 +734,9 @@ class Syncer {
 
         // step 2: get partitionIds
         metaMap.values().forEach {
-            baseSql += "/" + it.id.toString() + "/partitions"
+            def partitionSql = baseSql + "/" + it.id.toString() + "/partitions"
             Map<Long, Long> partitionInfo = Maps.newHashMap()
-            sqlInfo = sendSql.call(baseSql, toSrc)
+            sqlInfo = sendSql.call(partitionSql, toSrc)
             for (List<Object> row : sqlInfo) {
                 partitionInfo.put(row[0] as Long, row[2] as Long)
             }
@@ -574,7 +749,7 @@ class Syncer {
             for (Entry<Long, Long> info : partitionInfo) {
 
                 // step 3.1: get partition/indexId
-                String partitionSQl = baseSql + "/" + info.key.toString()
+                String partitionSQl = partitionSql + "/" + info.key.toString()
                 sqlInfo = sendSql.call(partitionSQl, toSrc)
                 if (sqlInfo.isEmpty()) {
                     logger.error("Target cluster partition-${info.key} indexId fault.")
@@ -585,8 +760,13 @@ class Syncer {
                 // step 3.2: get partition/indexId/tabletId
                 partitionSQl += "/" + meta.indexId.toString()
                 sqlInfo = sendSql.call(partitionSQl, toSrc)
+                Map<Long, Long> replicaMap = Maps.newHashMap()
                 for (List<Object> row : sqlInfo) {
-                    meta.tabletMeta.put(row[0] as Long, row[2] as Long)
+                    Long tabletId = row[0] as Long
+                    if (!meta.tabletMeta.containsKey(tabletId)) {
+                        meta.tabletMeta.put(tabletId, new TabletMeta())
+                    }
+                    meta.tabletMeta[tabletId].replicas.put(row[1] as Long, row[2] as Long)
                 }
                 if (meta.tabletMeta.isEmpty()) {
                     logger.error("Target cluster get (partitionId/indexId)-(${info.key}/${meta.indexId}) tabletIds fault.")
@@ -604,10 +784,10 @@ class Syncer {
 
     Boolean checkTargetVersion() {
         logger.info("Check target tablets version")
-        context.targetTableMap.values().forEach {
+        return context.targetTableMap.values().every {
             String baseSQL = "SHOW PROC '/dbs/" + context.targetDbId.toString() + "/" +
                     it.id.toString() + "/partitions/"
-            it.partitionMap.forEach((id, meta) -> {
+            return it.partitionMap.every((id, meta) -> {
                 String versionSQL = baseSQL + id.toString() + "/" + meta.indexId.toString()
                 List<List<Object>> sqlInfo = suite.target_sql(versionSQL + "'")
                 for (List<Object> row : sqlInfo) {
@@ -619,10 +799,9 @@ class Syncer {
                         return false
                     }
                 }
+                return true
             })
         }
-
-        return true
     }
 
     Boolean getBinlog(String table = "", Boolean update = true) {
@@ -643,7 +822,8 @@ class Syncer {
         if (context.sourceTableMap.containsKey(table)) {
             tableId = context.targetTableMap.get(table).id
         }
-        TBeginTxnResult result = SyncerUtils.beginTxn(clientImpl, context, tableId)
+        TBeginTxnResult result = SyncerUtils.beginTxn(clientImpl, context, tableId, context.sourceSubTxnIds.size())
+        logger.info("begin txn result: ${result}")
         return checkBeginTxn(result)
     }
 
@@ -658,8 +838,20 @@ class Syncer {
 
         BinlogData binlogData = context.lastBinlog
 
+        // Guard: If current binlog has no tableRecords (e.g., ADD_PARTITION/DDL), skip ingest to avoid NPE
+        if (binlogData == null || binlogData.tableRecords == null || binlogData.tableRecords.isEmpty()) {
+            logger.info("Skip ingest: lastBinlog has no tableRecords. lastBinlog=${binlogData}")
+            return true
+        }
+
         // step 2: Begin ingest binlog
         // step 2.1: ingest each table in meta
+
+        // sub txn id to tablet commit info
+        Map<Long, List<TTabletCommitInfo>> subTxnIdToTabletCommitInfos = new HashMap<Long, List<TTabletCommitInfo>>()
+        // sub txn id to table id
+        Map<Long, Long> subTxnIdToTableId = new HashMap<Long, Long>()
+
         for (Entry<String, TableMeta> tableInfo : context.sourceTableMap) {
             String tableName = tableInfo.key
             TableMeta srcTableMeta = tableInfo.value
@@ -681,50 +873,85 @@ class Syncer {
                 if (!binlogRecords.contains(srcPartition.key)) {
                     continue
                 }
-                Iterator srcTabletIter = srcPartition.value.tabletMeta.iterator()
-                Iterator tarTabletIter = tarPartition.value.tabletMeta.iterator()
 
-                // step 2.3: ingest each tablet in the partition
-                while (srcTabletIter.hasNext()) {
-                    Entry srcTabletMap = srcTabletIter.next()
-                    Entry tarTabletMap = tarTabletIter.next()
-
-                    BackendClientImpl srcClient = context.sourceBackendClients.get(srcTabletMap.value)
-                    if (srcClient == null) {
-                        logger.error("Can't find src tabletId-${srcTabletMap.key} -> beId-${srcTabletMap.value}")
-                        return false
+                logger.info("Partition records: ${binlogRecords}")
+                for (PartitionData partitionRecord : binlogRecords.partitionRecords) {
+                    if (partitionRecord.partitionId != srcPartition.key) {
+                        continue
                     }
-                    BackendClientImpl tarClient = context.targetBackendClients.get(tarTabletMap.value)
-                    if (tarClient == null) {
-                        logger.error("Can't find target tabletId-${tarTabletMap.key} -> beId-${tarTabletMap.value}")
-                        return false
+                    logger.info("Partition record: ${partitionRecord}")
+                    long txnId = partitionRecord.stid == -1 ? context.txnId : context.sourceToTargetSubTxnId.get(partitionRecord.stid)
+                    // step 2.3: ingest each tablet in the partition
+                    Iterator srcTabletIter = srcPartition.value.tabletMeta.iterator()
+                    Iterator tarTabletIter = tarPartition.value.tabletMeta.iterator()
+                    while (srcTabletIter.hasNext()) {
+                        Entry srcTabletMap = srcTabletIter.next()
+                        Entry tarTabletMap = tarTabletIter.next()
+                        TabletMeta srcTabletMeta = srcTabletMap.value
+                        TabletMeta tarTabletMeta = tarTabletMap.value
+
+                        Iterator srcReplicaIter = srcTabletMeta.replicas.iterator()
+                        Iterator tarReplicaIter = tarTabletMeta.replicas.iterator()
+                        while (srcReplicaIter.hasNext()) {
+                            Entry srcReplicaMap = srcReplicaIter.next()
+                            Entry tarReplicaMap = tarReplicaIter.next()
+                            BackendClientImpl srcClient = context.sourceBackendClients.get(srcReplicaMap.value)
+                            if (srcClient == null) {
+                                logger.error("Can't find src tabletId-${srcReplicaMap.key} -> beId-${srcReplicaMap.value}")
+                                return false
+                            }
+                            BackendClientImpl tarClient = context.targetBackendClients.get(tarReplicaMap.value)
+                            if (tarClient == null) {
+                                logger.error("Can't find target tabletId-${tarReplicaMap.key} -> beId-${tarReplicaMap.value}")
+                                return false
+                            }
+
+                            tarPartition.value.version = srcPartition.value.version
+                            long partitionId = fakePartitionId == -1 ? tarPartition.key : fakePartitionId
+                            long version = fakeVersion == -1 ? partitionRecord.version : fakeVersion
+
+                            TIngestBinlogRequest request = new TIngestBinlogRequest()
+                            TUniqueId uid = new TUniqueId(-1, -1)
+                            request.setTxnId(txnId)
+                            request.setRemoteTabletId(srcTabletMap.key)
+                            request.setBinlogVersion(version)
+                            request.setRemoteHost(srcClient.address.hostname)
+                            request.setRemotePort(srcClient.httpPort.toString())
+                            request.setPartitionId(partitionId)
+                            request.setLocalTabletId(tarTabletMap.key)
+                            request.setLoadId(uid)
+                            logger.info("request -> ${request}")
+                            TIngestBinlogResult result = tarClient.client.ingestBinlog(request)
+                            if (!checkIngestBinlog(result)) {
+                                logger.error("Ingest binlog error! result: ${result}")
+                                return false
+                            }
+
+                            if (context.txnInsert) {
+                                List<TTabletCommitInfo> tabletCommitInfos = subTxnIdToTabletCommitInfos.get(txnId)
+                                if (tabletCommitInfos == null) {
+                                    tabletCommitInfos = new ArrayList<TTabletCommitInfo>()
+                                    subTxnIdToTabletCommitInfos.put(txnId, tabletCommitInfos)
+                                    subTxnIdToTableId.put(txnId, tarTableMeta.id)
+                                }
+                                tabletCommitInfos.add(new TTabletCommitInfo(tarTabletMap.key, tarReplicaMap.value))
+                            } else {
+                                addCommitInfo(tarTabletMap.key, tarReplicaMap.value)
+                            }
+                        }
                     }
-
-                    tarPartition.value.version = srcPartition.value.version
-                    long partitionId = fakePartitionId == -1 ? tarPartition.key : fakePartitionId
-                    long version = fakeVersion == -1 ? srcPartition.value.version : fakeVersion
-
-                    TIngestBinlogRequest request = new TIngestBinlogRequest()
-                    TUniqueId uid = new TUniqueId(-1, -1)
-                    request.setTxnId(context.txnId)
-                    request.setRemoteTabletId(srcTabletMap.key)
-                    request.setBinlogVersion(version)
-                    request.setRemoteHost(srcClient.address.hostname)
-                    request.setRemotePort(srcClient.httpPort.toString())
-                    request.setPartitionId(partitionId)
-                    request.setLocalTabletId(tarTabletMap.key)
-                    request.setLoadId(uid)
-                    logger.info("request -> ${request}")
-                    TIngestBinlogResult result = tarClient.client.ingestBinlog(request)
-                    if (!checkIngestBinlog(result)) {
-                        return false
-                    }
-
-                    addCommitInfo(tarTabletMap.key, tarTabletMap.value)
                 }
             }
         }
 
+        if (context.txnInsert) {
+            for (long sourceSubTxnId : context.sourceSubTxnIds) {
+                long subTxnId = context.sourceToTargetSubTxnId.get(sourceSubTxnId)
+                List<TTabletCommitInfo> tabletCommitInfos = subTxnIdToTabletCommitInfos.get(subTxnId)
+                TSubTxnInfo subTxnInfo = new TSubTxnInfo().setSubTxnId(subTxnId).setTableId(subTxnIdToTableId.get(subTxnId)).setTabletCommitInfos(tabletCommitInfos)
+                context.subTxnInfos.add(subTxnInfo)
+            }
+        }
         return true
     }
 
@@ -733,5 +960,106 @@ class Syncer {
         FrontendClientImpl clientImpl = context.getTargetFrontClient()
         TCommitTxnResult result = SyncerUtils.commitTxn(clientImpl, context)
         return checkCommitTxn(result)
+    }
+
+    String externalStoragePrefix() {
+        String feAddr = "${context.config.feTargetThriftNetworkAddress}"
+        int code = feAddr.hashCode();
+        String id = ((code < 0) ? -code : code).toString()
+
+        // An expiration time is configured for the prefix 'doris_build_backup_restore/*'
+        // to ensure that the data generated by the regression test will be deleted.
+        "doris_build_backup_restore/${id}"
+    }
+
+    void createS3Repository(String name, boolean readOnly = false, String prefix = null) {
+        String ak = suite.getS3AK()
+        String sk = suite.getS3SK()
+        String endpoint = suite.getS3Endpoint()
+        String region = suite.getS3Region()
+        String bucket = suite.getS3BucketName()
+        prefix = prefix == null ? externalStoragePrefix() : prefix
+
+        suite.try_sql "DROP REPOSITORY `${name}`"
+        suite.sql """
+        CREATE ${readOnly ? "READ ONLY" : ""} REPOSITORY `${name}`
+        WITH S3
+        ON LOCATION "s3://${bucket}/${prefix}/${name}"
+        PROPERTIES
+        (
+            "s3.endpoint" = "http://${endpoint}",
+            "s3.region" = "${region}",
+            "s3.access_key" = "${ak}",
+            "s3.secret_key" = "${sk}"
+        )
+            """
+    }
+
+    String createS3ValidateRepository(String suiteName, String validateVersion, boolean readOnly = false) {
+        S3RepoValidate s3RepoValidate = new S3RepoValidate(suite, validateVersion, context.config)
+        String repoName = s3RepoValidate.findMatchingRepoName(suiteName)
+        if (repoName == null) {
+            String errorMsg = "No matching repository found for ${suiteName}, version: ${validateVersion}"
+            logger.error(errorMsg)
+            throw new Exception(errorMsg)
+        }
+        String prefix = "${context.config.validateBackupPrefix}/${s3RepoValidate.version}"
+        createS3Repository(repoName, readOnly, prefix)
+        return repoName
+    }
+
+    void createHdfsRepository(String name, boolean readOnly = false) {
+        String hdfsFs = suite.getHdfsFs()
+        String hdfsUser = suite.getHdfsUser()
+        String dataDir = suite.getHdfsDataDir()
+        String prefix = externalStoragePrefix()
+
+        suite.try_sql "DROP REPOSITORY `${name}`"
+        suite.sql """
+        CREATE REPOSITORY `${name}`
+        WITH hdfs
+        ON LOCATION "${dataDir}/${prefix}/${name}"
+        PROPERTIES
+        (
+            "fs.defaultFS" = "${hdfsFs}",
+            "hadoop.username" = "${hdfsUser}"
+        )
+        """
+    }
+
+    void createS3RepositoryWithRole(String name, boolean readOnly = false) {
+        String roleArn = suite.context.config.awsRoleArn
+        String externalId = suite.context.config.awsExternalId
+        String endpoint = suite.context.config.awsEndpoint
+        String region = suite.context.config.awsRegion
+        String bucket = suite.context.config.awsBucket
+        String prefix = suite.context.config.awsPrefix
+
+        suite.try_sql "DROP REPOSITORY `${name}`"
+        suite.sql """
+        CREATE ${readOnly ? "READ ONLY" : ""} REPOSITORY `${name}`
+        WITH S3
+        ON LOCATION "s3://${bucket}/${prefix}/aws_iam_role_p0/${name}"
+        PROPERTIES
+        (
+            "s3.endpoint" = "${endpoint}",
+            "s3.region" = "${region}",
+            "s3.role_arn" = "${roleArn}",
+            "s3.external_id" = "${externalId}"
+        )
+        """
+    }
+
+    void createObjectStorageIamRepository(String name, Map iamConfig, Map authCase, boolean readOnly = false) {
+        suite.try_sql "DROP REPOSITORY `${name}`"
+        suite.sql """
+        CREATE ${readOnly ? "READ ONLY" : ""} REPOSITORY `${name}`
+        WITH S3
+        ON LOCATION "${iamConfig.scheme}://${iamConfig.bucket}/${iamConfig.prefix}/${name}"
+        PROPERTIES
+        (
+            ${authCase.storageSqlProperties}
+        )
+        """
     }
 }

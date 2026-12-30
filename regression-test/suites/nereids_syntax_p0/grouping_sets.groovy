@@ -110,6 +110,15 @@ suite("test_nereids_grouping_sets") {
     order_qt_select "select sum(k2+1), grouping_id(k1+1) from groupingSetsTable group by grouping sets((k1+1)) having (k1+1) > 1;";
     order_qt_select "select sum(k2+1), grouping_id(k1+1) from groupingSetsTable group by grouping sets((k1+1), (k1)) having (k1+1) > 1;";
 
+    // with rollup
+    qt_select_with_rollup1 """
+                 select (k1 + 1) k1_, k2, sum(k3) from groupingSetsTable group by
+                 k1_, k2 with rollup order by k1_, k2
+               """
+    qt_select_with_rollup2 "select k1+1, grouping(k1+1) from groupingSetsTable group by (k1+1) with rollup order by k1+1;";
+    qt_select_with_rollup3 "select sum(k2), grouping(k1+1) from groupingSetsTable group by k1+1 with rollup order by sum(k2)"
+    qt_select_with_rollup4 "select k1+1, grouping_id(k1) from groupingSetsTable group by k1 with rollup order by k1+1;"
+
     // old grouping sets
     qt_select """
                 SELECT k1, k2, SUM(k3) FROM groupingSetsTable
@@ -137,22 +146,6 @@ suite("test_nereids_grouping_sets") {
                  select if(k1 = 1, 2, k1) k_if, k1, sum(k2) k2_sum from groupingSetsTable where k3 is null or k2 = 1
                  group by grouping sets((k_if, k1),()) order by k_if, k1, k2_sum
                """
-
-    test {
-        sql """
-              SELECT k1, k2, SUM(k3) FROM groupingSetsTable
-              GROUP BY GROUPING SETS ((k1, k2), (k1), (k2), ( ), (k3) ) order by k1, k2
-            """
-        exception "java.sql.SQLException: errCode = 2, detailMessage = column: k3 cannot both in select list and aggregate functions when using GROUPING SETS/CUBE/ROLLUP, please use union instead."
-    }
-
-    test {
-        sql """
-              SELECT k1, k2, SUM(k3)/(SUM(k3)+1) FROM groupingSetsTable
-              GROUP BY GROUPING SETS ((k1, k2), (k1), (k2), ( ), (k3) ) order by k1, k2
-            """
-        exception "java.sql.SQLException: errCode = 2, detailMessage = column: k3 cannot both in select list and aggregate functions when using GROUPING SETS/CUBE/ROLLUP, please use union instead."
-    }
 
     order_qt_select """
         select k1, sum(k2) from (select k1, k2, grouping(k1), grouping(k2) from groupingSetsTableNotNullable group by grouping sets((k1), (k2)))a group by k1

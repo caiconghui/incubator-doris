@@ -32,14 +32,20 @@
 #include "io/fs/path.h"
 #include "util/slice.h"
 
-namespace doris {
-namespace io {
-class IOContext;
+namespace doris::io {
+struct IOContext;
 
-class HdfsFileReader : public FileReader {
+class HdfsFileReader final : public FileReader {
 public:
-    HdfsFileReader(Path path, const std::string& name_node, FileHandleCache::Accessor accessor,
-                   RuntimeProfile* profile);
+    // Accepted path format:
+    // - fs_name/path_to_file
+    // - /path_to_file
+    // TODO(plat1ko): Support related path for cloud mode
+    static Result<FileReaderSPtr> create(Path path, const hdfsFS& fs, std::string fs_name,
+                                         const FileReaderOptions& opts);
+
+    HdfsFileReader(Path path, std::string fs_name, FileHandleCache::Accessor accessor,
+                   int64_t mtime = 0);
 
     ~HdfsFileReader() override;
 
@@ -47,39 +53,36 @@ public:
 
     const Path& path() const override { return _path; }
 
-    size_t size() const override { return _handle->file_size(); }
+    size_t size() const override { return _file_size; }
 
     bool closed() const override { return _closed.load(std::memory_order_acquire); }
 
-    FileSystemSPtr fs() const override { return _accessor.fs(); }
+    int64_t mtime() const override { return _mtime; }
 
 protected:
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                         const IOContext* io_ctx) override;
 
-private:
-#ifdef USE_HADOOP_HDFS
-    struct HDFSProfile {
-        RuntimeProfile::Counter* total_bytes_read;
-        RuntimeProfile::Counter* total_local_bytes_read;
-        RuntimeProfile::Counter* total_short_circuit_bytes_read;
-        RuntimeProfile::Counter* total_total_zero_copy_bytes_read;
+    Status do_read_at_impl(size_t offset, Slice result, size_t* bytes_read,
+                           const IOContext* io_ctx);
 
-        RuntimeProfile::Counter* total_hedged_read;
-        RuntimeProfile::Counter* hedged_read_in_cur_thread;
-        RuntimeProfile::Counter* hedged_read_wins;
-    };
-#endif
+private:
+    void _end_read();
+
+    // A failed read sets kReadFailed, and each read adds kOneRead while it runs. Both live in one
+    // atomic so that a read sees a failure in the same step that starts or ends it.
+    static constexpr uint32_t kReadFailed = 1;
+    static constexpr uint32_t kOneRead = 2;
 
     Path _path;
-    const std::string& _name_node;
+    std::string _fs_name;
     FileHandleCache::Accessor _accessor;
-    CachedHdfsFileHandle* _handle = nullptr; // owned by _cached_file_handle
+    CachedHdfsFileHandle* _handle = nullptr; // owned by _accessor
+    size_t _file_size = 0;
     std::atomic<bool> _closed = false;
-    RuntimeProfile* _profile;
-#ifdef USE_HADOOP_HDFS
-    HDFSProfile _hdfs_profile;
-#endif
+    std::atomic<uint32_t> _read_state = 0;
+    // Set by the read that destroys the broken handle, so that it is destroyed only once.
+    std::atomic<bool> _handle_destroyed = false;
+    int64_t _mtime;
 };
-} // namespace io
-} // namespace doris
+} // namespace doris::io

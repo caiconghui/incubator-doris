@@ -18,14 +18,17 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
-import org.apache.doris.nereids.types.coercion.FollowToAnyDataType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -40,14 +43,19 @@ public class ArrayUnion extends ScalarFunction implements ExplicitlyCastableSign
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.retArgType(0)
-                    .args(ArrayType.of(new AnyDataType(0)), ArrayType.of(new FollowToAnyDataType(0)))
+                    .varArgs(ArrayType.of(new AnyDataType(0)), ArrayType.of(new AnyDataType(0)))
     );
 
     /**
-     * constructor with 2 arguments.
+     * constructor with more than 2 arguments.
      */
-    public ArrayUnion(Expression arg0, Expression arg1) {
-        super("array_union", arg0, arg1);
+    public ArrayUnion(Expression arg0, Expression arg1, Expression ...varArgs) {
+        super("array_union", ExpressionUtils.mergeArguments(arg0, arg1, varArgs));
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private ArrayUnion(ScalarFunctionParams functionParams) {
+        super(functionParams);
     }
 
     /**
@@ -55,8 +63,26 @@ public class ArrayUnion extends ScalarFunction implements ExplicitlyCastableSign
      */
     @Override
     public ArrayUnion withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() == 2);
-        return new ArrayUnion(children.get(0), children.get(1));
+        Preconditions.checkArgument(children.size() >= 2);
+        return new ArrayUnion(getFunctionParams(children));
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        ArrayFunctionUtils.checkNoVarBinaryArguments(this);
+        for (Expression child : getArguments()) {
+            DataType argType = child.getDataType();
+            if (argType == NullType.INSTANCE) {
+                continue;
+            }
+            if (!argType.isArrayType()) {
+                throw new AnalysisException("array_union requires ARRAY arguments, but got " + argType.toSql());
+            }
+            DataType itemType = ((ArrayType) argType).getItemType();
+            if (!ArrayFunctionUtils.isSupportedByArraySetFunctions(itemType)) {
+                throw new AnalysisException("array_union does not support element type " + itemType.toSql());
+            }
+        }
     }
 
     @Override

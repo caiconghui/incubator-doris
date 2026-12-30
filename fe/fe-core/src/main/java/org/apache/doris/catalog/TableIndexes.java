@@ -17,17 +17,10 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
-import org.apache.doris.persist.gson.GsonUtils;
-
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +28,7 @@ import java.util.Map;
 /**
  * Internal representation of table index, including indexes and index properties for future features
  */
-public class TableIndexes implements Writable {
+public class TableIndexes {
     @SerializedName(value = "indexes")
     private List<Index> indexes;
     @SerializedName(value = "properties")
@@ -49,11 +42,6 @@ public class TableIndexes implements Writable {
     public TableIndexes(List<Index> indexes) {
         this.indexes = indexes;
         this.properties = Maps.newHashMap();
-    }
-
-    public TableIndexes(List<Index> indexes, Map<String, String> properties) {
-        this.indexes = indexes;
-        this.properties = properties;
     }
 
     public List<Index> getIndexes() {
@@ -74,7 +62,7 @@ public class TableIndexes implements Writable {
     }
 
     public List<Index> getCopiedIndexes() {
-        if (indexes == null || indexes.size() == 0) {
+        if (indexes == null || indexes.isEmpty()) {
             return Lists.newArrayList();
         } else {
             return Lists.newArrayList(indexes);
@@ -93,7 +81,7 @@ public class TableIndexes implements Writable {
     }
 
     public Map<String, String> getCopiedProperties() {
-        if (properties == null || properties.size() == 0) {
+        if (properties == null || properties.isEmpty()) {
             return new HashMap<>();
         } else {
             return new HashMap<>(properties);
@@ -102,15 +90,5 @@ public class TableIndexes implements Writable {
 
     public void setProperties(Map<String, String> properties) {
         this.properties = properties;
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, GsonUtils.GSON.toJson(this));
-    }
-
-    public static TableIndexes read(DataInput in) throws IOException {
-        String json = Text.readString(in);
-        return GsonUtils.GSON.fromJson(json, TableIndexes.class);
     }
 }

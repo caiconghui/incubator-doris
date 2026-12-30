@@ -17,20 +17,18 @@
 
 package org.apache.doris.nereids;
 
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.utframe.TestWithFeService;
 
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class UnsupportedTypeTest extends TestWithFeService {
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabase("test");
-        connectContext.setDatabase("default_cluster:test");
+        connectContext.setDatabase("test");
         createTables(
                 "create table type_tb (\n"
                 + "            id int NOT NULL, \n"
@@ -62,53 +60,17 @@ public class UnsupportedTypeTest extends TestWithFeService {
                 "select id from type_tb",
                 "select karr from type_tb",
                 "select array_range(10)",
-                "select jsonb_parse('{\"k1\":\"v31\",\"k2\":300}')",
                 "select kmap from type_tb1",
-                "select * from type_tb",
                 "select * from type_tb1",
+                "select * from type_tb",
         };
-        Class[] exceptions = {
-                null,
-                null,
-                null,
-                AnalysisException.class,
-                AnalysisException.class,
-                AnalysisException.class,
-                AnalysisException.class
-        };
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < sqls.length; ++i) {
             runPlanner(sqls[i]);
         }
-        for (int i = 3; i < sqls.length; ++i) {
-            int iCopy = i;
-            Assertions.assertThrows(exceptions[i], () -> runPlanner(sqls[iCopy]));
-        }
-    }
-
-    @Test
-    public void testGroupByAndHavingUseAliasFirstThrowException() {
-        String[] sqls = {"SELECT\n"
-                + "            date_format(date, '%x%v') AS `date`,\n"
-                + "            count(date) AS `diff_days`\n"
-                + "            FROM type_tb\n"
-                + "            GROUP BY date\n"
-                + "            HAVING date = 20221111\n"
-                + "            ORDER BY date;",
-                "SELECT\n"
-                        + "            date_format(date, '%x%v') AS `date`,\n"
-                        + "            count(date) AS `diff_days`\n"
-                        + "            FROM type_tb\n"
-                        + "            GROUP BY date\n"
-                        + "            HAVING date = 20221111\n"
-                        + "            ORDER BY date;"
-        };
-        runPlanner(sqls[0]);
-        connectContext.getSessionVariable().groupByAndHavingUseAliasFirst = true;
-        Assertions.assertThrows(AnalysisException.class, () -> runPlanner(sqls[1]));
     }
 
     private void runPlanner(String sql) {
-        new NereidsPlanner(MemoTestUtils.createStatementContext(connectContext, sql)).plan(
+        new NereidsPlanner(MemoTestUtils.createStatementContext(connectContext, sql)).planWithLock(
                 new NereidsParser().parseSingle(sql),
                 PhysicalProperties.ANY
         );

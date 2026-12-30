@@ -33,7 +33,7 @@ import java.util.Objects;
 /**
  * expr is null predicate.
  */
-public class IsNull extends Expression implements UnaryExpression, AlwaysNotNullable {
+public class IsNull extends Expression implements UnaryExpression, AlwaysNotNullable, NullToNonNullFunction {
 
     public IsNull(Expression e) {
         super(ImmutableList.of(e));
@@ -55,13 +55,26 @@ public class IsNull extends Expression implements UnaryExpression, AlwaysNotNull
     }
 
     @Override
-    public String toSql() throws UnboundException {
+    public String computeToSql() throws UnboundException {
         return child().toSql() + " IS NULL";
+    }
+
+    @Override
+    public String shapeInfo() {
+        return child().shapeInfo() + " IS NULL";
     }
 
     @Override
     public String toString() {
         return child().toString() + " IS NULL";
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(child().toDigest());
+        sb.append(" IS NULL");
+        return sb.toString();
     }
 
     @Override
@@ -74,7 +87,7 @@ public class IsNull extends Expression implements UnaryExpression, AlwaysNotNull
     }
 
     @Override
-    public int hashCode() {
+    public int computeHashCode() {
         return child().hashCode();
     }
 

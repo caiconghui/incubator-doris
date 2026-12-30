@@ -19,16 +19,26 @@ package org.apache.doris.nereids.sqltest;
 
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.memo.Memo;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.HyperGraphBuilder;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 
+import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 public class JoinOrderJobTest extends SqlTestBase {
+
+    @BeforeAll
+    public void beforeAllRun() {
+        connectContext.getSessionVariable().enableDPHypOptimizer = true;
+    }
+
     @Test
     protected void testSimpleSQL() {
         String sql = "select * from T1, T2, T3, T4 "
@@ -108,6 +118,7 @@ public class JoinOrderJobTest extends SqlTestBase {
 
     @Test
     protected void testCountJoin() {
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
         String sql = "select count(*) \n"
                 + "from \n"
                 + "T1, \n"
@@ -120,9 +131,13 @@ public class JoinOrderJobTest extends SqlTestBase {
                 + "where \n"
                 + "T1.id = doubleT4.id and \n"
                 + "T1.score = subTable.score;\n";
-        Memo memo = PlanChecker.from(connectContext)
+        PlanChecker planChecker = PlanChecker.from(connectContext)
                 .analyze(sql)
-                .rewrite()
+                .rewrite();
+        Assertions.assertEquals(Memo.countMaxContinuousJoin(
+                planChecker.getCascadesContext().getRewritePlan()), 2);
+        Memo memo = planChecker
+                .deriveStats()
                 .getCascadesContext()
                 .getMemo();
         Assertions.assertEquals(memo.countMaxContinuousJoin(), 2);
@@ -132,13 +147,32 @@ public class JoinOrderJobTest extends SqlTestBase {
     protected void test64TableJoin() {
         HyperGraphBuilder hyperGraphBuilder = new HyperGraphBuilder();
         Plan plan = hyperGraphBuilder
-                .randomBuildPlanWith(65, 65);
+                .randomBuildPlanWith(64, 64);
         plan = new LogicalProject(plan.getOutput(), plan);
-        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(connectContext, plan);
-        Assertions.assertEquals(cascadesContext.getMemo().countMaxContinuousJoin(), 64);
-        hyperGraphBuilder.initStats(cascadesContext);
+        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(connectContext.getStatementContext(),
+                plan);
+        Assertions.assertEquals(Memo.countMaxContinuousJoin(plan), 63);
+        MemoTestUtils.initMemoAndValidState(cascadesContext);
+        Assertions.assertEquals(cascadesContext.getMemo().countMaxContinuousJoin(), 63);
+        hyperGraphBuilder.initStats("test", cascadesContext);
         PlanChecker.from(cascadesContext)
                 .optimize()
+                .getBestPlanTree();
+    }
+
+    @Disabled
+    @Test
+    void test64CliqueJoin() {
+        connectContext.getSessionVariable().joinReorderTimeLimit = 10000000;
+        HyperGraphBuilder hyperGraphBuilder = new HyperGraphBuilder(Sets.newHashSet(JoinType.INNER_JOIN));
+        Plan plan = hyperGraphBuilder
+                .randomBuildPlanWith(64, 64 * 63 / 2);
+        plan = new LogicalProject(plan.getOutput(), plan);
+        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(connectContext, plan);
+        hyperGraphBuilder.initStats("test", cascadesContext);
+        PlanChecker.from(cascadesContext)
+                .rewrite()
+                .dpHypOptimize()
                 .getBestPlanTree();
     }
 }

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_case_function_null", "query,p0") {
+suite("test_case_function_null", "query,p0,arrow_flight_sql") {
     sql """ drop table if exists case_null0 """
     sql """ create table case_null0 (
                 `c0` decimalv3(17, 1) NULL,
@@ -185,10 +185,35 @@ suite("test_case_function_null", "query,p0") {
             c2,
             c1;
     """
-
+    // There is a behavior change. The 0.4cast boolean used to be 0 in the past, but now it has changed to 1.
+    // Therefore, we need to update the case accordingly.
     qt_sql_case1 """
         SELECT SUM(
-            CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.4716 AS BOOLEAN)))
+            CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.0 AS BOOLEAN)))
+            WHEN ((CAST('-1530390546' AS VARCHAR)) LIKE ('-1678299490'))
+            THEN (- (+ case_null2.c0))
+            WHEN CASE (NULL IN (NULL))
+            WHEN false THEN (case_null2.c0 NOT BETWEEN case_null2.c0 AND 1916517711)
+            END THEN ((((case_null2.c0)*(1309461808)))/((- -267268292)))
+            END)
+        FROM case_null2;
+    """
+    // There is a behavior change. The 0.4cast boolean used to be 0 in the past, but now it has changed to 1.
+    // Therefore, we need to update the case accordingly.
+    qt_sql_case2 """
+        SELECT SUM(CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.0 AS BOOLEAN)))
+            WHEN ((CAST('-1530390546' AS VARCHAR)) LIKE ('-1678299490'))
+            THEN (- (+ case_null2.c0))
+            END)
+        FROM case_null2;
+    """
+
+
+    // There is a behavior change. The 0.4cast boolean used to be 0 in the past, but now it has changed to 1.
+    // Therefore, we need to update the case accordingly.
+    qt_sql_case1 """
+        SELECT SUM(
+            CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.0 AS BOOLEAN)))
             WHEN ((CAST('-1530390546' AS VARCHAR)) LIKE ('-1678299490'))
             THEN (- (+ case_null2.c0))
             WHEN CASE (NULL IN (NULL))
@@ -198,31 +223,10 @@ suite("test_case_function_null", "query,p0") {
         FROM case_null2;
     """
 
+    // There is a behavior change. The 0.4cast boolean used to be 0 in the past, but now it has changed to 1.
+    // Therefore, we need to update the case accordingly.
     qt_sql_case2 """
-        SELECT SUM(CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.4716 AS BOOLEAN)))
-            WHEN ((CAST('-1530390546' AS VARCHAR)) LIKE ('-1678299490'))
-            THEN (- (+ case_null2.c0))
-            END)
-        FROM case_null2;
-    """
-
-    sql "SET experimental_enable_nereids_planner=true"
-    sql "SET enable_fallback_to_original_planner=false"
-
-    qt_sql_case1 """
-        SELECT SUM(
-            CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.4716 AS BOOLEAN)))
-            WHEN ((CAST('-1530390546' AS VARCHAR)) LIKE ('-1678299490'))
-            THEN (- (+ case_null2.c0))
-            WHEN CASE (NULL IN (NULL))
-            WHEN false THEN (case_null2.c0 NOT BETWEEN case_null2.c0 AND 1916517711)
-            END THEN ((((case_null2.c0)*(1309461808)))/((- -267268292)))
-            END)
-        FROM case_null2;
-    """
-
-    qt_sql_case2 """
-        SELECT SUM(CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.4716 AS BOOLEAN)))
+        SELECT SUM(CASE (((NULL BETWEEN NULL AND NULL)) and (CAST(0.0 AS BOOLEAN)))
             WHEN ((CAST('-1530390546' AS VARCHAR)) LIKE ('-1678299490'))
             THEN (- (+ case_null2.c0))
             END)

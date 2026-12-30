@@ -25,7 +25,7 @@ import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
 import lombok.Data;
 import lombok.Getter;
-import org.apache.commons.collections.MapUtils;
+import org.apache.commons.collections4.MapUtils;
 
 import java.util.List;
 import java.util.Map;
@@ -43,6 +43,7 @@ public abstract class AbstractDataSourceProperties {
      * and this is only a temporary parameter and will be of no use after convert ends
      */
     @Getter
+    @SerializedName(value = "originalDataSourceProperties")
     protected Map<String, String> originalDataSourceProperties;
 
     @SerializedName(value = "type")

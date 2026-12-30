@@ -22,27 +22,29 @@
 
 #include <unistd.h>
 
+#include <cassert>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <queue>
 
 #include "common/config.h"
-#include "util/lock.h"
 #include "util/stopwatch.hpp"
 
 namespace doris {
-
 // Fixed capacity FIFO queue, where both blocking_get and blocking_put operations block
 // if the queue is empty or full, respectively.
 template <typename T>
 class BlockingPriorityQueue {
 public:
-    BlockingPriorityQueue(size_t max_elements)
+    BlockingPriorityQueue(uint32_t max_elements)
             : _shutdown(false),
               _max_element(max_elements),
               _upgrade_counter(0),
               _total_get_wait_time(0),
-              _total_put_wait_time(0) {}
+              _total_put_wait_time(0),
+              _get_waiting(0),
+              _put_waiting(0) {}
 
     // Get an element from the queue, waiting indefinitely (or until timeout) for one to become available.
     // Returns false if we were shut down prior to getting the element, and there
@@ -53,19 +55,11 @@ public:
         timer.start();
         std::unique_lock unique_lock(_lock);
         bool wait_successful = false;
-#if !defined(USE_BTHREAD_SCANNER)
         if (timeout_ms > 0) {
-            wait_successful = _get_cv.wait_for(unique_lock, std::chrono::milliseconds(timeout_ms),
-                                               [this] { return _shutdown || !_queue.empty(); });
-        } else {
-            _get_cv.wait(unique_lock, [this] { return _shutdown || !_queue.empty(); });
-            wait_successful = true;
-        }
-#else
-        if (timeout_ms > 0) {
-            wait_successful = true;
             while (!(_shutdown || !_queue.empty())) {
-                if (_get_cv.wait_for(unique_lock, timeout_ms * 1000) != 0) {
+                ++_get_waiting;
+                if (_get_cv.wait_for(unique_lock, std::chrono::milliseconds(timeout_ms)) ==
+                    std::cv_status::timeout) {
                     // timeout
                     wait_successful = _shutdown || !_queue.empty();
                     break;
@@ -73,11 +67,11 @@ public:
             }
         } else {
             while (!(_shutdown || !_queue.empty())) {
+                ++_get_waiting;
                 _get_cv.wait(unique_lock);
             }
             wait_successful = true;
         }
-#endif
         _total_get_wait_time += timer.elapsed_time();
         if (wait_successful) {
             if (_upgrade_counter > config::priority_queue_remaining_tasks_increased_frequency) {
@@ -95,7 +89,11 @@ public:
                 *out = _queue.top();
                 _queue.pop();
                 ++_upgrade_counter;
-                _put_cv.notify_one();
+                if (_put_waiting > 0) {
+                    --_put_waiting;
+                    unique_lock.unlock();
+                    _put_cv.notify_one();
+                }
                 return true;
             } else {
                 assert(_shutdown);
@@ -131,7 +129,11 @@ public:
             _queue.pop();
             ++_upgrade_counter;
             _total_get_wait_time += timer.elapsed_time();
-            _put_cv.notify_one();
+            if (_put_waiting > 0) {
+                --_put_waiting;
+                unique_lock.unlock();
+                _put_cv.notify_one();
+            }
             return true;
         }
 
@@ -145,6 +147,7 @@ public:
         timer.start();
         std::unique_lock unique_lock(_lock);
         while (!(_shutdown || _queue.size() < _max_element)) {
+            ++_put_waiting;
             _put_cv.wait(unique_lock);
         }
         _total_put_wait_time += timer.elapsed_time();
@@ -154,7 +157,11 @@ public:
         }
 
         _queue.push(val);
-        _get_cv.notify_one();
+        if (_get_waiting > 0) {
+            --_get_waiting;
+            unique_lock.unlock();
+            _get_cv.notify_one();
+        }
         return true;
     }
 
@@ -163,8 +170,11 @@ public:
         std::unique_lock unique_lock(_lock);
         if (_queue.size() < _max_element && !_shutdown) {
             _queue.push(val);
-            unique_lock.unlock();
-            _get_cv.notify_one();
+            if (_get_waiting > 0) {
+                --_get_waiting;
+                unique_lock.unlock();
+                _get_cv.notify_one();
+            }
             return true;
         }
         return false;
@@ -182,7 +192,7 @@ public:
 
     uint32_t get_size() const {
         std::lock_guard l(_lock);
-        return _queue.size();
+        return static_cast<uint32_t>(_queue.size());
     }
 
     uint32_t get_capacity() const { return _max_element; }
@@ -196,14 +206,15 @@ public:
 private:
     bool _shutdown;
     const int _max_element;
-    doris::ConditionVariable _get_cv; // 'get' callers wait on this
-    doris::ConditionVariable _put_cv; // 'put' callers wait on this
+    std::condition_variable _get_cv; // 'get' callers wait on this
+    std::condition_variable _put_cv; // 'put' callers wait on this
     // _lock guards access to _queue, total_get_wait_time, and total_put_wait_time
-    mutable doris::Mutex _lock;
+    mutable std::mutex _lock;
     std::priority_queue<T> _queue;
     int _upgrade_counter;
     std::atomic<uint64_t> _total_get_wait_time;
     std::atomic<uint64_t> _total_put_wait_time;
+    size_t _get_waiting;
+    size_t _put_waiting;
 };
-
 } // namespace doris

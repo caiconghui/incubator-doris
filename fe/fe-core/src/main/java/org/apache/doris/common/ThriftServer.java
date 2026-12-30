@@ -19,10 +19,12 @@ package org.apache.doris.common;
 
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.tls.TlsAcceptedThriftSocket;
 
 import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TConfiguration;
 import org.apache.thrift.TProcessor;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.server.TServer;
@@ -30,13 +32,20 @@ import org.apache.thrift.server.TSimpleServer;
 import org.apache.thrift.server.TThreadPoolServer;
 import org.apache.thrift.server.TThreadedSelectorServer;
 import org.apache.thrift.transport.TNonblockingServerSocket;
+import org.apache.thrift.transport.TNonblockingSocket;
 import org.apache.thrift.transport.TServerSocket;
+import org.apache.thrift.transport.TServerTransport;
+import org.apache.thrift.transport.TSocket;
 import org.apache.thrift.transport.TTransportException;
+import org.apache.thrift.transport.layered.TFramedTransport;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.Set;
 import java.util.concurrent.ThreadPoolExecutor;
+import javax.net.ssl.SSLSocket;
 
 public class ThriftServer {
     private static final Logger LOG = LogManager.getLogger(ThriftServer.class);
@@ -90,57 +99,89 @@ public class ThriftServer {
         return type;
     }
 
-    private void createSimpleServer() throws TTransportException {
-        TServer.Args args = new TServer.Args(new TServerSocket(port)).protocolFactory(
-                new TBinaryProtocol.Factory()).processor(processor);
+    private TServerSocket createBlockingSocket(ServerSocket listener) throws TTransportException {
+        TServerSocket.ServerSocketTransportArgs args = new TServerSocket.ServerSocketTransportArgs()
+                .bindAddr(new InetSocketAddress(FrontendOptions.isBindIPV6() ? "::0" : "0.0.0.0", port))
+                .clientTimeout(Config.thrift_client_timeout_ms)
+                .backlog(Config.thrift_backlog_num)
+                .serverSocket(listener);
+        return new ImprovedTServerSocket(args);
+    }
+
+    private void createSimpleServer(ServerSocket listener) throws TTransportException {
+        TServer.Args args = new TServer.Args(createBlockingSocket(listener))
+                .protocolFactory(new TBinaryProtocol.Factory()).processor(processor);
         server = new TSimpleServer(args);
     }
 
     private void createThreadedServer() throws TTransportException {
+        TNonblockingServerSocket.NonblockingAbstractServerSocketArgs socketTransportArgs;
+
+        if (FrontendOptions.isBindIPV6()) {
+            socketTransportArgs = new TNonblockingServerSocket.NonblockingAbstractServerSocketArgs()
+                    .bindAddr(new InetSocketAddress("::0", port))
+                    .clientTimeout(Config.thrift_client_timeout_ms)
+                    .backlog(Config.thrift_backlog_num);
+        } else {
+            socketTransportArgs = new TNonblockingServerSocket.NonblockingAbstractServerSocketArgs()
+                    .bindAddr(new InetSocketAddress("0.0.0.0", port))
+                    .clientTimeout(Config.thrift_client_timeout_ms)
+                    .backlog(Config.thrift_backlog_num);
+        }
+
         TThreadedSelectorServer.Args args = new TThreadedSelectorServer.Args(
-                new TNonblockingServerSocket(port, Config.thrift_client_timeout_ms)).protocolFactory(
-                        new TBinaryProtocol.Factory()).processor(processor);
+                new ImprovedTNonblockingServerSocket(socketTransportArgs))
+                .protocolFactory(new TBinaryProtocol.Factory())
+                .processor(processor);
         ThreadPoolExecutor threadPoolExecutor = ThreadPoolManager.newDaemonCacheThreadPool(
                 Config.thrift_server_max_worker_threads, "thrift-server-pool", true);
         args.executorService(threadPoolExecutor);
         server = new TThreadedSelectorServer(args);
     }
 
-    private void createThreadPoolServer() throws TTransportException {
-        TServerSocket.ServerSocketTransportArgs socketTransportArgs;
+    private void createThreadPoolServer(ServerSocket listener) throws TTransportException {
+        server = createThreadPoolServer(createBlockingSocket(listener), processor, false);
+    }
 
-        if (FrontendOptions.isBindIPV6()) {
-            socketTransportArgs = new TServerSocket.ServerSocketTransportArgs()
-                .bindAddr(new InetSocketAddress("::0", port))
-                .clientTimeout(Config.thrift_client_timeout_ms)
-                .backlog(Config.thrift_backlog_num);
-        } else {
-            socketTransportArgs = new TServerSocket.ServerSocketTransportArgs()
-                .bindAddr(new InetSocketAddress("0.0.0.0", port))
-                .clientTimeout(Config.thrift_client_timeout_ms)
-                .backlog(Config.thrift_backlog_num);
+    /**
+     * Creates a blocking Thrift server that uses Doris' standard daemon worker pool.
+     *
+     * <p>Callers that interoperate with a threaded-selector endpoint can retain its framed wire
+     * protocol by setting {@code useFramedTransport} to true while using a blocking server transport.
+     */
+    public static TThreadPoolServer createThreadPoolServer(
+            TServerTransport serverTransport, TProcessor processor, boolean useFramedTransport) {
+        TThreadPoolServer.Args serverArgs = new TThreadPoolServer.Args(serverTransport)
+                .protocolFactory(new TBinaryProtocol.Factory())
+                .processor(processor);
+        if (useFramedTransport) {
+            serverArgs.transportFactory(new TFramedTransport.Factory(Config.thrift_max_frame_size));
         }
-
-        TThreadPoolServer.Args serverArgs =
-                new TThreadPoolServer.Args(new TServerSocket(socketTransportArgs)).protocolFactory(
-                        new TBinaryProtocol.Factory()).processor(processor);
         ThreadPoolExecutor threadPoolExecutor = ThreadPoolManager.newDaemonCacheThreadPool(
                 Config.thrift_server_max_worker_threads, "thrift-server-pool", true);
         serverArgs.executorService(threadPoolExecutor);
-        server = new TThreadPoolServer(serverArgs);
+        return new TThreadPoolServer(serverArgs);
     }
 
     public void start() throws IOException {
+        start(null);
+    }
+
+    /** A blocking server can take ownership of a socket that is already listening. */
+    public void start(ServerSocket listener) throws IOException {
         try {
             switch (type) {
                 case SIMPLE:
-                    createSimpleServer();
+                    createSimpleServer(listener);
                     break;
                 case THREADED_SELECTOR:
+                    if (listener != null) {
+                        throw new IOException("THREADED_SELECTOR requires a nonblocking server socket");
+                    }
                     createThreadedServer();
                     break;
                 default:
-                    createThreadPoolServer();
+                    createThreadPoolServer(listener);
             }
         } catch (TTransportException ex) {
             LOG.warn("create thrift server failed.", ex);
@@ -174,5 +215,59 @@ public class ThriftServer {
 
     public void removeConnect(TNetworkAddress clientAddress) {
         connects.remove(clientAddress);
+    }
+
+    static class ImprovedTServerSocket extends TServerSocket {
+        public ImprovedTServerSocket(ServerSocketTransportArgs args) throws TTransportException {
+            super(args);
+        }
+
+        public TSocket accept() throws TTransportException {
+            ServerSocket serverSocket = getServerSocket();
+            if (serverSocket == null) {
+                throw new TTransportException(TTransportException.NOT_OPEN, "No underlying server socket.");
+            }
+
+            Socket result;
+            try {
+                result = serverSocket.accept();
+            } catch (Exception e) {
+                throw new TTransportException(e);
+            }
+            if (result == null) {
+                throw new TTransportException("Blocking server's accept() may not return NULL");
+            }
+
+            // Authenticate on the request worker; a stalled peer must not block the serial accept loop.
+            TSocket socket = result instanceof SSLSocket
+                    ? new TlsAcceptedThriftSocket((SSLSocket) result) : new TSocket(result);
+
+            TConfiguration cfg = socket.getConfiguration();
+            cfg.setMaxMessageSize(Config.thrift_max_message_size);
+            cfg.setMaxFrameSize(Config.thrift_max_frame_size);
+
+            socket.updateKnownMessageSize(0); // Since we update the configuration, reset consumed message size.
+            socket.setTimeout(Config.thrift_client_timeout_ms);
+
+            return socket;
+        }
+    }
+
+    static class ImprovedTNonblockingServerSocket extends TNonblockingServerSocket {
+        public ImprovedTNonblockingServerSocket(NonblockingAbstractServerSocketArgs args) throws TTransportException {
+            super(args);
+        }
+
+        @Override
+        public TNonblockingSocket accept() throws TTransportException {
+            TNonblockingSocket socket = super.accept();
+
+            TConfiguration cfg = socket.getConfiguration();
+            cfg.setMaxMessageSize(Config.thrift_max_message_size);
+            cfg.setMaxFrameSize(Config.thrift_max_frame_size);
+
+            socket.updateKnownMessageSize(0); // Since we update the configuration, reset consumed message size.
+            return socket;
+        }
     }
 }

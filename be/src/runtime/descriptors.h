@@ -20,78 +20,54 @@
 
 #pragma once
 
-#include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
-#include <google/protobuf/stubs/port.h>
-#include <stdint.h>
 
+#include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-// IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
+#include "common/be_mock_util.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/global_types.h"
+#include "common/object_pool.h"
 #include "common/status.h"
-#include "runtime/types.h"
-#include "vec/data_types/data_type.h"
-
-namespace google {
-namespace protobuf {
-template <typename Element>
-class RepeatedField;
-} // namespace protobuf
-} // namespace google
+#include "core/data_type/data_type.h"
+#include "core/data_type/define_primitive_type.h"
+#include "storage/utils.h"
 
 namespace doris {
-
 class ObjectPool;
 class PTupleDescriptor;
 class PSlotDescriptor;
+class TColumnAccessPath;
+class TDescriptorTable;
+class TExpr;
+class TSlotDescriptor;
+class TTableDescriptor;
+class TTupleDescriptor;
+// Same as the typedef generated from Types.thrift, repeated so this header needs no
+// generated code.
+typedef int32_t TTupleId;
 
-// Location information for null indicator bit for particular slot.
-// For non-nullable slots, the byte_offset will be 0 and the bit_mask will be 0.
-// This allows us to do the NullIndicatorOffset operations (tuple + byte_offset &/|
-// bit_mask) regardless of whether the slot is nullable or not.
-// This is more efficient than branching to check if the slot is non-nullable.
-struct NullIndicatorOffset {
-    int byte_offset;
-    uint8_t bit_mask;  // to extract null indicator
-    int8_t bit_offset; // only used to serialize, from 1 to 8, invalid null value
-                       // bit_offset is -1.
-
-    NullIndicatorOffset(int byte_offset, int bit_offset_)
-            : byte_offset(byte_offset),
-              bit_mask(bit_offset_ == -1 ? 0 : 1 << (7 - bit_offset_)),
-              bit_offset(bit_offset_) {
-        DCHECK_LE(bit_offset_, 8);
-    }
-
-    bool equals(const NullIndicatorOffset& o) const {
-        return this->byte_offset == o.byte_offset && this->bit_mask == o.bit_mask;
-    }
-
-    std::string debug_string() const;
-};
-
-std::ostream& operator<<(std::ostream& os, const NullIndicatorOffset& null_indicator);
+using TColumnAccessPaths = std::vector<TColumnAccessPath>;
 
 class SlotDescriptor {
 public:
-    // virtual ~SlotDescriptor() {};
+    // Out of line: the TColumnAccessPaths members need the complete thrift type to be destroyed.
+    MOCK_FUNCTION ~SlotDescriptor();
     SlotId id() const { return _id; }
-    const TypeDescriptor& type() const { return _type; }
+    DataTypePtr type() const { return _type; }
     TupleId parent() const { return _parent; }
     // Returns the column index of this slot, including partition keys.
     // (e.g., col_pos - num_partition_keys = the table column this slot corresponds to)
     int col_pos() const { return _col_pos; }
     // Returns the field index in the generated llvm struct for this slot's tuple
     int field_idx() const { return _field_idx; }
-    bool is_materialized() const { return _is_materialized; }
-    bool is_nullable() const { return _null_indicator_offset.bit_mask != 0; }
+    bool is_nullable() const;
 
     const std::string& col_name() const { return _col_name; }
     const std::string& col_name_lower_case() const { return _col_name_lower_case; }
@@ -100,16 +76,32 @@ public:
 
     std::string debug_string() const;
 
-    vectorized::MutableColumnPtr get_empty_mutable_column() const;
+    MutableColumnPtr get_empty_mutable_column() const;
 
-    doris::vectorized::DataTypePtr get_data_type_ptr() const;
-
-    int32_t col_unique_id() const { return _col_unique_id; }
+    MOCK_FUNCTION int32_t col_unique_id() const { return _col_unique_id; }
 
     bool is_key() const { return _is_key; }
-    bool need_materialize() const { return _need_materialize; }
+    const std::vector<std::string>& column_paths() const { return _column_paths; };
+
+    const TColumnAccessPaths& all_access_paths() const { return _all_access_paths; }
+    const TColumnAccessPaths& predicate_access_paths() const { return _predicate_access_paths; }
 
     bool is_auto_increment() const { return _is_auto_increment; }
+
+    bool is_skip_bitmap_col() const { return _col_name == SKIP_BITMAP_COL; }
+    bool is_sequence_col() const { return _col_name == SEQUENCE_COL; }
+
+    const std::optional<std::string>& col_default_value() const { return _col_default_value; }
+    PrimitiveType col_type() const;
+
+    std::shared_ptr<doris::TExpr> get_virtual_column_expr() const {
+        // virtual_column_expr need do prepare.
+        return virtual_column_expr;
+    }
+
+    void set_is_predicate(bool is_predicate) { _is_predicate = is_predicate; }
+
+    bool is_predicate() const { return _is_predicate; }
 
 private:
     friend class DescriptorTbl;
@@ -117,15 +109,15 @@ private:
     friend class SchemaScanner;
     friend class OlapTableSchemaParam;
     friend class PInternalServiceImpl;
+    friend class RowIdStorageReader;
     friend class Tablet;
     friend class TabletSchema;
 
-    const SlotId _id;
-    const TypeDescriptor _type;
+    MOCK_REMOVE(const) SlotId _id;
+    MOCK_REMOVE(const) DataTypePtr _type;
     const TupleId _parent;
     const int _col_pos;
-    const NullIndicatorOffset _null_indicator_offset;
-    const std::string _col_name;
+    MOCK_REMOVE(const) std::string _col_name;
     const std::string _col_name_lower_case;
 
     const int32_t _col_unique_id;
@@ -139,15 +131,22 @@ private:
     // leading null bytes.
     int _field_idx;
 
-    const bool _is_materialized;
-
     const bool _is_key;
-    const bool _need_materialize;
+    const std::vector<std::string> _column_paths;
+
+    TColumnAccessPaths _all_access_paths;
+    TColumnAccessPaths _predicate_access_paths;
 
     const bool _is_auto_increment;
+    const std::optional<std::string> _col_default_value;
+
+    std::shared_ptr<doris::TExpr> virtual_column_expr = nullptr;
+
+    bool _is_predicate = false;
 
     SlotDescriptor(const TSlotDescriptor& tdesc);
     SlotDescriptor(const PSlotDescriptor& pdesc);
+    MOCK_DEFINE(SlotDescriptor();)
 };
 
 // Base class for table descriptors.
@@ -165,16 +164,14 @@ public:
         return slot_desc->col_pos() < _num_clustering_cols;
     }
 
-    ::doris::TTableType::type table_type() const { return _table_type; }
     const std::string& name() const { return _name; }
     const std::string& database() const { return _database; }
-    int32_t table_id() const { return _table_id; }
+    int64_t table_id() const { return _table_id; }
 
 private:
-    ::doris::TTableType::type _table_type;
     std::string _name;
     std::string _database;
-    int32_t _table_id;
+    int64_t _table_id;
     int _num_cols;
     int _num_clustering_cols;
 };
@@ -185,15 +182,10 @@ public:
     std::string debug_string() const override;
 };
 
-class SchemaTableDescriptor : public TableDescriptor {
+class DictionaryTableDescriptor : public TableDescriptor {
 public:
-    SchemaTableDescriptor(const TTableDescriptor& tdesc);
-    ~SchemaTableDescriptor() override;
+    DictionaryTableDescriptor(const TTableDescriptor& tdesc);
     std::string debug_string() const override;
-    TSchemaTableType::type schema_table_type() const { return _schema_table_type; }
-
-private:
-    TSchemaTableType::type _schema_table_type;
 };
 
 class BrokerTableDescriptor : public TableDescriptor {
@@ -228,20 +220,29 @@ public:
     MaxComputeTableDescriptor(const TTableDescriptor& tdesc);
     ~MaxComputeTableDescriptor() override;
     std::string debug_string() const override;
-    const std::string region() const { return _region; }
-    const std::string project() const { return _project; }
-    const std::string table() const { return _table; }
-    const std::string access_key() const { return _access_key; }
-    const std::string secret_key() const { return _secret_key; }
-    const std::string public_access() const { return _public_access; }
+    std::string project() const { return _project; }
+    std::string table() const { return _table; }
+    std::string endpoint() const { return _endpoint; }
+    std::string quota() const { return _quota; }
+    Status init_status() const { return _init_status; }
+    std::map<std::string, std::string> properties() const { return _props; }
 
 private:
-    std::string _region;
     std::string _project;
     std::string _table;
-    std::string _access_key;
-    std::string _secret_key;
-    std::string _public_access;
+    std::string _endpoint;
+    std::string _quota;
+    std::map<std::string, std::string> _props;
+    Status _init_status = Status::OK();
+};
+
+class TrinoConnectorTableDescriptor : public TableDescriptor {
+public:
+    TrinoConnectorTableDescriptor(const TTableDescriptor& tdesc);
+    ~TrinoConnectorTableDescriptor() override;
+    std::string debug_string() const override;
+
+private:
 };
 
 class EsTableDescriptor : public TableDescriptor {
@@ -257,13 +258,13 @@ class MySQLTableDescriptor : public TableDescriptor {
 public:
     MySQLTableDescriptor(const TTableDescriptor& tdesc);
     std::string debug_string() const override;
-    const std::string mysql_db() const { return _mysql_db; }
-    const std::string mysql_table() const { return _mysql_table; }
-    const std::string host() const { return _host; }
-    const std::string port() const { return _port; }
-    const std::string user() const { return _user; }
-    const std::string passwd() const { return _passwd; }
-    const std::string charset() const { return _charset; }
+    std::string mysql_db() const { return _mysql_db; }
+    std::string mysql_table() const { return _mysql_table; }
+    std::string host() const { return _host; }
+    std::string port() const { return _port; }
+    std::string user() const { return _user; }
+    std::string passwd() const { return _passwd; }
+    std::string charset() const { return _charset; }
 
 private:
     std::string _mysql_db;
@@ -275,34 +276,11 @@ private:
     std::string _charset;
 };
 
-class ODBCTableDescriptor : public TableDescriptor {
-public:
-    ODBCTableDescriptor(const TTableDescriptor& tdesc);
-    std::string debug_string() const override;
-    const std::string db() const { return _db; }
-    const std::string table() const { return _table; }
-    const std::string host() const { return _host; }
-    const std::string port() const { return _port; }
-    const std::string user() const { return _user; }
-    const std::string passwd() const { return _passwd; }
-    const std::string driver() const { return _driver; }
-    TOdbcTableType::type type() const { return _type; }
-
-private:
-    std::string _db;
-    std::string _table;
-    std::string _host;
-    std::string _port;
-    std::string _user;
-    std::string _passwd;
-    std::string _driver;
-    TOdbcTableType::type _type;
-};
-
 class JdbcTableDescriptor : public TableDescriptor {
 public:
     JdbcTableDescriptor(const TTableDescriptor& tdesc);
     std::string debug_string() const override;
+    int64_t jdbc_catalog_id() const { return _jdbc_catalog_id; }
     const std::string& jdbc_resource_name() const { return _jdbc_resource_name; }
     const std::string& jdbc_driver_url() const { return _jdbc_driver_url; }
     const std::string& jdbc_driver_class() const { return _jdbc_driver_class; }
@@ -311,8 +289,14 @@ public:
     const std::string& jdbc_table_name() const { return _jdbc_table_name; }
     const std::string& jdbc_user() const { return _jdbc_user; }
     const std::string& jdbc_passwd() const { return _jdbc_passwd; }
+    int32_t connection_pool_min_size() const { return _connection_pool_min_size; }
+    int32_t connection_pool_max_size() const { return _connection_pool_max_size; }
+    int32_t connection_pool_max_wait_time() const { return _connection_pool_max_wait_time; }
+    int32_t connection_pool_max_life_time() const { return _connection_pool_max_life_time; }
+    bool connection_pool_keep_alive() const { return _connection_pool_keep_alive; }
 
 private:
+    int64_t _jdbc_catalog_id;
     std::string _jdbc_resource_name;
     std::string _jdbc_driver_url;
     std::string _jdbc_driver_class;
@@ -321,51 +305,43 @@ private:
     std::string _jdbc_table_name;
     std::string _jdbc_user;
     std::string _jdbc_passwd;
+    int32_t _connection_pool_min_size;
+    int32_t _connection_pool_max_size;
+    int32_t _connection_pool_max_wait_time;
+    int32_t _connection_pool_max_life_time;
+    bool _connection_pool_keep_alive;
+};
+
+class RemoteDorisTableDescriptor : public TableDescriptor {
+public:
+    RemoteDorisTableDescriptor(const TTableDescriptor& tdesc);
+    ~RemoteDorisTableDescriptor() override;
+    std::string debug_string() const override;
+
+private:
 };
 
 class TupleDescriptor {
 public:
-    ~TupleDescriptor() {
+    TupleDescriptor(TupleDescriptor&&) = delete;
+    void operator=(const TupleDescriptor&) = delete;
+
+    MOCK_DEFINE(virtual) ~TupleDescriptor() {
         if (_own_slots) {
             for (SlotDescriptor* slot : _slots) {
                 delete slot;
             }
         }
     }
-    int64_t byte_size() const { return _byte_size; }
+
+    MOCK_DEFINE(TupleDescriptor() : _id {0} {};)
+
     int num_materialized_slots() const { return _num_materialized_slots; }
-    int num_null_slots() const { return _num_null_slots; }
-    int num_null_bytes() const { return _num_null_bytes; }
-    const std::vector<SlotDescriptor*>& slots() const { return _slots; }
-    const std::vector<SlotDescriptor*>& string_slots() const { return _string_slots; }
-    const std::vector<SlotDescriptor*>& no_string_slots() const { return _no_string_slots; }
-    const std::vector<SlotDescriptor*>& collection_slots() const { return _collection_slots; }
+    MOCK_FUNCTION const std::vector<SlotDescriptor*>& slots() const { return _slots; }
+    int get_column_id(SlotId slot_id) const;
 
-    bool has_varlen_slots() const {
-        { return _has_varlen_slots; }
-    }
+    bool has_varlen_slots() const { return _has_varlen_slots; }
     const TableDescriptor* table_desc() const { return _table_desc; }
-
-    static bool is_var_length(const std::vector<TupleDescriptor*>& descs) {
-        for (auto desc : descs) {
-            if (desc->string_slots().size() > 0) {
-                return true;
-            }
-            if (desc->collection_slots().size() > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool has_hll_slot() const {
-        for (auto slot : _slots) {
-            if (slot->type().is_hll_type()) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     TupleId id() const { return _id; }
 
@@ -378,20 +354,13 @@ private:
     friend class SchemaScanner;
     friend class OlapTableSchemaParam;
     friend class PInternalServiceImpl;
+    friend class RowIdStorageReader;
     friend class TabletSchema;
 
     const TupleId _id;
-    TableDescriptor* _table_desc;
-    int64_t _byte_size;
-    int _num_null_slots;
-    int _num_null_bytes;
+    TableDescriptor* _table_desc = nullptr;
     int _num_materialized_slots;
-    std::vector<SlotDescriptor*> _slots;        // contains all slots
-    std::vector<SlotDescriptor*> _string_slots; // contains only materialized string slots
-    // contains only materialized slots except string slots
-    std::vector<SlotDescriptor*> _no_string_slots;
-    // _collection_slots
-    std::vector<SlotDescriptor*> _collection_slots;
+    std::vector<SlotDescriptor*> _slots; // contains all slots
 
     // Provide quick way to check if there are variable length slots.
     // True if _string_slots or _collection_slots have entries.
@@ -400,24 +369,24 @@ private:
 
     TupleDescriptor(const TTupleDescriptor& tdesc, bool own_slot = false);
     TupleDescriptor(const PTupleDescriptor& tdesc, bool own_slot = false);
-    TupleDescriptor(TupleDescriptor&&) = delete;
-    void operator=(const TupleDescriptor&) = delete;
 
     void add_slot(SlotDescriptor* slot);
-
-    /// Returns slots in their physical order.
-    std::vector<SlotDescriptor*> slots_ordered_by_idx() const;
 };
 
 class DescriptorTbl {
 public:
+#ifdef BE_TEST
+    DescriptorTbl() = default;
+    virtual ~DescriptorTbl() = default;
+#endif
+
     // Creates a descriptor tbl within 'pool' from thrift_tbl and returns it via 'tbl'.
     // Returns OK on success, otherwise error (in which case 'tbl' will be unset).
     static Status create(ObjectPool* pool, const TDescriptorTable& thrift_tbl, DescriptorTbl** tbl);
 
     TableDescriptor* get_table_descriptor(TableId id) const;
     TupleDescriptor* get_tuple_descriptor(TupleId id) const;
-    SlotDescriptor* get_slot_descriptor(SlotId id) const;
+    MOCK_FUNCTION SlotDescriptor* get_slot_descriptor(SlotId id) const;
     const std::vector<TTupleId>& get_row_tuples() const { return _row_tuples; }
 
     // return all registered tuple descriptors
@@ -443,116 +412,36 @@ private:
     SlotDescriptorMap _slot_desc_map;
     std::vector<TTupleId> _row_tuples;
 
+#ifndef BE_TEST
     DescriptorTbl() = default;
+#endif
 };
 
-#define RETURN_IF_INVALID_TUPLE_IDX(tuple_id, tuple_idx)                                         \
-    do {                                                                                         \
-        if (UNLIKELY(RowDescriptor::INVALID_IDX == tuple_idx)) {                                 \
-            return Status::InternalError("failed to get tuple idx with tuple id: {}", tuple_id); \
-        }                                                                                        \
-    } while (false)
-
-// Records positions of tuples within row produced by ExecNode.
-// TODO: this needs to differentiate between tuples contained in row
-// and tuples produced by ExecNode (parallel to PlanNode.rowTupleIds and
-// PlanNode.tupleIds); right now, we conflate the two (and distinguish based on
-// context; for instance, HdfsScanNode uses these tids to create row batches, ie, the
-// first case, whereas TopNNode uses these tids to copy output rows, ie, the second
-// case)
+// Describes the ordered tuples whose slots form an operator's block layout.
 class RowDescriptor {
 public:
-    RowDescriptor(const DescriptorTbl& desc_tbl, const std::vector<TTupleId>& row_tuples,
-                  const std::vector<bool>& nullable_tuples);
+    RowDescriptor(const DescriptorTbl& desc_tbl, const std::vector<TTupleId>& row_tuples);
 
-    // standard copy c'tor, made explicit here
-    RowDescriptor(const RowDescriptor& desc)
-            : _tuple_desc_map(desc._tuple_desc_map),
-              _tuple_idx_nullable_map(desc._tuple_idx_nullable_map),
-              _tuple_idx_map(desc._tuple_idx_map),
-              _has_varlen_slots(desc._has_varlen_slots) {
-        _num_materialized_slots = 0;
-        _num_null_slots = 0;
-        std::vector<TupleDescriptor*>::const_iterator it = desc._tuple_desc_map.begin();
-        for (; it != desc._tuple_desc_map.end(); ++it) {
-            _num_materialized_slots += (*it)->num_materialized_slots();
-            _num_null_slots += (*it)->num_null_slots();
-        }
-        _num_null_bytes = (_num_null_slots + 7) / 8;
-    }
+    RowDescriptor(TupleDescriptor* tuple_desc);
 
-    RowDescriptor(TupleDescriptor* tuple_desc, bool is_nullable);
-
-    RowDescriptor(const RowDescriptor& lhs_row_desc, const RowDescriptor& rhs_row_desc);
-
-    // dummy descriptor, needed for the JNI EvalPredicate() function
+    // Empty layout for expressions that do not reference slots.
     RowDescriptor() = default;
 
-    // Returns total size in bytes.
-    // TODO: also take avg string lengths into account, ie, change this
-    // to GetAvgRowSize()
-    int get_row_size() const;
+    MOCK_DEFINE(virtual ~RowDescriptor() = default;)
 
-    int num_materialized_slots() const { return _num_materialized_slots; }
-
-    int num_null_slots() const { return _num_null_slots; }
-
-    int num_null_bytes() const { return _num_null_bytes; }
-
-    static const int INVALID_IDX;
-
-    // Returns INVALID_IDX if id not part of this row.
-    int get_tuple_idx(TupleId id) const;
-
-    // Return true if the Tuple of the given Tuple index is nullable.
-    bool tuple_is_nullable(int tuple_idx) const;
-
-    // Return true if any Tuple of the row is nullable.
-    bool is_any_tuple_nullable() const;
-
-    // Return true if any Tuple has variable length slots.
-    bool has_varlen_slots() const { return _has_varlen_slots; }
+    int num_slots() const;
 
     // Return descriptors for all tuples in this row, in order of appearance.
-    const std::vector<TupleDescriptor*>& tuple_descriptors() const { return _tuple_desc_map; }
-
-    // Populate row_tuple_ids with our ids.
-    void to_thrift(std::vector<TTupleId>* row_tuple_ids);
-    void to_protobuf(google::protobuf::RepeatedField<google::protobuf::int32>* row_tuple_ids) const;
-
-    // Return true if the tuple ids of this descriptor are a prefix
-    // of the tuple ids of other_desc.
-    bool is_prefix_of(const RowDescriptor& other_desc) const;
-
-    // Return true if the tuple ids of this descriptor match tuple ids of other desc.
-    bool equals(const RowDescriptor& other_desc) const;
+    MOCK_FUNCTION const std::vector<TupleDescriptor*>& tuple_descriptors() const {
+        return _tuple_desc_map;
+    }
 
     std::string debug_string() const;
 
-    int get_column_id(int slot_id, bool force_materialize_slot = false) const;
+    int get_column_id(int slot_id) const;
 
 private:
-    // Initializes tupleIdxMap during c'tor using the _tuple_desc_map.
-    void init_tuple_idx_map();
-
-    // Initializes _has_varlen_slots during c'tor using the _tuple_desc_map.
-    void init_has_varlen_slots();
-
-    // map from position of tuple w/in row to its descriptor
+    // Tuples in block column order; descriptors are owned elsewhere.
     std::vector<TupleDescriptor*> _tuple_desc_map;
-
-    // _tuple_idx_nullable_map[i] is true if tuple i can be null
-    std::vector<bool> _tuple_idx_nullable_map;
-
-    // map from TupleId to position of tuple w/in row
-    std::vector<int> _tuple_idx_map;
-
-    // Provide quick way to check if there are variable length slots.
-    bool _has_varlen_slots;
-
-    int _num_materialized_slots;
-    int _num_null_slots;
-    int _num_null_bytes;
 };
-
 } // namespace doris

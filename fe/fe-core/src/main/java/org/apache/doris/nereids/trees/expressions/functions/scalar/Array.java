@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
@@ -25,7 +26,7 @@ import org.apache.doris.nereids.trees.expressions.functions.ExpressionTrait;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.coercion.FollowToArgumentType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -34,6 +35,7 @@ import com.google.common.collect.Sets;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
@@ -53,12 +55,34 @@ public class Array extends ScalarFunction
         super("array", varArgs);
     }
 
+    public Array(List<Expression> varArgs) {
+        super("array", varArgs);
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private Array(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        if (children.isEmpty()) {
+            return;
+        }
+        for (Expression argument : getArguments()) {
+            DataType childType = argument.getDataType();
+            if (childType.isJsonType()) {
+                throw new AnalysisException("array does not support jsonb type");
+            }
+        }
+    }
+
     /**
      * withChildren.
      */
     @Override
     public Array withChildren(List<Expression> children) {
-        return new Array(children.toArray(new Expression[0]));
+        return new Array(getFunctionParams(children));
     }
 
     @Override
@@ -70,18 +94,43 @@ public class Array extends ScalarFunction
     public List<FunctionSignature> getSignatures() {
         if (arity() == 0) {
             return SIGNATURES;
-        } else {
-            Map<Boolean, List<DataType>> partitioned = children.stream()
-                    .map(ExpressionTrait::getDataType)
-                    .collect(Collectors.partitioningBy(TypeCoercionUtils::hasCharacterType));
-            List<DataType> needTypeCoercion = Lists.newArrayList(Sets.newHashSet(partitioned.get(true)));
-            if (needTypeCoercion.size() > 1 || !partitioned.get(false).isEmpty()) {
-                needTypeCoercion = Lists.newArrayList(StringType.INSTANCE);
-            }
-            needTypeCoercion.addAll(partitioned.get(false));
-            return needTypeCoercion.stream()
-                    .map(dataType -> FunctionSignature.ret(ArrayType.of(dataType)).varArgs(dataType))
-                    .collect(ImmutableList.toImmutableList());
         }
+        Optional<DataType> commonDataType = TypeCoercionUtils.findWiderCommonTypeByVariable(
+                children.stream().map(ExpressionTrait::getDataType).collect(Collectors.toList()), true, true);
+        if (commonDataType.isPresent()) {
+            return ImmutableList.of(
+                    FunctionSignature.ret(ArrayType.of(commonDataType.get())).varArgs(commonDataType.get()));
+        }
+        Map<Boolean, List<DataType>> partitioned = children.stream()
+                .map(ExpressionTrait::getDataType)
+                .collect(Collectors.partitioningBy(TypeCoercionUtils::hasCharacterType));
+        List<DataType> needTypeCoercion = Lists.newArrayList(Sets.newHashSet(partitioned.get(true)));
+        if (needTypeCoercion.size() > 1 || !partitioned.get(false).isEmpty()) {
+            needTypeCoercion = needTypeCoercion.stream()
+                    .map(TypeCoercionUtils::replaceCharacterToString)
+                    .collect(Collectors.toList());
+        }
+        partitioned = partitioned.get(false).stream()
+                .collect(Collectors.partitioningBy(TypeCoercionUtils::hasDecimalV2Type));
+        if (!partitioned.get(true).isEmpty()) {
+            needTypeCoercion.addAll(partitioned.get(true).stream()
+                    .map(TypeCoercionUtils::replaceDecimalV2WithDefault).collect(Collectors.toList()));
+        }
+        partitioned = partitioned.get(false).stream()
+                .collect(Collectors.partitioningBy(TypeCoercionUtils::hasDecimalV3Type));
+        if (!partitioned.get(true).isEmpty()) {
+            needTypeCoercion.addAll(partitioned.get(true).stream()
+                    .map(TypeCoercionUtils::replaceDecimalV3WithWildcard).collect(Collectors.toList()));
+        }
+        partitioned = partitioned.get(false).stream()
+                .collect(Collectors.partitioningBy(TypeCoercionUtils::hasDateTimeV2Type));
+        if (!partitioned.get(true).isEmpty()) {
+            needTypeCoercion.addAll(partitioned.get(true).stream()
+                    .map(TypeCoercionUtils::replaceDateTimeV2WithMax).collect(Collectors.toList()));
+        }
+        needTypeCoercion.addAll(partitioned.get(false));
+        return needTypeCoercion.stream()
+                .map(dataType -> FunctionSignature.ret(ArrayType.of(new FollowToArgumentType(0))).varArgs(dataType))
+                .collect(ImmutableList.toImmutableList());
     }
 }

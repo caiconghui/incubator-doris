@@ -17,122 +17,189 @@
 
 #pragma once
 
-#include "common/object_pool.h"
-#include "runtime/type_limit.h"
+#include <gen_cpp/internal_service.pb.h>
+
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/type_limit.h"
+#include "exprs/filter_base.h"
 
 namespace doris {
+
 // only used in Runtime Filter
-class MinMaxFuncBase {
+class MinMaxFuncBase : public FilterBase {
 public:
-    virtual void insert(const void* data) = 0;
-    virtual void insert_fixed_len(const char* data, const int* offsets, int number) = 0;
-    virtual bool find(void* data) = 0;
-    virtual bool is_empty() = 0;
+    MinMaxFuncBase(bool null_aware) : FilterBase(null_aware) {}
+    virtual void insert_fixed_len(const ColumnPtr& column, size_t start) = 0;
     virtual void* get_max() = 0;
     virtual void* get_min() = 0;
     // assign minmax data
     virtual Status assign(void* min_data, void* max_data) = 0;
     // merge from other minmax_func
-    virtual Status merge(MinMaxFuncBase* minmax_func, ObjectPool* pool) = 0;
+    virtual Status merge(MinMaxFuncBase* minmax_func) = 0;
+    // Deep copy. The returned object shares nothing with this one.
+    virtual MinMaxFuncBase* clone() const = 0;
     virtual ~MinMaxFuncBase() = default;
+
+    virtual void to_pb(PMinMaxFilter* filter) = 0;
 };
 
-template <class T>
+template <class T, bool NeedMax = true, bool NeedMin = true>
 class MinMaxNumFunc : public MinMaxFuncBase {
 public:
-    MinMaxNumFunc() = default;
+    static constexpr bool IsStringValue = std::is_same_v<T, std::string>;
+    MinMaxNumFunc(bool null_aware) : MinMaxFuncBase(null_aware) {}
     ~MinMaxNumFunc() override = default;
 
-    void insert(const void* data) override {
-        if (data == nullptr) {
-            return;
-        }
-
-        T val_data = *reinterpret_cast<const T*>(data);
-
-        if (_empty) {
-            _min = val_data;
-            _max = val_data;
-            _empty = false;
-            return;
-        }
-        if (val_data < _min) {
-            _min = val_data;
-        } else if (val_data > _max) {
-            _max = val_data;
-        }
-    }
-
-    void insert_fixed_len(const char* data, const int* offsets, int number) override {
-        if (!number) {
-            return;
-        }
-        if (_empty) {
-            _min = *((T*)data + offsets[0]);
-            _max = *((T*)data + offsets[0]);
-        }
-        for (int i = _empty; i < number; i++) {
-            _min = std::min(_min, *((T*)data + offsets[i]));
-            _max = std::max(_max, *((T*)data + offsets[i]));
-        }
-        _empty = false;
-    }
-
-    bool find(void* data) override {
-        if (data == nullptr) {
-            return false;
-        }
-
-        T val_data = *reinterpret_cast<T*>(data);
-        return val_data >= _min && val_data <= _max;
-    }
-
-    Status merge(MinMaxFuncBase* minmax_func, ObjectPool* pool) override {
-        if constexpr (std::is_same_v<T, StringRef>) {
-            MinMaxNumFunc<T>* other_minmax = static_cast<MinMaxNumFunc<T>*>(minmax_func);
-
-            if (other_minmax->_min < _min) {
-                auto& other_min = other_minmax->_min;
-                auto str = pool->add(new std::string(other_min.data, other_min.size));
-                _min.data = str->data();
-                _min.size = str->length();
-            }
-            if (other_minmax->_max > _max) {
-                auto& other_max = other_minmax->_max;
-                auto str = pool->add(new std::string(other_max.data, other_max.size));
-                _max.data = str->data();
-                _max.size = str->length();
+    void insert_fixed_len(const ColumnPtr& column, size_t start) override {
+        if (is_column_nullable(*column)) {
+            const auto* nullable = assert_cast<const ColumnNullable*>(column.get());
+            const auto& col = nullable->get_nested_column_ptr();
+            const auto& nullmap = nullable->get_null_map_data();
+            if (nullable->has_null()) {
+                _update_batch(col, nullmap, start);
+                _contain_null = true;
+            } else {
+                _update_batch(col, start);
             }
         } else {
-            MinMaxNumFunc<T>* other_minmax = static_cast<MinMaxNumFunc<T>*>(minmax_func);
-            if (other_minmax->_min < _min) {
+            _update_batch(column, start);
+        }
+    }
+
+    Status merge(MinMaxFuncBase* minmax_func) override {
+        auto* other_minmax = static_cast<MinMaxNumFunc<T>*>(minmax_func);
+        if constexpr (NeedMin) {
+            if constexpr (IsStringValue) {
+                if (other_minmax->_min < _min || !_min_value_set) {
+                    _min = other_minmax->_min;
+                    _min_value_set = true;
+                }
+            } else if (other_minmax->_min < _min) {
                 _min = other_minmax->_min;
             }
+        }
+        if constexpr (NeedMax) {
             if (other_minmax->_max > _max) {
                 _max = other_minmax->_max;
             }
         }
 
+        _contain_null |= minmax_func->contain_null();
         return Status::OK();
     }
 
-    bool is_empty() override { return _empty; }
+    MinMaxFuncBase* clone() const override {
+        auto* cloned = new MinMaxNumFunc(_null_aware);
+        cloned->_max = _max;
+        cloned->_min = _min;
+        cloned->_min_value_set = _min_value_set;
+        cloned->_contain_null = _contain_null;
+        return cloned;
+    }
 
     void* get_max() override { return &_max; }
 
     void* get_min() override { return &_min; }
 
     Status assign(void* min_data, void* max_data) override {
+        if constexpr (IsStringValue) {
+            _min_value_set = true;
+        }
         _min = *(T*)min_data;
         _max = *(T*)max_data;
         return Status::OK();
     }
 
+    void to_pb(PMinMaxFilter* filter) override { _set_pb(filter, get_convertor<T>()); }
+
 private:
+    void _set_pb(PMinMaxFilter* filter, auto f) {
+        if constexpr (NeedMin) {
+            f(filter->mutable_min_val(), _min);
+        }
+        if constexpr (NeedMax) {
+            f(filter->mutable_max_val(), _max);
+        }
+    }
+
+    void _update_batch_string(const auto& column_string, const uint8_t* __restrict nullmap,
+                              size_t start, size_t size) {
+        for (size_t i = start; i < size; i++) {
+            if (nullmap == nullptr || !nullmap[i]) {
+                if constexpr (NeedMin) {
+                    if (column_string.get_data_at(i) < StringRef(_min) || !_min_value_set) {
+                        _min = column_string.get_data_at(i).to_string();
+                        _min_value_set = true;
+                    }
+                }
+                if constexpr (NeedMax) {
+                    if (column_string.get_data_at(i) > StringRef(_max)) {
+                        _max = column_string.get_data_at(i).to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    void _update_batch(const ColumnPtr& column, size_t start) {
+        const auto size = column->size();
+        if constexpr (std::is_same_v<T, std::string>) {
+            if (column->is_column_string64()) {
+                _update_batch_string(assert_cast<const ColumnString64&>(*column), nullptr, start,
+                                     size);
+            } else {
+                _update_batch_string(assert_cast<const ColumnString&>(*column), nullptr, start,
+                                     size);
+            }
+        } else {
+            const T* data = (T*)column->get_raw_data().data;
+            for (size_t i = start; i < size; i++) {
+                if constexpr (NeedMin) {
+                    _min = std::min(_min, *(data + i));
+                }
+                if constexpr (NeedMax) {
+                    _max = std::max(_max, *(data + i));
+                }
+            }
+        }
+    }
+
+    void _update_batch(const ColumnPtr& column, const NullMap& nullmap, size_t start) {
+        const auto size = column->size();
+        if constexpr (std::is_same_v<T, std::string>) {
+            if (column->is_column_string64()) {
+                _update_batch_string(assert_cast<const ColumnString64&>(*column), nullmap.data(),
+                                     start, size);
+            } else {
+                _update_batch_string(assert_cast<const ColumnString&>(*column), nullmap.data(),
+                                     start, size);
+            }
+        } else {
+            const T* data = (T*)column->get_raw_data().data;
+            for (size_t i = start; i < size; i++) {
+                if (!nullmap[i]) {
+                    if constexpr (NeedMin) {
+                        _min = std::min(_min, *(data + i));
+                    }
+                    if constexpr (NeedMax) {
+                        _max = std::max(_max, *(data + i));
+                    }
+                }
+            }
+        }
+    }
+
     T _max = type_limit<T>::min();
     T _min = type_limit<T>::max();
-    // we use _empty to avoid compare twice
-    bool _empty = true;
+
+    bool _min_value_set = false;
 };
+
+template <class T>
+using MinNumFunc = MinMaxNumFunc<T, false, true>;
+
+template <class T>
+using MaxNumFunc = MinMaxNumFunc<T, true, false>;
 
 } // namespace doris

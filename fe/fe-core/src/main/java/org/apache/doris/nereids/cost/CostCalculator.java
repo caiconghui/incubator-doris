@@ -18,11 +18,10 @@
 package org.apache.doris.nereids.cost;
 
 import org.apache.doris.nereids.PlanContext;
-import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.memo.GroupExpression;
-import org.apache.doris.nereids.properties.DistributionSpecReplicated;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
+import org.apache.doris.nereids.util.AggregateUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import java.util.List;
@@ -30,41 +29,23 @@ import java.util.List;
 /**
  * Calculate the cost of a plan.
  */
-@Developing
-//TODO: memory cost and network cost should be estimated by byte size.
+// TODO: memory cost and network cost should be estimated by byte size.
 public class CostCalculator {
 
     /**
      * Calculate cost for groupExpression
      */
-    public static Cost calculateCost(GroupExpression groupExpression, List<PhysicalProperties> childrenProperties) {
-        PlanContext planContext = new PlanContext(groupExpression);
-        if (childrenProperties.size() >= 2
-                && childrenProperties.get(1).getDistributionSpec() instanceof DistributionSpecReplicated) {
-            planContext.setBroadcastJoin();
+    public static Cost calculateCost(ConnectContext connectContext, GroupExpression groupExpression,
+            List<PhysicalProperties> childrenProperties, CostWeight costWeight) {
+        PlanContext planContext = new PlanContext(
+                connectContext, groupExpression, childrenProperties, costWeight);
+        // The children of an aggregate are optimized before its final cost is computed
+        // (see CostAndEnforcerJob), so the memo tells whether the translator fuses it.
+        if (groupExpression.getPlan() instanceof PhysicalHashAggregate && childrenProperties.size() == 1
+                && AggregateUtils.isBucketedHashAggFusible(groupExpression, childrenProperties.get(0))) {
+            planContext.setBucketedAggFusion();
         }
-
-        CostModelV1 costModelV1 = new CostModelV1();
+        CostModel costModelV1 = new CostModel(connectContext);
         return groupExpression.getPlan().accept(costModelV1, planContext);
-    }
-
-    /**
-     * Calculate cost without groupExpression
-     */
-    public static Cost calculateCost(Plan plan, PlanContext planContext) {
-        if (ConnectContext.get().getSessionVariable().getEnableNewCostModel()) {
-            CostModelV2 costModel = new CostModelV2();
-            return plan.accept(costModel, planContext);
-        } else {
-            CostModelV1 costModel = new CostModelV1();
-            return plan.accept(costModel, planContext);
-        }
-    }
-
-    public static Cost addChildCost(Plan plan, Cost planCost, Cost childCost, int index) {
-        if (ConnectContext.get().getSessionVariable().getEnableNewCostModel()) {
-            return CostModelV2.addChildCost(plan, planCost, childCost, index);
-        }
-        return CostModelV1.addChildCost(plan, planCost, childCost, index);
     }
 }

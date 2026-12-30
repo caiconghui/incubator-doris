@@ -17,20 +17,22 @@
 
 package org.apache.doris.blockrule;
 
-import org.apache.doris.analysis.AlterSqlBlockRuleStmt;
-import org.apache.doris.analysis.CreateSqlBlockRuleStmt;
-import org.apache.doris.analysis.DropSqlBlockRuleStmt;
-import org.apache.doris.analysis.ShowSqlBlockRuleStmt;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.SqlBlockUtil;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.nereids.trees.plans.commands.AlterSqlBlockRuleCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateSqlBlockRuleCommand;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
@@ -43,7 +45,9 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -55,7 +59,7 @@ public class SqlBlockRuleMgr implements Writable {
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
 
     @SerializedName(value = "nameToSqlBlockRuleMap")
-    private Map<String, SqlBlockRule> nameToSqlBlockRuleMap = Maps.newConcurrentMap();
+    private ConcurrentMap<String, SqlBlockRule> nameToSqlBlockRuleMap = Maps.newConcurrentMap();
 
     private void writeLock() {
         lock.writeLock().lock();
@@ -73,10 +77,9 @@ public class SqlBlockRuleMgr implements Writable {
     }
 
     /**
-     * Get SqlBlockRule by show stmt.
+     * Get SqlBlockRule by rulename.
      **/
-    public List<SqlBlockRule> getSqlBlockRule(ShowSqlBlockRuleStmt stmt) throws AnalysisException {
-        String ruleName = stmt.getRuleName();
+    public List<SqlBlockRule> getSqlBlockRule(String ruleName) {
         if (StringUtils.isNotEmpty(ruleName)) {
             if (nameToSqlBlockRuleMap.containsKey(ruleName)) {
                 SqlBlockRule sqlBlockRule = nameToSqlBlockRuleMap.get(ruleName);
@@ -102,16 +105,12 @@ public class SqlBlockRuleMgr implements Writable {
         }
     }
 
-    /**
-     * Create SqlBlockRule for create stmt.
-     **/
-    public void createSqlBlockRule(CreateSqlBlockRuleStmt stmt) throws UserException {
+    public void createSqlBlockRule(SqlBlockRule sqlBlockRule, boolean isIfNotExists) throws UserException {
         writeLock();
         try {
-            SqlBlockRule sqlBlockRule = SqlBlockRule.fromCreateStmt(stmt);
             String ruleName = sqlBlockRule.getName();
             if (existRule(ruleName)) {
-                if (stmt.isIfNotExists()) {
+                if (isIfNotExists) {
                     return;
                 }
                 throw new DdlException("the sql block rule " + ruleName + " already create");
@@ -132,32 +131,28 @@ public class SqlBlockRuleMgr implements Writable {
         LOG.info("replay create sql block rule: {}", sqlBlockRule);
     }
 
-    /**
-     * Alter SqlBlockRule for alter stmt.
-     **/
-    public void alterSqlBlockRule(AlterSqlBlockRuleStmt stmt) throws AnalysisException, DdlException {
+    public void alterSqlBlockRule(SqlBlockRule sqlBlockRule) throws AnalysisException, DdlException {
         writeLock();
         try {
-            SqlBlockRule sqlBlockRule = SqlBlockRule.fromAlterStmt(stmt);
             String ruleName = sqlBlockRule.getName();
             if (!existRule(ruleName)) {
                 throw new DdlException("the sql block rule " + ruleName + " not exist");
             }
             SqlBlockRule originRule = nameToSqlBlockRuleMap.get(ruleName);
 
-            if (sqlBlockRule.getSql().equals(CreateSqlBlockRuleStmt.STRING_NOT_SET)) {
+            if (sqlBlockRule.getSql().equals(CreateSqlBlockRuleCommand.STRING_NOT_SET)) {
                 sqlBlockRule.setSql(originRule.getSql());
             }
-            if (sqlBlockRule.getSqlHash().equals(CreateSqlBlockRuleStmt.STRING_NOT_SET)) {
+            if (sqlBlockRule.getSqlHash().equals(CreateSqlBlockRuleCommand.STRING_NOT_SET)) {
                 sqlBlockRule.setSqlHash(originRule.getSqlHash());
             }
-            if (sqlBlockRule.getPartitionNum().equals(AlterSqlBlockRuleStmt.LONG_NOT_SET)) {
+            if (sqlBlockRule.getPartitionNum().equals(AlterSqlBlockRuleCommand.LONG_NOT_SET)) {
                 sqlBlockRule.setPartitionNum(originRule.getPartitionNum());
             }
-            if (sqlBlockRule.getTabletNum().equals(AlterSqlBlockRuleStmt.LONG_NOT_SET)) {
+            if (sqlBlockRule.getTabletNum().equals(AlterSqlBlockRuleCommand.LONG_NOT_SET)) {
                 sqlBlockRule.setTabletNum(originRule.getTabletNum());
             }
-            if (sqlBlockRule.getCardinality().equals(AlterSqlBlockRuleStmt.LONG_NOT_SET)) {
+            if (sqlBlockRule.getCardinality().equals(AlterSqlBlockRuleCommand.LONG_NOT_SET)) {
                 sqlBlockRule.setCardinality(originRule.getCardinality());
             }
             if (sqlBlockRule.getGlobal() == null) {
@@ -166,6 +161,10 @@ public class SqlBlockRuleMgr implements Writable {
             if (sqlBlockRule.getEnable() == null) {
                 sqlBlockRule.setEnable(originRule.getEnable());
             }
+            if (sqlBlockRule.getRequirePartitionFilter() == null) {
+                sqlBlockRule.setRequirePartitionFilter(originRule.getRequirePartitionFilter());
+            }
+            sqlBlockRule.setSqlPattern(Pattern.compile(sqlBlockRule.getSql()));
             verifyLimitations(sqlBlockRule);
             SqlBlockUtil.checkAlterValidate(sqlBlockRule);
 
@@ -189,16 +188,12 @@ public class SqlBlockRuleMgr implements Writable {
         nameToSqlBlockRuleMap.put(sqlBlockRule.getName(), sqlBlockRule);
     }
 
-    /**
-     * Drop SqlBlockRule for drop stmt.
-     **/
-    public void dropSqlBlockRule(DropSqlBlockRuleStmt stmt) throws DdlException {
+    public void dropSqlBlockRule(List<String> ruleNames, boolean isIfExists) throws DdlException {
         writeLock();
         try {
-            List<String> ruleNames = stmt.getRuleNames();
             for (String ruleName : ruleNames) {
                 if (!existRule(ruleName)) {
-                    if (stmt.isIfExists()) {
+                    if (isIfExists) {
                         continue;
                     }
                     throw new DdlException("the sql block rule " + ruleName + " not exist");
@@ -224,6 +219,16 @@ public class SqlBlockRuleMgr implements Writable {
      * Match SQL according to rules.
      **/
     public void matchSql(String originSql, String sqlHash, String user) throws AnalysisException {
+        if (originSql == null) {
+            return;
+        }
+        if (Config.sql_block_rule_ignore_admin && (Auth.ROOT_USER.equals(user) || Auth.ADMIN_USER.equals(user))) {
+            return;
+        }
+        if (ConnectContext.get() != null
+                && ConnectContext.get().getState().isInternal()) {
+            return;
+        }
         // match global rule
         List<SqlBlockRule> globalRules =
                 nameToSqlBlockRuleMap.values().stream().filter(SqlBlockRule::getGlobal).collect(Collectors.toList());
@@ -243,16 +248,32 @@ public class SqlBlockRuleMgr implements Writable {
 
     private void matchSql(SqlBlockRule rule, String originSql, String sqlHash) throws AnalysisException {
         if (rule.getEnable()) {
-            if (StringUtils.isNotEmpty(rule.getSqlHash()) && !SqlBlockUtil.STRING_DEFAULT.equals(rule.getSqlHash())
-                    && rule.getSqlHash().equals(sqlHash)) {
-                MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
-                throw new AnalysisException("sql match hash sql block rule: " + rule.getName());
-            } else if (StringUtils.isNotEmpty(rule.getSql()) && !SqlBlockUtil.STRING_DEFAULT.equals(rule.getSql())
-                    && rule.getSqlPattern() != null && rule.getSqlPattern().matcher(originSql).find()) {
-                MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
-                throw new AnalysisException("sql match regex sql block rule: " + rule.getName());
+            long startAt = System.currentTimeMillis();
+            try {
+                if (StringUtils.isNotEmpty(rule.getSqlHash()) && !SqlBlockUtil.STRING_DEFAULT.equals(rule.getSqlHash())
+                        && rule.getSqlHash().equals(sqlHash)) {
+                    MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
+                    rule.getBlockCount().increase(1L);
+                    throw new AnalysisException("sql match hash sql block rule: " + rule.getName());
+                } else if (StringUtils.isNotEmpty(rule.getSql()) && !SqlBlockUtil.STRING_DEFAULT.equals(rule.getSql())
+                        && rule.getSqlPattern() != null && rule.getSqlPattern().matcher(originSql).find()) {
+                    MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
+                    rule.getBlockCount().increase(1L);
+                    throw new AnalysisException("sql match regex sql block rule: " + rule.getName());
+                }
+            } finally {
+                rule.getTryBlockHistogram().update(System.currentTimeMillis() - startAt);
             }
         }
+    }
+
+    /**
+     * Partition-aware rules require the existing engine partition view. Conservatively include enabled
+     * user-bound rules too, so rebinding an existing rule during planning cannot bypass its checks.
+     */
+    public boolean hasPartitionMetadataRules() {
+        return nameToSqlBlockRuleMap.values().stream().anyMatch(rule -> rule.getEnable()
+                && (rule.getPartitionNum() > 0 || Boolean.TRUE.equals(rule.getRequirePartitionFilter())));
     }
 
     /**
@@ -260,11 +281,23 @@ public class SqlBlockRuleMgr implements Writable {
      **/
     public void checkLimitations(Long partitionNum, Long tabletNum, Long cardinality, String user)
             throws AnalysisException {
+        checkLimitations(partitionNum, tabletNum, cardinality, false, false, user);
+    }
+
+    /**
+     * Check scan limitations whether legal by user.
+     **/
+    public void checkLimitations(Long partitionNum, Long tabletNum, Long cardinality,
+            boolean isPartitionedTable, boolean hasPartitionPredicate, String user) throws AnalysisException {
+        if (ConnectContext.get().getState().isInternal()) {
+            return;
+        }
         // match global rule
-        List<SqlBlockRule> globalRules =
-                nameToSqlBlockRuleMap.values().stream().filter(SqlBlockRule::getGlobal).collect(Collectors.toList());
-        for (SqlBlockRule rule : globalRules) {
-            checkLimitations(rule, partitionNum, tabletNum, cardinality);
+        for (SqlBlockRule rule : nameToSqlBlockRuleMap.values()) {
+            if (rule.getGlobal()) {
+                checkLimitations(rule, partitionNum, tabletNum, cardinality,
+                        isPartitionedTable, hasPartitionPredicate);
+            }
         }
         // match user rule
         String[] bindSqlBlockRules = Env.getCurrentEnv().getAuth().getSqlBlockRules(user);
@@ -273,35 +306,56 @@ public class SqlBlockRuleMgr implements Writable {
             if (rule == null) {
                 continue;
             }
-            checkLimitations(rule, partitionNum, tabletNum, cardinality);
+            checkLimitations(rule, partitionNum, tabletNum, cardinality,
+                    isPartitionedTable, hasPartitionPredicate);
         }
     }
 
     /**
      * Check number whether legal by SqlBlockRule.
      **/
-    private void checkLimitations(SqlBlockRule rule, Long partitionNum, Long tabletNum, Long cardinality)
+    @VisibleForTesting
+    void checkLimitations(SqlBlockRule rule, Long partitionNum, Long tabletNum, Long cardinality,
+            boolean isPartitionedTable, boolean hasPartitionPredicate)
             throws AnalysisException {
+        if (!rule.getEnable()) {
+            return;
+        }
+        if (partitionNum < 0 && (rule.getPartitionNum() > 0
+                || Boolean.TRUE.equals(rule.getRequirePartitionFilter()))) {
+            // A partition-aware rule was created after the scan chose native planning. Do not treat an
+            // unknown partition count as zero; a retry plans with the newly installed rule's exact view.
+            throw new AnalysisException("Partition metadata rule changed during planning; retry the query: "
+                    + rule.getName());
+        }
+        if (Boolean.TRUE.equals(rule.getRequirePartitionFilter()) && isPartitionedTable && !hasPartitionPredicate) {
+            MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
+            throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", missing partition filter");
+        }
         if (rule.getPartitionNum() == 0 && rule.getTabletNum() == 0 && rule.getCardinality() == 0) {
             return;
-        } else if (rule.getEnable()) {
-            if ((rule.getPartitionNum() != 0 && rule.getPartitionNum() < partitionNum) || (rule.getTabletNum() != 0
-                    && rule.getTabletNum() < tabletNum) || (rule.getCardinality() != 0
-                    && rule.getCardinality() < cardinality)) {
-                MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
-                if (rule.getPartitionNum() < partitionNum && rule.getPartitionNum() != 0) {
-                    throw new AnalysisException(
-                            "sql hits sql block rule: " + rule.getName() + ", reach partition_num : "
-                                    + rule.getPartitionNum());
-                } else if (rule.getTabletNum() < tabletNum && rule.getTabletNum() != 0) {
-                    throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", reach tablet_num : "
-                            + rule.getTabletNum());
-                } else if (rule.getCardinality() < cardinality && rule.getCardinality() != 0) {
-                    throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", reach cardinality : "
-                            + rule.getCardinality());
-                }
+        }
+        if ((rule.getPartitionNum() != 0 && rule.getPartitionNum() < partitionNum) || (rule.getTabletNum() != 0
+                && rule.getTabletNum() < tabletNum) || (rule.getCardinality() != 0
+                && rule.getCardinality() < cardinality)) {
+            MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
+            if (rule.getPartitionNum() < partitionNum && rule.getPartitionNum() != 0) {
+                throw new AnalysisException(
+                        "sql hits sql block rule: " + rule.getName() + ", reach partition_num : "
+                                + rule.getPartitionNum());
+            } else if (rule.getTabletNum() < tabletNum && rule.getTabletNum() != 0) {
+                throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", reach tablet_num : "
+                        + rule.getTabletNum());
+            } else if (rule.getCardinality() < cardinality && rule.getCardinality() != 0) {
+                throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", reach cardinality : "
+                        + rule.getCardinality());
             }
         }
+    }
+
+    @VisibleForTesting
+    public Map<String, SqlBlockRule> getNameToSqlBlockRuleMap() {
+        return nameToSqlBlockRuleMap;
     }
 
     @Override

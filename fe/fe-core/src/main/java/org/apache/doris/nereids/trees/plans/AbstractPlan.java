@@ -24,14 +24,16 @@ import org.apache.doris.nereids.properties.UnboundLogicalProperties;
 import org.apache.doris.nereids.trees.AbstractTreeNode;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.plans.TreeStringPlan.TreeStringNode;
+import org.apache.doris.nereids.util.LazyCompute;
 import org.apache.doris.nereids.util.MutableState;
-import org.apache.doris.nereids.util.MutableState.EmptyMutableState;
 import org.apache.doris.nereids.util.TreeStringUtils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
-import com.google.common.base.Supplier;
-import com.google.common.base.Suppliers;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -39,6 +41,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 /**
@@ -47,21 +50,25 @@ import javax.annotation.Nullable;
 public abstract class AbstractPlan extends AbstractTreeNode<Plan> implements Plan {
     public static final String FRAGMENT_ID = "fragment";
 
-    protected final Statistics statistics;
+    private static final ObjectId zeroId = new ObjectId(0);
+
+    /**
+     * When a {@code withXxx} method wants the newly created plan node to reuse the
+     * same {@link ObjectId} as the original node, it calls
+     * {@link #copyWithSameId(AbstractPlan, Supplier)}.  That helper stores the id
+     * here before invoking the constructor, and the constructor reads and clears it.
+     * Using a ThreadLocal makes this thread-safe without any locking.
+     */
+    private static final ThreadLocal<ObjectId> INHERIT_ID = new ThreadLocal<>();
+
+    public final int depth;
+
+    protected final ObjectId id;
     protected final PlanType type;
     protected final Optional<GroupExpression> groupExpression;
     protected final Supplier<LogicalProperties> logicalPropertiesSupplier;
-
-    // this field is special, because other fields in tree node is immutable, but in some scenes, mutable
-    // state is necessary. e.g. the rewrite framework need distinguish whether the plan is created by
-    // rules, the framework can set this field to a state variable to quickly judge without new big plan.
-    // we should avoid using it as much as possible, because mutable state is easy to cause bugs and
-    // difficult to locate.
-    private MutableState mutableState = EmptyMutableState.INSTANCE;
-
-    protected AbstractPlan(PlanType type, List<Plan> children) {
-        this(type, Optional.empty(), Optional.empty(), null, ImmutableList.copyOf(children));
-    }
+    protected final Supplier<Boolean> hasUnboundChild;
+    protected Statistics statistics;
 
     /**
      * all parameter constructor.
@@ -69,13 +76,127 @@ public abstract class AbstractPlan extends AbstractTreeNode<Plan> implements Pla
     protected AbstractPlan(PlanType type, Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> optLogicalProperties, @Nullable Statistics statistics,
             List<Plan> children) {
-        super(groupExpression, children);
+        super(children);
         this.type = Objects.requireNonNull(type, "type can not be null");
         this.groupExpression = Objects.requireNonNull(groupExpression, "groupExpression can not be null");
-        Objects.requireNonNull(optLogicalProperties, "logicalProperties can not be null");
-        this.logicalPropertiesSupplier = Suppliers.memoize(() -> optLogicalProperties.orElseGet(
-                this::computeLogicalProperties));
+        this.logicalPropertiesSupplier
+                = Objects.requireNonNull(optLogicalProperties, "logicalProperties can not be null").isPresent()
+                    ? optLogicalProperties::get
+                    : LazyCompute.of(this::computeLogicalProperties);
         this.statistics = statistics;
+        // Inherit id from the original node when called via copyWithSameId(), otherwise allocate a fresh id.
+        ObjectId inherited = INHERIT_ID.get();
+        if (inherited != null) {
+            this.id = inherited;
+            INHERIT_ID.remove();
+        } else {
+            this.id = StatementScopeIdGenerator.newObjectId();
+        }
+        this.hasUnboundChild = buildHasUnboundChildCache();
+
+        switch (children.size()) {
+            case 0: {
+                this.depth = 1;
+                break;
+            }
+            case 1: {
+                this.depth = 1 + children.get(0).depth();
+                break;
+            }
+            case 2: {
+                this.depth = 1 + Math.max(children.get(0).depth(), children.get(1).depth());
+                break;
+            }
+            default: {
+                this.depth = computeDepth();
+            }
+        }
+    }
+
+    protected AbstractPlan(PlanType type, Optional<GroupExpression> groupExpression,
+            Supplier<LogicalProperties> logicalPropertiesSupplier, @Nullable Statistics statistics,
+            List<Plan> children, boolean useZeroId) {
+        super(children);
+        this.type = Objects.requireNonNull(type, "type can not be null");
+        this.groupExpression = Objects.requireNonNull(groupExpression, "groupExpression can not be null");
+        this.logicalPropertiesSupplier = logicalPropertiesSupplier;
+        this.statistics = statistics;
+        Preconditions.checkArgument(useZeroId);
+        this.id = zeroId;
+        this.hasUnboundChild = buildHasUnboundChildCache();
+
+        switch (children.size()) {
+            case 0: {
+                this.depth = 1;
+                break;
+            }
+            case 1: {
+                this.depth = 1 + children.get(0).depth();
+                break;
+            }
+            case 2: {
+                this.depth = 1 + Math.max(children.get(0).depth(), children.get(1).depth());
+                break;
+            }
+            default: {
+                this.depth = computeDepth();
+            }
+        }
+    }
+
+    /**
+     * Create a new plan node using {@code factory} and assign it the same {@link ObjectId}
+     * as {@code source}.
+     *
+     * <p>Usage in {@code withXxx} methods:
+     * <pre>{@code
+     *   public LogicalProject<Plan> withChildren(List<Plan> children) {
+     *       return AbstractPlan.copyWithSameId(this, () ->
+     *               new LogicalProject<>(projects, isDistinct, children));
+     *   }
+     * }</pre>
+     *
+     * @param source  the original plan whose id should be inherited
+     * @param factory supplier that creates the new plan node (usually a constructor call)
+     * @param <T>     the concrete plan type
+     * @return the new plan node with the same id as {@code source}
+     */
+    public static <T extends AbstractPlan> T copyWithSameId(AbstractPlan source, Supplier<T> factory) {
+        INHERIT_ID.set(source.id);
+        try {
+            return factory.get();
+        } finally {
+            // Guard against constructor throwing before it could clear the ThreadLocal.
+            INHERIT_ID.remove();
+        }
+    }
+
+    /**
+     * A node which is rebuilt (typically by {@code resetLogicalProperties}) keeps what identifies it as
+     * a plan of the query: its mutable states, which carry the group it was chosen for, and its
+     * statistics (a constructor argument which the caller passes). This helper covers the states.
+     */
+    public static <T extends Plan> T rebuildKeepingStates(Plan from, T rebuilt) {
+        if (from instanceof AbstractTreeNode && rebuilt instanceof AbstractTreeNode) {
+            ((AbstractTreeNode<?>) rebuilt).copyMutableStatesFrom((AbstractTreeNode<?>) from);
+        }
+        return rebuilt;
+    }
+
+    private int computeDepth() {
+        int depth = 0;
+        for (Plan child : children) {
+            int childDepth = child.depth();
+            if (childDepth > depth) {
+                depth = childDepth;
+            }
+        }
+        return depth + 1;
+    }
+
+    @Override
+    public int depth() {
+        return depth;
     }
 
     @Override
@@ -87,13 +208,36 @@ public abstract class AbstractPlan extends AbstractTreeNode<Plan> implements Pla
         return groupExpression;
     }
 
+    @Override
     public Statistics getStats() {
         return statistics;
     }
 
+    public void setStatistics(Statistics statistics) {
+        this.statistics = statistics;
+    }
+
     @Override
     public boolean canBind() {
-        return !bound() && children().stream().allMatch(Plan::bound);
+        if (bound()) {
+            return false;
+        }
+        for (Plan child : children()) {
+            if (!child.bound()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public boolean bound() {
+        return !hasUnboundChild.get();
+    }
+
+    @Override
+    public String treeString(boolean printStates) {
+        return treeString(printStates, null);
     }
 
     /**
@@ -102,19 +246,47 @@ public abstract class AbstractPlan extends AbstractTreeNode<Plan> implements Pla
      * @return tree like string describing query plan
      */
     @Override
-    public String treeString() {
+    public String treeString(boolean printStates, Object specialPlan) {
         return TreeStringUtils.treeString(this,
-                plan -> plan.toString(),
-                plan -> (List) ((Plan) plan).children(),
-                plan -> (List) ((Plan) plan).extraPlans(),
-                plan -> ((Plan) plan).displayExtraPlanFirst());
+                plan -> {
+                    String specialPrefix = specialPlan == plan ? "**" : "";
+                    if (printStates && plan instanceof Plan) {
+                        return specialPrefix + plan + ", states: " + ((Plan) plan).getMutableStates();
+                    }
+                    return specialPrefix + plan.toString();
+                },
+                plan -> {
+                    if (plan instanceof TreeStringPlan) {
+                        Optional<TreeStringNode> treeStringNode = ((TreeStringPlan) plan).parseTreeStringNode();
+                        return treeStringNode.isPresent() ? ImmutableList.of(treeStringNode.get()) : ImmutableList.of();
+                    }
+                    if (plan instanceof TreeStringNode) {
+                        return (List) ((TreeStringNode) plan).children;
+                    }
+                    if (!(plan instanceof Plan)) {
+                        return ImmutableList.of();
+                    }
+                    return (List) ((Plan) plan).children();
+                },
+                plan -> {
+                    if (!(plan instanceof Plan)) {
+                        return ImmutableList.of();
+                    }
+                    return (List) ((Plan) plan).extraPlans();
+                },
+                plan -> {
+                    if (!(plan instanceof Plan)) {
+                        return false;
+                    }
+                    return ((Plan) plan).displayExtraPlanFirst();
+                });
     }
 
     /** top toJson method, can be override by specific operator */
     public JSONObject toJson() {
         JSONObject json = new JSONObject();
         json.put("PlanType", getType().toString());
-        if (this.children().size() == 0) {
+        if (this.children().isEmpty()) {
             return json;
         }
         JSONArray childrenJson = new JSONArray();
@@ -151,22 +323,48 @@ public abstract class AbstractPlan extends AbstractTreeNode<Plan> implements Pla
 
     @Override
     public LogicalProperties computeLogicalProperties() {
-        boolean hasUnboundChild = children.stream()
-                .anyMatch(child -> !child.bound());
-        if (hasUnboundChild || hasUnboundExpression()) {
-            return UnboundLogicalProperties.INSTANCE;
+        if (this instanceof DiffOutputInAsterisk) {
+            return new LogicalProperties(this::computeOutput, this::computeAsteriskOutput, this::computeDataTrait);
         } else {
-            return new LogicalProperties(this::computeOutput);
+            return new LogicalProperties(this::computeOutput, this::computeDataTrait);
         }
     }
 
-    @Override
-    public Optional<Object> getMutableState(String key) {
-        return mutableState.get(key);
+    public int getId() {
+        return id.asInt();
     }
 
-    @Override
-    public void setMutableState(String key, Object state) {
-        this.mutableState = this.mutableState.set(key, state);
+    /**
+     * ancestors in the tree
+     */
+    public List<Plan> getAncestors() {
+        List<Plan> ancestors = Lists.newArrayList();
+        ancestors.add(this);
+        Optional<Object> parent = this.getMutableState(MutableState.KEY_PARENT);
+        while (parent.isPresent()) {
+            ancestors.add((Plan) parent.get());
+            parent = ((Plan) parent.get()).getMutableState(MutableState.KEY_PARENT);
+        }
+        return ancestors;
+    }
+
+    public void updateActualRowCount(long actualRowCount) {
+        if (statistics != null) {
+            statistics.setActualRowCount(actualRowCount);
+        }
+    }
+
+    private Supplier<Boolean> buildHasUnboundChildCache() {
+        return LazyCompute.of(() -> {
+            if (hasUnboundExpression()) {
+                return true;
+            }
+            for (Plan child : children) {
+                if (!child.bound()) {
+                    return true;
+                }
+            }
+            return false;
+        });
     }
 }

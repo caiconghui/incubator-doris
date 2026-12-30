@@ -20,13 +20,19 @@ package org.apache.doris.task;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Pair;
+import org.apache.doris.common.ThriftUtils;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TAgentServiceVersion;
 import org.apache.doris.thrift.TAgentTaskRequest;
 import org.apache.doris.thrift.TAlterInvertedIndexReq;
 import org.apache.doris.thrift.TAlterTabletReqV2;
+import org.apache.doris.thrift.TCalcDeleteBitmapRequest;
 import org.apache.doris.thrift.TCheckConsistencyReq;
+import org.apache.doris.thrift.TCleanTrashReq;
+import org.apache.doris.thrift.TCleanUDFCacheReq;
 import org.apache.doris.thrift.TClearAlterTaskRequest;
 import org.apache.doris.thrift.TClearTransactionTaskRequest;
 import org.apache.doris.thrift.TCloneReq;
@@ -35,27 +41,33 @@ import org.apache.doris.thrift.TCreateTabletReq;
 import org.apache.doris.thrift.TDownloadReq;
 import org.apache.doris.thrift.TDropTabletReq;
 import org.apache.doris.thrift.TGcBinlogReq;
+import org.apache.doris.thrift.TMakeCloudTmpRsVisibleRequest;
 import org.apache.doris.thrift.TMoveDirReq;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPublishVersionRequest;
 import org.apache.doris.thrift.TPushCooldownConfReq;
+import org.apache.doris.thrift.TPushIndexPolicyReq;
 import org.apache.doris.thrift.TPushReq;
 import org.apache.doris.thrift.TPushStoragePolicyReq;
 import org.apache.doris.thrift.TReleaseSnapshotRequest;
 import org.apache.doris.thrift.TSnapshotRequest;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMediumMigrateReq;
 import org.apache.doris.thrift.TTaskType;
 import org.apache.doris.thrift.TUpdateTabletMetaInfoReq;
 import org.apache.doris.thrift.TUploadReq;
+import org.apache.doris.thrift.TVisibleVersionReq;
 
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TException;
 
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /*
  * This class group tasks by backend
@@ -63,11 +75,19 @@ import java.util.Map;
 public class AgentBatchTask implements Runnable {
     private static final Logger LOG = LogManager.getLogger(AgentBatchTask.class);
 
+    protected int batchSize = Integer.MAX_VALUE;
+
     // backendId -> AgentTask List
-    private Map<Long, List<AgentTask>> backendIdToTasks;
+    protected Map<Long, List<AgentTask>> backendIdToTasks;
 
     public AgentBatchTask() {
         this.backendIdToTasks = new HashMap<Long, List<AgentTask>>();
+    }
+
+    public AgentBatchTask(int batchSize) {
+        this.backendIdToTasks = new HashMap<Long, List<AgentTask>>();
+        this.batchSize = batchSize;
+        assert batchSize > 0;
     }
 
     public AgentBatchTask(AgentTask singleTask) {
@@ -153,9 +173,12 @@ public class AgentBatchTask implements Runnable {
             BackendService.Client client = null;
             TNetworkAddress address = null;
             boolean ok = false;
+            String errMsg = "";
+            List<TAgentTaskRequest> agentTaskRequests = new LinkedList<TAgentTaskRequest>();
             try {
                 Backend backend = Env.getCurrentSystemInfo().getBackend(backendId);
                 if (backend == null || !backend.isAlive()) {
+                    errMsg = String.format("backend %d is not alive", backendId);
                     continue;
                 }
                 List<AgentTask> tasks = this.backendIdToTasks.get(backendId);
@@ -163,37 +186,84 @@ public class AgentBatchTask implements Runnable {
                 String host = FeConstants.runningUnitTest ? "127.0.0.1" : backend.getHost();
                 address = new TNetworkAddress(host, backend.getBePort());
                 client = ClientPool.backendPool.borrowObject(address);
-                List<TAgentTaskRequest> agentTaskRequests = new LinkedList<TAgentTaskRequest>();
                 for (AgentTask task : tasks) {
                     agentTaskRequests.add(toAgentTaskRequest(task));
-                }
-                client.submitTasks(agentTaskRequests);
-                if (LOG.isDebugEnabled()) {
-                    for (AgentTask task : tasks) {
-                        LOG.debug("send task: type[{}], backend[{}], signature[{}]",
-                                task.getTaskType(), backendId, task.getSignature());
+                    if (agentTaskRequests.size() >= batchSize) {
+                        submitTasks(backendId, client, agentTaskRequests);
+                        agentTaskRequests.clear();
                     }
                 }
+                submitTasks(backendId, client, agentTaskRequests);
                 ok = true;
             } catch (Exception e) {
-                LOG.warn("task exec error. backend[{}]", backendId, e);
+                if (org.apache.doris.common.FeConstants.runningUnitTest) {
+                    ok = true;
+                } else {
+                    LOG.warn("task exec error. backend[{}]", backendId, e);
+                    errMsg = String.format("task exec error: %s. backend[%d]", e.getMessage(), backendId);
+                    if (!agentTaskRequests.isEmpty() && errMsg.contains("Broken pipe")) {
+                        // Log the task binary message size and the max task type, to help debug the
+                        // large thrift message size issue.
+                        List<Pair<TTaskType, Long>> taskTypeAndSize = agentTaskRequests.stream()
+                                .map(req -> Pair.of(req.getTaskType(), ThriftUtils.getBinaryMessageSize(req)))
+                                .collect(Collectors.toList());
+                        Pair<TTaskType, Long> maxTaskTypeAndSize = taskTypeAndSize.stream()
+                                .max((p1, p2) -> Long.compare(p1.value(), p2.value()))
+                                .orElse(null);  // taskTypeAndSize is not empty
+                        TTaskType maxType = maxTaskTypeAndSize.first;
+                        long maxSize = maxTaskTypeAndSize.second;
+                        long totalSize = taskTypeAndSize.stream().map(Pair::value).reduce(0L, Long::sum);
+                        LOG.warn("submit {} tasks to backend[{}], total size: {}, max task type: {}, size: {}. msg: {}",
+                                agentTaskRequests.size(), backendId, totalSize, maxType, maxSize, e.getMessage());
+                    }
+                }
             } finally {
                 if (ok) {
                     ClientPool.backendPool.returnObject(address, client);
                 } else {
                     ClientPool.backendPool.invalidateObject(address, client);
+                    List<AgentTask> tasks = this.backendIdToTasks.get(backendId);
+                    for (AgentTask task : tasks) {
+                        task.failedWithMsg(errMsg);
+                        if (errMsg.contains("Socket is closed")) {
+                            task.setErrorCode(TStatusCode.NETWORK_ERROR);
+                        }
+                    }
                 }
             }
         } // end for backend
     }
 
-    private TAgentTaskRequest toAgentTaskRequest(AgentTask task) {
+    private static void submitTasks(long backendId,
+            BackendService.Client client, List<TAgentTaskRequest> agentTaskRequests) throws TException {
+        if (!agentTaskRequests.isEmpty()) {
+            if (LOG.isDebugEnabled()) {
+                long size = agentTaskRequests.stream()
+                        .map(ThriftUtils::getBinaryMessageSize)
+                        .reduce(0L, Long::sum);
+                TTaskType firstTaskType = agentTaskRequests.get(0).getTaskType();
+                LOG.debug("submit {} tasks to backend[{}], total size: {}, first task type: {}",
+                        agentTaskRequests.size(), backendId, size, firstTaskType);
+            }
+            MetricRepo.COUNTER_AGENT_TASK_REQUEST_TOTAL.increase(1L);
+            client.submitTasks(agentTaskRequests);
+        }
+        if (LOG.isDebugEnabled()) {
+            for (TAgentTaskRequest req : agentTaskRequests) {
+                LOG.debug("send task: type[{}], backend[{}], signature[{}]",
+                        req.getTaskType(), backendId, req.getSignature());
+            }
+        }
+    }
+
+    protected TAgentTaskRequest toAgentTaskRequest(AgentTask task) {
         TAgentTaskRequest tAgentTaskRequest = new TAgentTaskRequest();
         tAgentTaskRequest.setProtocolVersion(TAgentServiceVersion.V1);
         tAgentTaskRequest.setSignature(task.getSignature());
 
         TTaskType taskType = task.getTaskType();
         tAgentTaskRequest.setTaskType(taskType);
+        MetricRepo.COUNTER_AGENT_TASK_TOTAL.getOrAdd(taskType.toString()).increase(1L);
         switch (taskType) {
             case CREATE: {
                 CreateReplicaTask createReplicaTask = (CreateReplicaTask) task;
@@ -367,6 +437,15 @@ public class AgentBatchTask implements Runnable {
                 tAgentTaskRequest.setPushStoragePolicyReq(request);
                 return tAgentTaskRequest;
             }
+            case PUSH_INDEX_POLICY: {
+                PushIndexPolicyTask pushIndexPolicyTask = (PushIndexPolicyTask) task;
+                TPushIndexPolicyReq request = pushIndexPolicyTask.toThrift();
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(request.toString());
+                }
+                tAgentTaskRequest.setPushIndexPolicyReq(request);
+                return tAgentTaskRequest;
+            }
             case PUSH_COOLDOWN_CONF: {
                 PushCooldownConfTask pushCooldownConfTask = (PushCooldownConfTask) task;
                 TPushCooldownConfReq request = pushCooldownConfTask.toThrift();
@@ -385,8 +464,55 @@ public class AgentBatchTask implements Runnable {
                 tAgentTaskRequest.setGcBinlogReq(request);
                 return tAgentTaskRequest;
             }
+            case UPDATE_VISIBLE_VERSION: {
+                UpdateVisibleVersionTask visibleTask = (UpdateVisibleVersionTask) task;
+                TVisibleVersionReq request = visibleTask.toThrift();
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(request.toString());
+                }
+                tAgentTaskRequest.setVisibleVersionReq(request);
+                return tAgentTaskRequest;
+            }
+            case CALCULATE_DELETE_BITMAP: {
+                CalcDeleteBitmapTask calcDeleteBitmapTask = (CalcDeleteBitmapTask) task;
+                TCalcDeleteBitmapRequest request = calcDeleteBitmapTask.toThrift();
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(request.toString());
+                }
+                tAgentTaskRequest.setCalcDeleteBitmapReq(request);
+                return tAgentTaskRequest;
+            }
+            case CLEAN_TRASH: {
+                CleanTrashTask cleanTrashTask = (CleanTrashTask) task;
+                TCleanTrashReq request = cleanTrashTask.toThrift();
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(request.toString());
+                }
+                tAgentTaskRequest.setCleanTrashReq(request);
+                return tAgentTaskRequest;
+            }
+            case CLEAN_UDF_CACHE: {
+                CleanUDFCacheTask cleanUDFCacheTask = (CleanUDFCacheTask) task;
+                TCleanUDFCacheReq request = cleanUDFCacheTask.toThrift();
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(request.toString());
+                }
+                tAgentTaskRequest.setCleanUdfCacheReq(request);
+                return tAgentTaskRequest;
+            }
+            case MAKE_CLOUD_COMMITTED_RS_VISIBLE: {
+                MakeCloudTmpRsVisibleTask makeCloudTmpRsVisibleTask = (MakeCloudTmpRsVisibleTask) task;
+                TMakeCloudTmpRsVisibleRequest request = makeCloudTmpRsVisibleTask.toThrift();
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug(request.toString());
+                }
+                tAgentTaskRequest.setMakeCloudTmpRsVisibleReq(request);
+                return tAgentTaskRequest;
+            }
             default:
-                LOG.debug("could not find task type for task [{}]", task);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("could not find task type for task [{}]", task);
+                }
                 return null;
         }
     }

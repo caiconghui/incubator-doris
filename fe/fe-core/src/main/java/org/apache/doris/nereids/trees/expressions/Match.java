@@ -17,7 +17,10 @@
 
 package org.apache.doris.nereids.trees.expressions;
 
+import org.apache.doris.analysis.InvertedIndexProperties;
 import org.apache.doris.analysis.MatchPredicate.Operator;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
@@ -26,15 +29,46 @@ import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 
+import com.google.common.base.Preconditions;
+
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * like expression: a MATCH 'hello'.
  */
-public abstract class Match extends BinaryOperator implements PropagateNullable {
+public abstract class Match extends BinaryOperator implements PropagateNullable, PreferPushDownProject {
+
+    private final Optional<String> analyzer;
 
     public Match(List<Expression> children, String symbol) {
+        this(children, symbol, null);
+    }
+
+    /**
+     * Constructor with analyzer parameter.
+     * @param children child expressions
+     * @param symbol the match operator symbol
+     * @param analyzer the analyzer name, retaining the exact spelling of legacy policies
+     */
+    public Match(List<Expression> children, String symbol, String analyzer) {
         super(children, symbol);
+        this.analyzer = Optional.ofNullable(analyzer)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty());
+    }
+
+    /**
+     * Template method for creating a new instance with the given children and analyzer.
+     * Each subclass must implement this to return a new instance of itself.
+     */
+    protected abstract Match createInstance(List<Expression> children, String analyzer);
+
+    @Override
+    public final Match withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == 2);
+        return createInstance(children, analyzer.orElse(null));
     }
 
     /**
@@ -49,6 +83,12 @@ public abstract class Match extends BinaryOperator implements PropagateNullable 
                 return Operator.MATCH_ALL;
             case "MATCH_PHRASE":
                 return Operator.MATCH_PHRASE;
+            case "MATCH_PHRASE_PREFIX":
+                return Operator.MATCH_PHRASE_PREFIX;
+            case "MATCH_REGEXP":
+                return Operator.MATCH_REGEXP;
+            case "MATCH_PHRASE_EDGE":
+                return Operator.MATCH_PHRASE_EDGE;
             default:
                 throw new AnalysisException("UnSupported type for match: " + symbol);
         }
@@ -70,16 +110,70 @@ public abstract class Match extends BinaryOperator implements PropagateNullable 
     }
 
     @Override
-    public String toSql() {
-        return "(" + left().toSql() + " " + symbol + " " + right().toSql() + ")";
+    public String computeToSql() {
+        return "(" + left().toSql() + " " + symbol + " " + right().toSql()
+                + analyzerSqlFragment() + ")";
+    }
+
+    @Override
+    public String shapeInfo() {
+        return "(" + left().shapeInfo() + " " + symbol + " " + right().shapeInfo()
+                + analyzerSqlFragment() + ")";
     }
 
     @Override
     public String toString() {
-        return "(" + left().toString() + " " + symbol + " " + right().toString() + ")";
+        return "(" + left().toString() + " " + symbol + " " + right().toString()
+                + analyzerSqlFragment() + ")";
     }
 
     public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
         return visitor.visitMatch(this, context);
+    }
+
+    public Optional<String> getAnalyzer() {
+        return analyzer;
+    }
+
+    /** A direct VARIANT slot without a subpath, even if its source metadata was lost. */
+    public static boolean isVariantRootSlot(Expression input) {
+        return input instanceof SlotReference && input.getDataType().isVariantType()
+                && !((SlotReference) input).hasSubColPath();
+    }
+
+    /** Whether the input can use root MATCH semantics with a values index. */
+    public static boolean hasVariantValuesIndex(Expression input) {
+        if (!isVariantRootSlot(input)) {
+            return false;
+        }
+        SlotReference slot = (SlotReference) input;
+        TableIf table = slot.getOriginalTable().orElse(null);
+        return table instanceof OlapTable && slot.getOriginalColumn().isPresent()
+                && ((OlapTable) table).hasVariantValuesIndex(slot.getOriginalColumn().get());
+    }
+
+    protected Optional<String> analyzer() {
+        return analyzer;
+    }
+
+    protected String analyzerSqlFragment() {
+        return InvertedIndexProperties.buildAnalyzerSqlFragment(analyzer.orElse(null));
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        if (!(obj instanceof Match)) {
+            return false;
+        }
+        if (!super.equals(obj)) {
+            return false;
+        }
+        Match other = (Match) obj;
+        return Objects.equals(analyzer, other.analyzer);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), analyzer);
     }
 }

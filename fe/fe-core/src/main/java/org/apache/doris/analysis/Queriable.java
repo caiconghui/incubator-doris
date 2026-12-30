@@ -17,6 +17,8 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.mysql.FieldInfo;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -26,8 +28,6 @@ import java.util.List;
 public interface Queriable {
     boolean hasOutFileClause();
 
-    OutFileClause getOutFileClause();
-
     boolean isExplain();
 
     ExplainOptions getExplainOptions();
@@ -35,6 +35,10 @@ public interface Queriable {
     List<Expr> getResultExprs();
 
     ArrayList<String> getColLabels();
+
+    default List<FieldInfo> getFieldInfos() {
+        return null;
+    }
 
     String toDigest();
 }

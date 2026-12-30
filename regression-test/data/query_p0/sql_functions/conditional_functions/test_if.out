@@ -11,3 +11,27 @@
 -- !select --
 []
 
+-- !select --
+true	1
+
+-- !select --
+true
+
+-- !sql --
+NOT_EXISTS
+
+-- !sql --
+EXISTS
+
+-- !sql --
+NOT_EXISTS
+
+-- !sql --
+0
+
+-- !sql --
+EXISTS
+
+-- !sql --
+0
+

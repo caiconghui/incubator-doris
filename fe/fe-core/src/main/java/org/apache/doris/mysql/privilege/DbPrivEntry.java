@@ -18,14 +18,10 @@
 package org.apache.doris.mysql.privilege;
 
 import org.apache.doris.catalog.InfoSchemaDb;
-import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.CaseSensibility;
 import org.apache.doris.common.PatternMatcher;
-import org.apache.doris.common.io.Text;
-
-import java.io.DataInput;
-import java.io.IOException;
+import org.apache.doris.common.PatternMatcherException;
 
 public class DbPrivEntry extends CatalogPrivEntry {
     protected static final String ANY_DB = "*";
@@ -66,7 +62,7 @@ public class DbPrivEntry extends CatalogPrivEntry {
     private static PatternMatcher createDbPatternMatcher(String db) throws AnalysisException {
         // the database 'information_schema''s name is case insensibility.
         boolean dbCaseSensibility = CaseSensibility.DATABASE.getCaseSensibility();
-        if (ClusterNamespace.getNameFromFullName(db).equalsIgnoreCase(InfoSchemaDb.DATABASE_NAME)) {
+        if (db.equalsIgnoreCase(InfoSchemaDb.DATABASE_NAME)) {
             dbCaseSensibility = false;
         }
 
@@ -113,17 +109,8 @@ public class DbPrivEntry extends CatalogPrivEntry {
                 origCtl, origDb, privSet.toString());
     }
 
-    @Deprecated
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-
-        origDb = Text.readString(in);
-        try {
-            dbPattern = createDbPatternMatcher(origDb);
-        } catch (AnalysisException e) {
-            throw new IOException(e);
-        }
-        isAnyDb = origDb.equals(ANY_DB);
+    @Override
+    protected PrivEntry copy() throws AnalysisException, PatternMatcherException {
+        return DbPrivEntry.create(this.getOrigCtl(), this.getOrigDb(), this.getPrivSet().copy());
     }
-
 }

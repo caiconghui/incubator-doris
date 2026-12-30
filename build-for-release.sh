@@ -122,10 +122,12 @@ fi
 echo "ARCH: ${ARCH}"
 
 ORI_OUTPUT="${ROOT}/output"
+rm -rf "${ORI_OUTPUT}"
 
 FE="fe"
 BE="be"
-EXT="extensions"
+CLOUD="ms"
+TOOLS="tools"
 PACKAGE="apache-doris-${VERSION}-bin-${ARCH}"
 
 if [[ "${_USE_AVX2}" == "0" ]]; then
@@ -134,13 +136,14 @@ fi
 
 OUTPUT="${ORI_OUTPUT}/${PACKAGE}"
 OUTPUT_FE="${OUTPUT}/${FE}"
-OUTPUT_EXT="${OUTPUT}/${EXT}"
 OUTPUT_BE="${OUTPUT}/${BE}"
+OUTPUT_CLOUD="${OUTPUT}/${CLOUD}"
+OUTPUT_TOOLS="${OUTPUT}/${TOOLS}"
 
 echo "Package Name:"
-echo "FE:   ${OUTPUT_FE}"
-echo "BE:   ${OUTPUT_BE}"
-echo "JAR:  ${OUTPUT_EXT}"
+echo "FE:    ${OUTPUT_FE}"
+echo "BE:    ${OUTPUT_BE}"
+echo "CLOUD: ${OUTPUT_CLOUD}"
 
 sh build.sh --clean &&
     USE_AVX2="${_USE_AVX2}" sh build.sh &&
@@ -148,17 +151,16 @@ sh build.sh --clean &&
 
 echo "Begin to pack"
 rm -rf "${OUTPUT}"
-mkdir -p "${OUTPUT_FE}" "${OUTPUT_BE}" "${OUTPUT_EXT}"
+mkdir -p "${OUTPUT_FE}" "${OUTPUT_BE}" "${OUTPUT_CLOUD}" "${OUTPUT_TOOLS}"
 
 # FE
 cp -R "${ORI_OUTPUT}"/fe/* "${OUTPUT_FE}"/
 
-# EXT
-cp -R "${ORI_OUTPUT}"/apache_hdfs_broker "${OUTPUT_EXT}"/apache_hdfs_broker
-cp -R "${ORI_OUTPUT}"/audit_loader "${OUTPUT_EXT}"/audit_loader
-
 # BE
 cp -R "${ORI_OUTPUT}"/be/* "${OUTPUT_BE}"/
+
+# CLOUD
+cp -R "${ORI_OUTPUT}"/ms/* "${OUTPUT_CLOUD}"/
 
 if [[ "${TAR}" -eq 1 ]]; then
     echo "Begin to compress"
@@ -166,6 +168,9 @@ if [[ "${TAR}" -eq 1 ]]; then
     tar -cf - "${PACKAGE}" | xz -T0 -z - >"${PACKAGE}".tar.xz
     cd -
 fi
+
+# TOOL
+cp -R "${ORI_OUTPUT}"/tools/* "${OUTPUT_TOOLS}"/
 
 echo "Output dir: ${OUTPUT}"
 exit 0

@@ -25,9 +25,10 @@ import org.apache.doris.common.LabelAlreadyUsedException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.QuotaExceedException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.service.FrontendOptions;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TRoutineLoadTask;
 import org.apache.doris.transaction.BeginTransactionException;
 import org.apache.doris.transaction.TransactionState;
@@ -36,6 +37,8 @@ import org.apache.doris.transaction.TransactionState.TxnSourceType;
 import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.collect.Lists;
+import lombok.Getter;
+import lombok.Setter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -54,9 +57,9 @@ public abstract class RoutineLoadTaskInfo {
     private RoutineLoadManager routineLoadManager = Env.getCurrentEnv().getRoutineLoadManager();
 
     protected UUID id;
-    protected long txnId = -1L;
+    protected static final long INIT_TXN_ID = -1L;
+    protected long txnId = INIT_TXN_ID;
     protected long jobId;
-    protected String clusterName;
 
     private long createTimeMs;
     private long executeStartTimeMs = -1L;
@@ -72,22 +75,30 @@ public abstract class RoutineLoadTaskInfo {
 
     protected boolean isMultiTable = false;
 
+    protected boolean isEof = false;
+
+    @Getter
+    @Setter
+    protected boolean delaySchedule = false;
+
     // this status will be set when corresponding transaction's status is changed.
     // so that user or other logic can know the status of the corresponding txn.
     protected TransactionStatus txnStatus = TransactionStatus.UNKNOWN;
 
-    public RoutineLoadTaskInfo(UUID id, long jobId, String clusterName, long timeoutMs, boolean isMultiTable) {
+    public RoutineLoadTaskInfo(UUID id, long jobId, long timeoutMs, boolean isMultiTable,
+                    long lastScheduledTime, boolean isEof) {
         this.id = id;
         this.jobId = jobId;
-        this.clusterName = clusterName;
         this.createTimeMs = System.currentTimeMillis();
         this.timeoutMs = timeoutMs;
         this.isMultiTable = isMultiTable;
+        this.lastScheduledTime = lastScheduledTime;
+        this.isEof = isEof;
     }
 
-    public RoutineLoadTaskInfo(UUID id, long jobId, String clusterName, long timeoutMs, long previousBeId,
-                               boolean isMultiTable) {
-        this(id, jobId, clusterName, timeoutMs, isMultiTable);
+    public RoutineLoadTaskInfo(UUID id, long jobId, long timeoutMs, long previousBeId,
+                               boolean isMultiTable, long lastScheduledTime, boolean isEof) {
+        this(id, jobId, timeoutMs, isMultiTable, lastScheduledTime, isEof);
         this.previousBeId = previousBeId;
     }
 
@@ -97,10 +108,6 @@ public abstract class RoutineLoadTaskInfo {
 
     public long getJobId() {
         return jobId;
-    }
-
-    public String getClusterName() {
-        return clusterName;
     }
 
     public void setExecuteStartTimeMs(long executeStartTimeMs) {
@@ -147,6 +154,18 @@ public abstract class RoutineLoadTaskInfo {
         return txnStatus;
     }
 
+    public boolean getIsEof() {
+        return isEof;
+    }
+
+    public boolean isDelaySchedule() {
+        return delaySchedule;
+    }
+
+    public boolean needDedalySchedule() {
+        return delaySchedule || isEof;
+    }
+
     public boolean isTimeout() {
         if (txnStatus == TransactionStatus.COMMITTED || txnStatus == TransactionStatus.VISIBLE) {
             // the corresponding txn is already finished, this task can not be treated as timeout.
@@ -161,7 +180,34 @@ public abstract class RoutineLoadTaskInfo {
         return false;
     }
 
-    abstract TRoutineLoadTask createRoutineLoadTask() throws UserException;
+    public void handleTaskByTxnCommitAttachment(RLTaskTxnCommitAttachment rlTaskTxnCommitAttachment) {
+        judgeEof(rlTaskTxnCommitAttachment);
+        this.delaySchedule = shouldDelaySchedule(rlTaskTxnCommitAttachment);
+    }
+
+    private void judgeEof(RLTaskTxnCommitAttachment rlTaskTxnCommitAttachment) {
+        if (DebugPointUtil.isEnable("RoutineLoadTaskInfo.judgeEof")) {
+            this.isEof = false;
+            return;
+        }
+        RoutineLoadJob routineLoadJob = routineLoadManager.getJob(jobId);
+        if (rlTaskTxnCommitAttachment.getTotalRows() < routineLoadJob.getMaxBatchRows()
+                && rlTaskTxnCommitAttachment.getReceivedBytes() < routineLoadJob.getMaxBatchSizeBytes()
+                && rlTaskTxnCommitAttachment.getTaskExecutionTimeMs() < routineLoadJob.getMaxBatchIntervalS() * 1000) {
+            this.isEof = true;
+        } else {
+            this.isEof = false;
+        }
+    }
+
+    protected boolean shouldDelaySchedule(RLTaskTxnCommitAttachment rlTaskTxnCommitAttachment) {
+        return false;
+    }
+
+    protected abstract TRoutineLoadTask createRoutineLoadTask() throws UserException;
+
+    public void updateAdaptiveTimeout(RoutineLoadJob routineLoadJob) {
+    }
 
     // begin the txn of this task
     // return true if begin successfully, return false if begin failed.
@@ -170,9 +216,17 @@ public abstract class RoutineLoadTaskInfo {
         // begin a txn for task
         RoutineLoadJob routineLoadJob = routineLoadManager.getJob(jobId);
         try {
+            TxnCoordinator coordinator;
+            Backend backend = Env.getCurrentSystemInfo().getBackend(beId);
+            if (backend != null) {
+                long startTime = backend.getLastStartTime();
+                coordinator = new TxnCoordinator(TxnSourceType.BE, beId, backend.getHost(), startTime);
+            } else {
+                throw new UserException("Backend not found for beId: " + beId);
+            }
             txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(routineLoadJob.getDbId(),
                     Lists.newArrayList(routineLoadJob.getTableId()), DebugUtil.printId(id), null,
-                    new TxnCoordinator(TxnSourceType.FE, FrontendOptions.getLocalHostAddress()),
+                    coordinator,
                     TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, routineLoadJob.getId(),
                     timeoutMs / 1000);
         } catch (DuplicatedRequestException e) {
@@ -183,7 +237,9 @@ public abstract class RoutineLoadTaskInfo {
             // this should not happen for a routine load task, throw it out
             throw e;
         } catch (AnalysisException | BeginTransactionException e) {
-            LOG.debug("begin txn failed for routine load task: {}, {}", DebugUtil.printId(id), e.getMessage());
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("begin txn failed for routine load task: {}, {}", DebugUtil.printId(id), e.getMessage());
+            }
             return false;
         } catch (MetaNotFoundException | QuotaExceedException e) {
             LOG.warn("failed to begin txn for routine load task: {}, job id: {}",
@@ -198,7 +254,11 @@ public abstract class RoutineLoadTaskInfo {
         List<String> row = Lists.newArrayList();
         row.add(DebugUtil.printId(id));
         row.add(String.valueOf(txnId));
-        row.add(txnStatus.name());
+        if (INIT_TXN_ID != txnId) {
+            row.add(txnStatus.name());
+        } else {
+            row.add(null);
+        }
         row.add(String.valueOf(jobId));
         row.add(String.valueOf(TimeUtils.longToTimeString(createTimeMs)));
         row.add(String.valueOf(TimeUtils.longToTimeString(executeStartTimeMs)));
@@ -208,9 +268,9 @@ public abstract class RoutineLoadTaskInfo {
         return row;
     }
 
-    abstract String getTaskDataSourceProperties();
+    protected abstract String getTaskDataSourceProperties();
 
-    abstract boolean hasMoreDataToConsume();
+    protected abstract boolean hasMoreDataToConsume() throws UserException;
 
     @Override
     public boolean equals(Object obj) {

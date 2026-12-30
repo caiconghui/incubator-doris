@@ -18,7 +18,6 @@
 package org.apache.doris.mysql.privilege;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonPostProcessable;
@@ -27,7 +26,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
-import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -135,7 +134,7 @@ public class UserRoleManager implements Writable, GsonPostProcessable {
             return rolesByUser;
         } else {
             return rolesByUser.stream().filter(role ->
-                    !ClusterNamespace.getNameFromFullName(role).startsWith(RoleManager.DEFAULT_ROLE_PREFIX)).collect(
+                    !role.startsWith(RoleManager.DEFAULT_ROLE_PREFIX)).collect(
                     Collectors.toSet());
         }
     }

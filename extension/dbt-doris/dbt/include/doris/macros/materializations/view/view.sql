@@ -19,39 +19,23 @@
 
   {%- set existing_relation = load_cached_relation(this) -%}
   {%- set target_relation = this.incorporate(type='view') -%}
-  {%- set intermediate_relation =  make_intermediate_relation(target_relation) -%}
 
-
-
-  {%- set preexisting_intermediate_relation = load_cached_relation(intermediate_relation) -%}
-
-  {%- set backup_relation_type = 'view' if existing_relation is none else existing_relation.type -%}
-  {%- set backup_relation = make_backup_relation(target_relation, backup_relation_type) -%}
-  -- as above, the backup_relation should not already exist
-  {%- set preexisting_backup_relation = load_cached_relation(backup_relation) -%}
   -- grab current tables grants config for comparision later on
   {% set grant_config = config.get('grants') %}
 
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
-  -- drop the temp relations if they exist already in the database
-  {{ drop_relation_if_exists(preexisting_intermediate_relation) }}
-  {{ drop_relation_if_exists(preexisting_backup_relation) }}
-
   -- `BEGIN` happens here:
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 
+  {% if existing_relation is not none and existing_relation.type != 'view' %}
+    {{ doris__drop_relation(existing_relation) }}
+  {% endif %}
+
   -- build model
   {% call statement('main') -%}
-    {{ get_create_view_as_sql(intermediate_relation, sql) }}
+    {{ doris__create_view_as(target_relation, sql) }}
   {%- endcall %}
-
-  -- cleanup
-  -- move the existing view out of the way
-  {% if existing_relation is not none %}
-    {{ adapter.rename_relation(existing_relation, backup_relation) }}
-  {% endif %}
-  {{ adapter.rename_relation(intermediate_relation, target_relation) }}
 
   {% set should_revoke = should_revoke(existing_relation, full_refresh_mode=True) %}
   {% do apply_grants(target_relation, grant_config, should_revoke=should_revoke) %}
@@ -60,9 +44,8 @@
 
   {{ run_hooks(post_hooks, inside_transaction=True) }}
 
-  {{ adapter.commit() }}
-
-  {{ drop_relation_if_exists(backup_relation) }}
+  -- `COMMIT` happens here
+  {% do adapter.commit() %}
 
   {{ run_hooks(post_hooks, inside_transaction=False) }}
 

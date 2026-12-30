@@ -21,23 +21,26 @@ import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.FunctionSet;
-import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
-import org.apache.doris.common.util.SqlParserUtils;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.JsonFileFormatProperties;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.load.NereidsLoadUtils;
+import org.apache.doris.nereids.trees.expressions.BinaryOperator;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.task.LoadTaskInfo;
-import org.apache.doris.thrift.TFileCompressType;
-import org.apache.doris.thrift.TFileFormatType;
-import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TUniqueKeyUpdateMode;
 
 import com.google.common.base.Function;
 import com.google.common.base.Joiner;
@@ -45,11 +48,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import com.google.common.collect.Sets;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
-import java.io.StringReader;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -82,8 +81,7 @@ import java.util.TreeSet;
  * The transform after the keyword named SET is the old ways which only supports the hadoop function.
  * It old way of transform will be removed gradually. It
  */
-public class DataDescription implements InsertStmt.DataDesc {
-    private static final Logger LOG = LogManager.getLogger(DataDescription.class);
+public class DataDescription {
     // function isn't built-in function, hll_hash is not built-in function in hadoop load.
     private static final List<String> HADOOP_SUPPORT_FUNCTION_NAMES = Arrays.asList(
             "strftime",
@@ -93,17 +91,16 @@ public class DataDescription implements InsertStmt.DataDesc {
             "md5sum",
             "replace_value",
             "now",
-            FunctionSet.HLL_HASH,
+            "hll_hash",
             "substitute");
+
+    private static final String DEFAULT_READ_JSON_BY_LINE = "true";
 
     private final String tableName;
 
     private String dbName;
-    private final PartitionNames partitionNames;
+    private final PartitionNamesInfo partitionNamesInfo;
     private final List<String> filePaths;
-    private final Separator columnSeparator;
-    private String fileFormat;
-    private TFileCompressType compressType = TFileCompressType.UNKNOWN;
     private boolean clientLocal = false;
     private final boolean isNegative;
     // column names in the path
@@ -116,23 +113,11 @@ public class DataDescription implements InsertStmt.DataDesc {
     // this only used in multi load, all filePaths is file not dir
     private List<Long> fileSize;
     // column names of source files
-    private List<String> fileFieldNames;
-    // Used for mini load
-    private TNetworkAddress beAddr;
-    private Separator lineDelimiter;
+    private final List<String> fileFieldNames;
     private String columnDef;
     private long backendId;
-    private boolean stripOuterArray = false;
-    private String jsonPaths = "";
-    private String jsonRoot = "";
-    private boolean fuzzyParse = false;
-    // the default must be true.
-    // So that for broker load, this is always true,
-    // and for stream load, it will set on demand.
-    private boolean readJsonByLine = true;
-    private boolean numAsString = false;
 
-    private String sequenceCol;
+    private final String sequenceCol;
 
     // Merged from fileFieldNames, columnsFromPath and columnMappingList
     // ImportColumnDesc: column name to (expr or null)
@@ -150,54 +135,25 @@ public class DataDescription implements InsertStmt.DataDesc {
     private final LoadTask.MergeType mergeType;
     private final Expr deleteCondition;
     private final Map<String, String> properties;
-    private boolean trimDoubleQuotes = false;
     private boolean isMysqlLoad = false;
-    private int skipLines = 0;
+    // use for copy into
+    private boolean ignoreCsvRedundantCol = false;
 
     private boolean isAnalyzed = false;
 
-    private byte enclose = 0;
+    TUniqueKeyUpdateMode uniquekeyUpdateMode = TUniqueKeyUpdateMode.UPSERT;
 
-    private byte escape = 0;
+    private FileFormatProperties fileFormatProperties;
+
+    // This map is used to collect information of file format properties.
+    // The map should be only used in `constructor` and `analyzeWithoutCheckPriv` method.
+    private Map<String, String> analysisMap = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
 
     public DataDescription(String tableName,
-                           PartitionNames partitionNames,
+                           PartitionNamesInfo partitionNamesInfo,
                            List<String> filePaths,
                            List<String> columns,
                            Separator columnSeparator,
-                           String fileFormat,
-                           boolean isNegative,
-                           List<Expr> columnMappingList) {
-        this(tableName, partitionNames, filePaths, columns, columnSeparator, fileFormat, null,
-                isNegative, columnMappingList, null, null, LoadTask.MergeType.APPEND, null, null, null);
-    }
-
-    public DataDescription(String tableName,
-            PartitionNames partitionNames,
-            List<String> filePaths,
-            List<String> columns,
-            Separator columnSeparator,
-            String fileFormat,
-            List<String> columnsFromPath,
-            boolean isNegative,
-            List<Expr> columnMappingList,
-            Expr fileFilterExpr,
-            Expr whereExpr,
-            LoadTask.MergeType mergeType,
-            Expr deleteCondition,
-            String sequenceColName,
-            Map<String, String> properties) {
-        this(tableName, partitionNames, filePaths, columns, columnSeparator, null,
-                fileFormat, columnsFromPath, isNegative, columnMappingList, fileFilterExpr, whereExpr,
-                mergeType, deleteCondition, sequenceColName, properties);
-    }
-
-    public DataDescription(String tableName,
-                           PartitionNames partitionNames,
-                           List<String> filePaths,
-                           List<String> columns,
-                           Separator columnSeparator,
-                           Separator lineDelimiter,
                            String fileFormat,
                            List<String> columnsFromPath,
                            boolean isNegative,
@@ -208,13 +164,114 @@ public class DataDescription implements InsertStmt.DataDesc {
                            Expr deleteCondition,
                            String sequenceColName,
                            Map<String, String> properties) {
+        this(tableName, partitionNamesInfo, filePaths, columns, columnSeparator, null,
+                fileFormat, null, columnsFromPath, isNegative, columnMappingList, fileFilterExpr, whereExpr,
+                mergeType, deleteCondition, sequenceColName, properties);
+    }
+
+    /**
+     * this constructor is for full parameters
+     */
+    public DataDescription(String tableName,
+                           PartitionNamesInfo partitionNamesInfo,
+                           List<String> filePaths,
+                           List<String> columns,
+                           Separator columnSeparator,
+                           Separator lineDelimiter,
+                           String fileFormat,
+                           String compressType,
+                           List<String> columnsFromPath,
+                           boolean isNegative,
+                           List<Expr> columnMappingList,
+                           Expr fileFilterExpr,
+                           Expr whereExpr,
+                           LoadTask.MergeType mergeType,
+                           Expr deleteCondition,
+                           String sequenceColName,
+                           Map<String, String> properties,
+                           boolean isHadoopLoad,
+                           String dbName,
+                           String srcTableName,
+                           List<ImportColumnDesc> parsedColumnExprList,
+                           Map<String, Pair<String, List<String>>> columnToHadoopFunction,
+                           TUniqueKeyUpdateMode uniquekeyUpdateMode,
+                           boolean clientLocal,
+                           List<Long> fileSize,
+                           String columnDef,
+                           long backendId,
+                           boolean isMysqlLoad,
+                           boolean ignoreCsvRedundantCol,
+                           FileFormatProperties fileFormatProperties,
+                           Map<String, String> analysisMap) {
         this.tableName = tableName;
-        this.partitionNames = partitionNames;
+        this.partitionNamesInfo = partitionNamesInfo;
         this.filePaths = filePaths;
         this.fileFieldNames = columns;
-        this.columnSeparator = columnSeparator;
-        this.lineDelimiter = lineDelimiter;
-        this.fileFormat = fileFormat;
+        this.columnsFromPath = columnsFromPath;
+        this.isNegative = isNegative;
+        this.columnMappingList = columnMappingList;
+        this.precedingFilterExpr = fileFilterExpr;
+        this.whereExpr = whereExpr;
+        this.mergeType = mergeType;
+        this.deleteCondition = deleteCondition;
+        this.sequenceCol = sequenceColName;
+        this.properties = properties;
+        if (properties != null) {
+            this.analysisMap.putAll(properties);
+        }
+        // the default value of `read_json_by_line` must be true.
+        // So that for broker load, this is always true,
+        // and for stream load, it will set on demand.
+        putAnalysisMapIfNonNull(JsonFileFormatProperties.PROP_READ_JSON_BY_LINE, DEFAULT_READ_JSON_BY_LINE);
+        if (columnSeparator != null) {
+            putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR, columnSeparator.getOriSeparator());
+        }
+        if (lineDelimiter != null) {
+            putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_LINE_DELIMITER, lineDelimiter.getOriSeparator());
+        }
+        putAnalysisMapIfNonNull(FileFormatProperties.PROP_FORMAT, fileFormat);
+        putAnalysisMapIfNonNull(FileFormatProperties.PROP_COMPRESS_TYPE, compressType);
+
+        fileFieldNamesToLowerCase(fileFieldNames);
+        columnsNameToLowerCase(columnsFromPath);
+
+        this.isHadoopLoad = isHadoopLoad;
+        this.dbName = dbName;
+        this.srcTableName = srcTableName;
+        this.parsedColumnExprList = parsedColumnExprList;
+        this.columnToHadoopFunction.putAll(columnToHadoopFunction);
+        this.uniquekeyUpdateMode = uniquekeyUpdateMode;
+        this.clientLocal = clientLocal;
+        this.fileSize = fileSize;
+        this.columnDef = columnDef;
+        this.backendId = backendId;
+        this.isMysqlLoad = isMysqlLoad;
+        this.ignoreCsvRedundantCol = ignoreCsvRedundantCol;
+        this.fileFormatProperties = fileFormatProperties;
+        this.analysisMap = analysisMap;
+    }
+
+    public DataDescription(String tableName,
+                           PartitionNamesInfo partitionNamesInfo,
+                           List<String> filePaths,
+                           List<String> columns,
+                           Separator columnSeparator,
+                           Separator lineDelimiter,
+                           String fileFormat,
+                           String compressType,
+                           List<String> columnsFromPath,
+                           boolean isNegative,
+                           List<Expr> columnMappingList,
+                           Expr fileFilterExpr,
+                           Expr whereExpr,
+                           LoadTask.MergeType mergeType,
+                           Expr deleteCondition,
+                           String sequenceColName,
+                           Map<String, String> properties) {
+        this.tableName = tableName;
+        this.partitionNamesInfo = partitionNamesInfo;
+        this.filePaths = filePaths;
+        this.fileFieldNames = columns;
         this.columnsFromPath = columnsFromPath;
         this.isNegative = isNegative;
         this.columnMappingList = columnMappingList;
@@ -225,312 +282,29 @@ public class DataDescription implements InsertStmt.DataDesc {
         this.deleteCondition = deleteCondition;
         this.sequenceCol = sequenceColName;
         this.properties = properties;
-        columnsNameToLowerCase(fileFieldNames);
+        if (properties != null) {
+            this.analysisMap.putAll(properties);
+        }
+        // the default value of `read_json_by_line` must be true.
+        // So that for broker load, this is always true,
+        // and for stream load, it will set on demand.
+        putAnalysisMapIfNonNull(JsonFileFormatProperties.PROP_READ_JSON_BY_LINE, DEFAULT_READ_JSON_BY_LINE);
+        if (columnSeparator != null) {
+            putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR, columnSeparator.getOriSeparator());
+        }
+        if (lineDelimiter != null) {
+            putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_LINE_DELIMITER, lineDelimiter.getOriSeparator());
+        }
+        putAnalysisMapIfNonNull(FileFormatProperties.PROP_FORMAT, fileFormat);
+        putAnalysisMapIfNonNull(FileFormatProperties.PROP_COMPRESS_TYPE, compressType);
+
+        fileFieldNamesToLowerCase(fileFieldNames);
         columnsNameToLowerCase(columnsFromPath);
     }
 
-    // data from table external_hive_table
-    public DataDescription(String tableName,
-                           PartitionNames partitionNames,
-                           String srcTableName,
-                           boolean isNegative,
-                           List<Expr> columnMappingList,
-                           Expr whereExpr,
-                           LoadTask.MergeType mergeType,
-                           Expr deleteCondition,
-                           Map<String, String> properties) {
-        this.tableName = tableName;
-        this.partitionNames = partitionNames;
-        this.filePaths = null;
-        this.fileFieldNames = null;
-        this.columnSeparator = null;
-        this.fileFormat = null;
-        this.columnsFromPath = null;
-        this.isNegative = isNegative;
-        this.columnMappingList = columnMappingList;
-        this.precedingFilterExpr = null; // external hive table does not support file filter expr
-        this.whereExpr = whereExpr;
-        this.srcTableName = srcTableName;
-        this.mergeType = mergeType;
-        this.deleteCondition = deleteCondition;
-        this.properties = properties;
-    }
-
-    // data desc for mysql client
-    public DataDescription(TableName tableName,
-                           PartitionNames partitionNames,
-                           String file,
-                           boolean clientLocal,
-                           List<String> columns,
-                           Separator columnSeparator,
-                           Separator lineDelimiter,
-                           int skipLines,
-                           List<Expr> columnMappingList,
-                           Map<String, String> properties) {
-        this.tableName = tableName.getTbl();
-        this.dbName = tableName.getDb();
-        this.partitionNames = partitionNames;
-        this.filePaths = Lists.newArrayList(file);
-        this.clientLocal = clientLocal;
-        this.fileFieldNames = columns;
-        this.columnSeparator = columnSeparator;
-        this.lineDelimiter = lineDelimiter;
-        this.skipLines = skipLines;
-        this.fileFormat = null;
-        this.columnsFromPath = null;
-        this.isNegative = false;
-        this.columnMappingList = columnMappingList;
-        this.precedingFilterExpr = null;
-        this.whereExpr = null;
-        this.srcTableName = null;
-        this.mergeType = null;
-        this.deleteCondition = null;
-        this.properties = properties;
-        this.isMysqlLoad = true;
-        columnsNameToLowerCase(fileFieldNames);
-    }
-
-    // For stream load using external file scan node.
-    public DataDescription(String tableName, LoadTaskInfo taskInfo) {
-        this.tableName = tableName;
-        this.partitionNames = taskInfo.getPartitions();
-
-        if (!Strings.isNullOrEmpty(taskInfo.getPath())) {
-            this.filePaths = Lists.newArrayList(taskInfo.getPath());
-        } else {
-            // Add a dummy path to just make analyze() happy.
-            this.filePaths = Lists.newArrayList("dummy");
-        }
-
-        this.fileFieldNames = taskInfo.getColumnExprDescs().getFileColNames();
-        this.columnSeparator = taskInfo.getColumnSeparator();
-        this.lineDelimiter = taskInfo.getLineDelimiter();
-        this.enclose = taskInfo.getEnclose();
-        this.escape = taskInfo.getEscape();
-        getFileFormatAndCompressType(taskInfo);
-        this.columnsFromPath = null;
-        this.isNegative = taskInfo.getNegative();
-        this.columnMappingList = taskInfo.getColumnExprDescs().getColumnMappingList();
-        this.precedingFilterExpr = taskInfo.getPrecedingFilter();
-        this.whereExpr = taskInfo.getWhereExpr();
-        this.srcTableName = null;
-        this.mergeType = taskInfo.getMergeType();
-        this.deleteCondition = taskInfo.getDeleteCondition();
-        this.sequenceCol = taskInfo.getSequenceCol();
-        this.stripOuterArray = taskInfo.isStripOuterArray();
-        this.jsonPaths = taskInfo.getJsonPaths();
-        this.jsonRoot = taskInfo.getJsonRoot();
-        this.fuzzyParse = taskInfo.isFuzzyParse();
-        this.readJsonByLine = taskInfo.isReadJsonByLine();
-        this.numAsString = taskInfo.isNumAsString();
-        this.properties = Maps.newHashMap();
-        this.trimDoubleQuotes = taskInfo.getTrimDoubleQuotes();
-        this.skipLines = taskInfo.getSkipLines();
-        columnsNameToLowerCase(fileFieldNames);
-    }
-
-    private void getFileFormatAndCompressType(LoadTaskInfo taskInfo) {
-        // get file format
-        if (!Strings.isNullOrEmpty(taskInfo.getHeaderType())) {
-            // for "csv_with_name" and "csv_with_name_and_type"
-            this.fileFormat = taskInfo.getHeaderType();
-        } else {
-            TFileFormatType type = taskInfo.getFormatType();
-            if (Util.isCsvFormat(type)) {
-                // ignore the "compress type" in format, such as FORMAT_CSV_GZ
-                // the compress type is saved in "compressType"
-                this.fileFormat = "csv";
-            } else {
-                switch (type) {
-                    case FORMAT_ORC:
-                        this.fileFormat = "orc";
-                        break;
-                    case FORMAT_PARQUET:
-                        this.fileFormat = "parquet";
-                        break;
-                    case FORMAT_JSON:
-                        this.fileFormat = "json";
-                        break;
-                    default:
-                        this.fileFormat = "unknown";
-                        break;
-                }
-            }
-        }
-        // get compress type
-        this.compressType = taskInfo.getCompressType();
-    }
-
-    public static void validateMappingFunction(String functionName, List<String> args,
-            Map<String, String> columnNameMap,
-            Column mappingColumn, boolean isHadoopLoad) throws AnalysisException {
-        if (functionName.equalsIgnoreCase("alignment_timestamp")) {
-            validateAlignmentTimestamp(args, columnNameMap);
-        } else if (functionName.equalsIgnoreCase("strftime")) {
-            validateStrftime(args, columnNameMap);
-        } else if (functionName.equalsIgnoreCase("time_format")) {
-            validateTimeFormat(args, columnNameMap);
-        } else if (functionName.equalsIgnoreCase("default_value")) {
-            validateDefaultValue(args, mappingColumn);
-        } else if (functionName.equalsIgnoreCase("md5sum")) {
-            validateMd5sum(args, columnNameMap);
-        } else if (functionName.equalsIgnoreCase("replace_value")) {
-            validateReplaceValue(args, mappingColumn);
-        } else if (functionName.equalsIgnoreCase(FunctionSet.HLL_HASH)) {
-            validateHllHash(args, columnNameMap);
-        } else if (functionName.equalsIgnoreCase("now")) {
-            validateNowFunction(mappingColumn);
-        } else if (functionName.equalsIgnoreCase("substitute")) {
-            validateSubstituteFunction(args, columnNameMap);
-        } else {
-            if (isHadoopLoad) {
-                throw new AnalysisException("Unknown function: " + functionName);
-            }
-        }
-    }
-
-    // eg: k2 = substitute(k1)
-    // this is used for creating derivative column from existing column
-    private static void validateSubstituteFunction(List<String> args, Map<String, String> columnNameMap)
-            throws AnalysisException {
-        if (args.size() != 1) {
-            throw new AnalysisException("Should has only one argument: " + args);
-        }
-
-        String argColumn = args.get(0);
-        if (!columnNameMap.containsKey(argColumn)) {
-            throw new AnalysisException("Column is not in sources, column: " + argColumn);
-        }
-
-        args.set(0, columnNameMap.get(argColumn));
-    }
-
-    private static void validateAlignmentTimestamp(List<String> args, Map<String, String> columnNameMap)
-            throws AnalysisException {
-        if (args.size() != 2) {
-            throw new AnalysisException("Function alignment_timestamp args size is not 2");
-        }
-
-        String precision = args.get(0).toLowerCase();
-        String regex = "^year|month|day|hour$";
-        if (!precision.matches(regex)) {
-            throw new AnalysisException("Alignment precision error. regex: " + regex + ", arg: " + precision);
-        }
-
-        String argColumn = args.get(1);
-        if (!columnNameMap.containsKey(argColumn)) {
-            throw new AnalysisException("Column is not in sources, column: " + argColumn);
-        }
-
-        args.set(1, columnNameMap.get(argColumn));
-    }
-
-    private static void validateStrftime(List<String> args, Map<String, String> columnNameMap) throws
-            AnalysisException {
-        if (args.size() != 2) {
-            throw new AnalysisException("Function strftime needs 2 args");
-        }
-
-        String format = args.get(0);
-        String regex = "^(%[YMmdHhiSs][ -:]?){0,5}%[YMmdHhiSs]$";
-        if (!format.matches(regex)) {
-            throw new AnalysisException("Date format error. regex: " + regex + ", arg: " + format);
-        }
-
-        String argColumn = args.get(1);
-        if (!columnNameMap.containsKey(argColumn)) {
-            throw new AnalysisException("Column is not in sources, column: " + argColumn);
-        }
-
-        args.set(1, columnNameMap.get(argColumn));
-    }
-
-    private static void validateTimeFormat(List<String> args, Map<String, String> columnNameMap) throws
-            AnalysisException {
-        if (args.size() != 3) {
-            throw new AnalysisException("Function time_format needs 3 args");
-        }
-
-        String outputFormat = args.get(0);
-        String inputFormat = args.get(1);
-        String regex = "^(%[YMmdHhiSs][ -:]?){0,5}%[YMmdHhiSs]$";
-        if (!outputFormat.matches(regex)) {
-            throw new AnalysisException("Date format error. regex: " + regex + ", arg: " + outputFormat);
-        }
-        if (!inputFormat.matches(regex)) {
-            throw new AnalysisException("Date format error. regex: " + regex + ", arg: " + inputFormat);
-        }
-
-        String argColumn = args.get(2);
-        if (!columnNameMap.containsKey(argColumn)) {
-            throw new AnalysisException("Column is not in sources, column: " + argColumn);
-        }
-
-        args.set(2, columnNameMap.get(argColumn));
-    }
-
-    private static void validateDefaultValue(List<String> args, Column column) throws AnalysisException {
-        if (args.size() != 1) {
-            throw new AnalysisException("Function default_value needs 1 arg");
-        }
-
-        if (!column.isAllowNull() && args.get(0) == null) {
-            throw new AnalysisException("Column is not null, column: " + column.getName());
-        }
-
-        if (args.get(0) != null) {
-            ColumnDef.validateDefaultValue(column.getOriginType(), args.get(0), column.getDefaultValueExprDef());
-        }
-    }
-
-    private static void validateMd5sum(List<String> args, Map<String, String> columnNameMap) throws AnalysisException {
-        for (int i = 0; i < args.size(); ++i) {
-            String argColumn = args.get(i);
-            if (!columnNameMap.containsKey(argColumn)) {
-                throw new AnalysisException("Column is not in sources, column: " + argColumn);
-            }
-
-            args.set(i, columnNameMap.get(argColumn));
-        }
-    }
-
-    private static void validateReplaceValue(List<String> args, Column column) throws AnalysisException {
-        String replaceValue = null;
-        if (args.size() == 1) {
-            replaceValue = column.getDefaultValue();
-            if (replaceValue == null) {
-                throw new AnalysisException("Column " + column.getName() + " has no default value");
-            }
-
-            args.add(replaceValue);
-        } else if (args.size() == 2) {
-            replaceValue = args.get(1);
-        } else {
-            throw new AnalysisException("Function replace_value need 1 or 2 args");
-        }
-
-        if (!column.isAllowNull() && replaceValue == null) {
-            throw new AnalysisException("Column is not null, column: " + column.getName());
-        }
-
-        if (replaceValue != null) {
-            ColumnDef.validateDefaultValue(column.getOriginType(), replaceValue, column.getDefaultValueExprDef());
-        }
-    }
-
-    private static void validateHllHash(List<String> args, Map<String, String> columnNameMap) throws AnalysisException {
-        for (int i = 0; i < args.size(); ++i) {
-            String argColumn = args.get(i);
-            if (argColumn == null || !columnNameMap.containsKey(argColumn)) {
-                throw new AnalysisException("Column is not in sources, column: " + argColumn);
-            }
-            args.set(i, columnNameMap.get(argColumn));
-        }
-    }
-
-    private static void validateNowFunction(Column mappingColumn) throws AnalysisException {
-        if (!mappingColumn.getOriginType().isDateType()) {
-            throw new AnalysisException("Now() function is only support for DATE/DATETIME column");
+    private void putAnalysisMapIfNonNull(String key, String value) {
+        if (value != null) {
+            this.analysisMap.put(key, value);
         }
     }
 
@@ -542,8 +316,8 @@ public class DataDescription implements InsertStmt.DataDesc {
         return tableName;
     }
 
-    public PartitionNames getPartitionNames() {
-        return partitionNames;
+    public PartitionNamesInfo getPartitionNamesInfo() {
+        return partitionNamesInfo;
     }
 
     public Expr getPrecdingFilterExpr() {
@@ -583,62 +357,12 @@ public class DataDescription implements InsertStmt.DataDesc {
         return columnMappingList;
     }
 
-    public String getFileFormat() {
-        return fileFormat;
-    }
-
-    public TFileCompressType getCompressType() {
-        return compressType;
-    }
-
     public List<String> getColumnsFromPath() {
         return columnsFromPath;
     }
 
-    public String getColumnSeparator() {
-        if (columnSeparator == null) {
-            return null;
-        }
-        return columnSeparator.getSeparator();
-    }
-
-    public Separator getColumnSeparatorObj() {
-        return columnSeparator;
-    }
-
     public boolean isNegative() {
         return isNegative;
-    }
-
-    public TNetworkAddress getBeAddr() {
-        return beAddr;
-    }
-
-    public void setBeAddr(TNetworkAddress addr) {
-        beAddr = addr;
-    }
-
-    public String getLineDelimiter() {
-        if (lineDelimiter == null) {
-            return null;
-        }
-        return lineDelimiter.getSeparator();
-    }
-
-    public Separator getLineDelimiterObj() {
-        return lineDelimiter;
-    }
-
-    public void setLineDelimiter(Separator lineDelimiter) {
-        this.lineDelimiter = lineDelimiter;
-    }
-
-    public byte getEnclose() {
-        return enclose;
-    }
-
-    public byte getEscape() {
-        return escape;
     }
 
     public String getSequenceCol() {
@@ -669,52 +393,8 @@ public class DataDescription implements InsertStmt.DataDesc {
         this.backendId = backendId;
     }
 
-    public boolean isStripOuterArray() {
-        return stripOuterArray;
-    }
-
-    public void setStripOuterArray(boolean stripOuterArray) {
-        this.stripOuterArray = stripOuterArray;
-    }
-
-    public boolean isFuzzyParse() {
-        return fuzzyParse;
-    }
-
-    public void setFuzzyParse(boolean fuzzyParse) {
-        this.fuzzyParse = fuzzyParse;
-    }
-
-    public boolean isNumAsString() {
-        return numAsString;
-    }
-
-    public void setNumAsString(boolean numAsString) {
-        this.numAsString = numAsString;
-    }
-
-    public String getJsonPaths() {
-        return jsonPaths;
-    }
-
-    public void setJsonPaths(String jsonPaths) {
-        this.jsonPaths = jsonPaths;
-    }
-
-    public String getJsonRoot() {
-        return jsonRoot;
-    }
-
-    public void setJsonRoot(String jsonRoot) {
-        this.jsonRoot = jsonRoot;
-    }
-
-    @Deprecated
-    public void addColumnMapping(String functionName, Pair<String, List<String>> pair) {
-        if (Strings.isNullOrEmpty(functionName) || pair == null) {
-            return;
-        }
-        columnToHadoopFunction.put(functionName, pair);
+    public FileFormatProperties getFileFormatProperties() {
+        return fileFormatProperties;
     }
 
     public Map<String, Pair<String, List<String>>> getColumnToHadoopFunction() {
@@ -723,14 +403,6 @@ public class DataDescription implements InsertStmt.DataDesc {
 
     public List<ImportColumnDesc> getParsedColumnExprList() {
         return parsedColumnExprList;
-    }
-
-    public void setIsHadoopLoad(boolean isHadoopLoad) {
-        this.isHadoopLoad = isHadoopLoad;
-    }
-
-    public boolean isHadoopLoad() {
-        return isHadoopLoad;
     }
 
     public boolean isClientLocal() {
@@ -745,20 +417,16 @@ public class DataDescription implements InsertStmt.DataDesc {
         return !Strings.isNullOrEmpty(srcTableName);
     }
 
-    public boolean isReadJsonByLine() {
-        return readJsonByLine;
-    }
-
-    public boolean getTrimDoubleQuotes() {
-        return trimDoubleQuotes;
-    }
-
     public Map<String, String> getProperties() {
         return properties;
     }
 
-    public int getSkipLines() {
-        return skipLines;
+    public boolean getIgnoreCsvRedundantCol() {
+        return ignoreCsvRedundantCol;
+    }
+
+    public void setIgnoreCsvRedundantCol(boolean ignoreCsvRedundantCol) {
+        this.ignoreCsvRedundantCol = ignoreCsvRedundantCol;
     }
 
     /*
@@ -773,7 +441,7 @@ public class DataDescription implements InsertStmt.DataDesc {
      *                       "col2": "tmp_col2+1", "col3": "strftime("%Y-%m-%d %H:%M:%S", tmp_col3)"}
      *      columnToHadoopFunction = {"col3": "strftime("%Y-%m-%d %H:%M:%S", tmp_col3)"}
      */
-    private void analyzeColumns() throws AnalysisException {
+    public void analyzeColumns() throws AnalysisException {
         if ((fileFieldNames == null || fileFieldNames.isEmpty())
                 && (columnsFromPath != null && !columnsFromPath.isEmpty())) {
             throw new AnalysisException("Can not specify columns_from_path without column_list");
@@ -821,7 +489,7 @@ public class DataDescription implements InsertStmt.DataDesc {
         for (Expr columnExpr : columnMappingList) {
             if (!(columnExpr instanceof BinaryPredicate)) {
                 throw new AnalysisException("Mapping function expr only support the column or eq binary predicate. "
-                        + "Expr: " + columnExpr.toSql());
+                        + "Expr: " + columnExpr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
             }
             BinaryPredicate predicate = (BinaryPredicate) columnExpr;
             if (predicate.getOp() != Operator.EQ) {
@@ -829,9 +497,13 @@ public class DataDescription implements InsertStmt.DataDesc {
                         + "The mapping operator error, op: " + predicate.getOp());
             }
             Expr child0 = predicate.getChild(0);
-            if (!(child0 instanceof SlotRef)) {
+            if (child0 instanceof CastExpr && child0.getChild(0) instanceof SlotRef) {
+                predicate.setChild(0, child0.getChild(0));
+                child0 = predicate.getChild(0);
+            } else if (!(child0 instanceof SlotRef)) {
                 throw new AnalysisException("Mapping function expr only support the column or eq binary predicate. "
-                        + "The mapping column error. column: " + child0.toSql());
+                        + "The mapping column error. column: "
+                        + child0.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
             }
             String column = ((SlotRef) child0).getColumnName();
             if (!columnMappingNames.add(column)) {
@@ -842,7 +514,7 @@ public class DataDescription implements InsertStmt.DataDesc {
             if (isHadoopLoad && !(child1 instanceof FunctionCallExpr)) {
                 throw new AnalysisException(
                         "Hadoop load only supports the designated function. " + "The error mapping function is:"
-                                + child1.toSql());
+                                + child1.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
             }
             // Must clone the expr, because in routine load, the expr will be analyzed for each task.
             Expr cloned = child1.clone();
@@ -854,34 +526,26 @@ public class DataDescription implements InsertStmt.DataDesc {
         }
     }
 
-    private void analyzeMultiLoadColumns() throws AnalysisException {
+    public void analyzeMultiLoadColumns() throws AnalysisException {
         if (columnDef == null || columnDef.isEmpty()) {
             return;
         }
-        String columnsSQL = "COLUMNS (" + columnDef + ")";
-        SqlParser parser = new SqlParser(new SqlScanner(new StringReader(columnsSQL)));
-        ImportColumnsStmt columnsStmt;
+
+        List<Expression> expressions;
         try {
-            columnsStmt = (ImportColumnsStmt) SqlParserUtils.getFirstStmt(parser);
-        } catch (Error e) {
-            LOG.warn("error happens when parsing columns, sql={}", columnsSQL, e);
-            throw new AnalysisException("failed to parsing columns' header, maybe contain unsupported character");
-        } catch (AnalysisException e) {
-            LOG.warn("analyze columns' statement failed, sql={}, error={}",
-                    columnsSQL, parser.getErrorMsg(columnsSQL), e);
-            String errorMessage = parser.getErrorMsg(columnsSQL);
-            if (errorMessage == null) {
-                throw e;
-            } else {
-                throw new AnalysisException(errorMessage, e);
-            }
-        } catch (Exception e) {
-            LOG.warn("failed to parse columns header, sql={}", columnsSQL, e);
-            throw new AnalysisException("parse columns header failed", e);
+            expressions = NereidsLoadUtils.parseExpressionSeq(columnDef);
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage());
         }
 
-        if (columnsStmt.getColumns() != null && !columnsStmt.getColumns().isEmpty()) {
-            parsedColumnExprList = columnsStmt.getColumns();
+        for (Expression expr : expressions) {
+            if (expr instanceof BinaryOperator) {
+                // we should translate Expression to Expr
+                Expr legacyExpr = PlanUtils.translateToLegacyExpr(expr.child(1), null, ConnectContext.get());
+                parsedColumnExprList.add(new ImportColumnDesc(expr.child(0).getExpressionName(), legacyExpr));
+            } else {
+                parsedColumnExprList.add(new ImportColumnDesc(expr.getExpressionName()));
+            }
         }
     }
 
@@ -907,7 +571,8 @@ public class DataDescription implements InsertStmt.DataDesc {
             } else {
                 if (isHadoopLoad) {
                     // hadoop function only support slot, string and null parameters
-                    throw new AnalysisException("Mapping function args error, arg: " + paramExpr.toSql());
+                    throw new AnalysisException("Mapping function args error, arg: "
+                            + paramExpr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
                 }
             }
         }
@@ -929,6 +594,9 @@ public class DataDescription implements InsertStmt.DataDesc {
         }
         // check olapTable schema and sequenceCol
         if (olapTable.hasSequenceCol() && !hasSequenceCol()) {
+            if (uniquekeyUpdateMode == TUniqueKeyUpdateMode.UPDATE_FLEXIBLE_COLUMNS) {
+                return;
+            }
             throw new AnalysisException("Table " + olapTable.getName()
                     + " has sequence column, need to specify the sequence column");
         }
@@ -939,7 +607,7 @@ public class DataDescription implements InsertStmt.DataDesc {
         boolean hasSourceSequenceCol = false;
         if (!parsedColumnExprList.isEmpty()) {
             for (ImportColumnDesc importColumnDesc : parsedColumnExprList) {
-                if (importColumnDesc.getColumnName().equals(sequenceCol)) {
+                if (importColumnDesc.getColumnName().equalsIgnoreCase(sequenceCol)) {
                     hasSourceSequenceCol = true;
                     break;
                 }
@@ -947,7 +615,7 @@ public class DataDescription implements InsertStmt.DataDesc {
         } else {
             List<Column> columns = olapTable.getBaseSchema();
             for (Column column : columns) {
-                if (column.getName().equals(sequenceCol)) {
+                if (column.getName().equalsIgnoreCase(sequenceCol)) {
                     hasSourceSequenceCol = true;
                     break;
                 }
@@ -959,52 +627,15 @@ public class DataDescription implements InsertStmt.DataDesc {
         }
     }
 
-    private void analyzeProperties() throws AnalysisException {
-        Map<String, String> analysisMap = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
-        analysisMap.putAll(properties);
-
-        // If lineDelimiter had assigned, do not get it from properties again.
-        if (lineDelimiter == null && analysisMap.containsKey(LoadStmt.KEY_IN_PARAM_LINE_DELIMITER)) {
-            lineDelimiter = new Separator(analysisMap.get(LoadStmt.KEY_IN_PARAM_LINE_DELIMITER));
-            lineDelimiter.analyze();
-        }
-
-        if (analysisMap.containsKey(LoadStmt.KEY_IN_PARAM_FUZZY_PARSE)) {
-            fuzzyParse = Boolean.parseBoolean(analysisMap.get(LoadStmt.KEY_IN_PARAM_FUZZY_PARSE));
-        }
-
-        if (analysisMap.containsKey(LoadStmt.KEY_IN_PARAM_STRIP_OUTER_ARRAY)) {
-            stripOuterArray = Boolean.parseBoolean(analysisMap.get(LoadStmt.KEY_IN_PARAM_STRIP_OUTER_ARRAY));
-        }
-
-        if (analysisMap.containsKey(LoadStmt.KEY_IN_PARAM_JSONPATHS)) {
-            jsonPaths = analysisMap.get(LoadStmt.KEY_IN_PARAM_JSONPATHS);
-        }
-
-        if (analysisMap.containsKey(LoadStmt.KEY_IN_PARAM_JSONROOT)) {
-            jsonRoot = analysisMap.get(LoadStmt.KEY_IN_PARAM_JSONROOT);
-        }
-
-        if (analysisMap.containsKey(LoadStmt.KEY_IN_PARAM_NUM_AS_STRING)) {
-            numAsString = Boolean.parseBoolean(analysisMap.get(LoadStmt.KEY_IN_PARAM_NUM_AS_STRING));
-        }
-
-        if (analysisMap.containsKey(LoadStmt.KEY_TRIM_DOUBLE_QUOTES)) {
-            trimDoubleQuotes = Boolean.parseBoolean(analysisMap.get(LoadStmt.KEY_TRIM_DOUBLE_QUOTES));
-        }
-        if (analysisMap.containsKey(LoadStmt.KEY_SKIP_LINES)) {
-            skipLines = Integer.parseInt(analysisMap.get(LoadStmt.KEY_SKIP_LINES));
-        }
-    }
-
     private void checkLoadPriv(String fullDbName) throws AnalysisException {
         if (Strings.isNullOrEmpty(tableName)) {
             throw new AnalysisException("No table name in load statement.");
         }
 
         // check auth
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), fullDbName, tableName,
-                PrivPredicate.LOAD)) {
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkTblPriv(ConnectContext.get(), NameSpaceContext.INTERNAL_CATALOG_NAME, fullDbName, tableName,
+                        PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
                     ConnectContext.get().getQualifiedUser(),
                     ConnectContext.get().getRemoteIP(), fullDbName + ": " + tableName);
@@ -1012,8 +643,9 @@ public class DataDescription implements InsertStmt.DataDesc {
 
         // check hive table auth
         if (isLoadFromTable()) {
-            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), fullDbName, srcTableName,
-                    PrivPredicate.SELECT)) {
+            if (!Env.getCurrentEnv().getAccessManager()
+                    .checkTblPriv(ConnectContext.get(), NameSpaceContext.INTERNAL_CATALOG_NAME, fullDbName,
+                            srcTableName, PrivPredicate.SELECT)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SELECT",
                         ConnectContext.get().getQualifiedUser(),
                         ConnectContext.get().getRemoteIP(), fullDbName + ": " + srcTableName);
@@ -1021,9 +653,16 @@ public class DataDescription implements InsertStmt.DataDesc {
         }
     }
 
+    private void fileFieldNamesToLowerCase(List<String> columns) {
+        if (Util.isCasePreservingFormat(analysisMap.get(FileFormatProperties.PROP_FORMAT))) {
+            return;
+        }
+        columnsNameToLowerCase(columns);
+    }
+
     // Change all the columns name to lower case, because Doris column is case-insensitive.
     private void columnsNameToLowerCase(List<String> columns) {
-        if (columns == null || columns.isEmpty() || "json".equals(this.fileFormat)) {
+        if (columns == null || columns.isEmpty()) {
             return;
         }
         for (int i = 0; i < columns.size(); i++) {
@@ -1032,24 +671,17 @@ public class DataDescription implements InsertStmt.DataDesc {
         }
     }
 
-    public String analyzeFullDbName(String labelDbName, Analyzer analyzer) throws AnalysisException {
-        if (Strings.isNullOrEmpty(labelDbName)) {
-            String dbName = Strings.isNullOrEmpty(getDbName()) ? analyzer.getDefaultDb() : getDbName();
-            if (Strings.isNullOrEmpty(dbName)) {
-                ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
-            }
-            this.dbName = ClusterNamespace.getFullName(analyzer.getClusterName(), dbName);
-            return this.dbName;
-        } else {
-            this.dbName = labelDbName;
-            return labelDbName;
-        }
-    }
-
     public void analyze(String fullDbName) throws AnalysisException {
         if (isAnalyzed) {
             return;
         }
+        checkLoadPriv(fullDbName);
+        checkMergeType();
+        analyzeWithoutCheckPriv(fullDbName);
+        isAnalyzed = true;
+    }
+
+    private void checkMergeType() throws AnalysisException {
         if (mergeType != LoadTask.MergeType.MERGE && deleteCondition != null) {
             throw new AnalysisException("not support DELETE ON clause when merge type is not MERGE.");
         }
@@ -1059,90 +691,31 @@ public class DataDescription implements InsertStmt.DataDesc {
         if (mergeType != LoadTask.MergeType.APPEND && isNegative) {
             throw new AnalysisException("not support MERGE or DELETE with NEGATIVE.");
         }
-        checkLoadPriv(fullDbName);
-        analyzeWithoutCheckPriv(fullDbName);
-        if (isNegative && mergeType != LoadTask.MergeType.APPEND) {
-            throw new AnalysisException("Negative is only used when merge type is append.");
-        }
-        isAnalyzed = true;
     }
 
     public void analyzeWithoutCheckPriv(String fullDbName) throws AnalysisException {
-        if (!isLoadFromTable()) {
-            if (filePaths == null || filePaths.isEmpty()) {
-                throw new AnalysisException("No file path in load statement.");
-            }
-            for (int i = 0; i < filePaths.size(); ++i) {
-                filePaths.set(i, filePaths.get(i).trim());
-            }
-        }
+        analyzeFilePaths();
 
-        if (columnSeparator != null) {
-            columnSeparator.analyze();
-        }
-
-        if (lineDelimiter != null) {
-            lineDelimiter.analyze();
-        }
-
-        if (partitionNames != null) {
-            partitionNames.analyze(null);
+        if (partitionNamesInfo != null) {
+            partitionNamesInfo.validate();
         }
 
         analyzeColumns();
         analyzeMultiLoadColumns();
         analyzeSequenceCol(fullDbName);
 
-        if (properties != null) {
-            analyzeProperties();
-        }
+        fileFormatProperties = FileFormatProperties.createFileFormatPropertiesOrDeferred(
+                analysisMap.getOrDefault(FileFormatProperties.PROP_FORMAT, ""));
+        fileFormatProperties.analyzeFileFormatProperties(analysisMap, false);
     }
 
-    /*
-     * If user does not specify COLUMNS in load stmt, we fill it here.
-     * eg1:
-     *      both COLUMNS and SET clause is empty. after fill:
-     *      (k1,k2,k3)
-     *
-     * eg2:
-     *      COLUMNS is empty, SET is not empty
-     *      SET ( k2 = default_value("2") )
-     *      after fill:
-     *      (k1, k2, k3)
-     *      SET ( k2 = default_value("2") )
-     *
-     * eg3:
-     *      COLUMNS is empty, SET is not empty
-     *      SET (k2 = strftime("%Y-%m-%d %H:%M:%S", k2)
-     *      after fill:
-     *      (k1,k2,k3)
-     *      SET (k2 = strftime("%Y-%m-%d %H:%M:%S", k2)
-     *
-     */
-    public void fillColumnInfoIfNotSpecified(List<Column> baseSchema) {
-        if (fileFieldNames != null && !fileFieldNames.isEmpty()) {
-            return;
-        }
-
-        fileFieldNames = Lists.newArrayList();
-
-        Set<String> mappingColNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-        for (ImportColumnDesc importColumnDesc : parsedColumnExprList) {
-            mappingColNames.add(importColumnDesc.getColumnName());
-        }
-
-        for (Column column : baseSchema) {
-            if (!mappingColNames.contains(column.getName())) {
-                parsedColumnExprList.add(new ImportColumnDesc(column.getName(), null));
+    private void analyzeFilePaths() throws AnalysisException {
+        if (!isLoadFromTable()) {
+            if (filePaths == null || filePaths.isEmpty()) {
+                throw new AnalysisException("No file path in load statement.");
             }
-            if ("json".equals(this.fileFormat)) {
-                fileFieldNames.add(column.getName());
-            } else {
-                fileFieldNames.add(column.getName().toLowerCase());
-            }
+            filePaths.replaceAll(String::trim);
         }
-
-        LOG.debug("after fill column info. columns: {}, parsed column exprs: {}", fileFieldNames, parsedColumnExprList);
     }
 
     public String toSql() {
@@ -1156,30 +729,31 @@ public class DataDescription implements InsertStmt.DataDesc {
         } else {
             sb.append(mergeType.toString());
             sb.append(" DATA INFILE (");
-            Joiner.on(", ").appendTo(sb, Lists.transform(filePaths, new Function<String, String>() {
-                @Override
-                public String apply(String s) {
-                    return "'" + s + "'";
-                }
-            })).append(")");
+            Joiner.on(", ").appendTo(sb, Lists.transform(filePaths, s -> "'" + s + "'")).append(")");
         }
         if (isNegative) {
             sb.append(" NEGATIVE");
         }
         sb.append(" INTO TABLE ");
-        sb.append(isMysqlLoad ? ClusterNamespace.getNameFromFullName(dbName) + "." + tableName : tableName);
-        if (partitionNames != null) {
+        sb.append(isMysqlLoad ? dbName + "." + tableName : tableName);
+        if (partitionNamesInfo != null) {
             sb.append(" ");
-            sb.append(partitionNames.toSql());
+            sb.append(partitionNamesInfo.toSql());
         }
-        if (columnSeparator != null) {
-            sb.append(" COLUMNS TERMINATED BY ").append(columnSeparator.toSql());
+        if (analysisMap.get(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR) != null) {
+            sb.append(" COLUMNS TERMINATED BY ")
+                    .append("'")
+                    .append(analysisMap.get(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR))
+                    .append("'");
         }
-        if (lineDelimiter != null && isMysqlLoad) {
-            sb.append(" LINES TERMINATED BY ").append(lineDelimiter.toSql());
+        if (analysisMap.get(CsvFileFormatProperties.PROP_LINE_DELIMITER) != null && isMysqlLoad) {
+            sb.append(" LINES TERMINATED BY ")
+                    .append("'")
+                    .append(analysisMap.get(CsvFileFormatProperties.PROP_LINE_DELIMITER))
+                    .append("'");
         }
-        if (fileFormat != null && !fileFormat.isEmpty()) {
-            sb.append(" FORMAT AS '" + fileFormat + "'");
+        if (!Strings.isNullOrEmpty(analysisMap.get(FileFormatProperties.PROP_FORMAT))) {
+            sb.append(" FORMAT AS '").append(analysisMap.get(FileFormatProperties.PROP_FORMAT)).append("'");
         }
         if (fileFieldNames != null && !fileFieldNames.isEmpty()) {
             sb.append(" (");
@@ -1191,31 +765,17 @@ public class DataDescription implements InsertStmt.DataDesc {
         }
         if (columnMappingList != null && !columnMappingList.isEmpty()) {
             sb.append(" SET (");
-            Joiner.on(", ").appendTo(sb, Lists.transform(columnMappingList, new Function<Expr, Object>() {
-                @Override
-                public Object apply(Expr expr) {
-                    return expr.toSql();
-                }
-            })).append(")");
+            Joiner.on(", ").appendTo(sb, Lists.transform(columnMappingList,
+                    (Function<Expr, Object>) expr -> expr.accept(
+                            ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE))).append(")");
         }
         if (whereExpr != null) {
-            sb.append(" WHERE ").append(whereExpr.toSql());
+            sb.append(" WHERE ").append(whereExpr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
         }
         if (deleteCondition != null && mergeType == LoadTask.MergeType.MERGE) {
-            sb.append(" DELETE ON ").append(deleteCondition.toSql());
+            sb.append(" DELETE ON ").append(deleteCondition.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
         }
         return sb.toString();
-    }
-
-    public void checkKeyTypeForLoad(OlapTable table) throws AnalysisException {
-        if (getMergeType() != LoadTask.MergeType.APPEND) {
-            if (table.getKeysType() != KeysType.UNIQUE_KEYS) {
-                throw new AnalysisException("load by MERGE or DELETE is only supported in unique tables.");
-            } else if (!table.hasDeleteSign()) {
-                throw new AnalysisException(
-                        "load by MERGE or DELETE need to upgrade table to support batch delete.");
-            }
-        }
     }
 
     @Override
@@ -1223,4 +783,3 @@ public class DataDescription implements InsertStmt.DataDesc {
         return toSql();
     }
 }
-

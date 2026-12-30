@@ -18,14 +18,16 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
-import org.apache.doris.nereids.types.coercion.FollowToAnyDataType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -40,7 +42,7 @@ public class ArrayExcept extends ScalarFunction implements ExplicitlyCastableSig
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.retArgType(0)
-                    .args(ArrayType.of(new AnyDataType(0)), ArrayType.of(new FollowToAnyDataType(0)))
+                    .args(ArrayType.of(new AnyDataType(0)), ArrayType.of(new AnyDataType(0)))
     );
 
     /**
@@ -50,13 +52,36 @@ public class ArrayExcept extends ScalarFunction implements ExplicitlyCastableSig
         super("array_except", arg0, arg1);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private ArrayExcept(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        ArrayFunctionUtils.checkNoVarBinaryArguments(this);
+        for (Expression child : getArguments()) {
+            DataType argType = child.getDataType();
+            if (argType == NullType.INSTANCE) {
+                continue;
+            }
+            if (!argType.isArrayType()) {
+                throw new AnalysisException("array_except requires ARRAY arguments, but got " + argType.toSql());
+            }
+            DataType itemType = ((ArrayType) argType).getItemType();
+            if (!ArrayFunctionUtils.isSupportedByArraySetFunctions(itemType)) {
+                throw new AnalysisException("array_except does not support element type " + itemType.toSql());
+            }
+        }
+    }
+
     /**
      * withChildren.
      */
     @Override
     public ArrayExcept withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2);
-        return new ArrayExcept(children.get(0), children.get(1));
+        return new ArrayExcept(getFunctionParams(children));
     }
 
     @Override

@@ -15,15 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <features.h>
-#include <stdint.h>
-#include <stdlib.h>
+#include <unistd.h>
 
-// IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
-#include "common/compiler_util.h" // IWYU pragma: keep
+#include <cerrno>
+#include <limits>
+
 #include "jemalloc/jemalloc.h"
-#include "runtime/thread_context.h"
-#include "util/sse_util.hpp"
 
 #ifndef __THROW
 #if __cplusplus
@@ -34,124 +31,66 @@
 #endif
 
 extern "C" {
-
-// Both je_nallocx and je_malloc will use the lock je_malloc_mutex_lock_slow,
-// so enabling the jemalloc hook will double the lock usage.
-// In extreme cases this will affect performance, consider turning off mem hook
-// mem hook should avoid nesting new/malloc.
-
 void* doris_malloc(size_t size) __THROW {
-    CONSUME_MEM_TRACKER(jenallocx(size, 0));
-    void* ptr = jemalloc(size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(jenallocx(size, 0));
-    }
-    return ptr;
+    return jemalloc(size);
 }
 
 void doris_free(void* p) __THROW {
-    RELEASE_MEM_TRACKER(jemalloc_usable_size(p));
     jefree(p);
 }
 
 void* doris_realloc(void* p, size_t size) __THROW {
-    if (UNLIKELY(size == 0)) {
-        return nullptr;
-    }
-
-#if USE_MEM_TRACKER
-    int64_t old_size = jemalloc_usable_size(p);
-#endif
-
-    CONSUME_MEM_TRACKER(jenallocx(size, 0) - old_size);
     void* ptr = jerealloc(p, size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(jenallocx(size, 0) - old_size);
+    // jemalloc 5.3.0 can reject an oversized request without setting errno.
+    // realloc(p, 0) may free p and return nullptr, so only nonzero sizes fail.
+    if (ptr == nullptr && size != 0) {
+        errno = ENOMEM;
     }
     return ptr;
 }
 
 void* doris_calloc(size_t n, size_t size) __THROW {
-    if (UNLIKELY(size == 0)) {
-        return nullptr;
-    }
-
-    CONSUME_MEM_TRACKER(n * size);
-    void* ptr = jecalloc(n, size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(n * size);
-    } else {
-        CONSUME_MEM_TRACKER(jemalloc_usable_size(ptr) - n * size);
-    }
-    return ptr;
+    return jecalloc(n, size);
 }
 
 void doris_cfree(void* ptr) __THROW {
-    RELEASE_MEM_TRACKER(jemalloc_usable_size(ptr));
     jefree(ptr);
 }
 
 void* doris_memalign(size_t align, size_t size) __THROW {
-    CONSUME_MEM_TRACKER(size);
-    void* ptr = jealigned_alloc(align, size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(size);
-    } else {
-        CONSUME_MEM_TRACKER(jemalloc_usable_size(ptr) - size);
-    }
-    return ptr;
+    return jealigned_alloc(align, size);
 }
 
 void* doris_aligned_alloc(size_t align, size_t size) __THROW {
-    CONSUME_MEM_TRACKER(size);
-    void* ptr = jealigned_alloc(align, size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(size);
-    } else {
-        CONSUME_MEM_TRACKER(jemalloc_usable_size(ptr) - size);
-    }
-    return ptr;
+    return jealigned_alloc(align, size);
 }
 
 void* doris_valloc(size_t size) __THROW {
-    CONSUME_MEM_TRACKER(size);
-    void* ptr = jevalloc(size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(size);
-    } else {
-        CONSUME_MEM_TRACKER(jemalloc_usable_size(ptr) - size);
-    }
-    return ptr;
+    // Unlike jemalloc's legacy valloc, aligned_alloc keeps zero-size results
+    // page-aligned and sets errno when an allocation fails.
+    return jealigned_alloc(getpagesize(), size);
 }
 
 void* doris_pvalloc(size_t size) __THROW {
-    CONSUME_MEM_TRACKER(size);
-    void* ptr = jevalloc(size);
-    if (UNLIKELY(ptr == nullptr)) {
-        RELEASE_MEM_TRACKER(size);
-    } else {
-        CONSUME_MEM_TRACKER(jemalloc_usable_size(ptr) - size);
+    const size_t page_size = getpagesize();
+    // pvalloc rounds up to whole pages; SIZE_MAX must fail rather than wrap
+    // to a small allocation when adding the page-size adjustment.
+    if (size > std::numeric_limits<size_t>::max() - (page_size - 1)) {
+        errno = ENOMEM;
+        return nullptr;
     }
-    return ptr;
+    const size_t rounded_size = (size + page_size - 1) / page_size * page_size;
+    return jealigned_alloc(page_size, rounded_size);
 }
 
 int doris_posix_memalign(void** r, size_t align, size_t size) __THROW {
-    CONSUME_MEM_TRACKER(size);
-    int ret = jeposix_memalign(r, align, size);
-    if (UNLIKELY(ret != 0)) {
-        RELEASE_MEM_TRACKER(size);
-    } else {
-        CONSUME_MEM_TRACKER(jemalloc_usable_size(*r) - size);
-    }
-    return ret;
+    return jeposix_memalign(r, align, size);
 }
 
 size_t doris_malloc_usable_size(void* ptr) __THROW {
-    size_t ret = jemalloc_usable_size(ptr);
-    return ret;
+    return jemalloc_usable_size(ptr);
 }
 
-#ifndef __APPLE__
 #define ALIAS(doris_fn) __attribute__((alias(#doris_fn), used))
 void* malloc(size_t size) __THROW ALIAS(doris_malloc);
 void free(void* p) __THROW ALIAS(doris_free);
@@ -159,54 +98,21 @@ void* realloc(void* p, size_t size) __THROW ALIAS(doris_realloc);
 void* calloc(size_t n, size_t size) __THROW ALIAS(doris_calloc);
 void cfree(void* ptr) __THROW ALIAS(doris_cfree);
 void* memalign(size_t align, size_t size) __THROW ALIAS(doris_memalign);
+#ifdef __GLIBC__
+// Keep glibc's exported allocation entry points paired with the public jemalloc
+// hooks. For example, before glibc 2.25, dlopened modules allocate dynamic TLS
+// with __libc_memalign and release it through free.
+void* __libc_malloc(size_t size) __THROW ALIAS(doris_malloc);
+void __libc_free(void* ptr) __THROW ALIAS(doris_free);
+void* __libc_calloc(size_t n, size_t size) __THROW ALIAS(doris_calloc);
+void* __libc_realloc(void* ptr, size_t size) __THROW ALIAS(doris_realloc);
+void* __libc_memalign(size_t align, size_t size) __THROW ALIAS(doris_memalign);
+void* __libc_valloc(size_t size) __THROW ALIAS(doris_valloc);
+void* __libc_pvalloc(size_t size) __THROW ALIAS(doris_pvalloc);
+#endif
 void* aligned_alloc(size_t align, size_t size) __THROW ALIAS(doris_aligned_alloc);
 void* valloc(size_t size) __THROW ALIAS(doris_valloc);
 void* pvalloc(size_t size) __THROW ALIAS(doris_pvalloc);
 int posix_memalign(void** r, size_t a, size_t s) __THROW ALIAS(doris_posix_memalign);
 size_t malloc_usable_size(void* ptr) __THROW ALIAS(doris_malloc_usable_size);
-#else
-void* malloc(size_t size) {
-    return doris_malloc(size);
-}
-
-void free(void* p) {
-    return doris_free(p);
-}
-
-void* realloc(void* p, size_t size) {
-    return doris_realloc(p, size);
-}
-
-void* calloc(size_t n, size_t size) {
-    return doris_calloc(n, size);
-}
-
-void cfree(void* ptr) {
-    return doris_cfree(ptr);
-}
-
-void* memalign(size_t align, size_t size) {
-    return doris_memalign(align, size);
-}
-
-void* aligned_alloc(size_t align, size_t size) {
-    return doris_aligned_alloc(align, size);
-}
-
-void* valloc(size_t size) {
-    return doris_valloc(size);
-}
-
-void* pvalloc(size_t size) {
-    return doris_pvalloc(size);
-}
-
-int posix_memalign(void** r, size_t a, size_t s) {
-    return doris_posix_memalign(r, a, s);
-}
-
-size_t malloc_usable_size(void* ptr) {
-    return doris_malloc_usable_size(ptr);
-}
-#endif
 }

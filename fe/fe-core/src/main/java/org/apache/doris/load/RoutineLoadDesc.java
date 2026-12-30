@@ -17,40 +17,40 @@
 
 package org.apache.doris.load;
 
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ImportColumnsStmt;
-import org.apache.doris.analysis.ImportWhereStmt;
-import org.apache.doris.analysis.PartitionNames;
+import org.apache.doris.analysis.ImportColumnDesc;
 import org.apache.doris.analysis.Separator;
+import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.load.loadv2.LoadTask;
 
 import com.google.common.base.Strings;
 
+import java.util.List;
+
 public class RoutineLoadDesc {
     private final Separator columnSeparator;
     private final Separator lineDelimiter;
-    private final ImportColumnsStmt columnsInfo;
-    private final ImportWhereStmt precedingFilter;
-    private final ImportWhereStmt wherePredicate;
+    private final List<ImportColumnDesc> columnsInfo;
+    private final Expr precedingFilter;
+    private final Expr filter;
     private final Expr deleteCondition;
     private LoadTask.MergeType mergeType;
     // nullable
-    private final PartitionNames partitionNames;
+    private final PartitionNamesInfo partitionNamesInfo;
     private final String sequenceColName;
 
-    public RoutineLoadDesc(Separator columnSeparator, Separator lineDelimiter, ImportColumnsStmt columnsInfo,
-                           ImportWhereStmt precedingFilter, ImportWhereStmt wherePredicate,
-                           PartitionNames partitionNames, Expr deleteCondition, LoadTask.MergeType mergeType,
+    public RoutineLoadDesc(Separator columnSeparator, Separator lineDelimiter, List<ImportColumnDesc> columnsInfo,
+                           Expr precedingFilter, Expr filter,
+                           PartitionNamesInfo partitionNamesInfo, Expr deleteCondition, LoadTask.MergeType mergeType,
                            String sequenceColName) {
         this.columnSeparator = columnSeparator;
         this.lineDelimiter = lineDelimiter;
         this.columnsInfo = columnsInfo;
         this.precedingFilter = precedingFilter;
-        this.wherePredicate = wherePredicate;
-        this.partitionNames = partitionNames;
+        this.filter = filter;
+        this.partitionNamesInfo = partitionNamesInfo;
         this.deleteCondition = deleteCondition;
         this.mergeType = mergeType;
         this.sequenceColName = sequenceColName;
@@ -64,16 +64,16 @@ public class RoutineLoadDesc {
         return lineDelimiter;
     }
 
-    public ImportColumnsStmt getColumnsInfo() {
+    public List<ImportColumnDesc> getColumnsInfo() {
         return columnsInfo;
     }
 
-    public ImportWhereStmt getPrecedingFilter() {
+    public Expr getPrecedingFilter() {
         return precedingFilter;
     }
 
-    public ImportWhereStmt getWherePredicate() {
-        return wherePredicate;
+    public Expr getFilter() {
+        return filter;
     }
 
     public LoadTask.MergeType getMergeType() {
@@ -81,8 +81,8 @@ public class RoutineLoadDesc {
     }
 
     // nullable
-    public PartitionNames getPartitionNames() {
-        return partitionNames;
+    public PartitionNamesInfo getPartitionNamesInfo() {
+        return partitionNamesInfo;
     }
 
     public Expr getDeleteCondition() {
@@ -97,7 +97,7 @@ public class RoutineLoadDesc {
         return !Strings.isNullOrEmpty(sequenceColName);
     }
 
-    public void analyze(Analyzer analyzer) throws UserException {
+    public void analyze() throws UserException {
         if (mergeType != LoadTask.MergeType.MERGE && deleteCondition != null) {
             throw new AnalysisException("not support DELETE ON clause when merge type is not MERGE.");
         }

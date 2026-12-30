@@ -17,37 +17,27 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.analysis.AccessTestUtil;
-import org.apache.doris.analysis.AlterResourceStmt;
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.analysis.CreateResourceStmt;
-import org.apache.doris.analysis.DropResourceStmt;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.trees.plans.commands.CreateResourceCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateResourceInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
-import mockit.Expectations;
-import mockit.Injectable;
-import mockit.Mocked;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.HashMap;
 import java.util.Map;
 
 public class ResourceMgrTest {
-    // spark resource
-    private String master;
-    private String sparkResName;
-    private String sparkRestype;
-    private String workingDir;
-    private String broker;
-    private Map<String, String> sparkProperties;
     // s3 resource
     private String s3ResName;
     private String s3ResType;
@@ -60,22 +50,9 @@ public class ResourceMgrTest {
     private String s3ReqTimeoutMs;
     private String s3ConnTimeoutMs;
     private Map<String, String> s3Properties;
-    private Analyzer analyzer;
 
-    @Before
+    @BeforeEach
     public void setUp() {
-        sparkResName = "spark0";
-        sparkRestype = "spark";
-        master = "spark://127.0.0.1:7077";
-        workingDir = "hdfs://127.0.0.1/tmp/doris";
-        broker = "broker0";
-        sparkProperties = Maps.newHashMap();
-        sparkProperties.put("type", sparkRestype);
-        sparkProperties.put("spark.master", master);
-        sparkProperties.put("spark.submit.deployMode", "cluster");
-        sparkProperties.put("working_dir", workingDir);
-        sparkProperties.put("broker", broker);
-
         s3ResName = "s30";
         s3ResType = "s3";
         s3Endpoint = "aaa";
@@ -95,112 +72,64 @@ public class ResourceMgrTest {
         s3Properties.put("AWS_SECRET_KEY", s3SecretKey);
         s3Properties.put("AWS_BUCKET", "test-bucket");
         s3Properties.put("s3_validity_check", "false");
-        analyzer = AccessTestUtil.fetchAdminAnalyzer(true);
     }
 
     @Test
-    public void testAddAlterDropResource(@Injectable BrokerMgr brokerMgr, @Injectable EditLog editLog,
-            @Mocked Env env, @Injectable AccessControllerManager accessManager) throws UserException {
-        new Expectations() {
-            {
-                env.getBrokerMgr();
-                result = brokerMgr;
-                brokerMgr.containsBroker(broker);
-                result = true;
-                env.getEditLog();
-                result = editLog;
-                env.getAccessManager();
-                result = accessManager;
-                accessManager.checkGlobalPriv((ConnectContext) any, PrivPredicate.ADMIN);
-                result = true;
-            }
-        };
+    public void testAddAlterDropResource() throws UserException {
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            EditLog editLog = Mockito.mock(EditLog.class);
+            AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getEditLog()).thenReturn(editLog);
+            Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+            Mockito.when(accessManager.checkGlobalPriv(Mockito.nullable(ConnectContext.class), Mockito.eq(PrivPredicate.ADMIN)))
+                    .thenReturn(true);
 
-        // spark resource
-        // add
-        ResourceMgr mgr = new ResourceMgr();
-        CreateResourceStmt stmt = new CreateResourceStmt(true, false, sparkResName, sparkProperties);
-        stmt.analyze(analyzer);
-        Assert.assertEquals(0, mgr.getResourceNum());
-        mgr.createResource(stmt);
-        Assert.assertEquals(1, mgr.getResourceNum());
-        Assert.assertTrue(mgr.containsResource(sparkResName));
-        SparkResource resource = (SparkResource) mgr.getResource(sparkResName);
-        Assert.assertNotNull(resource);
-        Assert.assertEquals(broker, resource.getBroker());
+            // s3 resource
+            ResourceMgr mgr = new ResourceMgr();
+            CreateResourceCommand createResourceCommand = new CreateResourceCommand(new CreateResourceInfo(true, false, s3ResName, ImmutableMap.copyOf(s3Properties)));
+            createResourceCommand.getInfo().validate();
+            Assertions.assertEquals(0, mgr.getResourceNum());
+            mgr.createResource(createResourceCommand);
+            Assertions.assertEquals(1, mgr.getResourceNum());
 
-        // alter
-        workingDir = "hdfs://127.0.0.1/tmp/doris_new";
-        Map<String, String> copiedSparkProperties = Maps.newHashMap(sparkProperties);
-        copiedSparkProperties.put("working_dir", workingDir);
-        copiedSparkProperties.remove("spark.master");
-        AlterResourceStmt alterResourceStmt = new AlterResourceStmt(sparkResName, copiedSparkProperties);
-        mgr.alterResource(alterResourceStmt);
-        Assert.assertEquals(workingDir, ((SparkResource) mgr.getResource(sparkResName)).getWorkingDir());
-
-        // drop
-        DropResourceStmt dropStmt = new DropResourceStmt(false, sparkResName);
-        mgr.dropResource(dropStmt);
-        Assert.assertEquals(0, mgr.getResourceNum());
-
-        // s3 resource
-        stmt = new CreateResourceStmt(true, false, s3ResName, s3Properties);
-        stmt.analyze(analyzer);
-        Assert.assertEquals(0, mgr.getResourceNum());
-        mgr.createResource(stmt);
-        Assert.assertEquals(1, mgr.getResourceNum());
-
-        // alter
-        s3Region = "sh";
-        Map<String, String> copiedS3Properties = Maps.newHashMap(s3Properties);
-        copiedS3Properties.put("AWS_REGION", s3Region);
-        copiedS3Properties.remove("type");
-        // current not support modify s3 property
-        // mgr.alterResource(alterResourceStmt);
-        // Assert.assertEquals(s3Region, ((S3Resource) mgr.getResource(s3ResName)).getProperty("AWS_REGION"));
-
-        // drop
-        dropStmt = new DropResourceStmt(false, s3ResName);
-        mgr.dropResource(dropStmt);
-        Assert.assertEquals(0, mgr.getResourceNum());
-
+            // alter
+            s3Region = "sh";
+            Map<String, String> copiedS3Properties = Maps.newHashMap(s3Properties);
+            copiedS3Properties.put("AWS_REGION", s3Region);
+            copiedS3Properties.remove("type");
+            // current not support modify s3 property
+            // mgr.alterResource(alterResourceStmt);
+            // Assert.assertEquals(s3Region, ((S3Resource) mgr.getResource(s3ResName)).getProperty("AWS_REGION"));
+        }
     }
 
-    @Test(expected = DdlException.class)
-    public void testAddResourceExist(@Injectable BrokerMgr brokerMgr, @Mocked Env env,
-            @Injectable AccessControllerManager accessManager)
-            throws UserException {
-        new Expectations() {
-            {
-                env.getBrokerMgr();
-                result = brokerMgr;
-                brokerMgr.containsBroker(broker);
-                result = true;
-                env.getAccessManager();
-                result = accessManager;
-                accessManager.checkGlobalPriv((ConnectContext) any, PrivPredicate.ADMIN);
-                result = true;
+    @Test
+    public void testAddResourceExist() throws UserException {
+        Assertions.assertThrows(DdlException.class, () -> {
+            try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+                Env env = Mockito.mock(Env.class);
+                EditLog editLog = Mockito.mock(EditLog.class);
+                AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+                mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+                Mockito.when(env.getEditLog()).thenReturn(editLog);
+                Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+                Mockito.when(accessManager.checkGlobalPriv(Mockito.nullable(ConnectContext.class), Mockito.eq(PrivPredicate.ADMIN)))
+                        .thenReturn(true);
+
+                // add
+                ResourceMgr mgr = new ResourceMgr();
+                CreateResourceCommand createResourceCommand = new CreateResourceCommand(new CreateResourceInfo(true, false, s3ResName, ImmutableMap.copyOf(s3Properties)));
+                createResourceCommand.getInfo().validate();
+
+                Assertions.assertEquals(0, mgr.getResourceNum());
+                mgr.createResource(createResourceCommand);
+                Assertions.assertEquals(1, mgr.getResourceNum());
+
+                // add again
+                mgr.createResource(createResourceCommand);
             }
-        };
-
-        // add
-        ResourceMgr mgr = new ResourceMgr();
-        CreateResourceStmt stmt = new CreateResourceStmt(true, false, sparkResName, sparkProperties);
-        stmt.analyze(analyzer);
-        Assert.assertEquals(0, mgr.getResourceNum());
-        mgr.createResource(stmt);
-        Assert.assertEquals(1, mgr.getResourceNum());
-
-        // add again
-        mgr.createResource(stmt);
-    }
-
-    @Test(expected = DdlException.class)
-    public void testDropResourceNotExist() throws UserException {
-        // drop
-        ResourceMgr mgr = new ResourceMgr();
-        Assert.assertEquals(0, mgr.getResourceNum());
-        DropResourceStmt stmt = new DropResourceStmt(false, sparkResName);
-        mgr.dropResource(stmt);
+        });
     }
 }

@@ -19,16 +19,21 @@ package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Varchar type in Nereids.
  */
 public class VarcharType extends CharacterType {
 
+    public static final int MAX_VARCHAR_LENGTH = ScalarType.MAX_VARCHAR_LENGTH;
     public static final VarcharType SYSTEM_DEFAULT = new VarcharType(-1);
+    public static final VarcharType MAX_VARCHAR_TYPE = new VarcharType(MAX_VARCHAR_LENGTH);
 
     public VarcharType(int len) {
         super(len);
@@ -39,9 +44,14 @@ public class VarcharType extends CharacterType {
         return len;
     }
 
+    /**
+     * create varchar type from length.
+     */
     public static VarcharType createVarcharType(int len) {
         if (len == SYSTEM_DEFAULT.len) {
             return SYSTEM_DEFAULT;
+        } else if (len == MAX_VARCHAR_LENGTH) {
+            return MAX_VARCHAR_TYPE;
         }
         return new VarcharType(len);
     }
@@ -51,11 +61,6 @@ public class VarcharType extends CharacterType {
         ScalarType catalogDataType = ScalarType.createVarcharType(len);
         catalogDataType.setByteSize(len);
         return catalogDataType;
-    }
-
-    @Override
-    public boolean acceptsType(DataType other) {
-        return other instanceof VarcharType || other instanceof StringType;
     }
 
     @Override
@@ -71,7 +76,7 @@ public class VarcharType extends CharacterType {
     @Override
     public String toSql() {
         if (len == -1) {
-            return "VARCHAR(*)";
+            return "VARCHAR(" + MAX_VARCHAR_LENGTH + ")";
         }
         return "VARCHAR(" + len + ")";
     }
@@ -82,11 +87,20 @@ public class VarcharType extends CharacterType {
             return false;
         }
         VarcharType that = (VarcharType) o;
-        return len == that.len;
+        return len == that.len || (isWildcardVarchar() && that.isWildcardVarchar());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), len);
+        return Objects.hash(super.hashCode(), len == -1 ? MAX_VARCHAR_LENGTH : len);
+    }
+
+    public boolean isWildcardVarchar() {
+        return len == -1 || len == MAX_VARCHAR_LENGTH;
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new VarcharLiteral("", width()));
     }
 }

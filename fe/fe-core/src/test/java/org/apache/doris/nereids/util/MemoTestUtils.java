@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.util;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.catalog.Env;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -28,7 +27,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
-import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.utframe.UtFrameUtils;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -83,9 +82,13 @@ public class MemoTestUtils {
         PhysicalProperties requestProperties = NereidsPlanner.buildInitRequireProperties();
         CascadesContext cascadesContext = CascadesContext.initContext(
                 statementContext, initPlan, requestProperties);
-        cascadesContext.toMemo();
-        MemoValidator.validateInitState(cascadesContext.getMemo(), initPlan);
+        initMemoAndValidState(cascadesContext);
         return cascadesContext;
+    }
+
+    public static MemoValidator initMemoAndValidState(CascadesContext cascadesContext) {
+        cascadesContext.toMemo();
+        return MemoValidator.validateInitState(cascadesContext.getMemo(), cascadesContext.getRewritePlan());
     }
 
     public static LogicalPlan analyze(String sql) {
@@ -103,14 +106,7 @@ public class MemoTestUtils {
      */
     public static ConnectContext createCtx(UserIdentity user, String host) {
         try {
-            ConnectContext ctx = new ConnectContext();
-            ctx.setCluster(SystemInfoService.DEFAULT_CLUSTER);
-            ctx.setCurrentUserIdentity(user);
-            ctx.setQualifiedUser(user.getQualifiedUser());
-            ctx.setRemoteIP(host);
-            ctx.setEnv(Env.getCurrentEnv());
-            ctx.setThreadLocalInfo();
-            return ctx;
+            return UtFrameUtils.createDefaultCtx(user, host);
         } catch (Throwable t) {
             throw new IllegalStateException("can not create test connect context", t);
         }

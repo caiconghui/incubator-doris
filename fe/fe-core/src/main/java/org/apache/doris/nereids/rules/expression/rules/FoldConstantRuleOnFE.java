@@ -17,9 +17,28 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.catalog.EncryptKey;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.util.DebugUtil;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundVariable;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
+import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
+import org.apache.doris.nereids.rules.expression.ExpressionListenerMatcher;
+import org.apache.doris.nereids.rules.expression.ExpressionMatchingContext;
+import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
+import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.rules.expression.ExpressionTraverseListener;
+import org.apache.doris.nereids.rules.expression.ExpressionTraverseListenerFactory;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -34,55 +53,165 @@ import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
-import org.apache.doris.nereids.trees.expressions.Like;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
+import org.apache.doris.nereids.trees.expressions.TryCast;
+import org.apache.doris.nereids.trees.expressions.Variable;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
-import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ConnectionId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CurrentCatalog;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CurrentUser;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Database;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Date;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.EncryptKeyRef;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.LastQueryId;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Password;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.SessionUser;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.User;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Version;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
-import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
+import org.apache.commons.codec.digest.DigestUtils;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.Predicate;
 
 /**
  * evaluate an expression on fe.
  */
-public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
+public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
+        implements ExpressionPatternRuleFactory, ExpressionTraverseListenerFactory {
 
-    public static final FoldConstantRuleOnFE INSTANCE = new FoldConstantRuleOnFE();
+    public static final FoldConstantRuleOnFE VISITOR_INSTANCE = new FoldConstantRuleOnFE(true);
+    public static final FoldConstantRuleOnFE PATTERN_MATCH_INSTANCE = new FoldConstantRuleOnFE(false);
+    private static final FoldConstantRuleOnFE CONTEXT_FREE_VISITOR_INSTANCE
+            = new FoldConstantRuleOnFE(true, false);
+
+    // record whether current expression is in an aggregate function with distinct,
+    // if is, we will skip to fold constant
+    private static final ListenAggDistinct LISTEN_AGG_DISTINCT = new ListenAggDistinct();
+    private static final CheckWhetherUnderAggDistinct NOT_UNDER_AGG_DISTINCT = new CheckWhetherUnderAggDistinct();
+
+    private final boolean deepRewrite;
+    private final boolean foldContextDependentExpressions;
+
+    public FoldConstantRuleOnFE(boolean deepRewrite) {
+        this(deepRewrite, true);
+    }
+
+    private FoldConstantRuleOnFE(boolean deepRewrite, boolean foldContextDependentExpressions) {
+        this.deepRewrite = deepRewrite;
+        this.foldContextDependentExpressions = foldContextDependentExpressions;
+    }
+
+    public static Expression evaluate(Expression expression, ExpressionRewriteContext expressionRewriteContext) {
+        return VISITOR_INSTANCE.rewrite(expression, expressionRewriteContext);
+    }
+
+    /** Evaluate expressions that do not require a rewrite or connection context. */
+    public static Expression evaluateWithoutContext(Expression expression) {
+        return CONTEXT_FREE_VISITOR_INSTANCE.rewrite(expression, null);
+    }
+
+    @Override
+    public List<ExpressionListenerMatcher<? extends Expression>> buildListeners() {
+        return ImmutableList.of(
+                listenerType(AggregateFunction.class)
+                        .when(AggregateFunction::isDistinct)
+                        .then(LISTEN_AGG_DISTINCT.as()),
+
+                listenerType(AggregateExpression.class)
+                        .when(AggregateExpression::isDistinct)
+                        .then(LISTEN_AGG_DISTINCT.as())
+        );
+    }
+
+    @Override
+    public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
+        return ImmutableList.of(
+                matches(EncryptKeyRef.class, this::visitEncryptKeyRef),
+                matches(EqualTo.class, this::visitEqualTo),
+                matches(GreaterThan.class, this::visitGreaterThan),
+                matches(GreaterThanEqual.class, this::visitGreaterThanEqual),
+                matches(LessThan.class, this::visitLessThan),
+                matches(LessThanEqual.class, this::visitLessThanEqual),
+                matches(NullSafeEqual.class, this::visitNullSafeEqual),
+                matches(Not.class, this::visitNot),
+                matches(Database.class, this::visitDatabase),
+                matches(IvmPlanSignatureFunc.class, this::visitIvmPlanSignatureFunc),
+                matches(CurrentUser.class, this::visitCurrentUser),
+                matches(CurrentCatalog.class, this::visitCurrentCatalog),
+                matches(User.class, this::visitUser),
+                matches(ConnectionId.class, this::visitConnectionId),
+                matches(And.class, this::visitAnd),
+                matches(Or.class, this::visitOr),
+                matches(TryCast.class, this::visitTryCast),
+                matches(Cast.class, this::visitCast),
+                matches(BoundFunction.class, this::visitBoundFunction),
+                matches(BinaryArithmetic.class, this::visitBinaryArithmetic),
+                matches(CaseWhen.class, this::visitCaseWhen),
+                matches(ShortCircuitIf.class, this::visitShortCircuitIf),
+                matches(If.class, this::visitIf),
+                matches(InPredicate.class, this::visitInPredicate),
+                matches(IsNull.class, this::visitIsNull),
+                matches(Password.class, this::visitPassword),
+                matches(Array.class, this::visitArray),
+                matches(Date.class, this::visitDate),
+                matches(Version.class, this::visitVersion),
+                matches(SessionUser.class, this::visitSessionUser),
+                matches(LastQueryId.class, this::visitLastQueryId),
+                matches(Nvl.class, this::visitNvl),
+                matches(NullIf.class, this::visitNullIf),
+                matches(Match.class, this::visitMatch)
+        );
+    }
 
     @Override
     public Expression rewrite(Expression expr, ExpressionRewriteContext ctx) {
@@ -91,7 +220,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         } else if (expr instanceof AggregateExpression && ((AggregateExpression) expr).getFunction().isDistinct()) {
             return expr;
         }
-        return expr.accept(this, ctx);
+        // ATTN: we must return original expr, because OrToIn is implemented with MutableState,
+        //   newExpr will lose these states leading to dead loop by OrToIn -> SimplifyRange -> FoldConstantByFE
+        Expression newExpr = expr.accept(this, ctx);
+        if (newExpr.equals(expr)) {
+            return expr;
+        }
+        return newExpr;
     }
 
     /**
@@ -108,13 +243,69 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
     }
 
     @Override
+    public Expression visitMatch(Match match, ExpressionRewriteContext context) {
+        match = rewriteChildren(match, context);
+        Optional<Expression> checkedExpr = preProcess(match);
+        if (checkedExpr.isPresent()) {
+            return checkedExpr.get();
+        }
+        return super.visitMatch(match, context);
+    }
+
+    @Override
+    public Expression visitUnboundVariable(UnboundVariable unboundVariable, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return unboundVariable;
+        }
+        Variable variable = ExpressionAnalyzer.resolveUnboundVariable(unboundVariable);
+        return variable.getRealExpression();
+    }
+
+    @Override
+    public Expression visitEncryptKeyRef(EncryptKeyRef encryptKeyRef, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return encryptKeyRef;
+        }
+        String dbName = encryptKeyRef.getDbName();
+        ConnectContext connectContext = context.cascadesContext.getConnectContext();
+        if (Strings.isNullOrEmpty(dbName)) {
+            dbName = connectContext.getDatabase();
+        }
+        if ("".equals(dbName)) {
+            throw new AnalysisException("DB " + dbName + "not found");
+        }
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME,
+                        dbName, PrivPredicate.SHOW)) {
+            String message = ErrorCode.ERR_DB_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.SHOW.getPrivs().toString(), dbName);
+            throw new AnalysisException(message);
+        }
+        org.apache.doris.catalog.Database database =
+                Env.getCurrentEnv().getInternalCatalog().getDbNullable(dbName);
+        if (database == null) {
+            throw new AnalysisException("DB " + dbName + "not found");
+        }
+        EncryptKey encryptKey = database.getEncryptKey(encryptKeyRef.getEncryptKeyName());
+        if (encryptKey == null) {
+            throw new AnalysisException("Can not found encryptKey" + encryptKeyRef.getEncryptKeyName());
+        }
+        return new StringLiteral(encryptKey.getKeyString());
+    }
+
+    @Override
     public Expression visitEqualTo(EqualTo equalTo, ExpressionRewriteContext context) {
         equalTo = rewriteChildren(equalTo, context);
         Optional<Expression> checkedExpr = preProcess(equalTo);
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
         }
-        return BooleanLiteral.of(((Literal) equalTo.left()).compareTo((Literal) equalTo.right()) == 0);
+        if (equalTo.left() instanceof ComparableLiteral && equalTo.right() instanceof ComparableLiteral) {
+            return BooleanLiteral.of(((ComparableLiteral) equalTo.left())
+                    .compareTo((ComparableLiteral) equalTo.right()) == 0);
+        } else {
+            return BooleanLiteral.of(equalTo.left().equals(equalTo.right()));
+        }
     }
 
     @Override
@@ -124,7 +315,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
         }
-        return BooleanLiteral.of(((Literal) greaterThan.left()).compareTo((Literal) greaterThan.right()) > 0);
+        return BooleanLiteral.of(((ComparableLiteral) greaterThan.left())
+                .compareTo((ComparableLiteral) greaterThan.right()) > 0);
     }
 
     @Override
@@ -134,8 +326,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
         }
-        return BooleanLiteral.of(((Literal) greaterThanEqual.left())
-                .compareTo((Literal) greaterThanEqual.right()) >= 0);
+        return BooleanLiteral.of(((ComparableLiteral) greaterThanEqual.left())
+                .compareTo((ComparableLiteral) greaterThanEqual.right()) >= 0);
     }
 
     @Override
@@ -145,7 +337,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
         }
-        return BooleanLiteral.of(((Literal) lessThan.left()).compareTo((Literal) lessThan.right()) < 0);
+        return BooleanLiteral.of(((ComparableLiteral) lessThan.left())
+                .compareTo((ComparableLiteral) lessThan.right()) < 0);
     }
 
     @Override
@@ -155,7 +348,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
         }
-        return BooleanLiteral.of(((Literal) lessThanEqual.left()).compareTo((Literal) lessThanEqual.right()) <= 0);
+        return BooleanLiteral.of(((ComparableLiteral) lessThanEqual.left())
+                .compareTo((ComparableLiteral) lessThanEqual.right()) <= 0);
     }
 
     @Override
@@ -170,7 +364,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         if (l.isNullLiteral() && r.isNullLiteral()) {
             return BooleanLiteral.TRUE;
         } else if (!l.isNullLiteral() && !r.isNullLiteral()) {
-            return BooleanLiteral.of(l.compareTo(r) == 0);
+            if (nullSafeEqual.left() instanceof ComparableLiteral
+                    && nullSafeEqual.right() instanceof ComparableLiteral) {
+                return BooleanLiteral.of(((ComparableLiteral) nullSafeEqual.left())
+                        .compareTo((ComparableLiteral) nullSafeEqual.right()) == 0);
+            } else {
+                return BooleanLiteral.of(l.equals(r));
+            }
         } else {
             return BooleanLiteral.FALSE;
         }
@@ -188,30 +388,94 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
 
     @Override
     public Expression visitDatabase(Database database, ExpressionRewriteContext context) {
-        String res = ClusterNamespace.getNameFromFullName(context.cascadesContext.getConnectContext().getDatabase());
+        if (!foldContextDependentExpressions) {
+            return database;
+        }
+        String res = context.cascadesContext.getConnectContext().getDatabase();
         return new VarcharLiteral(res);
     }
 
     @Override
+    public Expression visitIvmPlanSignatureFunc(IvmPlanSignatureFunc func, ExpressionRewriteContext context) {
+        IvmPlanSignatureFunc rewritten = rewriteChildren(func, context);
+        if (!foldContextDependentExpressions) {
+            return rewritten;
+        }
+        StatementContext callerStmtCtx = context.cascadesContext.getStatementContext();
+        if (callerStmtCtx != null) {
+            if (callerStmtCtx.isPrepareStage()) {
+                return rewritten;
+            }
+            callerStmtCtx.getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+        }
+        Expression arg = rewritten.child();
+        if (arg instanceof NullLiteral) {
+            return new NullLiteral(StringType.INSTANCE);
+        }
+        if (!(arg instanceof StringLikeLiteral)) {
+            throw new AnalysisException("ivm_plan_signature requires a constant string argument");
+        }
+        String qualifiedMvName = ((StringLikeLiteral) arg).getStringValue();
+        ConnectContext ctx = context.cascadesContext.getConnectContext();
+        return IvmPlanSignEvaluator.evaluate(ctx, callerStmtCtx, qualifiedMvName)
+                .<Expression>map(StringLiteral::new)
+                .orElseGet(() -> new NullLiteral(StringType.INSTANCE));
+    }
+
+    @Override
     public Expression visitCurrentUser(CurrentUser currentUser, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return currentUser;
+        }
         String res = context.cascadesContext.getConnectContext().getCurrentUserIdentity().toString();
         return new VarcharLiteral(res);
     }
 
     @Override
     public Expression visitCurrentCatalog(CurrentCatalog currentCatalog, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return currentCatalog;
+        }
         String res = context.cascadesContext.getConnectContext().getDefaultCatalog();
         return new VarcharLiteral(res);
     }
 
     @Override
     public Expression visitUser(User user, ExpressionRewriteContext context) {
-        String res = context.cascadesContext.getConnectContext().getUserIdentity().toString();
+        if (!foldContextDependentExpressions) {
+            return user;
+        }
+        String res = context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
+        return new VarcharLiteral(res);
+    }
+
+    @Override
+    public Expression visitSessionUser(SessionUser user, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return user;
+        }
+        String res = context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
+        return new VarcharLiteral(res);
+    }
+
+    @Override
+    public Expression visitLastQueryId(LastQueryId queryId, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return queryId;
+        }
+        String res = "Not Available";
+        TUniqueId id = context.cascadesContext.getConnectContext().getLastQueryId();
+        if (id != null) {
+            res = DebugUtil.printId(id);
+        }
         return new VarcharLiteral(res);
     }
 
     @Override
     public Expression visitConnectionId(ConnectionId connectionId, ExpressionRewriteContext context) {
+        if (!foldContextDependentExpressions) {
+            return connectionId;
+        }
         return new BigIntLiteral(context.cascadesContext.getConnectContext().getConnectionId());
     }
 
@@ -219,15 +483,20 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
     public Expression visitAnd(And and, ExpressionRewriteContext context) {
         List<Expression> nonTrueLiteral = Lists.newArrayList();
         int nullCount = 0;
+        boolean changed = false;
         for (Expression e : and.children()) {
-            e = e.accept(this, context);
-            if (BooleanLiteral.FALSE.equals(e)) {
+            Expression newExpr = deepRewrite ? e.accept(this, context) : e;
+            if (BooleanLiteral.FALSE.equals(newExpr)) {
                 return BooleanLiteral.FALSE;
-            } else if (e instanceof NullLiteral) {
+            } else if (newExpr instanceof NullLiteral) {
                 nullCount++;
-                nonTrueLiteral.add(e);
-            } else if (!BooleanLiteral.TRUE.equals(e)) {
-                nonTrueLiteral.add(e);
+                changed = true;
+                nonTrueLiteral.add(newExpr);
+            } else if (!BooleanLiteral.TRUE.equals(newExpr)) {
+                changed |= !e.equals(newExpr);
+                nonTrueLiteral.add(newExpr);
+            } else {
+                changed = true;
             }
         }
 
@@ -241,18 +510,18 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
                     return nonTrueLiteral.get(0);
                 default:
                     // x and y
-                    return and.withChildren(nonTrueLiteral);
+                    return changed ? and.withChildren(nonTrueLiteral) : and;
             }
-        } else if (nullCount == 1) {
+        } else if (nullCount < and.children().size()) {
             if (nonTrueLiteral.size() == 1) {
-                // null and true
-                return new NullLiteral(BooleanType.INSTANCE);
+                return nonTrueLiteral.get(0);
+            } else {
+                // null and x
+                return and.withChildren(nonTrueLiteral);
             }
-            // null and x
-            return and.withChildren(nonTrueLiteral);
         } else {
-            // null and null
-            return new NullLiteral(BooleanType.INSTANCE);
+            // null and null and null and ...
+            return NullLiteral.BOOLEAN_INSTANCE;
         }
     }
 
@@ -260,15 +529,20 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
     public Expression visitOr(Or or, ExpressionRewriteContext context) {
         List<Expression> nonFalseLiteral = Lists.newArrayList();
         int nullCount = 0;
+        boolean changed = false;
         for (Expression e : or.children()) {
-            e = e.accept(this, context);
-            if (BooleanLiteral.TRUE.equals(e)) {
+            Expression newExpr = deepRewrite ? e.accept(this, context) : e;
+            if (BooleanLiteral.TRUE.equals(newExpr)) {
                 return BooleanLiteral.TRUE;
-            } else if (e instanceof NullLiteral) {
+            } else if (newExpr instanceof NullLiteral) {
                 nullCount++;
-                nonFalseLiteral.add(e);
-            } else if (!BooleanLiteral.FALSE.equals(e)) {
-                nonFalseLiteral.add(e);
+                changed = true;
+                nonFalseLiteral.add(newExpr);
+            } else if (!BooleanLiteral.FALSE.equals(newExpr)) {
+                changed |= !e.equals(newExpr);
+                nonFalseLiteral.add(newExpr);
+            } else {
+                changed = true;
             }
         }
 
@@ -282,24 +556,19 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
                     return nonFalseLiteral.get(0);
                 default:
                     // x or y
-                    return or.withChildren(nonFalseLiteral);
+                    return changed ? or.withChildren(nonFalseLiteral) : or;
             }
-        } else if (nullCount == 1) {
+        } else if (nullCount < nonFalseLiteral.size()) {
             if (nonFalseLiteral.size() == 1) {
                 // null or false
-                return new NullLiteral(BooleanType.INSTANCE);
+                return nonFalseLiteral.get(0);
             }
             // null or x
             return or.withChildren(nonFalseLiteral);
         } else {
             // null or null
-            return new NullLiteral(BooleanType.INSTANCE);
+            return NullLiteral.BOOLEAN_INSTANCE;
         }
-    }
-
-    @Override
-    public Expression visitLike(Like like, ExpressionRewriteContext context) {
-        return like;
     }
 
     @Override
@@ -310,26 +579,63 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
             return checkedExpr.get();
         }
         Expression child = cast.child();
+        DataType dataType = cast.getDataType();
+        boolean strictCast = cast.isStrict() || SessionVariable.enableStrictCast();
+        // Unsupported type pairs must be handled by CheckCast, rather than being folded into a
+        // literal or NULL based on the value-conversion result.
+        if (!CheckCast.check(child.getDataType(), dataType, strictCast)) {
+            return cast;
+        }
         // todo: process other null case
         if (child.isNullLiteral()) {
-            return new NullLiteral(cast.getDataType());
+            return new NullLiteral(dataType);
         }
+        //TODO : use DateTimeChecker to Improve performance.
+        // if (child instanceof StringLikeLiteral && dataType instanceof DateLikeType) {
+        //     String dateStr = ((StringLikeLiteral) child).getStringValue();
+        //     if (!DateTimeChecker.isValidDateTime(dateStr)) {
+        //         return cast;
+        //     }
+        //     try {
+        //         return ((DateLikeType) dataType).fromString(dateStr);
+        //     } catch (Exception t) {
+        //         return cast;
+        //     }
+        // }
         try {
-            Expression castResult = child.checkedCastTo(cast.getDataType());
+            // The NS representation in VARIANT is implemented only by the BE evaluator.
+            if ((child.getDataType().isTimeStampNsType() && dataType.isVariantType())
+                    || (cast.child().getDataType().isStringLikeType() && dataType.isComplexType())) {
+                return cast;
+            }
+            // TODO: support no throw exception in `checkedCastTo` and return Optional<Expression>
+            Expression castResult = ((Literal) child).checkedCastTo(dataType, strictCast);
             if (!Objects.equals(castResult, cast) && !Objects.equals(castResult, child)) {
                 castResult = rewrite(castResult, context);
             }
             return castResult;
+        } catch (CastException c) {
+            if (strictCast) {
+                throw c;
+            } else {
+                return new NullLiteral(dataType);
+            }
         } catch (Throwable t) {
             return cast;
         }
     }
 
     @Override
-    public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
-        if (!boundFunction.foldable()) {
-            return boundFunction;
+    public Expression visitTryCast(TryCast cast, ExpressionRewriteContext context) {
+        try {
+            return visitCast(cast, context);
+        } catch (CastException c) {
+            return new NullLiteral(cast.getDataType());
         }
+    }
+
+    @Override
+    public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
         boundFunction = rewriteChildren(boundFunction, context);
         Optional<Expression> checkedExpr = preProcess(boundFunction);
         if (checkedExpr.isPresent()) {
@@ -350,53 +656,111 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
 
     @Override
     public Expression visitCaseWhen(CaseWhen caseWhen, ExpressionRewriteContext context) {
+        CaseWhen originCaseWhen = caseWhen;
         caseWhen = rewriteChildren(caseWhen, context);
-        Expression newDefault = null;
-        boolean foundNewDefault = false;
-
-        List<WhenClause> whenClauses = new ArrayList<>();
+        final Expression oldDefault = caseWhen.getDefaultValue().orElse(null);
+        Expression newDefault = oldDefault;
+        ImmutableList.Builder<WhenClause> whenClausesBuilder
+                = ImmutableList.builderWithExpectedSize(caseWhen.getWhenClauses().size());
+        Set<Expression> uniqueOperands = Sets.newHashSet();
         for (WhenClause whenClause : caseWhen.getWhenClauses()) {
             Expression whenOperand = whenClause.getOperand();
-
-            if (!(whenOperand.isLiteral())) {
-                whenClauses.add(new WhenClause(whenOperand, whenClause.getResult()));
+            if (!whenOperand.isLiteral() && uniqueOperands.add(whenOperand)) {
+                whenClausesBuilder.add(new WhenClause(whenOperand, whenClause.getResult()));
             } else if (BooleanLiteral.TRUE.equals(whenOperand)) {
-                foundNewDefault = true;
                 newDefault = whenClause.getResult();
                 break;
             }
         }
-
-        Expression defaultResult = caseWhen.getDefaultValue().isPresent()
-                ? rewrite(caseWhen.getDefaultValue().get(), context)
-                : null;
-        if (foundNewDefault) {
-            defaultResult = newDefault;
-        }
-        if (whenClauses.isEmpty()) {
-            return defaultResult == null ? new NullLiteral(caseWhen.getDataType()) : defaultResult;
-        }
-        if (defaultResult == null) {
-            if (caseWhen.getDataType().isNullType()) {
-                // if caseWhen's type is NULL_TYPE, means all possible return values are nulls
-                // it's safe to return null literal here
-                return new NullLiteral();
-            } else {
-                return new CaseWhen(whenClauses);
+        List<WhenClause> newWhenClauses = whenClausesBuilder.build();
+        Expression realTypeCoercionDefault = newDefault != null ? newDefault : new NullLiteral(caseWhen.getDataType());
+        boolean allThenEqualsDefault = true;
+        for (WhenClause whenClause : newWhenClauses) {
+            if (!isSameBranch(whenClause.getResult(), realTypeCoercionDefault)) {
+                allThenEqualsDefault = false;
+                break;
             }
         }
-        return new CaseWhen(whenClauses, defaultResult);
+        if (allThenEqualsDefault) {
+            return realTypeCoercionDefault;
+        }
+        boolean hasNewChildren = newWhenClauses.size() != caseWhen.getWhenClauses().size()
+                || newDefault != oldDefault;
+        if (newWhenClauses.size() == caseWhen.getWhenClauses().size()) {
+            for (int i = 0; i < newWhenClauses.size(); i++) {
+                if (newWhenClauses.get(i) != caseWhen.getWhenClauses().get(i)) {
+                    hasNewChildren = true;
+                    break;
+                }
+            }
+        }
+        if (hasNewChildren) {
+            caseWhen = newDefault == null
+                    ? new CaseWhen(newWhenClauses) : new CaseWhen(newWhenClauses, newDefault);
+        }
+        return TypeCoercionUtils.ensureSameResultType(originCaseWhen, caseWhen, context);
     }
 
     @Override
     public Expression visitIf(If ifExpr, ExpressionRewriteContext context) {
+        If originIf = ifExpr;
         ifExpr = rewriteChildren(ifExpr, context);
-        if (ifExpr.child(0) instanceof NullLiteral || ifExpr.child(0).equals(BooleanLiteral.FALSE)) {
-            return ifExpr.child(2);
-        } else if (ifExpr.child(0).equals(BooleanLiteral.TRUE)) {
-            return ifExpr.child(1);
+        Expression condition = ifExpr.getCondition();
+        Expression typeCoercionTrueValue
+                = TypeCoercionUtils.ensureSameResultType(originIf, ifExpr.getTrueValue(), context);
+        Expression typeCoercionFalseValue
+                = TypeCoercionUtils.ensureSameResultType(originIf, ifExpr.getFalseValue(), context);
+        if (condition.equals(BooleanLiteral.TRUE)) {
+            return typeCoercionTrueValue;
+        } else if (condition.equals(BooleanLiteral.FALSE) || condition.isNullLiteral()) {
+            return typeCoercionFalseValue;
+        } else if (isSameBranch(typeCoercionTrueValue, typeCoercionFalseValue)) {
+            return typeCoercionTrueValue;
         }
-        return ifExpr;
+        return TypeCoercionUtils.ensureSameResultType(originIf, ifExpr, context);
+    }
+
+    // Literal.equals takes NaNs of both signs as equal, but signbit() tells them apart, so branches
+    // holding a NaN literal, also as an element of a complex literal, are not merged into one
+    private static boolean isSameBranch(Expression branch, Expression other) {
+        return branch.equals(other) && !branch.anyMatch(expression -> holdsNaN((Expression) expression));
+    }
+
+    private static boolean holdsNaN(Expression expression) {
+        if (expression instanceof DoubleLiteral) {
+            return ((DoubleLiteral) expression).getValue().isNaN();
+        } else if (expression instanceof FloatLiteral) {
+            return ((FloatLiteral) expression).getValue().isNaN();
+        } else if (expression instanceof ArrayLiteral) {
+            return ((ArrayLiteral) expression).getValue().stream().anyMatch(FoldConstantRuleOnFE::holdsNaN);
+        } else if (expression instanceof StructLiteral) {
+            return ((StructLiteral) expression).getValue().stream().anyMatch(FoldConstantRuleOnFE::holdsNaN);
+        } else if (expression instanceof MapLiteral) {
+            return ((MapLiteral) expression).getValue().entrySet().stream()
+                    .anyMatch(entry -> holdsNaN(entry.getKey()) || holdsNaN(entry.getValue()));
+        }
+        return false;
+    }
+
+    @Override
+    public Expression visitShortCircuitIf(ShortCircuitIf ifExpr, ExpressionRewriteContext context) {
+        Expression condition = ifExpr.getCondition();
+        if (deepRewrite) {
+            condition = condition.accept(this, context);
+        }
+        if (condition.equals(BooleanLiteral.TRUE)) {
+            Expression selected = deepRewrite
+                    ? ifExpr.getTrueValue().accept(this, context) : ifExpr.getTrueValue();
+            return TypeCoercionUtils.ensureSameResultType(ifExpr, selected, context);
+        } else if (condition.equals(BooleanLiteral.FALSE) || condition.isNullLiteral()) {
+            Expression selected = deepRewrite
+                    ? ifExpr.getFalseValue().accept(this, context) : ifExpr.getFalseValue();
+            return TypeCoercionUtils.ensureSameResultType(ifExpr, selected, context);
+        }
+        return condition == ifExpr.getCondition()
+                ? ifExpr
+                : ifExpr.withChildren(ImmutableList.of(
+                        condition, ifExpr.getTrueValue(), ifExpr.getFalseValue()));
     }
 
     @Override
@@ -409,7 +773,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         // now the inPredicate contains literal only.
         Expression value = inPredicate.child(0);
         if (value.isNullLiteral()) {
-            return new NullLiteral(BooleanType.INSTANCE);
+            return NullLiteral.BOOLEAN_INSTANCE;
         }
         boolean isOptionContainsNull = false;
         for (Expression item : inPredicate.getOptions()) {
@@ -420,7 +784,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
             }
         }
         return isOptionContainsNull
-                ? new NullLiteral(BooleanType.INSTANCE)
+                ? NullLiteral.BOOLEAN_INSTANCE
                 : BooleanLiteral.FALSE;
     }
 
@@ -435,13 +799,12 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
     }
 
     @Override
-    public Expression visitTimestampArithmetic(TimestampArithmetic arithmetic, ExpressionRewriteContext context) {
-        arithmetic = rewriteChildren(arithmetic, context);
-        Optional<Expression> checkedExpr = preProcess(arithmetic);
-        if (checkedExpr.isPresent()) {
-            return checkedExpr.get();
-        }
-        return ExpressionEvaluator.INSTANCE.eval(arithmetic);
+    public Expression visitPassword(Password password, ExpressionRewriteContext context) {
+        Preconditions.checkArgument(password.child(0) instanceof StringLikeLiteral,
+                "argument of password must be string literal");
+        String s = ((StringLikeLiteral) password.child()).value;
+        return new StringLiteral("*" + DigestUtils.sha1Hex(
+                DigestUtils.sha1(s.getBytes())).toUpperCase());
     }
 
     @Override
@@ -452,7 +815,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
             return checkedExpr.get();
         }
         List<Literal> arguments = (List) array.getArguments();
-        return new ArrayLiteral(arguments);
+        // we should pass dataType to constructor because arguments maybe empty
+        return new ArrayLiteral(arguments, array.getDataType());
     }
 
     @Override
@@ -482,27 +846,126 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule {
         return new StringLiteral(GlobalVariable.version);
     }
 
-    private <E> E rewriteChildren(Expression expr, ExpressionRewriteContext ctx) {
-        return (E) super.visit(expr, ctx);
+    @Override
+    public Expression visitNvl(Nvl nvl, ExpressionRewriteContext context) {
+        Nvl originNvl = nvl;
+        nvl = rewriteChildren(nvl, context);
+        Expression first = nvl.left();
+        Expression second = nvl.right();
+        Expression result = nvl;
+        if (first.equals(second) || second.isNullLiteral() || (first.isLiteral() && !first.isNullLiteral())) {
+            result = first;
+        } else if (first.isNullLiteral()) {
+            result = second;
+        }
+        return TypeCoercionUtils.ensureSameResultType(originNvl, result, context);
     }
 
-    private boolean allArgsIsAllLiteral(Expression expression) {
-        return ExpressionUtils.isAllLiteral(expression.getArguments());
+    @Override
+    public Expression visitNullIf(NullIf nullIf, ExpressionRewriteContext context) {
+        NullIf originNullIf = nullIf;
+        nullIf = rewriteChildren(nullIf, context);
+        Expression first = nullIf.left();
+        Expression second = nullIf.right();
+        Expression result = nullIf;
+        // if first is null, then first = second will be null
+        if (first.isNullLiteral() || second.isNullLiteral()) {
+            result = first;
+        } else if (first.equals(second)) {
+            // even if first is null, then first = second will be null, then result is first, so the result is also null
+            result = new NullLiteral(originNullIf.getDataType());
+        } else if (first.isLiteral() && second.isLiteral()) {
+            Expression isEqual = visitEqualTo(new EqualTo(first, second), context);
+            if (isEqual.equals(BooleanLiteral.TRUE)) {
+                result = new NullLiteral(originNullIf.getDataType());
+            } else if (isEqual.equals(BooleanLiteral.FALSE) || isEqual.isNullLiteral()) {
+                result = first;
+            }
+        }
+        return TypeCoercionUtils.ensureSameResultType(originNullIf, result, context);
     }
 
-    private boolean argsHasNullLiteral(Expression expression) {
-        return ExpressionUtils.hasNullLiteral(expression.getArguments());
+    private <E extends Expression> E rewriteChildren(E expr, ExpressionRewriteContext context) {
+        if (!deepRewrite) {
+            return expr;
+        }
+        switch (expr.arity()) {
+            case 1: {
+                Expression originChild = expr.child(0);
+                Expression newChild = originChild.accept(this, context);
+                return (originChild != newChild) ? (E) expr.withChildren(ImmutableList.of(newChild)) : expr;
+            }
+            case 2: {
+                Expression originLeft = expr.child(0);
+                Expression newLeft = originLeft.accept(this, context);
+                Expression originRight = expr.child(1);
+                Expression newRight = originRight.accept(this, context);
+                return (originLeft != newLeft || originRight != newRight)
+                        ? (E) expr.withChildren(ImmutableList.of(newLeft, newRight))
+                        : expr;
+            }
+            case 0: {
+                return expr;
+            }
+            default: {
+                boolean hasNewChildren = false;
+                Builder<Expression> newChildren = ImmutableList.builderWithExpectedSize(expr.arity());
+                for (Expression child : expr.children()) {
+                    Expression newChild = child.accept(this, context);
+                    if (newChild != child) {
+                        hasNewChildren = true;
+                    }
+                    newChildren.add(newChild);
+                }
+                return hasNewChildren ? (E) expr.withChildren(newChildren.build()) : expr;
+            }
+        }
     }
 
     private Optional<Expression> preProcess(Expression expression) {
-        if (expression instanceof PropagateNullable && !(expression instanceof NullableAggregateFunction)
-                && argsHasNullLiteral(expression)) {
+        if (!expression.foldable()) {
+            return Optional.of(expression);
+        }
+        if (ExpressionUtils.hasNullLiteral(expression.getArguments())
+                && (expression instanceof PropagateNullLiteral || expression instanceof PropagateNullable)) {
             return Optional.of(new NullLiteral(expression.getDataType()));
         }
-        if (!allArgsIsAllLiteral(expression)) {
+        if (!ExpressionUtils.isAllLiteral(expression.getArguments())) {
             return Optional.of(expression);
         }
         return Optional.empty();
     }
-}
 
+    private static class ListenAggDistinct implements ExpressionTraverseListener<Expression> {
+        @Override
+        public void onEnter(ExpressionMatchingContext<Expression> context) {
+            context.cascadesContext.incrementDistinctAggLevel();
+        }
+
+        @Override
+        public void onExit(ExpressionMatchingContext<Expression> context, Expression rewritten) {
+            context.cascadesContext.decrementDistinctAggLevel();
+        }
+    }
+
+    private static class CheckWhetherUnderAggDistinct implements Predicate<ExpressionMatchingContext<Expression>> {
+        @Override
+        public boolean test(ExpressionMatchingContext<Expression> context) {
+            return context.cascadesContext.getDistinctAggLevel() == 0;
+        }
+
+        public <E extends Expression> Predicate<ExpressionMatchingContext<E>> as() {
+            return (Predicate) this;
+        }
+    }
+
+    private <E extends Expression> ExpressionPatternMatcher<? extends Expression> matches(
+            Class<E> clazz, BiFunction<E, ExpressionRewriteContext, Expression> visitMethod) {
+        return matchesType(clazz)
+                .whenCtx(ctx -> !ctx.cascadesContext.getConnectContext().getSessionVariable()
+                        .isDebugSkipFoldConstant())
+                .whenCtx(NOT_UNDER_AGG_DISTINCT.as())
+                .thenApply(ctx -> visitMethod.apply(ctx.expr, ctx.rewriteContext))
+                .toRule(ExpressionRuleType.FOLD_CONSTANT_ON_FE);
+    }
+}

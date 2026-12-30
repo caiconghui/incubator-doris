@@ -25,11 +25,11 @@
 
 #include "common/object_pool.h"
 #include "common/status.h"
+#include "core/data_type/data_type.h"
+#include "core/data_type_serde/data_type_serde.h"
+#include "exprs/aggregate/aggregate_function.h"
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/runtime_state.h"
-#include "runtime/types.h"
-#include "vec/aggregate_functions/aggregate_function.h"
-#include "vec/data_types/data_type.h"
 
 namespace doris {
 
@@ -44,6 +44,7 @@ class FoldConstantExecutor {
 public:
     // fold constant vexpr
     Status fold_constant_vexpr(const TFoldConstantParams& params, PConstantExprResult* response);
+    std::string query_id_string() { return print_id(_query_id); }
 
 private:
     // init runtime_state and mem_tracker
@@ -52,12 +53,12 @@ private:
     template <typename Context>
     Status _prepare_and_open(Context* ctx);
 
-    std::string _get_result(void* src, size_t size, const TypeDescriptor& type,
-                            const vectorized::ColumnPtr column_ptr,
-                            const vectorized::DataTypePtr column_type);
+    Status _get_result(void* src, size_t size, const DataTypePtr& type, ColumnPtr column_ptr,
+                       DataTypePtr column_type, std::string& result,
+                       const DataTypeSerDe::FormatOptions& options);
 
     std::unique_ptr<RuntimeState> _runtime_state;
-    std::unique_ptr<MemTracker> _mem_tracker;
+    std::shared_ptr<MemTrackerLimiter> _mem_tracker;
     RuntimeProfile* _runtime_profile = nullptr;
     ObjectPool _pool;
     TUniqueId _query_id;

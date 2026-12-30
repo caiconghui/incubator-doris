@@ -22,8 +22,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.ResultSetMetaData;
-import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TDisk;
@@ -33,15 +31,13 @@ import org.apache.doris.utframe.UtFrameUtils;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import mockit.Expectations;
-import mockit.Mocked;
-import org.hamcrest.MatcherAssert;
-import org.hamcrest.core.StringContains;
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Ignore;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
@@ -63,7 +59,7 @@ public class AutoBucketUtilsTest {
     private static void createClusterWithBackends(int beNum, int diskNum, long diskCapacity) throws Exception {
         UtFrameUtils.createDorisClusterWithMultiTag(runningDir, beNum);
         // must set disk info, or the tablet scheduler won't work
-        backends = Env.getCurrentSystemInfo().getAllBackends();
+        backends = Env.getCurrentSystemInfo().getAllBackendsByAllCluster().values().asList();
         for (Backend be : backends) {
             setDiskInfos(diskNum, diskCapacity, be);
         }
@@ -100,48 +96,33 @@ public class AutoBucketUtilsTest {
         be.updateDisks(backendDisks);
     }
 
-    private void expectations(Env env, EditLog editLog, SystemInfoService systemInfoService,
-            ImmutableMap<Long, Backend> backends) {
-        new Expectations() {
-            {
-                Env.getServingEnv();
-                minTimes = 0;
-                result = env;
+    private void expectations(MockedStatic<Env> mockedEnv, Env env, EditLog editLog,
+            SystemInfoService systemInfoService, ImmutableMap<Long, Backend> backends) throws Exception {
+        mockedEnv.when(Env::getServingEnv).thenReturn(env);
+        mockedEnv.when(Env::getCurrentSystemInfo).thenReturn(systemInfoService);
+        mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
-                Env.getCurrentSystemInfo();
-                minTimes = 0;
-                result = systemInfoService;
-
-                systemInfoService.getAllBackendsMap();
-                minTimes = 0;
-                result = backends;
-
-                Env.getCurrentEnv();
-                minTimes = 0;
-                result = env;
-
-                env.getEditLog();
-                minTimes = 0;
-                result = editLog;
-
-                editLog.logBackendStateChange((Backend) any);
-                minTimes = 0;
-            }
-        };
+        Mockito.doReturn(backends).when(systemInfoService).getAllBackendsByAllCluster();
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
     }
 
-    @Before
+    @BeforeEach
     public void setUp() throws Exception {
         FeConstants.runningUnitTest = true;
-        FeConstants.tablet_checker_interval_ms = 1000;
         FeConstants.default_scheduler_interval_millisecond = 100;
+        Config.tablet_checker_interval_ms = 1000;
         Config.tablet_repair_delay_factor_second = 1;
         connectContext = UtFrameUtils.createDefaultCtx();
+        Config.autobucket_partition_size_per_bucket_gb = 1;
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
-        Env.getCurrentEnv().clear();
+        try {
+            Env.getCurrentEnv().clear();
+        } catch (Exception e) {
+            // ignore when env is not mocked
+        }
         UtFrameUtils.cleanDorisFeDir(runningDirBase);
     }
 
@@ -169,145 +150,153 @@ public class AutoBucketUtilsTest {
                 + ")";
     }
 
-    private void createTable(String sql) throws Exception {
-        // create database first
-        UtFrameUtils.createDatabase(connectContext, databaseName);
-        UtFrameUtils.createTable(connectContext, sql);
-    }
-
-    private void createTableBySize(String estimatePartitionSize) throws Exception {
-        createTable(genCreateTableSql(estimatePartitionSize));
-    }
-
-    private int getPartitionBucketNum(String tableName) throws Exception {
-        ShowResultSet result = UtFrameUtils.showPartitionsByName(connectContext, tableName);
-        ResultSetMetaData metaData = result.getMetaData();
-
-        for (int i = 0; i < metaData.getColumnCount(); ++i) {
-            if (metaData.getColumn(i).getName().equalsIgnoreCase("buckets")) {
-                return Integer.valueOf(result.getResultRows().get(0).get(i));
-            }
-        }
-
-        throw new Exception("No buckets column in show partitions result");
-    }
-
-    // also has checked create table && show partitions
-    @Test
-    public void testWithoutEstimatePartitionSize() throws Exception {
-        String tableName = genTableName("");
-        String sql = "CREATE TABLE IF NOT EXISTS " + tableName + "\n"
-                + "(\n"
-                + "`user_id` LARGEINT NOT NULL\n"
-                + ")\n"
-                + "DISTRIBUTED BY HASH(`user_id`) BUCKETS AUTO\n"
-                + "PROPERTIES (\n"
-                + "\"replication_num\" = \"1\"\n"
-                + ")";
-
-        createClusterWithBackends(1, 1, 2000000000);
-
-        createTable(sql);
-        ShowResultSet showCreateTableResult = UtFrameUtils.showCreateTableByName(connectContext, tableName);
-        String showCreateTableResultSql = showCreateTableResult.getResultRows().get(0).get(1);
-        MatcherAssert.assertThat(showCreateTableResultSql,
-                StringContains.containsString("DISTRIBUTED BY HASH(`user_id`) BUCKETS AUTO\n"));
-        int bucketNum = getPartitionBucketNum(tableName);
-        Assert.assertEquals(FeConstants.default_bucket_num, bucketNum);
-    }
-
     // Some of these tests will report
     // java.lang.IllegalArgumentException: Value of type org.apache.doris.catalog.
     // Env incompatible with return type com.google.common.collect.
-    // ImmutableMap of org.apache.doris.system.SystemInfoService#getBackendsInCluster(String)
+    // ImmutableMap of org.apache.doris.system.SystemInfoService#getAllBackendsByAllCluster(String)
     // Occasional failure, so ignore these tests
-    @Ignore
+    // It works on Mac and development machine, but it reports an error on CI pipeline. I don't know what it is,
+    // so @Ignore
+
+    @Disabled
     @Test
-    public void test100MB(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test100MB() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = AutoBucketUtils.SIZE_100MB;
         ImmutableMap<Long, Backend> backends = createBackends(10, 3, 2000000000);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(1, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(1, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test500MB(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test500MB() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = 5 * AutoBucketUtils.SIZE_100MB;
         ImmutableMap<Long, Backend> backends = createBackends(10, 3, 2000000000);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(1, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(1, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test1G(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test1G() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = AutoBucketUtils.SIZE_1GB;
         ImmutableMap<Long, Backend> backends = createBackends(3, 2, 500 * AutoBucketUtils.SIZE_1GB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(2, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(2, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test100G(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test100G() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = 100 * AutoBucketUtils.SIZE_1GB;
         ImmutableMap<Long, Backend> backends = createBackends(3, 2, 500 * AutoBucketUtils.SIZE_1GB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(20, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(20, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test500G_0(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test500G_0() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = 500 * AutoBucketUtils.SIZE_1GB;
         ImmutableMap<Long, Backend> backends = createBackends(3, 1, AutoBucketUtils.SIZE_1TB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(63, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(63, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test500G_1(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test500G_1() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = 500 * AutoBucketUtils.SIZE_1GB;
         ImmutableMap<Long, Backend> backends = createBackends(10, 3, 2 * AutoBucketUtils.SIZE_1TB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(100, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(100, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test500G_2(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test500G_2() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = 500 * AutoBucketUtils.SIZE_1GB;
         ImmutableMap<Long, Backend> backends = createBackends(1, 1, 100 * AutoBucketUtils.SIZE_1TB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(100, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(100, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test1T_0(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test1T_0() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = AutoBucketUtils.SIZE_1TB;
         ImmutableMap<Long, Backend> backends = createBackends(10, 3, 2 * AutoBucketUtils.SIZE_1TB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(128, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(128, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 
-    @Ignore
+    @Disabled
     @Test
-    public void test1T_1(@Mocked Env env, @Mocked EditLog editLog, @Mocked SystemInfoService systemInfoService)
-            throws Exception {
+    public void test1T_1() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
         long estimatePartitionSize = AutoBucketUtils.SIZE_1TB;
         ImmutableMap<Long, Backend> backends = createBackends(200, 7, 4 * AutoBucketUtils.SIZE_1TB);
-        expectations(env, editLog, systemInfoService, backends);
-        Assert.assertEquals(200, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(128, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
+    }
+
+    @Disabled
+    @Test
+    public void test1T_1_In_Cloud() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        SystemInfoService systemInfoService = Mockito.mock(SystemInfoService.class);
+        Config.autobucket_partition_size_per_bucket_gb = 5;
+        Config.cloud_unique_id = "cloud_mode";
+        long estimatePartitionSize = AutoBucketUtils.SIZE_1TB;
+        ImmutableMap<Long, Backend> backends = createBackends(10, 7, 4 * AutoBucketUtils.SIZE_1TB);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            expectations(mockedEnv, env, editLog, systemInfoService, backends);
+            Assertions.assertEquals(41, AutoBucketUtils.getBucketsNum(estimatePartitionSize));
+        }
     }
 }

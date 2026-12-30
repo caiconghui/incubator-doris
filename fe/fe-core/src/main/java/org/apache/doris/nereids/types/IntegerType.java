@@ -18,8 +18,12 @@
 package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.types.coercion.Int32OrLessType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
+
+import java.util.Optional;
 
 /**
  * Integer data type in Nereids.
@@ -27,6 +31,7 @@ import org.apache.doris.nereids.types.coercion.IntegralType;
 public class IntegerType extends IntegralType implements Int32OrLessType {
     public static final IntegerType INSTANCE = new IntegerType();
 
+    public static final int RANGE = 10; // The maximum number of digits that Integer can represent.
     private static final int WIDTH = 4;
 
     private IntegerType() {
@@ -60,5 +65,15 @@ public class IntegerType extends IntegralType implements Int32OrLessType {
     @Override
     public int width() {
         return WIDTH;
+    }
+
+    @Override
+    public int range() {
+        return RANGE;
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new IntegerLiteral(0));
     }
 }

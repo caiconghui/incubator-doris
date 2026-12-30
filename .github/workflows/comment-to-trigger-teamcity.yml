@@ -1,0 +1,88 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Comment to trigger teamcity
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  pull-requests: write
+  id-token: write
+
+jobs:
+  submit-comment:
+
+    # Keep this server-side filter aligned with the commands accepted by the Hong Kong FC.
+    # A generic "run" match also catches performance reports such as "Total hot run time".
+    if: >-
+      ${{
+        github.event.issue.pull_request &&
+        !startsWith(github.event.comment.body, '/review') &&
+        (
+          contains(github.event.comment.body, 'run buildall') ||
+          contains(github.event.comment.body, 'run compile') ||
+          contains(github.event.comment.body, 'run beut') ||
+          contains(github.event.comment.body, 'run feut') ||
+          contains(github.event.comment.body, 'run cloudut') ||
+          contains(github.event.comment.body, 'run p0') ||
+          contains(github.event.comment.body, 'run external') ||
+          contains(github.event.comment.body, 'run cloud_p0') ||
+          contains(github.event.comment.body, 'run vault_p0') ||
+          contains(github.event.comment.body, 'run nonconcurrent') ||
+          contains(github.event.comment.body, 'run performance') ||
+          contains(github.event.comment.body, 'skip buildall')
+        )
+      }}
+
+    runs-on: ubuntu-slim
+    steps:
+      - name: Submit comment to community CI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint='https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/trigger'
+          payload=$(jq -ce '{pr: .issue.number, comment_id: .comment.id, updated_at: .comment.updated_at}' "$GITHUB_EVENT_PATH")
+          response="$RUNNER_TEMP/ci-receipt.json"
+          token=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+            curl -qfsS --proto '=https' --max-time 20 -H @- --get \
+              --data-urlencode 'audience=urn:apache:doris:ci:comment-trigger' "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+            jq -er '.value | select(type == "string" and length > 0)')
+          echo "::add-mask::$token"
+          code=$(printf 'Authorization: Bearer %s\n' "$token" |
+            curl -qsS --proto '=https' --max-time 300 --header @- -H 'Content-Type: application/json' \
+              --data-binary "$payload" --output "$response" --write-out '%{http_code}' "$endpoint")
+          if [[ "$code" != 200 ]]; then
+            echo "Community CI returned HTTP $code" >&2
+            jq -c '{error,lane,head,upstream_status,request_key,completed,failures}' "$response" >&2
+            if [[ "$code" == 403 ]] && jq -e '.error == "sensitive_pipeline_change"' "$response" >/dev/null; then
+              pr=$(jq -er '.pr' <<< "$payload")
+              gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body='This PR changes CI pipeline scripts. A committer can review those changes and use `run buildall` to authorize the build.' >/dev/null
+            fi
+            exit 1
+          fi
+          jq -e '
+            (.head | strings | test("^[0-9a-f]{40}$")) and
+            (.build_ids | type == "object" and all(.[]; type == "array" and length == 1 and
+              (.[0] | type == "number" and floor == . and . > 0))) and
+            (.skip | type == "array" and all(.[]; type == "string")) and
+            ((.build_ids | length) + (.skip | length) > 0)
+          ' "$response" >/dev/null
+          jq -c '{head,build_ids,skip}' "$response" >> "$GITHUB_STEP_SUMMARY"

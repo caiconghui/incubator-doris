@@ -87,12 +87,65 @@ suite("test_query_sys_tables", "query,p0") {
 
     // test files
     // have no impl
+    qt_desc_files """desc `information_schema`.`files` """
+    order_qt_query_files """ select * from `information_schema`.`files` """
+
+    //test information_schema.statistics
+    // Scoped to the databases this suite creates: these tables now report the keys of every
+    // table the user can see, so an unfiltered select would depend on the whole cluster.
+    qt_desc_statistics """desc `information_schema`.`statistics` """
+    order_qt_query_statistics """ select TABLE_SCHEMA, TABLE_NAME, NON_UNIQUE, INDEX_NAME, SEQ_IN_INDEX,
+            COLUMN_NAME, COLLATION, SUB_PART, PACKED, NULLABLE, INDEX_TYPE, IS_VISIBLE, EXPRESSION
+            from `information_schema`.`statistics`
+            where TABLE_SCHEMA in ('${dbName1}', '${dbName2}', '${dbName3}') """
+
+    //test information_schema.table_constraints
+    qt_desc_statistics """desc `information_schema`.`table_constraints` """
+    order_qt_query_table_constraints """ select * from `information_schema`.`table_constraints`
+            where TABLE_SCHEMA in ('${dbName1}', '${dbName2}', '${dbName3}') """
+
+    //test information_schema.key_column_usage
+    qt_desc_key_column_usage """desc `information_schema`.`key_column_usage` """
+    order_qt_query_key_column_usage """ select * from `information_schema`.`key_column_usage`
+            where TABLE_SCHEMA in ('${dbName1}', '${dbName2}', '${dbName3}') """
+
+
+    // test schema_privileges
+    sql """  DROP USER if exists 'cyw'; """   
+    qt_desc_schema_privileges """desc `information_schema`.`schema_privileges` """
+    order_qt_schema_privileges1 """  select * from information_schema.schema_privileges where GRANTEE = "'root'@'%'" ; """    
+    sql """  CREATE USER 'cyw'; """
+    order_qt_schema_privileges2 """  select * from information_schema.schema_privileges where GRANTEE = "'cyw'@'%'" ;  """  
+    sql """  DROP USER 'cyw'; """
+    order_qt_schema_privileges3 """  select * from information_schema.schema_privileges where GRANTEE = "'cyw'@'%'" ;  """  
+
+    
+    // test table_privileges
+    sql """  DROP USER if exists 'cywtable'; """   
+    qt_desc_table_privileges """desc `information_schema`.`table_privileges` """
+    order_qt_table_privileges """  select * from information_schema.table_privileges where GRANTEE = "'cywtable'@'%'" ;  """  
+    sql """  CREATE USER 'cywtable'; """
+    sql """ CREATE DATABASE IF NOT EXISTS table_privileges_demo  """
+    sql """ create table IF NOT EXISTS table_privileges_demo.test_table_privileges( 
+            a int , 
+            b boolean , 
+            c string ) 
+        DISTRIBUTED BY HASH(`a`) BUCKETS 1 
+        PROPERTIES (
+            "replication_num" = "1",
+            "disable_auto_compaction" = "true"
+        );"""
+    
+    sql """ GRANT SELECT_PRIV,ALTER_PRIV,LOAD_PRIV ON table_privileges_demo.test_table_privileges  TO 'cywtable'@'%'; """
+    order_qt_table_privileges2  """  select * from information_schema.table_privileges where GRANTEE = "'cywtable'@'%'" order by PRIVILEGE_TYPE ; """
+    sql """ REVOKE SELECT_PRIV ON table_privileges_demo.test_table_privileges FROM 'cywtable'@'%'; """ 
+    order_qt_table_privileges3  """  select * from information_schema.table_privileges where GRANTEE = "'cywtable'@'%'" order by PRIVILEGE_TYPE ; """
+
 
     // test partitions
-    // have no impl
-
-    // test rowsets
-    // have no tablet system table, add this later 
+    // have  impl now, partition based on time and date so not doing data validation.
+    // data validation taken care in another regression test.
+    qt_desc_partitions """ desc `information_schema`.`partitions` """ 
 
     // test schemata
     // create test dbs
@@ -108,13 +161,13 @@ suite("test_query_sys_tables", "query,p0") {
 
     // test tables
     // create test dbs
-    sql("CREATE DATABASE IF NOT EXISTS ${dbName1}")
-    sql("CREATE DATABASE IF NOT EXISTS ${dbName2}")
-    sql("CREATE DATABASE IF NOT EXISTS ${dbName3}")
+    sql("DROP DATABASE IF EXISTS ${dbName1}")
+    sql("DROP DATABASE IF EXISTS ${dbName2}")
+    sql("DROP DATABASE IF EXISTS ${dbName3}")
     // create test tbs
-    sql("CREATE DATABASE IF NOT EXISTS ${dbName1}")
-    sql("CREATE DATABASE IF NOT EXISTS ${dbName2}")
-    sql("CREATE DATABASE IF NOT EXISTS ${dbName3}")
+    sql("CREATE DATABASE ${dbName1}")
+    sql("CREATE DATABASE ${dbName2}")
+    sql("CREATE DATABASE ${dbName3}")
     // create test tbs
     sql("use ${dbName1}")
     sql """
@@ -175,16 +228,16 @@ suite("test_query_sys_tables", "query,p0") {
 
     // test user_privileges
     try {
-        sql("CREATE USER 'test_sys_tables'")
+        sql("CREATE USER 'original_test_sys_tables'")
     } catch (Exception e) {
         assertTrue(e.getMessage().contains("already exist"), e.getMessage())
     }
-    sql("GRANT SELECT_PRIV ON *.*.* TO 'test_sys_tables'")
+    sql("GRANT SELECT_PRIV ON *.*.* TO 'original_test_sys_tables'")
     sql("use information_schema")
     qt_user_privileges """
-        select GRANTEE, PRIVILEGE_TYPE, IS_GRANTABLE from user_privileges where GRANTEE regexp '^\\'test'
+        select GRANTEE, PRIVILEGE_TYPE, IS_GRANTABLE from user_privileges where GRANTEE regexp '^\\'original_test_sys_tables'
     """
-    sql("DROP USER 'test_sys_tables'")
+    sql("DROP USER 'original_test_sys_tables'")
 
     // test views
     sql("use ${dbName1}")
@@ -193,6 +246,7 @@ suite("test_query_sys_tables", "query,p0") {
         AS
         SELECT ccc as a FROM ${tbName1}
     """
+
     sql("use information_schema")
     qt_views("select TABLE_NAME, VIEW_DEFINITION from views where TABLE_SCHEMA = '${dbName1}'")
 
@@ -203,7 +257,28 @@ suite("test_query_sys_tables", "query,p0") {
     qt_sql "select * from events"
     qt_sql "select * from routines"
     qt_sql "select * from referential_constraints"
-    qt_sql "select * from key_column_usage"
+    // key_column_usage is implemented now, so an unscoped select returns the keys of the
+    // internal schema tables and the baseline would churn every time those change. The
+    // scoped assertion earlier in this suite covers it.
     qt_sql "select * from triggers"
     qt_sql "select * from parameters"
+    qt_sql "select * from profiling"
+
+    // test systable is queryable
+    String[][] systabs = sql "USE information_schema;show tables"
+    System.out.println(systabs)
+    for (String[] tab : systabs) {
+        if (tab[0].contains("encryption_keys") || tab[0].contains("cluster_snapshot")) {
+            continue
+        }
+        // TSO status is queryable only when the changelog feature is enabled.
+        if (tab[0] == "tso_status" && getFeConfig("experimental_enable_feature_changelog") == "false") {
+            test {
+                sql "select * from ${tab[0]} limit 10"
+                exception "TSO feature is disabled"
+            }
+        } else {
+            sql "select * from ${tab[0]} limit 10"
+        }
+    }
 }

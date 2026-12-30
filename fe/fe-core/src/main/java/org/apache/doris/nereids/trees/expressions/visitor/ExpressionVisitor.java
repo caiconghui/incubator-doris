@@ -26,7 +26,8 @@ import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
-import org.apache.doris.nereids.trees.expressions.AssertNumRowsElement;
+import org.apache.doris.nereids.trees.expressions.Any;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.Between;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.BinaryOperator;
@@ -39,6 +40,9 @@ import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.CompoundPredicate;
+import org.apache.doris.nereids.trees.expressions.Default;
+import org.apache.doris.nereids.trees.expressions.DefaultValueSlot;
+import org.apache.doris.nereids.trees.expressions.DereferenceExpression;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Exists;
@@ -48,15 +52,19 @@ import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
+import org.apache.doris.nereids.trees.expressions.IsFalse;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.IsTrue;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
-import org.apache.doris.nereids.trees.expressions.ListQuery;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.MatchAll;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.MatchPhrase;
+import org.apache.doris.nereids.trees.expressions.MatchPhraseEdge;
+import org.apache.doris.nereids.trees.expressions.MatchPhrasePrefix;
+import org.apache.doris.nereids.trees.expressions.MatchRegexp;
 import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -64,18 +72,20 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
+import org.apache.doris.nereids.trees.expressions.Placeholder;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
+import org.apache.doris.nereids.trees.expressions.SearchExpression;
+import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
-import org.apache.doris.nereids.trees.expressions.TVFProperties;
-import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.UnaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.UnaryOperator;
 import org.apache.doris.nereids.trees.expressions.Variable;
 import org.apache.doris.nereids.trees.expressions.VariableDesc;
-import org.apache.doris.nereids.trees.expressions.VirtualSlotReference;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.WindowFrame;
@@ -83,7 +93,9 @@ import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.functions.window.WindowFunction;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
@@ -98,14 +110,23 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IPv4Literal;
+import org.apache.doris.nereids.trees.expressions.literal.IPv6Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Interval;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.UuidLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 
 /**
@@ -123,9 +144,17 @@ public abstract class ExpressionVisitor<R, C>
         return visitBoundFunction(aggregateFunction, context);
     }
 
+    public R visitLambda(Lambda lambda, C context) {
+        return visit(lambda, context);
+    }
+
     @Override
     public R visitScalarFunction(ScalarFunction scalarFunction, C context) {
         return visitBoundFunction(scalarFunction, context);
+    }
+
+    public R visitSearchExpression(SearchExpression searchExpression, C context) {
+        return visit(searchExpression, context);
     }
 
     @Override
@@ -147,8 +176,16 @@ public abstract class ExpressionVisitor<R, C>
         return visit(boundFunction, context);
     }
 
+    public R visitShortCircuitIf(ShortCircuitIf shortCircuitIf, C context) {
+        return visitIf(shortCircuitIf, context);
+    }
+
     public R visitAggregateExpression(AggregateExpression aggregateExpression, C context) {
         return visit(aggregateExpression, context);
+    }
+
+    public R visitSessionVarGuardExpr(SessionVarGuardExpr sessionVarGuardExpr, C context) {
+        return visit(sessionVarGuardExpr, context);
     }
 
     public R visitAlias(Alias alias, C context) {
@@ -211,6 +248,18 @@ public abstract class ExpressionVisitor<R, C>
         return visitSlot(slotReference, context);
     }
 
+    public R visitDefault(Default defaultExpr, C context) {
+        return visit(defaultExpr, context);
+    }
+
+    public R visitDefaultValue(DefaultValueSlot defaultValueSlot, C context) {
+        return visitSlot(defaultValueSlot, context);
+    }
+
+    public R visitArrayItemSlot(ArrayItemReference.ArrayItemSlot arrayItemSlot, C context) {
+        return visitSlotReference(arrayItemSlot, context);
+    }
+
     public R visitMarkJoinReference(MarkJoinSlotReference markJoinSlotReference, C context) {
         return visitSlotReference(markJoinSlotReference, context);
     }
@@ -233,6 +282,10 @@ public abstract class ExpressionVisitor<R, C>
 
     public R visitVarcharLiteral(VarcharLiteral varcharLiteral, C context) {
         return visitLiteral(varcharLiteral, context);
+    }
+
+    public R visitVarBinaryLiteral(VarBinaryLiteral varBinaryLiteral, C context) {
+        return visitLiteral(varBinaryLiteral, context);
     }
 
     public R visitStringLiteral(StringLiteral stringLiteral, C context) {
@@ -291,8 +344,40 @@ public abstract class ExpressionVisitor<R, C>
         return visitLiteral(dateTimeV2Literal, context);
     }
 
+    public R visitTimeStampNsLiteral(TimeStampNsLiteral timeStampNsLiteral, C context) {
+        return visitLiteral(timeStampNsLiteral, context);
+    }
+
+    public R visitTimestampTzLiteral(TimestampTzLiteral timestampTzLiteral, C context) {
+        return visitLiteral(timestampTzLiteral, context);
+    }
+
+    public R visitIPv4Literal(IPv4Literal ipv4Literal, C context) {
+        return visitLiteral(ipv4Literal, context);
+    }
+
+    public R visitIPv6Literal(IPv6Literal ipv6Literal, C context) {
+        return visitLiteral(ipv6Literal, context);
+    }
+
+    public R visitUuidLiteral(UuidLiteral uuidLiteral, C context) {
+        return visitLiteral(uuidLiteral, context);
+    }
+
     public R visitArrayLiteral(ArrayLiteral arrayLiteral, C context) {
         return visitLiteral(arrayLiteral, context);
+    }
+
+    public R visitMapLiteral(MapLiteral mapLiteral, C context) {
+        return visitLiteral(mapLiteral, context);
+    }
+
+    public R visitTimeV2Literal(TimeV2Literal timev2Literal, C context) {
+        return visitLiteral(timev2Literal, context);
+    }
+
+    public R visitStructLiteral(StructLiteral structLiteral, C context) {
+        return visitLiteral(structLiteral, context);
     }
 
     public R visitBetween(Between between, C context) {
@@ -300,7 +385,7 @@ public abstract class ExpressionVisitor<R, C>
     }
 
     public R visitCompoundPredicate(CompoundPredicate compoundPredicate, C context) {
-        return visitBinaryOperator(compoundPredicate, context);
+        return visit(compoundPredicate, context);
     }
 
     public R visitAnd(And and, C context) {
@@ -313,6 +398,11 @@ public abstract class ExpressionVisitor<R, C>
 
     public R visitCast(Cast cast, C context) {
         return visit(cast, context);
+    }
+
+    // By default, use visitCast for TryCast.
+    public R visitTryCast(TryCast tryCast, C context) {
+        return visitCast(tryCast, context);
     }
 
     public R visitUnaryArithmetic(UnaryArithmetic unaryArithmetic, C context) {
@@ -375,6 +465,14 @@ public abstract class ExpressionVisitor<R, C>
         return visit(isNull, context);
     }
 
+    public R visitIsTrue(IsTrue isTrue, C context) {
+        return visit(isTrue, context);
+    }
+
+    public R visitIsFalse(IsFalse isFalse, C context) {
+        return visit(isFalse, context);
+    }
+
     public R visitInSubquery(InSubquery in, C context) {
         return visitSubqueryExpr(in, context);
     }
@@ -387,36 +485,24 @@ public abstract class ExpressionVisitor<R, C>
         return visit(subqueryExpr, context);
     }
 
-    public R visitTimestampArithmetic(TimestampArithmetic arithmetic, C context) {
-        return visit(arithmetic, context);
-    }
-
     public R visitScalarSubquery(ScalarSubquery scalar, C context) {
         return visitSubqueryExpr(scalar, context);
-    }
-
-    public R visitListQuery(ListQuery listQuery, C context) {
-        return visitSubqueryExpr(listQuery, context);
-    }
-
-    public R visitAssertNumRowsElement(AssertNumRowsElement assertNumRowsElement, C context) {
-        return visit(assertNumRowsElement, context);
     }
 
     public R visitGroupingScalarFunction(GroupingScalarFunction groupingScalarFunction, C context) {
         return visit(groupingScalarFunction, context);
     }
 
-    public R visitVirtualReference(VirtualSlotReference virtualSlotReference, C context) {
-        return visit(virtualSlotReference, context);
+    public R visitArrayItemReference(ArrayItemReference arrayItemReference, C context) {
+        return visit(arrayItemReference, context);
     }
 
     public R visitVariableDesc(VariableDesc variableDesc, C context) {
         return visit(variableDesc, context);
     }
 
-    public R visitTVFProperties(TVFProperties tvfProperties, C context) {
-        return visit(tvfProperties, context);
+    public R visitProperties(Properties properties, C context) {
+        return visit(properties, context);
     }
 
     public R visitInterval(Interval interval, C context) {
@@ -459,6 +545,26 @@ public abstract class ExpressionVisitor<R, C>
         return visitMatch(matchPhrase, context);
     }
 
+    public R visitMatchPhrasePrefix(MatchPhrasePrefix matchPhrasePrefix, C context) {
+        return visitMatch(matchPhrasePrefix, context);
+    }
+
+    public R visitMatchRegexp(MatchRegexp matchRegexp, C context) {
+        return visitMatch(matchRegexp, context);
+    }
+
+    public R visitMatchPhraseEdge(MatchPhraseEdge matchPhraseEdge, C context) {
+        return visitMatch(matchPhraseEdge, context);
+    }
+
+    public R visitPlaceholder(Placeholder placeholder, C context) {
+        return visit(placeholder, context);
+    }
+
+    public R visitAny(Any any, C context) {
+        return visit(any, context);
+    }
+
     /* ********************************************************************************************
      * Unbound expressions
      * ********************************************************************************************/
@@ -481,5 +587,9 @@ public abstract class ExpressionVisitor<R, C>
 
     public R visitUnboundVariable(UnboundVariable unboundVariable, C context) {
         return visit(unboundVariable, context);
+    }
+
+    public R visitDereferenceExpression(DereferenceExpression dereferenceExpression, C context) {
+        return visit(dereferenceExpression, context);
     }
 }

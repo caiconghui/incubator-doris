@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 
 import com.google.common.base.Preconditions;
@@ -39,7 +40,9 @@ public class Cardinality extends ScalarFunction
         implements UnaryExpression, ExplicitlyCastableSignature, PropagateNullable {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(BigIntType.INSTANCE).args(ArrayType.of(AnyDataType.INSTANCE_WITHOUT_INDEX))
+            FunctionSignature.ret(BigIntType.INSTANCE).args(ArrayType.of(AnyDataType.INSTANCE_WITHOUT_INDEX)),
+            FunctionSignature.ret(BigIntType.INSTANCE).args(MapType.of(AnyDataType.INSTANCE_WITHOUT_INDEX,
+                    AnyDataType.INSTANCE_WITHOUT_INDEX))
     );
 
     /**
@@ -49,13 +52,18 @@ public class Cardinality extends ScalarFunction
         super("cardinality", arg);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private Cardinality(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     /**
      * withChildren.
      */
     @Override
     public Cardinality withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new Cardinality(children.get(0));
+        return new Cardinality(getFunctionParams(children));
     }
 
     @Override

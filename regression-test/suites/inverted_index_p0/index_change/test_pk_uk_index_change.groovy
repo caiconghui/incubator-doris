@@ -31,6 +31,9 @@ suite("test_pk_uk_index_change", "inverted_index") {
     def delta_time = 1000
     def alter_res = "null"
     def useTime = 0
+
+    sql "set enable_add_index_for_new_data = true"
+
     def wait_for_build_index_on_partition_finish = { table_name, OpTimeout ->
         for(int t = delta_time; t <= OpTimeout; t += delta_time){
             alter_res = sql """SHOW BUILD INDEX WHERE TableName = "${table_name}";"""
@@ -44,6 +47,7 @@ suite("test_pk_uk_index_change", "inverted_index") {
                 }
             }
             if (finished_num == expected_finished_num) {
+                sleep(10000) // wait change table state to normal
                 logger.info(table_name + " all build index jobs finished, detail: " + alter_res)
                 break
             }
@@ -222,8 +226,9 @@ suite("test_pk_uk_index_change", "inverted_index") {
             sql """ ALTER TABLE ${tableNamePk}
                     ADD INDEX L_ORDERKEY_idx (L_ORDERKEY) USING INVERTED COMMENT 'L_ORDERKEY index';
             """
+
             // build inverted index
-            sql """ BUILD INDEX L_ORDERKEY_idx ON ${tableNamePk}; """
+            build_index_on_table("L_ORDERKEY_idx", tableNamePk)
             wait_for_build_index_on_partition_finish(tableNamePk, timeout)
         }
 
@@ -280,7 +285,7 @@ suite("test_pk_uk_index_change", "inverted_index") {
                         """  
         assertTrue(result0.size()==result1.size())
         for (int i = 0; i < result0.size(); ++i) {
-            for (j = 0; j < result0[0].size(); j++) {
+            for (int j = 0; j < result0[0].size(); j++) {
                 logger.info("result: " + result0[i][j] + "|" + result1[i][j])
                 assertTrue(result0[i][j]==result1[i][j])
             }
@@ -302,3 +307,4 @@ suite("test_pk_uk_index_change", "inverted_index") {
         wait_for_build_index_on_partition_finish(tableNamePk, timeout)
     }
 }
+

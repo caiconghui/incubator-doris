@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.copier;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -27,7 +28,6 @@ import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
-import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -36,17 +36,14 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalAssertNumRows;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
-import org.apache.doris.nereids.trees.plans.logical.LogicalDeferMaterializeOlapScan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalDeferMaterializeTopN;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
-import org.apache.doris.nereids.trees.plans.logical.LogicalEsScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalIntersect;
-import org.apache.doris.nereids.trees.plans.logical.LogicalJdbcScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -54,6 +51,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnion;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnionAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnionProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSchemaScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
@@ -66,7 +67,12 @@ import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.LinkedHashMultimap;
+import com.google.common.collect.Multimap;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,6 +83,7 @@ import java.util.Set;
  * deep copy a plan
  */
 public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext> {
+    public static final Logger LOG = LogManager.getLogger(LogicalPlanDeepCopier.class);
 
     public static LogicalPlanDeepCopier INSTANCE = new LogicalPlanDeepCopier();
 
@@ -85,36 +92,130 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
     }
 
     @Override
+    public Plan visitLogicalRelation(LogicalRelation logicalRelation, DeepCopierContext context) {
+        if (context.getRelationReplaceMap().containsKey(logicalRelation.getRelationId())) {
+            return context.getRelationReplaceMap().get(logicalRelation.getRelationId());
+        }
+        LogicalRelation newRelation =
+                logicalRelation.withRelationId(StatementScopeIdGenerator.newRelationId());
+        updateReplaceMapWithOutput(logicalRelation, newRelation, context.exprIdReplaceMap);
+        context.putRelation(logicalRelation.getRelationId(), newRelation);
+        return newRelation;
+    }
+
+    @Override
+    public Plan visitLogicalTVFRelation(LogicalTVFRelation relation, DeepCopierContext context) {
+        if (context.getRelationReplaceMap().containsKey(relation.getRelationId())) {
+            return context.getRelationReplaceMap().get(relation.getRelationId());
+        }
+        List<Slot> output = relation.getOutput().stream()
+                .map(slot -> (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(slot, context))
+                .collect(ImmutableList.toImmutableList());
+        List<Slot> operative = relation.getOperativeSlots().stream()
+                .map(slot -> (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(slot, context))
+                .collect(ImmutableList.toImmutableList());
+        List<Expression> prefilter = relation.getSearchPrefilter().stream()
+                .map(expression -> ExpressionDeepCopier.INSTANCE.deepCopy(expression, context))
+                .collect(ImmutableList.toImmutableList());
+        LogicalTVFRelation copied = new LogicalTVFRelation(StatementScopeIdGenerator.newRelationId(),
+                relation.getFunction(), ImmutableList.copyOf(operative), Optional.of(output),
+                Optional.empty(), Optional.empty(), prefilter);
+        context.putRelation(relation.getRelationId(), copied);
+        return copied;
+    }
+
+    @Override
+    public Plan visitLogicalCatalogRelation(LogicalCatalogRelation catalogRelation, DeepCopierContext context) {
+        if (context.getRelationReplaceMap().containsKey(catalogRelation.getRelationId())) {
+            return context.getRelationReplaceMap().get(catalogRelation.getRelationId());
+        }
+        LogicalCatalogRelation newRelation =
+                catalogRelation.withRelationId(StatementScopeIdGenerator.newRelationId());
+        if (context.shouldInvalidatePartitionPruning() && newRelation instanceof LogicalOlapScan) {
+            newRelation = ((LogicalOlapScan) newRelation).withPartitionPruned(false);
+        } else if (context.shouldInvalidatePartitionPruning() && newRelation instanceof LogicalFileScan) {
+            newRelation = ((LogicalFileScan) newRelation).withPartitionPruned(false);
+        }
+        updateReplaceMapWithOutput(catalogRelation, newRelation, context.exprIdReplaceMap);
+        if (!catalogRelation.getVirtualColumns().isEmpty()) {
+            // A virtual column can refer to the others, so each one gets its new id before any is copied.
+            for (NamedExpression column : catalogRelation.getVirtualColumns()) {
+                context.exprIdReplaceMap.put(column.getExprId(), StatementScopeIdGenerator.newExprId());
+            }
+            List<NamedExpression> virtualColumns = catalogRelation.getVirtualColumns().stream()
+                    .map(column -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(column, context))
+                    .collect(ImmutableList.toImmutableList());
+            newRelation = newRelation.withVirtualColumns(virtualColumns);
+            if (newRelation instanceof LogicalOlapScan) {
+                // The score and ANN order keys sort by virtual columns.
+                LogicalOlapScan olapScan = (LogicalOlapScan) newRelation;
+                newRelation = olapScan.appendVirtualColumnsAndTopN(ImmutableList.of(),
+                        copyOrderKeys(olapScan.getAnnOrderKeys(), context), olapScan.getAnnLimit(),
+                        copyOrderKeys(olapScan.getScoreOrderKeys(), context), olapScan.getScoreLimit(),
+                        olapScan.getScoreRangeInfo());
+            }
+        }
+        if (catalogRelation instanceof LogicalSchemaScan
+                && ((LogicalSchemaScan) catalogRelation).isFilterPushed()) {
+            LogicalSchemaScan oldSchemaScan = (LogicalSchemaScan) catalogRelation;
+            List<Expression> frontendConjuncts = oldSchemaScan.getFrontendConjuncts().stream()
+                    .map(expression -> ExpressionDeepCopier.INSTANCE.deepCopy(expression, context))
+                    .collect(ImmutableList.toImmutableList());
+            newRelation = ((LogicalSchemaScan) newRelation).withFrontendConjuncts(
+                    oldSchemaScan.getSchemaCatalog(), oldSchemaScan.getSchemaDatabase(), oldSchemaScan.getSchemaTable(),
+                    frontendConjuncts);
+        }
+        context.putRelation(catalogRelation.getRelationId(), newRelation);
+        return updateOperativeSlots(catalogRelation, newRelation);
+    }
+
+    @Override
     public Plan visitLogicalEmptyRelation(LogicalEmptyRelation emptyRelation, DeepCopierContext context) {
+        if (context.getRelationReplaceMap().containsKey(emptyRelation.getRelationId())) {
+            return context.getRelationReplaceMap().get(emptyRelation.getRelationId());
+        }
         List<NamedExpression> newProjects = emptyRelation.getProjects().stream()
                 .map(p -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(p, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalEmptyRelation(StatementScopeIdGenerator.newRelationId(), newProjects);
+        LogicalEmptyRelation newEmptyRelation =
+                new LogicalEmptyRelation(StatementScopeIdGenerator.newRelationId(), newProjects);
+        context.putRelation(emptyRelation.getRelationId(), newEmptyRelation);
+        return newEmptyRelation;
     }
 
     @Override
     public Plan visitLogicalOneRowRelation(LogicalOneRowRelation oneRowRelation, DeepCopierContext context) {
+        if (context.getRelationReplaceMap().containsKey(oneRowRelation.getRelationId())) {
+            return context.getRelationReplaceMap().get(oneRowRelation.getRelationId());
+        }
         List<NamedExpression> newProjects = oneRowRelation.getProjects().stream()
                 .map(p -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(p, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(), newProjects);
+        LogicalOneRowRelation newOneRowRelation =
+                new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(), newProjects);
+        context.putRelation(oneRowRelation.getRelationId(), newOneRowRelation);
+        return newOneRowRelation;
     }
 
     @Override
     public Plan visitLogicalApply(LogicalApply<? extends Plan, ? extends Plan> apply, DeepCopierContext context) {
         Plan left = apply.left().accept(this, context);
         Plan right = apply.right().accept(this, context);
-        List<Expression> correlationSlot = apply.getCorrelationSlot().stream()
-                .map(s -> ExpressionDeepCopier.INSTANCE.deepCopy(s, context))
+        List<Slot> correlationSlot = apply.getCorrelationSlot().stream()
+                .map(s -> (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(s, context))
                 .collect(ImmutableList.toImmutableList());
-        SubqueryExpr subqueryExpr = (SubqueryExpr) ExpressionDeepCopier.INSTANCE
-                .deepCopy(apply.getSubqueryExpr(), context);
+        Optional<Expression> compareExpr = apply.getCompareExpr()
+                .map(f -> ExpressionDeepCopier.INSTANCE.deepCopy(f, context));
+        Optional<Expression> typeCoercionExpr = apply.getTypeCoercionExpr()
+                .map(f -> ExpressionDeepCopier.INSTANCE.deepCopy(f, context));
         Optional<Expression> correlationFilter = apply.getCorrelationFilter()
                 .map(f -> ExpressionDeepCopier.INSTANCE.deepCopy(f, context));
         Optional<MarkJoinSlotReference> markJoinSlotReference = apply.getMarkJoinSlotReference()
                 .map(m -> (MarkJoinSlotReference) ExpressionDeepCopier.INSTANCE.deepCopy(m, context));
-        return new LogicalApply<>(correlationSlot, subqueryExpr, correlationFilter,
-                markJoinSlotReference, apply.isNeedAddSubOutputToProjects(), apply.isInProject(), left, right);
+        return new LogicalApply<>(correlationSlot, apply.getSubqueryType(), apply.isNot(),
+                compareExpr, typeCoercionExpr, correlationFilter,
+                markJoinSlotReference, apply.isNeedAddSubOutputToProjects(),
+                apply.isMarkJoinSlotNotNull(), left, right);
     }
 
     @Override
@@ -126,7 +227,22 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<NamedExpression> outputExpressions = aggregate.getOutputExpressions().stream()
                 .map(o -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalAggregate<>(groupByExpressions, outputExpressions, child);
+        LogicalAggregate<Plan> copiedAggregate = aggregate.withChildGroupByAndOutput(groupByExpressions,
+                outputExpressions, child);
+        Optional<LogicalRepeat<?>> childRepeat =
+                copiedAggregate.collectFirst(LogicalRepeat.class::isInstance);
+        List<Expression> partitionExpressions = ImmutableList.of();
+        if (aggregate.getPartitionExpressions().isPresent()) {
+            partitionExpressions = aggregate.getPartitionExpressions().get().stream()
+                    .map(k -> ExpressionDeepCopier.INSTANCE.deepCopy(k, context))
+                    .collect(ImmutableList.toImmutableList());
+        }
+        Optional<List<Expression>> optionalPartitionExpressions = partitionExpressions.isEmpty()
+                ? Optional.empty() : Optional.of(partitionExpressions);
+        return childRepeat.isPresent() ? aggregate.withChildGroupByAndOutputAndSourceRepeatAndPartitionExpr(
+                groupByExpressions, outputExpressions, optionalPartitionExpressions, child, childRepeat)
+                : aggregate.withChildGroupByAndOutputAndPartitionExpr(groupByExpressions, outputExpressions,
+                        optionalPartitionExpressions, child);
     }
 
     @Override
@@ -140,7 +256,13 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<NamedExpression> outputExpressions = repeat.getOutputExpressions().stream()
                 .map(e -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(e, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalRepeat<>(groupingSets, outputExpressions, child);
+        SlotReference groupingId = (SlotReference) ExpressionDeepCopier.INSTANCE
+                .deepCopy(repeat.getGroupingId().get(), context);
+        if (repeat.getGroupingIdValues().isPresent()) {
+            return new LogicalRepeat<>(groupingSets, outputExpressions, groupingId,
+                    repeat.getGroupingIdValues().get(), repeat.getRepeatType(), child);
+        }
+        return new LogicalRepeat<>(groupingSets, outputExpressions, groupingId, repeat.getRepeatType(), child);
     }
 
     @Override
@@ -153,110 +275,15 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
     }
 
     @Override
-    public Plan visitLogicalOlapScan(LogicalOlapScan olapScan, DeepCopierContext context) {
-        if (context.getRelationReplaceMap().containsKey(olapScan.getRelationId())) {
-            return context.getRelationReplaceMap().get(olapScan.getRelationId());
-        }
-        LogicalOlapScan newOlapScan;
-        if (olapScan.getManuallySpecifiedPartitions().isEmpty()) {
-            newOlapScan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
-                    olapScan.getTable(), olapScan.getQualifier(), olapScan.getSelectedTabletIds(),
-                    olapScan.getHints());
-        } else {
-            newOlapScan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
-                    olapScan.getTable(), olapScan.getQualifier(),
-                    olapScan.getManuallySpecifiedPartitions(), olapScan.getSelectedTabletIds(),
-                    olapScan.getHints());
-        }
-        newOlapScan.getOutput();
-        context.putRelation(olapScan.getRelationId(), newOlapScan);
-        updateReplaceMapWithOutput(olapScan, newOlapScan, context.exprIdReplaceMap);
-        return newOlapScan;
-    }
-
-    @Override
-    public Plan visitLogicalDeferMaterializeOlapScan(LogicalDeferMaterializeOlapScan deferMaterializeOlapScan,
-            DeepCopierContext context) {
-        LogicalOlapScan newScan = (LogicalOlapScan) visitLogicalOlapScan(
-                deferMaterializeOlapScan.getLogicalOlapScan(), context);
-        Set<ExprId> newSlotIds = deferMaterializeOlapScan.getDeferMaterializeSlotIds().stream()
-                .map(context.exprIdReplaceMap::get)
-                .collect(ImmutableSet.toImmutableSet());
-        SlotReference newRowId = (SlotReference) ExpressionDeepCopier.INSTANCE
-                .deepCopy(deferMaterializeOlapScan.getColumnIdSlot(), context);
-        return new LogicalDeferMaterializeOlapScan(newScan, newSlotIds, newRowId);
-    }
-
-    @Override
-    public Plan visitLogicalSchemaScan(LogicalSchemaScan schemaScan, DeepCopierContext context) {
-        if (context.getRelationReplaceMap().containsKey(schemaScan.getRelationId())) {
-            return context.getRelationReplaceMap().get(schemaScan.getRelationId());
-        }
-        LogicalSchemaScan newSchemaScan = new LogicalSchemaScan(StatementScopeIdGenerator.newRelationId(),
-                schemaScan.getTable(), schemaScan.getQualifier());
-        updateReplaceMapWithOutput(schemaScan, newSchemaScan, context.exprIdReplaceMap);
-        context.putRelation(schemaScan.getRelationId(), newSchemaScan);
-        return newSchemaScan;
-    }
-
-    @Override
-    public Plan visitLogicalFileScan(LogicalFileScan fileScan, DeepCopierContext context) {
-        if (context.getRelationReplaceMap().containsKey(fileScan.getRelationId())) {
-            return context.getRelationReplaceMap().get(fileScan.getRelationId());
-        }
-        LogicalFileScan newFileScan = new LogicalFileScan(StatementScopeIdGenerator.newRelationId(),
-                fileScan.getTable(), fileScan.getQualifier());
-        updateReplaceMapWithOutput(fileScan, newFileScan, context.exprIdReplaceMap);
-        context.putRelation(fileScan.getRelationId(), newFileScan);
-        Set<Expression> conjuncts = fileScan.getConjuncts().stream()
-                .map(p -> ExpressionDeepCopier.INSTANCE.deepCopy(p, context))
-                .collect(ImmutableSet.toImmutableSet());
-        return newFileScan.withConjuncts(conjuncts);
-    }
-
-    @Override
-    public Plan visitLogicalTVFRelation(LogicalTVFRelation tvfRelation, DeepCopierContext context) {
-        if (context.getRelationReplaceMap().containsKey(tvfRelation.getRelationId())) {
-            return context.getRelationReplaceMap().get(tvfRelation.getRelationId());
-        }
-        LogicalTVFRelation newTVFRelation = new LogicalTVFRelation(StatementScopeIdGenerator.newRelationId(),
-                tvfRelation.getFunction());
-        updateReplaceMapWithOutput(newTVFRelation, tvfRelation, context.exprIdReplaceMap);
-        context.putRelation(tvfRelation.getRelationId(), newTVFRelation);
-        return newTVFRelation;
-    }
-
-    @Override
-    public Plan visitLogicalJdbcScan(LogicalJdbcScan jdbcScan, DeepCopierContext context) {
-        if (context.getRelationReplaceMap().containsKey(jdbcScan.getRelationId())) {
-            return context.getRelationReplaceMap().get(jdbcScan.getRelationId());
-        }
-        LogicalJdbcScan newJdbcScan = new LogicalJdbcScan(StatementScopeIdGenerator.newRelationId(),
-                jdbcScan.getTable(), jdbcScan.getQualifier());
-        updateReplaceMapWithOutput(jdbcScan, newJdbcScan, context.exprIdReplaceMap);
-        context.putRelation(jdbcScan.getRelationId(), newJdbcScan);
-        return newJdbcScan;
-    }
-
-    @Override
-    public Plan visitLogicalEsScan(LogicalEsScan esScan, DeepCopierContext context) {
-        if (context.getRelationReplaceMap().containsKey(esScan.getRelationId())) {
-            return context.getRelationReplaceMap().get(esScan.getRelationId());
-        }
-        LogicalEsScan newEsScan = new LogicalEsScan(StatementScopeIdGenerator.newRelationId(),
-                esScan.getTable(), esScan.getQualifier());
-        updateReplaceMapWithOutput(esScan, newEsScan, context.exprIdReplaceMap);
-        context.putRelation(esScan.getRelationId(), newEsScan);
-        return newEsScan;
-    }
-
-    @Override
     public Plan visitLogicalProject(LogicalProject<? extends Plan> project, DeepCopierContext context) {
         Plan child = project.child().accept(this, context);
         List<NamedExpression> newProjects = project.getProjects().stream()
                 .map(p -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(p, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalProject<>(newProjects, child);
+        List<NamedExpression> newAsteriskOutputs = project.getAsteriskOutputs().stream()
+                .map(p -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(p, context))
+                .collect(ImmutableList.toImmutableList());
+        return new LogicalProject<>(newProjects, project.isDistinct(), newAsteriskOutputs, child);
     }
 
     @Override
@@ -272,24 +299,15 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
     @Override
     public Plan visitLogicalTopN(LogicalTopN<? extends Plan> topN, DeepCopierContext context) {
         Plan child = topN.child().accept(this, context);
-        List<OrderKey> orderKeys = topN.getOrderKeys().stream()
-                .map(o -> new OrderKey(ExpressionDeepCopier.INSTANCE.deepCopy(o.getExpr(), context),
-                        o.isAsc(), o.isNullFirst()))
-                .collect(ImmutableList.toImmutableList());
+        List<OrderKey> orderKeys = copyOrderKeys(topN.getOrderKeys(), context);
         return new LogicalTopN<>(orderKeys, topN.getLimit(), topN.getOffset(), child);
     }
 
-    @Override
-    public Plan visitLogicalDeferMaterializeTopN(LogicalDeferMaterializeTopN<? extends Plan> topN,
-            DeepCopierContext context) {
-        LogicalTopN<? extends Plan> newTopN
-                = (LogicalTopN<? extends Plan>) visitLogicalTopN(topN.getLogicalTopN(), context);
-        Set<ExprId> newSlotIds = topN.getDeferMaterializeSlotIds().stream()
-                .map(context.exprIdReplaceMap::get)
-                .collect(ImmutableSet.toImmutableSet());
-        SlotReference newRowId = (SlotReference) ExpressionDeepCopier.INSTANCE
-                .deepCopy(topN.getColumnIdSlot(), context);
-        return new LogicalDeferMaterializeTopN<>(newTopN, newSlotIds, newRowId);
+    private static List<OrderKey> copyOrderKeys(List<OrderKey> orderKeys, DeepCopierContext context) {
+        return orderKeys.stream()
+                .map(o -> new OrderKey(ExpressionDeepCopier.INSTANCE.deepCopy(o.getExpr(), context),
+                        o.isAsc(), o.isNullFirst()))
+                .collect(ImmutableList.toImmutableList());
     }
 
     @Override
@@ -323,8 +341,22 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<Expression> hashJoinConjuncts = join.getHashJoinConjuncts().stream()
                 .map(c -> ExpressionDeepCopier.INSTANCE.deepCopy(c, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalJoin<>(join.getJoinType(), hashJoinConjuncts, otherJoinConjuncts,
-                join.getHint(), join.getMarkJoinSlotReference(), children);
+        List<Expression> markJoinConjuncts = join.getMarkJoinConjuncts().stream()
+                .map(c -> ExpressionDeepCopier.INSTANCE.deepCopy(c, context))
+                .collect(ImmutableList.toImmutableList());
+        Optional<MarkJoinSlotReference> markJoinSlotReference = Optional.empty();
+        if (join.getMarkJoinSlotReference().isPresent()) {
+            markJoinSlotReference = Optional.of((MarkJoinSlotReference) ExpressionDeepCopier.INSTANCE
+                    .deepCopy(join.getMarkJoinSlotReference().get(), context));
+
+        }
+        DistributeHint hint = join.getDistributeHint();
+        if (hint.getSkewInfo() != null) {
+            Expression skewExpr = ExpressionDeepCopier.INSTANCE.deepCopy(hint.getSkewExpr(), context);
+            hint.setSkewInfo(hint.getSkewInfo().withSkewExpr(skewExpr));
+        }
+        return new LogicalJoin<>(join.getJoinType(), hashJoinConjuncts, otherJoinConjuncts, markJoinConjuncts,
+                hint, markJoinSlotReference, children, join.getJoinReorderContext());
     }
 
     @Override
@@ -356,7 +388,45 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<NamedExpression> outputs = union.getOutputs().stream()
                 .map(o -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalUnion(union.getQualifier(), outputs, constantExprsList, union.hasPushedFilter(), children);
+        List<List<SlotReference>> childrenOutputs = union.getRegularChildrenOutputs().stream()
+                .map(childOutputs -> childOutputs.stream()
+                        .map(o -> (SlotReference) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
+                        .collect(ImmutableList.toImmutableList()))
+                .collect(ImmutableList.toImmutableList());
+        return new LogicalUnion(union.getQualifier(), outputs, childrenOutputs,
+                constantExprsList, union.hasPushedFilter(), children);
+    }
+
+    @Override
+    public Plan visitLogicalRecursiveUnion(LogicalRecursiveUnion<? extends Plan, ? extends Plan> recursiveCte,
+            DeepCopierContext context) {
+        List<Plan> children = recursiveCte.children().stream()
+                .map(c -> c.accept(this, context))
+                .collect(ImmutableList.toImmutableList());
+        List<NamedExpression> outputs = recursiveCte.getOutputs().stream()
+                .map(o -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
+                .collect(ImmutableList.toImmutableList());
+        List<List<SlotReference>> childrenOutputs = recursiveCte.getRegularChildrenOutputs().stream()
+                .map(childOutputs -> childOutputs.stream()
+                        .map(o -> (SlotReference) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
+                        .collect(ImmutableList.toImmutableList()))
+                .collect(ImmutableList.toImmutableList());
+        return new LogicalRecursiveUnion(recursiveCte.getCteName(), recursiveCte.getQualifier(), outputs,
+                childrenOutputs, children);
+    }
+
+    @Override
+    public Plan visitLogicalRecursiveUnionAnchor(LogicalRecursiveUnionAnchor<? extends Plan> recursiveAnchor,
+            DeepCopierContext context) {
+        Plan child = recursiveAnchor.child().accept(this, context);
+        return new LogicalRecursiveUnionAnchor<>(recursiveAnchor.getCteId(), child);
+    }
+
+    @Override
+    public Plan visitLogicalRecursiveUnionProducer(LogicalRecursiveUnionProducer<? extends Plan> recursiveProducer,
+            DeepCopierContext context) {
+        Plan child = recursiveProducer.child().accept(this, context);
+        return new LogicalRecursiveUnionProducer<>(recursiveProducer.getCteName(), child);
     }
 
     @Override
@@ -367,7 +437,12 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<NamedExpression> outputs = except.getOutputs().stream()
                 .map(o -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalExcept(except.getQualifier(), outputs, children);
+        List<List<SlotReference>> childrenOutputs = except.getRegularChildrenOutputs().stream()
+                .map(childOutputs -> childOutputs.stream()
+                        .map(o -> (SlotReference) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
+                        .collect(ImmutableList.toImmutableList()))
+                .collect(ImmutableList.toImmutableList());
+        return new LogicalExcept(except.getQualifier(), outputs, childrenOutputs, children);
     }
 
     @Override
@@ -378,7 +453,12 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<NamedExpression> outputs = intersect.getOutputs().stream()
                 .map(o -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalIntersect(intersect.getQualifier(), outputs, children);
+        List<List<SlotReference>> childrenOutputs = intersect.getRegularChildrenOutputs().stream()
+                .map(childOutputs -> childOutputs.stream()
+                        .map(o -> (SlotReference) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
+                        .collect(ImmutableList.toImmutableList()))
+                .collect(ImmutableList.toImmutableList());
+        return new LogicalIntersect(intersect.getQualifier(), outputs, childrenOutputs, children);
     }
 
     @Override
@@ -390,7 +470,11 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<Slot> generatorOutput = generate.getGeneratorOutput().stream()
                 .map(o -> (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(o, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalGenerate<>(generators, generatorOutput, child);
+        List<Expression> conjuncts = generate.getConjuncts().stream()
+                .map(p -> ExpressionDeepCopier.INSTANCE.deepCopy(p, context))
+                .collect(ImmutableList.toImmutableList());
+        return new LogicalGenerate<>(generators, generatorOutput, generate.getExpandColumnAlias(),
+                conjuncts, child);
     }
 
     @Override
@@ -399,7 +483,7 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
         List<NamedExpression> windowExpressions = window.getWindowExpressions().stream()
                 .map(w -> (NamedExpression) ExpressionDeepCopier.INSTANCE.deepCopy(w, context))
                 .collect(ImmutableList.toImmutableList());
-        return new LogicalWindow<>(windowExpressions, child);
+        return new LogicalWindow<>(windowExpressions, window.isChecked(), child);
     }
 
     @Override
@@ -419,7 +503,7 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
             return context.getRelationReplaceMap().get(cteConsumer.getRelationId());
         }
         Map<Slot, Slot> consumerToProducerOutputMap = new LinkedHashMap<>();
-        Map<Slot, Slot> producerToConsumerOutputMap = new LinkedHashMap<>();
+        Multimap<Slot, Slot> producerToConsumerOutputMap = LinkedHashMultimap.create();
         for (Slot consumerOutput : cteConsumer.getOutput()) {
             Slot newOutput = (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(consumerOutput, context);
             consumerToProducerOutputMap.put(newOutput, cteConsumer.getProducerSlot(consumerOutput));
@@ -446,4 +530,25 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
             replaceMap.put(oldOutput.get(i).getExprId(), newOutput.get(i).getExprId());
         }
     }
+
+    private Plan updateOperativeSlots(LogicalCatalogRelation oldRelation, LogicalCatalogRelation newRelation) {
+        List<Slot> oldOperativeSlots = oldRelation.getOperativeSlots();
+        List<Slot> newOperativeSlots = new ArrayList<>(oldOperativeSlots.size());
+        int outputSize = oldRelation.getOutput().size();
+        for (Slot opSlot : oldOperativeSlots) {
+            int idx;
+            for (idx = 0; idx < outputSize; idx++) {
+                if (opSlot.equals(oldRelation.getOutput().get(idx))) {
+                    newOperativeSlots.add(newRelation.getOutput().get(idx));
+                    break;
+                }
+            }
+            if (idx == outputSize) {
+                LOG.warn("deep copy failed, cannot find operative slot {} from {}",
+                        opSlot, oldRelation.treeString());
+            }
+        }
+        return (Plan) newRelation.withOperativeSlots(newOperativeSlots);
+    }
+
 }

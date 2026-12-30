@@ -21,13 +21,14 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.jdbc.util.JdbcFieldSchema;
+import org.apache.doris.jni.toolkit.jdbc.JdbcExceptionUtils;
 
-import com.alibaba.druid.pool.DruidDataSource;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
-import lombok.Data;
+import com.zaxxer.hikari.HikariDataSource;
 import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -37,13 +38,17 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 @Getter
@@ -52,21 +57,19 @@ public abstract class JdbcClient {
     private static final int HTTP_TIMEOUT_MS = 10000;
     protected static final int JDBC_DATETIME_SCALE = 6;
 
-    private String catalog;
+    private static final Map<URL, ClassLoader> classLoaderMap = new ConcurrentHashMap<>();
+
+    private String catalogName;
     protected String dbType;
     protected String jdbcUser;
-    protected URLClassLoader classLoader = null;
-    protected DruidDataSource dataSource = null;
+    private String jdbcPassword;
+    private String diagnosticJdbcUrl;
+    protected ClassLoader classLoader = null;
+    protected HikariDataSource dataSource = null;
     protected boolean isOnlySpecifiedDatabase;
-    protected boolean isLowerCaseTableNames;
-    protected String oceanbaseMode = "";
-
     protected Map<String, Boolean> includeDatabaseMap;
     protected Map<String, Boolean> excludeDatabaseMap;
-    // only used when isLowerCaseTableNames = true.
-    protected Map<String, String> lowerTableToRealTable = Maps.newHashMap();
-    // only used when isLowerCaseTableNames = true.
-    protected Map<String, String> lowerDBToRealDB = Maps.newHashMap();
+    protected boolean enableMappingTimestampTz;
 
     public static JdbcClient createJdbcClient(JdbcClientConfig jdbcClientConfig) {
         String dbType = parseDbType(jdbcClientConfig.getJdbcUrl());
@@ -74,7 +77,8 @@ public abstract class JdbcClient {
             case JdbcResource.MYSQL:
                 return new JdbcMySQLClient(jdbcClientConfig);
             case JdbcResource.OCEANBASE:
-                return new JdbcOceanBaseClient(jdbcClientConfig);
+                JdbcOceanBaseClient jdbcOceanBaseClient = new JdbcOceanBaseClient(jdbcClientConfig);
+                return jdbcOceanBaseClient.createClient(jdbcClientConfig);
             case JdbcResource.POSTGRESQL:
                 return new JdbcPostgreSQLClient(jdbcClientConfig);
             case JdbcResource.ORACLE:
@@ -88,205 +92,295 @@ public abstract class JdbcClient {
             case JdbcResource.TRINO:
             case JdbcResource.PRESTO:
                 return new JdbcTrinoClient(jdbcClientConfig);
+            case JdbcResource.DB2:
+                return new JdbcDB2Client(jdbcClientConfig);
+            case JdbcResource.GBASE:
+                return new JdbcGbaseClient(jdbcClientConfig);
             default:
                 throw new IllegalArgumentException("Unsupported DB type: " + dbType);
         }
     }
 
     protected JdbcClient(JdbcClientConfig jdbcClientConfig) {
-        this.catalog = jdbcClientConfig.getCatalog();
+        setJdbcDriverSystemProperties();
+        this.catalogName = jdbcClientConfig.getCatalog();
         this.jdbcUser = jdbcClientConfig.getUser();
+        this.jdbcPassword = jdbcClientConfig.getPassword();
+        this.diagnosticJdbcUrl = jdbcClientConfig.getJdbcUrl();
         this.isOnlySpecifiedDatabase = Boolean.parseBoolean(jdbcClientConfig.getOnlySpecifiedDatabase());
-        this.isLowerCaseTableNames = Boolean.parseBoolean(jdbcClientConfig.getIsLowerCaseTableNames());
         this.includeDatabaseMap =
                 Optional.ofNullable(jdbcClientConfig.getIncludeDatabaseMap()).orElse(Collections.emptyMap());
         this.excludeDatabaseMap =
                 Optional.ofNullable(jdbcClientConfig.getExcludeDatabaseMap()).orElse(Collections.emptyMap());
         String jdbcUrl = jdbcClientConfig.getJdbcUrl();
         this.dbType = parseDbType(jdbcUrl);
-        initializeDataSource(jdbcClientConfig.getPassword(), jdbcUrl, jdbcClientConfig.getDriverUrl(),
-                jdbcClientConfig.getDriverClass());
+        initializeClassLoader(jdbcClientConfig);
+        initializeDataSource(jdbcClientConfig);
+        this.enableMappingTimestampTz = jdbcClientConfig.isEnableMappingTimestampTz();
     }
 
-    // Initialize DruidDataSource
-    private void initializeDataSource(String password, String jdbcUrl, String driverUrl, String driverClass) {
+    protected void setJdbcDriverSystemProperties() {
+        System.setProperty("com.zaxxer.hikari.useWeakReferences", "true");
+    }
+
+    // Initialize DataSource
+    private void initializeDataSource(JdbcClientConfig config) {
         ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();
         try {
-            // TODO(ftw): The problem here is that the jar package is handled by FE
-            //  and URLClassLoader may load the jar package directly into memory
-            URL[] urls = {new URL(JdbcResource.getFullDriverUrl(driverUrl))};
-            // set parent ClassLoader to null, we can achieve class loading isolation.
-            ClassLoader parent = getClass().getClassLoader();
-            ClassLoader classLoader = URLClassLoader.newInstance(urls, parent);
-            LOG.debug("parent ClassLoader: {}, old ClassLoader: {}, class Loader: {}.",
-                    parent, oldClassLoader, classLoader);
-            Thread.currentThread().setContextClassLoader(classLoader);
-            dataSource = new DruidDataSource();
-            dataSource.setDriverClassLoader(classLoader);
-            dataSource.setDriverClassName(driverClass);
-            dataSource.setUrl(jdbcUrl);
-            dataSource.setUsername(jdbcUser);
-            dataSource.setPassword(password);
-            dataSource.setMinIdle(1);
-            dataSource.setInitialSize(1);
-            dataSource.setMaxActive(100);
-            dataSource.setTimeBetweenEvictionRunsMillis(600000);
-            dataSource.setMinEvictableIdleTimeMillis(300000);
+            Thread.currentThread().setContextClassLoader(this.classLoader);
+            dataSource = new HikariDataSource();
+            dataSource.setDriverClassName(config.getDriverClass());
+            dataSource.setJdbcUrl(SecurityChecker.getInstance().getSafeJdbcUrl(config.getJdbcUrl()));
+            dataSource.setUsername(config.getUser());
+            dataSource.setPassword(config.getPassword());
+            dataSource.setMinimumIdle(config.getConnectionPoolMinSize()); // default 1
+            dataSource.setMaximumPoolSize(config.getConnectionPoolMaxSize()); // default 10
             // set connection timeout to 5s.
             // The default is 30s, which is too long.
             // Because when querying information_schema db, BE will call thrift rpc(default timeout is 30s)
             // to FE to get schema info, and may create connection here, if we set it too long and the url is invalid,
             // it may cause the thrift rpc timeout.
-            dataSource.setMaxWait(5000);
-        } catch (MalformedURLException e) {
-            throw new JdbcClientException("MalformedURLException to load class about " + driverUrl, e);
+            dataSource.setConnectionTimeout(config.getConnectionPoolMaxWaitTime()); // default 5000
+            dataSource.setMaxLifetime(config.getConnectionPoolMaxLifeTime()); // default 30 min
+            dataSource.setIdleTimeout(config.getConnectionPoolMaxLifeTime() / 2L); // default 15 min
+            dataSource.setConnectionTestQuery(getTestQuery());
+            LOG.info("JdbcClient set"
+                    + " ConnectionPoolMinSize = " + config.getConnectionPoolMinSize()
+                    + ", ConnectionPoolMaxSize = " + config.getConnectionPoolMaxSize()
+                    + ", ConnectionPoolMaxWaitTime = " + config.getConnectionPoolMaxWaitTime()
+                    + ", ConnectionPoolMaxLifeTime = " + config.getConnectionPoolMaxLifeTime());
+        } catch (Exception e) {
+            // If driver class loading failed (Hikari wraps it), clean cache and prompt retry
+            String msg = e.getMessage();
+            if (msg != null && msg.contains("Failed to load driver class")) {
+                try {
+                    URL url = new URL(JdbcResource.getFullDriverUrl(config.getDriverUrl()));
+                    classLoaderMap.remove(url);
+                    // Prompt user to verify driver validity and retry
+                    throw jdbcException(
+                        String.format("Failed to load driver class `%s`. "
+                                        + "Please check that the driver JAR is valid and retry.",
+                                      config.getDriverClass()), e);
+                } catch (MalformedURLException ignore) {
+                    // ignore invalid URL when cleaning cache
+                }
+            }
+            throw jdbcException(e.getMessage(), e);
         } finally {
             Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
     }
 
-    private static String parseDbType(String jdbcUrl) {
+    private synchronized void initializeClassLoader(JdbcClientConfig config) {
+        try {
+            URL[] urls = {new URL(JdbcResource.getFullDriverUrl(config.getDriverUrl()))};
+            if (classLoaderMap.containsKey(urls[0]) && classLoaderMap.get(urls[0]) != null) {
+                this.classLoader = classLoaderMap.get(urls[0]);
+            } else {
+                ClassLoader parent = getClass().getClassLoader();
+                this.classLoader = URLClassLoader.newInstance(urls, parent);
+                classLoaderMap.put(urls[0], this.classLoader);
+            }
+        } catch (MalformedURLException e) {
+            throw new RuntimeException("Failed to load JDBC driver from path: "
+                    + config.getDriverUrl(), e);
+        }
+    }
+
+    public static String parseDbType(String jdbcUrl) {
         try {
             return JdbcResource.parseDbType(jdbcUrl);
         } catch (DdlException e) {
-            throw new JdbcClientException("Failed to parse db type from jdbcUrl: " + jdbcUrl, e);
+            throw new JdbcClientException(e,
+                    JdbcExceptionUtils.format("Failed to parse db type from jdbcUrl", e, jdbcUrl), jdbcUrl);
         }
     }
 
     public void closeClient() {
         dataSource.close();
+        dataSource = null;
     }
 
     public Connection getConnection() throws JdbcClientException {
+        ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();
         Connection conn;
         try {
+            Thread.currentThread().setContextClassLoader(this.classLoader);
             conn = dataSource.getConnection();
         } catch (Exception e) {
-            throw new JdbcClientException("Can not connect to jdbc due to error: %s, catalog name: %s", e.getMessage(),
-                this.catalog, e);
+            String errorMessage = String.format(
+                    "Catalog `%s` can not connect to jdbc due to error", this.getCatalogName());
+            throw jdbcException(errorMessage, e);
+        } finally {
+            Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
         return conn;
     }
 
-    public void close(AutoCloseable... closeables) {
-        for (AutoCloseable closeable : closeables) {
-            if (closeable != null) {
+    public void close(Object... resources) {
+        for (Object resource : resources) {
+            if (resource != null) {
                 try {
-                    closeable.close();
-                } catch (Exception  e) {
-                    throw new JdbcClientException("Can not close : ", e);
+                    if (resource instanceof ResultSet) {
+                        ((ResultSet) resource).close();
+                    } else if (resource instanceof Statement) {
+                        ((Statement) resource).close();
+                    } else if (resource instanceof Connection) {
+                        ((Connection) resource).close();
+                    }
+                } catch (SQLException e) {
+                    LOG.warn("Failed to close resource: {}", jdbcDiagnosticMessage(e));
                 }
             }
         }
     }
 
+    /**
+     * Execute stmt direct via jdbc
+     *
+     * @param origStmt, the raw stmt string
+     */
+    public void executeStmt(String origStmt) {
+        Connection conn = null;
+        Statement stmt = null;
+        try {
+            conn = getConnection();
+            stmt = conn.createStatement();
+            int effectedRows = stmt.executeUpdate(origStmt);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("finished to execute dml stmt: {}, effected rows: {}", origStmt, effectedRows);
+            }
+        } catch (SQLException e) {
+            throw jdbcException("Failed to execute stmt", e);
+        } finally {
+            close(stmt, conn);
+        }
+    }
+
+    /**
+     * Execute query via jdbc
+     *
+     * @param query, the query string
+     * @return List<Column>
+     */
+    public List<Column> getColumnsFromQuery(String query) {
+        Connection conn = null;
+        PreparedStatement pstmt = null;
+        List<Column> columns = Lists.newArrayList();
+        try {
+            conn = getConnection();
+            pstmt = conn.prepareStatement(query);
+            ResultSetMetaData metaData = pstmt.getMetaData();
+            if (metaData == null) {
+                throw new JdbcClientException("Query not supported: Failed to get ResultSetMetaData from query: %s",
+                        query);
+            } else {
+                List<JdbcFieldSchema> schemas = getSchemaFromResultSetMetaData(metaData);
+                for (JdbcFieldSchema schema : schemas) {
+                    columns.add(new Column(schema.getColumnName(), jdbcTypeToDoris(schema), true, null, true, null,
+                            true, -1));
+                }
+            }
+        } catch (SQLException e) {
+            throw jdbcException("Failed to get columns from query: %s", e, query);
+        } finally {
+            close(pstmt, conn);
+        }
+        return columns;
+    }
+
+    /**
+     * Get schema from ResultSetMetaData
+     *
+     * @param metaData, the ResultSetMetaData
+     * @return List<JdbcFieldSchema>
+     */
+    public List<JdbcFieldSchema> getSchemaFromResultSetMetaData(ResultSetMetaData metaData) throws SQLException {
+        List<JdbcFieldSchema> schemas = Lists.newArrayList();
+        for (int i = 1; i <= metaData.getColumnCount(); i++) {
+            schemas.add(new JdbcFieldSchema(metaData, i));
+        }
+        return schemas;
+    }
+
     // This part used to process meta-information of database, table and column.
+
     /**
      * get all database name through JDBC
+     *
      * @return list of database names
      */
     public List<String> getDatabaseNameList() {
-        Connection conn = getConnection();
-        Statement stmt = null;
+        Connection conn = null;
         ResultSet rs = null;
-        if (isOnlySpecifiedDatabase && includeDatabaseMap.isEmpty() && excludeDatabaseMap.isEmpty()) {
-            return getSpecifiedDatabase(conn);
-        }
-        List<String> databaseNames = Lists.newArrayList();
+        List<String> remoteDatabaseNames = Lists.newArrayList();
         try {
-            stmt = conn.createStatement();
-            String sql = getDatabaseQuery();
-            rs = stmt.executeQuery(sql);
-            List<String> tempDatabaseNames = Lists.newArrayList();
-            while (rs.next()) {
-                String databaseName = rs.getString(1);
-                if (isLowerCaseTableNames) {
-                    lowerDBToRealDB.put(databaseName.toLowerCase(), databaseName);
-                    databaseName = databaseName.toLowerCase();
-                }
-                tempDatabaseNames.add(databaseName);
-            }
-            if (isOnlySpecifiedDatabase) {
-                for (String db : tempDatabaseNames) {
-                    // Exclude database map take effect with higher priority over include database map
-                    if (!excludeDatabaseMap.isEmpty() && excludeDatabaseMap.containsKey(db)) {
-                        continue;
-                    }
-                    if (!includeDatabaseMap.isEmpty() && !includeDatabaseMap.containsKey(db)) {
-                        continue;
-                    }
-                    databaseNames.add(db);
-                }
+            conn = getConnection();
+            if (isOnlySpecifiedDatabase && includeDatabaseMap.isEmpty() && excludeDatabaseMap.isEmpty()) {
+                String currentDatabase = conn.getSchema();
+                remoteDatabaseNames.add(currentDatabase);
             } else {
-                databaseNames = tempDatabaseNames;
+                rs = conn.getMetaData().getSchemas(conn.getCatalog(), getSchemaPatternForDatabaseNameList());
+                while (rs.next()) {
+                    remoteDatabaseNames.add(rs.getString("TABLE_SCHEM"));
+                }
             }
         } catch (SQLException e) {
-            throw new JdbcClientException("failed to get database name list from jdbc", e);
+            throw jdbcException("failed to get database name list from jdbc", e);
         } finally {
-            close(rs, stmt, conn);
+            close(rs, conn);
         }
-        return databaseNames;
+        return filterDatabaseNames(remoteDatabaseNames);
+    }
+
+    /**
+     * Schema pattern passed to {@link java.sql.DatabaseMetaData#getSchemas(String, String)} when listing
+     * remote database names.
+     *
+     * <p>The default {@code null} follows JDBC semantics of "schema name should not be used to narrow
+     * the search", preserving the existing generic behavior. Subclasses should override this only when
+     * a driver treats {@code null} specially and does not return the schemas Doris expects.
+     */
+    protected String getSchemaPatternForDatabaseNameList() {
+        return null;
     }
 
     /**
      * get all tables of one database
      */
-    public List<String> getTablesNameList(String dbName) {
-        String currentDbName = dbName;
-        List<String> tablesName = Lists.newArrayList();
+    public List<String> getTablesNameList(String remoteDbName) {
+        List<String> remoteTablesNames = Lists.newArrayList();
         String[] tableTypes = getTableTypes();
-        if (isLowerCaseTableNames) {
-            currentDbName = lowerDBToRealDB.get(dbName);
-            if (currentDbName == null) {
-                getDatabaseNameList();
-                currentDbName = lowerDBToRealDB.get(dbName);
-            }
-        }
-        String finalDbName = currentDbName;
-        processTable(finalDbName, null, tableTypes, (rs) -> {
+        processTable(remoteDbName, null, tableTypes, (rs) -> {
             try {
                 while (rs.next()) {
-                    String tableName = rs.getString("TABLE_NAME");
-                    if (isLowerCaseTableNames) {
-                        lowerTableToRealTable.put(tableName.toLowerCase(), tableName);
-                        tableName = tableName.toLowerCase();
-                    }
-                    tablesName.add(tableName);
+                    remoteTablesNames.add(rs.getString("TABLE_NAME"));
                 }
             } catch (SQLException e) {
-                throw new JdbcClientException("failed to get all tables for db %s", e, finalDbName);
+                throw jdbcException("failed to get all tables for remote database: `%s`", e, remoteDbName);
             }
         });
-        return tablesName;
+        return remoteTablesNames;
     }
 
-    public boolean isTableExist(String dbName, String tableName) {
-        String currentDbName = dbName;
-        String currentTableName = tableName;
+    /**
+     * get table comment
+     */
+    public String getTableComment(String remoteDbName, String remoteTableName) {
+        return "";
+    }
+
+    public boolean isTableExist(String remoteDbName, String remoteTableName) {
         final boolean[] isExist = {false};
-        if (isLowerCaseTableNames) {
-            currentDbName = lowerDBToRealDB.get(dbName);
-            currentTableName = lowerTableToRealTable.get(tableName);
-            if (currentDbName == null) {
-                getDatabaseNameList();
-                currentDbName  = lowerDBToRealDB.get(dbName);
-            }
-            if (currentTableName == null) {
-                getTablesNameList(dbName);
-                currentTableName = lowerTableToRealTable.get(tableName);
-            }
-        }
         String[] tableTypes = getTableTypes();
-        String finalTableName = currentTableName;
-        String finalDbName = currentDbName;
-        processTable(finalDbName, finalTableName, tableTypes, (rs) -> {
+        processTable(remoteDbName, remoteTableName, tableTypes, (rs) -> {
             try {
                 if (rs.next()) {
                     isExist[0] = true;
                 }
             } catch (SQLException e) {
-                throw new JdbcClientException("failed to judge if table exist for table %s in db %s",
-                        e, finalTableName, finalDbName);
+                throw jdbcException("failed to judge if table exist for table %s in db %s",
+                        e, remoteTableName, remoteDbName);
             }
         });
         return isExist[0];
@@ -295,160 +389,213 @@ public abstract class JdbcClient {
     /**
      * get all columns of one table
      */
-    public List<JdbcFieldSchema> getJdbcColumnsInfo(String dbName, String tableName) {
-        Connection conn = getConnection();
+    public List<JdbcFieldSchema> getJdbcColumnsInfo(String remoteDbName, String remoteTableName) {
+        Connection conn = null;
         ResultSet rs = null;
         List<JdbcFieldSchema> tableSchema = Lists.newArrayList();
-        // if isLowerCaseTableNames == true, tableName is lower case
-        // but databaseMetaData.getColumns() is case sensitive
-        String currentDbName = dbName;
-        String currentTableName = tableName;
-        if (isLowerCaseTableNames) {
-            currentDbName = lowerDBToRealDB.get(dbName);
-            currentTableName = lowerTableToRealTable.get(tableName);
-            if (currentDbName == null) {
-                getDatabaseNameList();
-                currentDbName  = lowerDBToRealDB.get(dbName);
-            }
-            if (currentTableName == null) {
-                getTablesNameList(dbName);
-                currentTableName = lowerTableToRealTable.get(tableName);
-            }
-        }
-        String finalDbName = currentDbName;
-        String finalTableName = currentTableName;
         try {
+            conn = getConnection();
             DatabaseMetaData databaseMetaData = conn.getMetaData();
             String catalogName = getCatalogName(conn);
-            rs = getColumns(databaseMetaData, catalogName, finalDbName, finalTableName);
+            rs = getRemoteColumns(databaseMetaData, catalogName, remoteDbName, remoteTableName);
             while (rs.next()) {
-                JdbcFieldSchema field = new JdbcFieldSchema();
-                field.setColumnName(rs.getString("COLUMN_NAME"));
-                field.setDataType(rs.getInt("DATA_TYPE"));
-                field.setDataTypeName(rs.getString("TYPE_NAME"));
-                /*
-                   We used this method to retrieve the key column of the JDBC table, but since we only tested mysql,
-                   we kept the default key behavior in the parent class and only overwrite it in the mysql subclass
-                */
-                field.setKey(true);
-                field.setColumnSize(rs.getInt("COLUMN_SIZE"));
-                field.setDecimalDigits(rs.getInt("DECIMAL_DIGITS"));
-                field.setNumPrecRadix(rs.getInt("NUM_PREC_RADIX"));
-                /*
-                   Whether it is allowed to be NULL
-                   0 (columnNoNulls)
-                   1 (columnNullable)
-                   2 (columnNullableUnknown)
-                 */
-                field.setAllowNull(rs.getInt("NULLABLE") != 0);
-                field.setRemarks(rs.getString("REMARKS"));
-                field.setCharOctetLength(rs.getInt("CHAR_OCTET_LENGTH"));
-                tableSchema.add(field);
+                tableSchema.add(new JdbcFieldSchema(rs));
             }
         } catch (SQLException e) {
-            throw new JdbcClientException("failed to get table name list from jdbc for table %s:%s", e, finalTableName,
-                    Util.getRootCauseMessage(e));
+            throw jdbcException("failed to get jdbc columns info for remote table `%s.%s`",
+                    e, remoteDbName, remoteTableName);
         } finally {
             close(rs, conn);
         }
         return tableSchema;
     }
 
-    public List<Column> getColumnsFromJdbc(String dbName, String tableName) {
-        List<JdbcFieldSchema> jdbcTableSchema = getJdbcColumnsInfo(dbName, tableName);
+    public List<Column> getColumnsFromJdbc(String remoteDbName, String remoteTableName) {
+        List<JdbcFieldSchema> jdbcTableSchema = getJdbcColumnsInfo(remoteDbName, remoteTableName);
         List<Column> dorisTableSchema = Lists.newArrayListWithCapacity(jdbcTableSchema.size());
         for (JdbcFieldSchema field : jdbcTableSchema) {
             dorisTableSchema.add(new Column(field.getColumnName(),
-                    jdbcTypeToDoris(field), field.isKey, null,
+                    jdbcTypeToDoris(field), true, null,
                     field.isAllowNull(), field.getRemarks(),
                     true, -1));
         }
         return dorisTableSchema;
     }
 
-    // protected methods,for subclass to override
-    protected String getCatalogName(Connection conn) throws SQLException {
-        return null;
+    /**
+     * get primary keys of one table
+     */
+    public List<String> getPrimaryKeys(String remoteDbName, String remoteTableName) {
+        Connection conn = getConnection();
+        ResultSet rs = null;
+        List<String> primaryKeys = Lists.newArrayList();
+        try {
+            DatabaseMetaData databaseMetaData = conn.getMetaData();
+            String catalogName = getCatalogName(conn);
+            rs = databaseMetaData.getPrimaryKeys(catalogName, remoteDbName, remoteTableName);
+            while (rs.next()) {
+                String fieldName = rs.getString("COLUMN_NAME");
+                primaryKeys.add(fieldName);
+            }
+        } catch (SQLException e) {
+            throw jdbcException("failed to get jdbc primary key info for remote table `%s.%s`",
+                    e, remoteDbName, remoteTableName);
+        } finally {
+            close(rs, conn);
+        }
+        return primaryKeys;
     }
 
-    protected abstract String getDatabaseQuery();
-
-    protected List<String> getSpecifiedDatabase(Connection conn) {
-        List<String> databaseNames = Lists.newArrayList();
-        try {
-            databaseNames.add(conn.getSchema());
-        } catch (SQLException e) {
-            throw new JdbcClientException("failed to get specified database name from jdbc", e);
-        } finally {
-            close(conn);
-        }
-        return databaseNames;
+    // protected methods, for subclass to override
+    protected String getCatalogName(Connection conn) throws SQLException {
+        return conn.getCatalog();
     }
 
     protected String[] getTableTypes() {
         return new String[] {"TABLE", "VIEW"};
     }
 
-    protected void processTable(String dbName, String tableName, String[] tableTypes,
-                                Consumer<ResultSet> resultSetConsumer) {
-        Connection conn = getConnection();
-        ResultSet rs = null;
+    protected void processTable(String remoteDbName, String remoteTableName, String[] tableTypes,
+            Consumer<ResultSet> resultSetConsumer) {
+        Connection conn = null;
+        ResultSet standardRs = null;
+        Statement stmt = null;
+        ResultSet customRs = null;
+
         try {
+            conn = getConnection();
             DatabaseMetaData databaseMetaData = conn.getMetaData();
             String catalogName = getCatalogName(conn);
-            rs = databaseMetaData.getTables(catalogName, dbName, tableName, tableTypes);
-            resultSetConsumer.accept(rs);
+
+            // 1. Process standard tables from getTables() method
+            standardRs = databaseMetaData.getTables(catalogName, remoteDbName, remoteTableName, tableTypes);
+            resultSetConsumer.accept(standardRs);
+
+            // 2. Process additional tables from custom SQL query (if any)
+            String additionalQuery = getAdditionalTablesQuery(remoteDbName, remoteTableName, tableTypes);
+            if (additionalQuery != null && !additionalQuery.trim().isEmpty()) {
+                stmt = conn.createStatement();
+                customRs = stmt.executeQuery(additionalQuery);
+                resultSetConsumer.accept(customRs);
+            }
         } catch (SQLException e) {
-            throw new JdbcClientException("Failed to process table", e);
+            throw jdbcException("Failed to process table", e);
         } finally {
-            close(rs, conn);
+            close(customRs, stmt, standardRs, conn);
         }
     }
 
-    protected String modifyTableNameIfNecessary(String tableName) {
-        return tableName;
+    protected String modifyTableNameIfNecessary(String remoteTableName) {
+        return remoteTableName;
     }
 
     protected boolean isTableModified(String modifiedTableName, String actualTableName) {
         return false;
     }
 
-    protected ResultSet getColumns(DatabaseMetaData databaseMetaData, String catalogName, String schemaName,
-                                   String tableName) throws SQLException {
-        return databaseMetaData.getColumns(catalogName, schemaName, tableName, null);
+    protected ResultSet getRemoteColumns(DatabaseMetaData databaseMetaData, String catalogName, String remoteDbName,
+            String remoteTableName) throws SQLException {
+        return databaseMetaData.getColumns(catalogName, remoteDbName, remoteTableName, null);
     }
 
-    @Data
-    protected static class JdbcFieldSchema {
-        protected String columnName;
-        // The SQL type of the corresponding java.sql.types (Type ID)
-        protected int dataType;
-        // The SQL type of the corresponding java.sql.types (Type Name)
-        protected String dataTypeName;
-        protected boolean isKey;
-        // For CHAR/DATA, columnSize means the maximum number of chars.
-        // For NUMERIC/DECIMAL, columnSize means precision.
-        protected int columnSize;
-        protected int decimalDigits;
-        // Base number (usually 10 or 2)
-        protected int numPrecRadix;
-        // column description
-        protected String remarks;
-        // This length is the maximum number of bytes for CHAR type
-        // for utf8 encoding, if columnSize=10, then charOctetLength=30
-        // because for utf8 encoding, a Chinese character takes up 3 bytes
-        protected int charOctetLength;
-        protected boolean isAllowNull;
-        protected boolean isAutoincrement;
-        protected String defaultValue;
+    protected List<String> filterDatabaseNames(List<String> remoteDbNames) {
+        Set<String> filterInternalDatabases = getFilterInternalDatabases();
+        List<String> filteredDatabaseNames = Lists.newArrayList();
+        for (String databaseName : remoteDbNames) {
+            if (isOnlySpecifiedDatabase) {
+                if (!excludeDatabaseMap.isEmpty() && excludeDatabaseMap.containsKey(databaseName)) {
+                    continue;
+                }
+                if (!includeDatabaseMap.isEmpty() && !includeDatabaseMap.containsKey(databaseName)) {
+                    continue;
+                }
+            }
+            if (filterInternalDatabases.contains(databaseName.toLowerCase())) {
+                continue;
+            }
+            filteredDatabaseNames.add(databaseName);
+        }
+        return filteredDatabaseNames;
+    }
+
+    protected Set<String> getFilterInternalDatabases() {
+        return ImmutableSet.<String>builder()
+                .add("information_schema")
+                .add("performance_schema")
+                .add("mysql")
+                .build();
     }
 
     protected abstract Type jdbcTypeToDoris(JdbcFieldSchema fieldSchema);
 
+    /**
+     * Get additional SQL query for tables that cannot be retrieved from standard getTables() method.
+     * For example, Oracle SYNONYM tables need custom SQL query.
+     * <p>
+     * Default implementation returns null, meaning no additional query is needed.
+     * Subclasses can override this method to provide custom SQL queries.
+     *
+     * @param remoteDbName database name
+     * @param remoteTableName table name (can be null for all tables)
+     * @param tableTypes table types array
+     * @return SQL query string, or null if no additional query needed
+     */
+    protected String getAdditionalTablesQuery(String remoteDbName, String remoteTableName, String[] tableTypes) {
+        // Default implementation: most databases don't need additional queries
+        return null;
+    }
+
     protected Type createDecimalOrStringType(int precision, int scale) {
-        if (precision <= ScalarType.MAX_DECIMAL128_PRECISION) {
+        if (precision <= ScalarType.MAX_DECIMAL128_PRECISION && precision > 0) {
             return ScalarType.createDecimalV3Type(precision, scale);
         }
         return ScalarType.createStringType();
     }
+
+    public void testConnection() {
+        String testQuery = getTestQuery();
+        Connection conn = null;
+        Statement stmt = null;
+        ResultSet rs = null;
+        try {
+            conn = getConnection();
+            stmt = conn.createStatement();
+            rs = stmt.executeQuery(testQuery);
+            if (!rs.next()) {
+                throw new JdbcClientException(
+                        "Failed to test connection in FE: query executed but returned no results.");
+            }
+        } catch (SQLException e) {
+            throw jdbcException("Failed to test connection in FE", e);
+        } finally {
+            close(rs, stmt, conn);
+        }
+    }
+
+    public String getTestQuery() {
+        return "select 1";
+    }
+
+    public String getJdbcDriverVersion() {
+        Connection conn = null;
+        try {
+            conn = getConnection();
+            return conn.getMetaData().getDriverVersion();
+        } catch (SQLException e) {
+            throw jdbcException("Failed to get jdbc driver version", e);
+        } finally {
+            close(conn);
+        }
+    }
+
+    protected JdbcClientException jdbcException(String context, Throwable cause, Object... args) {
+        return new JdbcClientException(cause, JdbcExceptionUtils.format(
+                JdbcClientException.formatMessage(context, args), cause, jdbcPassword, diagnosticJdbcUrl),
+                jdbcPassword, diagnosticJdbcUrl);
+    }
+
+    protected String jdbcDiagnosticMessage(Throwable cause) {
+        return JdbcExceptionUtils.format("", cause, jdbcPassword, diagnosticJdbcUrl);
+    }
+
 }

@@ -16,6 +16,12 @@
 // under the License.
 
 suite("test_bitmap_function") {
+    def low_bitmap = "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32"
+    def overlap_bitmap = "32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64"
+    def disjoint_bitmap = "33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65"
+    def high_bitmap = "4294967296,4294967297,4294967298,4294967299,4294967300,4294967301,4294967302,4294967303,4294967304,4294967305,4294967306,4294967307,4294967308,4294967309,4294967310,4294967311,4294967312,4294967313,4294967314,4294967315,4294967316,4294967317,4294967318,4294967319,4294967320,4294967321,4294967322,4294967323,4294967324,4294967325,4294967326,4294967327,4294967328"
+    def two_map_bitmap = "${low_bitmap},${high_bitmap}"
+
     // BITMAP_AND
     qt_sql """ select bitmap_count(bitmap_and(to_bitmap(1), to_bitmap(2))) cnt """
     qt_sql """ select bitmap_count(bitmap_and(to_bitmap(1), to_bitmap(1))) cnt """
@@ -39,10 +45,17 @@ suite("test_bitmap_function") {
     // BITMAP_HAS_ANY
     qt_sql """ select bitmap_has_any(to_bitmap(1),to_bitmap(2)) cnt """
     qt_sql """ select bitmap_has_any(to_bitmap(1),to_bitmap(1)) cnt """
+    qt_sql """ select bitmap_has_any(bitmap_from_string('${low_bitmap}'), bitmap_from_string('${overlap_bitmap}')) cnt """
+    qt_sql """ select bitmap_has_any(bitmap_from_string('${low_bitmap}'), bitmap_from_string('${disjoint_bitmap}')) cnt """
+    qt_sql """ select bitmap_has_any(bitmap_from_string('${low_bitmap}'), bitmap_from_string('${high_bitmap}')) cnt """
+    qt_sql """ select bitmap_has_any(bitmap_from_string('${two_map_bitmap}'), bitmap_from_string('${low_bitmap}')) cnt """
+    qt_sql """ select bitmap_has_any(bitmap_from_string('${low_bitmap}'), bitmap_from_string('${two_map_bitmap}')) cnt """
 
     // BITMAP_HAS_ALL
     qt_sql """ select bitmap_has_all(bitmap_from_string("0, 1, 2"), bitmap_from_string("1, 2")) cnt """
     qt_sql """ select bitmap_has_all(bitmap_empty(), bitmap_from_string("1, 2")) cnt """
+    qt_sql """ select bitmap_has_all(bitmap_from_string('${low_bitmap}'), bitmap_from_string('${low_bitmap}')) cnt """
+    qt_sql """ select bitmap_has_all(bitmap_from_string('${low_bitmap}'), bitmap_from_string('${overlap_bitmap}')) cnt """
 
     // BITMAP_HASH
     qt_sql_bitmap_hash1 """ select bitmap_count(bitmap_hash('hello')) """
@@ -69,7 +82,7 @@ suite("test_bitmap_function") {
     sql """
         CREATE TABLE test_bitmap1 (
           dt INT(11) NULL,
-          id bitmap BITMAP_UNION NULL
+          id bitmap BITMAP_UNION 
         ) ENGINE=OLAP
         AGGREGATE KEY(dt)
         DISTRIBUTED BY HASH(dt) BUCKETS 2
@@ -89,7 +102,7 @@ suite("test_bitmap_function") {
     sql """
         CREATE TABLE test_bitmap2 (
           dt INT(11) NULL,
-          id bitmap BITMAP_UNION NULL
+          id bitmap BITMAP_UNION 
         ) ENGINE=OLAP
         AGGREGATE KEY(dt)
         DISTRIBUTED BY HASH(dt) BUCKETS 2
@@ -294,13 +307,17 @@ suite("test_bitmap_function") {
     qt_sql_bitmap_and_count4 """ select bitmap_and_count(bitmap_from_string('1,2,3'), bitmap_from_string('1,2'), bitmap_from_string('1,2,3,4,5')) """
     qt_sql_bitmap_and_count5 """ select bitmap_and_count(bitmap_from_string('1,2,3'), bitmap_from_string('1,2'), bitmap_from_string('1,2,3,4,5'),bitmap_empty()) """
     qt_sql_bitmap_and_count6 """ select bitmap_and_count(bitmap_from_string('1,2,3'), bitmap_from_string('1,2'), bitmap_from_string('1,2,3,4,5'), NULL) """
+    qt_sql_bitmap_and_count_nulls """ select bitmap_and_count(cast(NULL as bitmap), bitmap_from_string('1,2,3')), bitmap_and_count(bitmap_from_string('1,2,3'), cast(NULL as bitmap)), bitmap_and_count(cast(NULL as bitmap), cast(NULL as bitmap)) """
 
     // bitmap_or_count
     qt_sql_bitmap_or_count1 """ select bitmap_or_count(bitmap_from_string('1,2,3'),bitmap_empty()) """
     qt_sql_bitmap_or_count2 """ select bitmap_or_count(bitmap_from_string('1,2,3'),bitmap_from_string('1,2,3'))"""
     qt_sql_bitmap_or_count3 """ select bitmap_or_count(bitmap_from_string('1,2,3'),bitmap_from_string('3,4,5')) """
+    qt_sql_bitmap_or_count_set_diff_length """ select bitmap_or_count(bitmap_from_string('1,2'), bitmap_from_string('2,3,4,5')) """
     qt_sql_bitmap_or_count4 """ select bitmap_or_count(bitmap_from_string('1,2,3'), bitmap_from_string('3,4,5'), to_bitmap(100), bitmap_empty()) """
     qt_sql_bitmap_or_count5 """ select bitmap_or_count(bitmap_from_string('1,2,3'), bitmap_from_string('3,4,5'), to_bitmap(100), NULL) """
+    qt_sql_bitmap_or_count_nulls """ select bitmap_or_count(cast(NULL as bitmap), bitmap_from_string('1,2,3')), bitmap_or_count(bitmap_from_string('1,2,3'), cast(NULL as bitmap)), bitmap_or_count(cast(NULL as bitmap), cast(NULL as bitmap)) """
+    qt_sql_bitmap_or_count_nulls_multi """ select bitmap_or_count(cast(NULL as bitmap), bitmap_from_string('1,2,3'), bitmap_from_string('3,4,5'), cast(NULL as bitmap)) """
 
     // BITMAP_XOR
     qt_sql """ select bitmap_count(bitmap_xor(bitmap_from_string('2,3'),bitmap_from_string('1,2,3,4'))) cnt """
@@ -316,6 +333,88 @@ suite("test_bitmap_function") {
     qt_sql_bitmap_xor_count4 """ select (bitmap_xor_count(bitmap_from_string('2,3'),bitmap_from_string('1,2,3,4'),bitmap_from_string('3,4,5'))) """
     qt_sql_bitmap_xor_count5 """ select (bitmap_xor_count(bitmap_from_string('2,3'),bitmap_from_string('1,2,3,4'),bitmap_from_string('3,4,5'),bitmap_empty())) """
     qt_sql_bitmap_xor_count6 """ select (bitmap_xor_count(bitmap_from_string('2,3'),bitmap_from_string('1,2,3,4'),bitmap_from_string('3,4,5'),NULL)) """
+    qt_sql_bitmap_xor_count_nulls """ select bitmap_xor_count(cast(NULL as bitmap), bitmap_from_string('1,2,3')), bitmap_xor_count(bitmap_from_string('1,2,3'), cast(NULL as bitmap)), bitmap_xor_count(cast(NULL as bitmap), cast(NULL as bitmap)) """
+    qt_sql_bitmap_count_rewrite_nullable """ select bitmap_count(bitmap_or(cast(NULL as bitmap), bitmap_from_string('1,2,3'))), bitmap_or_count(cast(NULL as bitmap), bitmap_from_string('1,2,3')), bitmap_count(bitmap_and(bitmap_from_string('1,2,3'), cast(NULL as bitmap))), bitmap_and_count(bitmap_from_string('1,2,3'), cast(NULL as bitmap)), bitmap_count(bitmap_xor(bitmap_from_string('1,2,3'), cast(NULL as bitmap))), bitmap_xor_count(bitmap_from_string('1,2,3'), cast(NULL as bitmap)) """
+
+    sql """ DROP TABLE IF EXISTS test_bitmap_op_count_short_circuit """
+    sql """
+        CREATE TABLE test_bitmap_op_count_short_circuit (
+            id BIGINT NOT NULL,
+            lhs BITMAP NOT NULL,
+            rhs BITMAP NOT NULL
+        ) ENGINE=OLAP
+        UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "store_row_column" = "true",
+            "enable_unique_key_merge_on_write" = "true",
+            "light_schema_change" = "true"
+        )
+    """
+    sql """
+        INSERT INTO test_bitmap_op_count_short_circuit VALUES
+            (1, bitmap_from_string('1,2,3'), bitmap_from_string('3,4'))
+    """
+    sql "SET enable_nereids_planner=true"
+    sql "SET enable_short_circuit_query=true"
+    explain {
+        sql """
+            SELECT
+                bitmap_count(bitmap_and(lhs, rhs)),
+                bitmap_count(bitmap_or(lhs, rhs)),
+                bitmap_count(bitmap_xor(lhs, rhs)),
+                bitmap_count(bitmap_and_not(lhs, rhs))
+            FROM test_bitmap_op_count_short_circuit
+            WHERE id = 1
+        """
+        contains "SHORT-CIRCUIT"
+        contains "bitmap_and_count"
+        contains "bitmap_or_count"
+        contains "bitmap_xor_count"
+        contains "bitmap_and_not_count"
+    }
+    def shortCircuitResult = sql """
+        SELECT
+            bitmap_count(bitmap_and(lhs, rhs)),
+            bitmap_count(bitmap_or(lhs, rhs)),
+            bitmap_count(bitmap_xor(lhs, rhs)),
+            bitmap_count(bitmap_and_not(lhs, rhs))
+        FROM test_bitmap_op_count_short_circuit
+        WHERE id = 1
+    """
+    sql "SET enable_short_circuit_query=false"
+    def regularResult = sql """
+        SELECT
+            bitmap_count(bitmap_and(lhs, rhs)),
+            bitmap_count(bitmap_or(lhs, rhs)),
+            bitmap_count(bitmap_xor(lhs, rhs)),
+            bitmap_count(bitmap_and_not(lhs, rhs))
+        FROM test_bitmap_op_count_short_circuit
+        WHERE id = 1
+    """
+    check2_doris(shortCircuitResult, regularResult)
+
+    sql "SET enable_short_circuit_query=true"
+    def shortCircuitNullableResult = sql """
+        SELECT
+            bitmap_count(bitmap_and(lhs, CAST(NULL AS BITMAP))),
+            bitmap_count(bitmap_or(lhs, CAST(NULL AS BITMAP))),
+            bitmap_count(bitmap_xor(lhs, CAST(NULL AS BITMAP)))
+        FROM test_bitmap_op_count_short_circuit
+        WHERE id = 1
+    """
+    sql "SET enable_short_circuit_query=false"
+    def regularNullableResult = sql """
+        SELECT
+            bitmap_count(bitmap_and(lhs, CAST(NULL AS BITMAP))),
+            bitmap_count(bitmap_or(lhs, CAST(NULL AS BITMAP))),
+            bitmap_count(bitmap_xor(lhs, CAST(NULL AS BITMAP)))
+        FROM test_bitmap_op_count_short_circuit
+        WHERE id = 1
+    """
+    check2_doris(shortCircuitNullableResult, regularNullableResult)
+    sql "SET enable_short_circuit_query=true"
 
     // bitmap_and_count, bitmap_xor_count, bitmap_and_not_count of all nullable column
     sql """ DROP TABLE IF EXISTS test_bitmap1 """
@@ -323,7 +422,7 @@ suite("test_bitmap_function") {
     sql """
         CREATE TABLE test_bitmap1 (
           dt INT(11) NULL,
-          id bitmap BITMAP_UNION NULL
+          id bitmap BITMAP_UNION 
         ) ENGINE=OLAP
         AGGREGATE KEY(dt)
         DISTRIBUTED BY HASH(dt) BUCKETS 2
@@ -343,7 +442,7 @@ suite("test_bitmap_function") {
     sql """
         CREATE TABLE test_bitmap2 (
           dt INT(11) NULL,
-          id bitmap BITMAP_UNION NULL
+          id bitmap BITMAP_UNION 
         ) ENGINE=OLAP
         AGGREGATE KEY(dt)
         DISTRIBUTED BY HASH(dt) BUCKETS 2
@@ -381,6 +480,15 @@ suite("test_bitmap_function") {
         select
             l.dt,
             bitmap_and_not_count(l.id, r.id) count
+        from
+            test_bitmap1 l left join test_bitmap2 r
+            on l.dt = r.dt
+        order by l.dt, count
+    """
+    qt_sql_bitmap_andnot_count3 """
+        select
+            l.dt,
+            bitmap_andnot_count(l.id, r.id) count
         from
             test_bitmap1 l left join test_bitmap2 r
             on l.dt = r.dt
@@ -519,6 +627,7 @@ suite("test_bitmap_function") {
 
     // BITMAP_AND_NOT
     qt_sql """ select bitmap_count(bitmap_and_not(bitmap_from_string('1,2,3'),bitmap_from_string('3,4,5'))) cnt """
+    qt_sql_bitmap_andnot """ select bitmap_count(bitmap_andnot(bitmap_from_string('1,2,3'),bitmap_from_string('3,4,5'))) cnt """
 
     // BITMAP_AND_NOT_COUNT
     qt_sql_bitmap_and_not_count1 """ select bitmap_and_not_count(bitmap_from_string('1,2,3'),bitmap_from_string('3,4,5')) cnt """
@@ -569,7 +678,7 @@ suite("test_bitmap_function") {
 
     // TO_BITMAP
     qt_sql """ select bitmap_count(to_bitmap(10)) """
-    qt_sql """ select bitmap_to_string(to_bitmap(-1)) """
+    qt_sql """ select bitmap_count(to_bitmap("-1")) """
 
     // BITMAP_MAX
     qt_sql """ select bitmap_max(bitmap_from_string('')) value; """
@@ -599,7 +708,7 @@ suite("test_bitmap_function") {
     sql """ CREATE TABLE IF NOT EXISTS ${arthogonalBitmapTable} (
         tag_group bigint(20) NULL COMMENT "标签组",
         bucket int(11) NOT NULL COMMENT "分桶字段",
-        members bitmap BITMAP_UNION NULL COMMENT "人群") ENGINE=OLAP
+        members bitmap BITMAP_UNION  COMMENT "人群") ENGINE=OLAP
         AGGREGATE KEY(tag_group,
                       bucket)
         DISTRIBUTED BY HASH(bucket) BUCKETS 64
@@ -611,13 +720,13 @@ suite("test_bitmap_function") {
     sql """ insert into ${arthogonalBitmapTable} values (1, 1, bitmap_from_string("1,11,111")), (2, 2, to_bitmap(2)); """
     sql """ insert into ${arthogonalBitmapTable} values (11, 1, bitmap_from_string("1,11")), (12, 2, to_bitmap(2)); """
 
-    // qt_sql """ select orthogonal_bitmap_intersect(members, tag_group, 1150000, 1150001, 390006) from ${arthogonalBitmapTable} where  tag_group in ( 1150000, 1150001, 390006); """
-    // qt_sql """ select orthogonal_bitmap_intersect_count(members, tag_group, 1150000, 1150001, 390006) from ${arthogonalBitmapTable} where  tag_group in ( 1150000, 1150001, 390006); """
-    // qt_sql """ select orthogonal_bitmap_union_count(members) from ${arthogonalBitmapTable} where  tag_group in ( 1150000, 1150001, 390006);  """
-    // qt_sql_orthogonal_bitmap_intersect_count2 """ select orthogonal_bitmap_intersect_count(members, tag_group, 1,2) from test_arthogonal_bitmap; """
-    // qt_sql_orthogonal_bitmap_intersect_count3_1 """ select /*+SET_VAR(parallel_fragment_exec_instance_num=1)*/orthogonal_bitmap_intersect_count(members, tag_group, 1,11) from test_arthogonal_bitmap; """
-    // qt_sql_orthogonal_bitmap_intersect_count3_2 """ select /*+SET_VAR(parallel_fragment_exec_instance_num=2)*/orthogonal_bitmap_intersect_count(members, tag_group, 1,11) from test_arthogonal_bitmap; """
-    // qt_sql_orthogonal_bitmap_intersect_count4 """ select orthogonal_bitmap_intersect_count(members, tag_group, 2,12) from test_arthogonal_bitmap; """
+    qt_sql """ select orthogonal_bitmap_intersect(members, tag_group, 1150000, 1150001, 390006) from ${arthogonalBitmapTable} where  tag_group in ( 1150000, 1150001, 390006); """
+    qt_sql """ select orthogonal_bitmap_intersect_count(members, tag_group, 1150000, 1150001, 390006) from ${arthogonalBitmapTable} where  tag_group in ( 1150000, 1150001, 390006); """
+    qt_sql """ select orthogonal_bitmap_union_count(members) from ${arthogonalBitmapTable} where  tag_group in ( 1150000, 1150001, 390006);  """
+    qt_sql_orthogonal_bitmap_intersect_count2 """ select orthogonal_bitmap_intersect_count(members, tag_group, 1,2) from test_arthogonal_bitmap; """
+    qt_sql_orthogonal_bitmap_intersect_count3_1 """ select /*+SET_VAR(parallel_pipeline_task_num=1)*/orthogonal_bitmap_intersect_count(members, tag_group, 1,11) from test_arthogonal_bitmap; """
+    qt_sql_orthogonal_bitmap_intersect_count3_2 """ select /*+SET_VAR(parallel_pipeline_task_num=2)*/orthogonal_bitmap_intersect_count(members, tag_group, 1,11) from test_arthogonal_bitmap; """
+    qt_sql_orthogonal_bitmap_intersect_count4 """ select orthogonal_bitmap_intersect_count(members, tag_group, 2,12) from test_arthogonal_bitmap; """
     qt_sql_orthogonal_bitmap_union_count2 """ select orthogonal_bitmap_union_count( cast(null as bitmap)) from test_arthogonal_bitmap; """
     qt_sql_orthogonal_bitmap_union_count3 """ select orthogonal_bitmap_union_count(members) from test_arthogonal_bitmap; """
 
@@ -651,7 +760,7 @@ suite("test_bitmap_function") {
     sql """
         CREATE TABLE test_bitmap1 (
           dt INT(11) NULL,
-          id bitmap BITMAP_UNION NULL
+          id bitmap BITMAP_UNION 
         ) ENGINE=OLAP
         AGGREGATE KEY(dt)
         DISTRIBUTED BY HASH(dt) BUCKETS 1
@@ -682,7 +791,7 @@ suite("test_bitmap_function") {
             (17, to_bitmap(44));
     """
     qt_sql_bitmap_subset_in_range """
-        select /*+SET_VAR(parallel_fragment_exec_instance_num=1)*/
+        select /*+SET_VAR(parallel_pipeline_task_num=1)*/
             bitmap_to_string(
                 bitmap_subset_in_range(id, cast(null as bigint), cast(null as bigint))
             )
@@ -700,7 +809,7 @@ suite("test_bitmap_function") {
             dt2 date NOT NULL,
             id varchar(256) NULL,
             type smallint(6) MAX NULL,
-            id_bitmap bitmap BITMAP_UNION NULL
+            id_bitmap bitmap BITMAP_UNION 
         ) ENGINE = OLAP AGGREGATE KEY(dt1, dt2, id) PARTITION BY RANGE(dt1) (
             PARTITION p20230725
             VALUES
@@ -728,30 +837,13 @@ suite("test_bitmap_function") {
     // """
 
     // test function intersect_count
-    // test nereids
-    sql """ set experimental_enable_nereids_planner=true; """
     // test pipeline
     sql """ set experimental_enable_pipeline_engine=true; """
     qt_sql_bitmap_intersect_nereids0 """
         select count(distinct if(type=1, id,null)) as count1,
             intersect_count(id_bitmap, type, 1) as count2_bitmap from test_bitmap_intersect;
     """
-    sql """ set experimental_enable_pipeline_engine=false; """
     qt_sql_bitmap_intersect_nereids1 """
-        select count(distinct if(type=1, id,null)) as count1,
-            intersect_count(id_bitmap, type, 1) as count2_bitmap from test_bitmap_intersect;
-    """
-
-    // test not nereids
-    sql """ set experimental_enable_nereids_planner=false; """
-    // test pipeline
-    sql """ set experimental_enable_pipeline_engine=true; """
-    qt_sql_bitmap_intersect_no_nereids0 """
-        select count(distinct if(type=1, id,null)) as count1,
-            intersect_count(id_bitmap, type, 1) as count2_bitmap from test_bitmap_intersect;
-    """
-    sql """ set experimental_enable_pipeline_engine=false; """
-    qt_sql_bitmap_intersect_no_nereids1 """
         select count(distinct if(type=1, id,null)) as count1,
             intersect_count(id_bitmap, type, 1) as count2_bitmap from test_bitmap_intersect;
     """
@@ -763,7 +855,7 @@ suite("test_bitmap_function") {
         CREATE TABLE test_orthog_bitmap_intersect (
             tag int NOT NULL,
             hid int NOT NULL,
-            id_bitmap bitmap BITMAP_UNION NULL
+            id_bitmap bitmap BITMAP_UNION 
         ) ENGINE = OLAP AGGREGATE KEY(tag, hid)
         DISTRIBUTED BY HASH(hid) BUCKETS 1 properties("replication_num"="1");
     """
@@ -772,64 +864,150 @@ suite("test_bitmap_function") {
         insert into test_orthog_bitmap_intersect
             select 0, 1, to_bitmap(1) as id_bitmap;
     """
-    // test function orthogonal_bitmap_intersect
-    // test nereids
-    sql """ set experimental_enable_nereids_planner=true; """
-    // TODO: case will stuck untile timeout, enable it when pipeline bug is fixed
-    // test pipeline
-    // sql """ set experimental_enable_pipeline_engine=true; """
-    // qt_sql_orthogonal_bitmap_intersect_nereids0 """
-    //     select count(distinct if(type=1, id,null)) as count1,
-    //         bitmap_count(orthogonal_bitmap_intersect(id_bitmap, type, 1)) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
-    // sql """ set experimental_enable_pipeline_engine=false; """
-    // qt_sql_orthogonal_bitmap_intersect_nereids1 """
-    //     select count(distinct tag) as count1,
-    //         bitmap_count(orthogonal_bitmap_intersect(id_bitmap, tag, 0)) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
 
-    // test not nereids
-    sql """ set experimental_enable_nereids_planner=false; """
-    // TODO: case will stuck untile timeout, enable it when pipeline bug is fixed
-    // test pipeline
-    // sql """ set experimental_enable_pipeline_engine=true; """
-    // qt_sql_orthogonal_bitmap_intersect_not_nereids0 """
-    //     select count(distinct if(type=1, id,null)) as count1,
-    //         bitmap_count(orthogonal_bitmap_intersect(id_bitmap, type, 1)) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
-    // sql """ set experimental_enable_pipeline_engine=false; """
-    // qt_sql_orthogonal_bitmap_intersect_not_nereids1 """
-    //     select count(distinct tag) as count1,
-    //         bitmap_count(orthogonal_bitmap_intersect(id_bitmap, tag, 0)) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
+    /////////////////////////////
+    // test bitmap base64
+    qt_sql_bitmap_base64_nereids0 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(null))); """
+    qt_sql_bitmap_base64_nereids1 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string("")))); """
+    qt_sql_bitmap_base64_nereids2 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string(" ")))); """
+    qt_sql_bitmap_base64_nereids3 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string("1")))); """
+    qt_sql_bitmap_base64_nereids4 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string("0, 1, 2, 3")))); """
+    qt_sql_bitmap_base64_nereids5 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string("0, 1, 2, 3, 4294967296")))); """
+    qt_sql_bitmap_base64_nereids6 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32")))) """
+    qt_sql_bitmap_base64_nereids7 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,4294967296")))) """
+    qt_sql_bitmap_base64_nereids8 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(to_bitmap(1)))); """
+    // SET serialization order is not stable because it depends on hash-set iteration order.
+    // These fixed historical bytes verify from_base64 semantics rather than bitmap_to_base64 bytes.
+    qt_sql_bitmap_base64_history_set_v1 """ select bitmap_to_string(bitmap_from_base64("BQIBAAAAAAAAAH+WmAAAAAAA")); """
+    qt_sql_bitmap_base64_history_set_v1_reversed """ select bitmap_to_string(bitmap_from_base64("BQJ/lpgAAAAAAAEAAAAAAAAA")); """
+    qt_sql_bitmap_base64_history_set_v2_reversed """ select bitmap_to_string(bitmap_from_base64("CgIAAAB/lpgAAAAAAAEAAAAAAAAA")); """
+    qt_sql_bitmap_base64_history_set_v1_mixed """ select bitmap_to_string(bitmap_from_base64("BQX//////////wAAAAAAAAAAAAAAAAEAAAAHAAAAAAAAAAEAAAAAAAAA")); """
 
-    // test function orthogonal_bitmap_intersect_count
-    // test nereids
-    sql """ set experimental_enable_nereids_planner=true; """
-    // test pipeline
-    // sql """ set experimental_enable_pipeline_engine=true; """
-    // qt_sql_orthogonal_bitmap_intersect_count_nereids0 """
-    //     select count(distinct tag) as count1,
-    //         orthogonal_bitmap_intersect_count(id_bitmap, tag, 0) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
-    // sql """ set experimental_enable_pipeline_engine=false; """
-    // qt_sql_orthogonal_bitmap_intersect_count_nereids1 """
-    //     select count(distinct tag) as count1,
-    //         orthogonal_bitmap_intersect_count(id_bitmap, tag, 0) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
+    // test nullable
+    sql """ DROP TABLE IF EXISTS test_bitmap_base64 """ 
+    sql """
+        CREATE TABLE test_bitmap_base64 (
+          dt INT(11) NULL,
+          id bitmap BITMAP_UNION 
+        ) ENGINE=OLAP
+        AGGREGATE KEY(dt)
+        DISTRIBUTED BY HASH(dt) BUCKETS 2
+        properties (
+            "replication_num" = "1"
+        );
+    """
+    sql """
+        INSERT INTO
+            test_bitmap_base64
+        VALUES
+            (0, to_bitmap(null)),
+            (1, bitmap_from_string("0")),
+            (2, bitmap_from_string("1,9999999")),
+            (3, bitmap_from_string("0, 1, 2, 3, 4294967296")),
+            (4, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32")),
+            (5, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,4294967296"))
+            ;
+    """
+    qt_sql_bitmap_base64_nereids9 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(id))) s from test_bitmap_base64 order by s; """
 
-    // test not nereids
-    sql """ set experimental_enable_nereids_planner=false; """
-    // test pipeline
-    sql """ set experimental_enable_pipeline_engine=true; """
-    // TODO: enable this case after issue #22771 if solved
-    // qt_sql_orthogonal_bitmap_intersect_count_not_nereids0 """
-    //     select count(distinct tag) as count1,
-    //         orthogonal_bitmap_intersect_count(id_bitmap, tag, 0) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
-    // sql """ set experimental_enable_pipeline_engine=false; """
-    // qt_sql_orthogonal_bitmap_intersect_count_not_nereids1 """
-    //     select count(distinct tag) as count1,
-    //         orthogonal_bitmap_intersect_count(id_bitmap, tag, 0) as count2_bitmap from test_orthog_bitmap_intersect;
-    // """
+    // test not nullable
+    sql """ DROP TABLE IF EXISTS test_bitmap_base64_not_null """
+    sql """
+        CREATE TABLE test_bitmap_base64_not_null (
+          dt INT(11) NULL,
+          id bitmap BITMAP_UNION NOT NULL
+        ) ENGINE=OLAP
+        AGGREGATE KEY(dt)
+        DISTRIBUTED BY HASH(dt) BUCKETS 2
+        properties (
+            "replication_num" = "1"
+        );
+    """
+    sql """
+        INSERT INTO
+            test_bitmap_base64_not_null
+        VALUES
+            (1, bitmap_from_string("0")),
+            (2, bitmap_from_string("1,9999999")),
+            (3, bitmap_from_string("0, 1, 2, 3, 4294967296")),
+            (4, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32")),
+            (5, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,4294967296"))
+            ;
+    """
+    qt_sql_bitmap_base64_not_null0 """ select bitmap_to_string(bitmap_from_base64(bitmap_to_base64(id))) s from test_bitmap_base64_not_null order by s; """
+
+    ///////////////////
+    // test bitmap_remove
+    qt_sql_bitmap_remove_nereids0 """
+        select bitmap_to_string(bitmap_remove(bitmap_from_string('1, 2, 3'), 3));
+    """
+    qt_sql_bitmap_remove_nereids1 """
+        select bitmap_to_string(bitmap_remove(bitmap_from_string('1, 2, 3'), null));
+    """
+    // test nullable
+    sql """ DROP TABLE IF EXISTS test_bitmap_remove """ 
+    sql """
+        CREATE TABLE test_bitmap_remove (
+          dt INT(11) NULL,
+          id bitmap BITMAP_UNION 
+        ) ENGINE=OLAP
+        AGGREGATE KEY(dt)
+        DISTRIBUTED BY HASH(dt) BUCKETS 2
+        properties (
+            "replication_num" = "1"
+        );
+    """
+    sql """
+        INSERT INTO
+            test_bitmap_remove
+        VALUES
+            (0, to_bitmap(null)),
+            (1, bitmap_from_string("0")),
+            (2, bitmap_from_string("1,9999999")),
+            (3, bitmap_from_string("0, 1, 2, 3, 4294967296")),
+            (4, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32")),
+            (5, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,4294967296"))
+            ;
+    """
+    qt_sql_bitmap_remove_nereids2 """ select bitmap_to_string(bitmap_remove(id, 1)) s from test_bitmap_remove order by s; """
+    qt_sql_bitmap_remove_nereids3 """ select bitmap_to_string(bitmap_remove(id, 32)) s from test_bitmap_remove order by s; """
+    qt_sql_bitmap_remove_nereids4 """ select bitmap_to_string(bitmap_remove(id, 4294967296)) s from test_bitmap_remove order by s; """
+    qt_sql_bitmap_remove_nereids5 """ select bitmap_to_string(bitmap_remove(id, null)) s from test_bitmap_remove order by s; """
+
+    // test not nullable
+    sql """ DROP TABLE IF EXISTS test_bitmap_remove_not_null """
+    sql """
+        CREATE TABLE test_bitmap_remove_not_null (
+          dt INT(11) NULL,
+          id bitmap BITMAP_UNION NOT NULL
+        ) ENGINE=OLAP
+        AGGREGATE KEY(dt)
+        DISTRIBUTED BY HASH(dt) BUCKETS 2
+        properties (
+            "replication_num" = "1"
+        );
+    """
+    sql """
+        INSERT INTO
+            test_bitmap_remove_not_null
+        VALUES
+            (1, bitmap_from_string("0")),
+            (2, bitmap_from_string("1,9999999")),
+            (3, bitmap_from_string("0, 1, 2, 3, 4294967296")),
+            (4, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32")),
+            (5, bitmap_from_string("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,4294967296"))
+            ;
+    """
+    qt_sql_bitmap_remove_not_null2 """ select bitmap_to_string(bitmap_remove(id, 1)) s from test_bitmap_remove_not_null order by s; """
+    qt_sql_bitmap_remove_not_null3 """ select bitmap_to_string(bitmap_remove(id, 32)) s from test_bitmap_remove_not_null order by s; """
+    qt_sql_bitmap_remove_not_null4 """ select bitmap_to_string(bitmap_remove(id, 4294967296)) s from test_bitmap_remove_not_null order by s; """
+    qt_sql_bitmap_remove_not_null5 """ select bitmap_to_string(bitmap_remove(id, null)) s from test_bitmap_remove_not_null order by s; """
+
+    // BITMAP_FROM_ARRAY
+    qt_sql """ select bitmap_to_string(BITMAP_FROM_ARRAY([]));"""
+
+    test {
+        sql """ SELECT bitmap_from_base64('CQoL') AS result; """ 
+        exception "bitmap_from_base64 decode failed"
+    }
 }

@@ -17,7 +17,8 @@
 
 package org.apache.doris.task;
 
-import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.RowTtlConfig;
+import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.common.MarkedCountDownLatch;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
@@ -30,9 +31,9 @@ import org.apache.doris.thrift.TUpdateTabletMetaInfoReq;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.security.SecureRandom;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.Set;
 
 public class UpdateTabletMetaInfoTask extends AgentTask {
@@ -45,22 +46,26 @@ public class UpdateTabletMetaInfoTask extends AgentTask {
     private Set<Pair<Long, Integer>> tableIdWithSchemaHash;
     private int inMemory = -1; // < 0 means not to update inMemory property, > 0 means true, == 0 means false
     private long storagePolicyId = -1; // < 0 means not to update storage policy, == 0 means to reset storage policy
-    private BinlogConfig binlogConfig = null; // null means not to update binlog config
+    private TabletBinlogConfig binlogConfig = null; // null means not to update binlog config
     private String compactionPolicy = null; // null means not to update compaction policy
     private Map<String, Long> timeSeriesCompactionConfig = null; // null means not to update compaction policy config
     // For ReportHandler
     private List<TTabletMetaInfo> tabletMetaInfos;
+    // < 0 means not to update property, > 0 means true, == 0 means false
+    private int skipWriteIndexOnLoad = -1;
+    private int disableAutoCompaction = -1;
+    private int verticalCompactionNumColumnsPerGroup = -1;
 
     public UpdateTabletMetaInfoTask(long backendId, Set<Pair<Long, Integer>> tableIdWithSchemaHash) {
         super(null, backendId, TTaskType.UPDATE_TABLET_META_INFO,
-                -1L, -1L, -1L, -1L, -1L, Math.abs(new Random().nextLong()));
+                -1L, -1L, -1L, -1L, -1L, Math.abs(new SecureRandom().nextLong()));
         this.tableIdWithSchemaHash = tableIdWithSchemaHash;
     }
 
     public UpdateTabletMetaInfoTask(long backendId,
                                     Set<Pair<Long, Integer>> tableIdWithSchemaHash,
                                     int inMemory, long storagePolicyId,
-                                    BinlogConfig binlogConfig,
+                                    TabletBinlogConfig binlogConfig,
                                     MarkedCountDownLatch<Long, Set<Pair<Long, Integer>>> latch) {
         this(backendId, tableIdWithSchemaHash);
         this.storagePolicyId = storagePolicyId;
@@ -79,20 +84,28 @@ public class UpdateTabletMetaInfoTask extends AgentTask {
     public UpdateTabletMetaInfoTask(long backendId,
                                     Set<Pair<Long, Integer>> tableIdWithSchemaHash,
                                     int inMemory, long storagePolicyId,
-                                    BinlogConfig binlogConfig,
+                                    TabletBinlogConfig binlogConfig,
                                     MarkedCountDownLatch<Long, Set<Pair<Long, Integer>>> latch,
                                     String compactionPolicy,
-                                    Map<String, Long> timeSeriesCompactionConfig) {
+                                    Map<String, Long> timeSeriesCompactionConfig,
+                                    int skipWriteIndexOnLoad,
+                                    int disableAutoCompaction,
+                                    int verticalCompactionNumColumnsPerGroup) {
         this(backendId, tableIdWithSchemaHash, inMemory, storagePolicyId, binlogConfig, latch);
         this.compactionPolicy = compactionPolicy;
         this.timeSeriesCompactionConfig = timeSeriesCompactionConfig;
+        this.skipWriteIndexOnLoad = skipWriteIndexOnLoad;
+        this.disableAutoCompaction = disableAutoCompaction;
+        this.verticalCompactionNumColumnsPerGroup = verticalCompactionNumColumnsPerGroup;
     }
 
     public void countDownLatch(long backendId, Set<Pair<Long, Integer>> tablets) {
         if (this.latch != null) {
             if (latch.markedCountDown(backendId, tablets)) {
-                LOG.debug("UpdateTabletMetaInfoTask current latch count: {}, backend: {}, tablets:{}",
-                        latch.getCount(), backendId, tablets);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("UpdateTabletMetaInfoTask current latch count: {}, backend: {}, tablets:{}",
+                            latch.getCount(), backendId, tablets);
+                }
             }
         }
     }
@@ -101,12 +114,24 @@ public class UpdateTabletMetaInfoTask extends AgentTask {
     public void countDownToZero(String errMsg) {
         if (this.latch != null) {
             latch.countDownToZero(new Status(TStatusCode.CANCELLED, errMsg));
-            LOG.debug("UpdateTabletMetaInfoTask count down to zero. error msg: {}", errMsg);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("UpdateTabletMetaInfoTask count down to zero. error msg: {}", errMsg);
+            }
         }
     }
 
     public Set<Pair<Long, Integer>> getTablets() {
         return tableIdWithSchemaHash;
+    }
+
+    private RowTtlConfig rowTtlConfig;
+
+    public void setRowTtlConfig(RowTtlConfig config) {
+        rowTtlConfig = config;
+    }
+
+    public RowTtlConfig getRowTtlConfig() {
+        return rowTtlConfig;
     }
 
     public TUpdateTabletMetaInfoReq toThrift() {
@@ -145,6 +170,28 @@ public class UpdateTabletMetaInfoTask extends AgentTask {
                         metaInfo.setTimeSeriesCompactionTimeThresholdSeconds(timeSeriesCompactionConfig
                                     .get(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_TIME_THRESHOLD_SECONDS));
                     }
+                    if (timeSeriesCompactionConfig
+                            .containsKey(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_EMPTY_ROWSETS_THRESHOLD)) {
+                        metaInfo.setTimeSeriesCompactionEmptyRowsetsThreshold(timeSeriesCompactionConfig
+                                    .get(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_EMPTY_ROWSETS_THRESHOLD));
+                    }
+                    if (timeSeriesCompactionConfig
+                            .containsKey(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_LEVEL_THRESHOLD)) {
+                        metaInfo.setTimeSeriesCompactionLevelThreshold(timeSeriesCompactionConfig
+                                    .get(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_LEVEL_THRESHOLD));
+                    }
+                }
+                if (skipWriteIndexOnLoad >= 0) {
+                    metaInfo.setSkipWriteIndexOnLoad(skipWriteIndexOnLoad > 0);
+                }
+                if (disableAutoCompaction >= 0) {
+                    metaInfo.setDisableAutoCompaction(disableAutoCompaction > 0);
+                }
+                if (verticalCompactionNumColumnsPerGroup >= 0) {
+                    metaInfo.setVerticalCompactionNumColumnsPerGroup(verticalCompactionNumColumnsPerGroup);
+                }
+                if (rowTtlConfig != null) {
+                    metaInfo.setRowTtlConfig(rowTtlConfig.toThrift());
                 }
                 updateTabletMetaInfoReq.addToTabletMetaInfos(metaInfo);
             }
