@@ -39,15 +39,12 @@ namespace vectorized {
 class Block;
 class MutableBlock;
 class IOlapColumnDataAccessor;
-namespace segment_v2 {
-struct HistoricalRowRetrieverContext;
-}
-
 } // namespace vectorized
 struct RowsetWriterContext;
 struct RowsetId;
 class BitmapValue;
 namespace segment_v2 {
+struct HistoricalRowRetrieverContext;
 class VerticalSegmentWriter;
 }
 

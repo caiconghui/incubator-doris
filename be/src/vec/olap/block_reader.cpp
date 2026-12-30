@@ -223,7 +223,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
     size_t output_row_count = 0;
     _init_pending_row_columns(*block);
     RETURN_IF_ERROR(_ensure_binlog_column_pos(*_next_row.block));
-    while (output_row_count < batch_max_rows()) {
+    while (output_row_count < _reader_context.batch_size) {
         if (_emit_pending_row(target_columns, output_row_count)) {
             continue;
         }
@@ -300,7 +300,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
                 }
             }
             output_row_count++;
-            if (output_row_count >= batch_max_rows()) {
+            if (output_row_count >= _reader_context.batch_size) {
                 for (auto idx : _normal_columns_idx) {
                     int target_col_idx = _return_columns_loc[idx];
                     if (idx == _binlog_op_pos) {
@@ -339,7 +339,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
 
 // DETAIL reader: emits every recorded binlog change verbatim. APPEND -> single INSERT row,
 // DELETE -> single DELETE row, UPDATE -> a BEFORE+AFTER pair. When the AFTER row would
-// overflow batch_max_rows(), it is parked in _pending_row_columns and flushed next call.
+// overflow _reader_context.batch_size, it is parked in _pending_row_columns and flushed next call.
 Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
     if (UNLIKELY(_eof && !_has_pending_row)) {
         *eof = true;
@@ -349,7 +349,7 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
     size_t output_row_count = 0;
     _init_pending_row_columns(*block);
     RETURN_IF_ERROR(_ensure_binlog_column_pos(*_next_row.block));
-    while (output_row_count < batch_max_rows()) {
+    while (output_row_count < _reader_context.batch_size) {
         if (_emit_pending_row(target_columns, output_row_count)) {
             continue;
         }
@@ -366,7 +366,7 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
             RETURN_IF_ERROR(_append_change_row(target_columns, source_block, row,
                                                binlog::STREAM_CHANGE_UPDATE_BEFORE, true));
             output_row_count++;
-            if (output_row_count >= batch_max_rows()) {
+            if (output_row_count >= _reader_context.batch_size) {
                 RETURN_IF_ERROR(_append_change_row(_pending_row_columns, source_block, row,
                                                    binlog::STREAM_CHANGE_UPDATE_AFTER, false));
                 _has_pending_row = true;

@@ -345,7 +345,7 @@ Status Segment::new_iterator(SchemaSPtr schema, const StorageReadOptions& read_o
         // support zonemap return true (conservative: not pruned, row-level eval handles them).
         if (read_options.col_id_to_predicates.contains(column_id) &&
             is_tso_placeholder_col(column_id, *schema, read_options)) {
-            const Int64 commit_tso =
+            const vectorized::Int64 commit_tso =
                     read_options.commit_tso.end_tso() == -1 ? 0 : read_options.commit_tso.end_tso();
             ZoneMap zone_map;
             zone_map.min_value = Field::create_field<TYPE_BIGINT>(commit_tso);

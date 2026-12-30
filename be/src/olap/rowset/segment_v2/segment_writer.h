@@ -206,8 +206,8 @@ private:
 
 protected:
     // Build key index for derived writers that override append_block.
-    Status build_key_index(std::vector<IOlapColumnDataAccessor*>& key_columns,
-                           IOlapColumnDataAccessor* seq_column, size_t num_rows);
+    Status build_key_index(std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
+                           vectorized::IOlapColumnDataAccessor* seq_column, size_t num_rows);
 
     uint32_t _segment_id;
     TabletSchemaSPtr _tablet_schema;

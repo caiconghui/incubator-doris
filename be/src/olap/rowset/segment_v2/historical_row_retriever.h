@@ -47,7 +47,7 @@ public:
 
     virtual Status init(const HistoricalRowRetrieverContext& rowset_writer_context) = 0;
 
-    virtual Status retrieve_historical_row(const Int8* delete_sign_column_data, size_t row_pos,
+    virtual Status retrieve_historical_row(const vectorized::Int8* delete_sign_column_data, size_t row_pos,
                                            size_t num_rows) = 0;
 
     virtual Status build_after_block(vectorized::Block* block, size_t row_pos, size_t num_rows) = 0;
@@ -74,7 +74,7 @@ public:
         return Status::OK();
     }
 
-    Status retrieve_historical_row(const Int8* delete_sign_column_data, size_t row_pos,
+    Status retrieve_historical_row(const vectorized::Int8* delete_sign_column_data, size_t row_pos,
                                    size_t num_rows) override;
 
     Status build_after_block(vectorized::Block* block, size_t row_pos, size_t num_rows) override;

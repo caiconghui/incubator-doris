@@ -744,7 +744,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
     @VisibleForTesting
     public Optional<String> getSelectedMaterializedIndexName() {
         return indexSelected ? Optional.ofNullable(((OlapTable) table).getIndexNameById(selectedIndexId))
-                : Optional.empty());
+                : Optional.empty();
     }
 
     @Override

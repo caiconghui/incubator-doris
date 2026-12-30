@@ -36,6 +36,7 @@
 #include "olap/data_dir.h"
 #include "vec/olap/olap_data_convertor.h"
 #include "olap/key_coder.h"
+#include "util/key_util.h"
 #include "olap/rowset/beta_rowset.h"
 #include "olap/rowset/rowset.h"
 #include "olap/rowset/rowset_reader_context.h"
@@ -83,7 +84,7 @@ Status PrimaryKeyModelRowRetriever::init(const HistoricalRowRetrieverContext& co
     return Status::OK();
 }
 
-Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const Int8* delete_sign_column_data,
+Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::Int8* delete_sign_column_data,
                                                             size_t row_pos, size_t num_rows) {
     auto* tablet = static_cast<Tablet*>(_context.tablet.get());
     auto& tablet_schema = _context.tablet_schema;
@@ -240,14 +241,14 @@ std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
         auto field = column->get_data_at(pos);
         if (UNLIKELY(!field)) {
             if (null_first) {
-                encoded_keys.push_back(KeyConsts::KEY_NULL_FIRST_MARKER);
+                encoded_keys.push_back(KEY_NULL_FIRST_MARKER);
             } else {
-                encoded_keys.push_back(KeyConsts::KEY_NORMAL_MARKER);
+                encoded_keys.push_back(KEY_NORMAL_MARKER);
             }
             ++cid;
             continue;
         }
-        encoded_keys.push_back(KeyConsts::KEY_NORMAL_MARKER);
+        encoded_keys.push_back(KEY_NORMAL_MARKER);
         DCHECK(key_coders[cid] != nullptr);
         key_coders[cid]->full_encode_ascending(field, &encoded_keys);
         ++cid;
@@ -263,12 +264,12 @@ void PrimaryKeyModelRowRetriever::_encode_seq_column(const vectorized::IOlapColu
     // is null
     if (UNLIKELY(!field)) {
         auto& tablet_schema = _context.tablet_schema;
-        encoded_keys->push_back(KeyConsts::KEY_NULL_FIRST_MARKER);
+        encoded_keys->push_back(KEY_NULL_FIRST_MARKER);
         size_t seq_col_length = tablet_schema->column(tablet_schema->sequence_col_idx()).length();
-        encoded_keys->append(seq_col_length, KeyConsts::KEY_MINIMAL_MARKER);
+        encoded_keys->append(seq_col_length, KEY_MINIMAL_MARKER);
         return;
     }
-    encoded_keys->push_back(KeyConsts::KEY_NORMAL_MARKER);
+    encoded_keys->push_back(KEY_NORMAL_MARKER);
     _seq_coder->full_encode_ascending(field, encoded_keys);
 }
 

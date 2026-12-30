@@ -34,12 +34,10 @@
 #include "olap/olap_define.h"          // DataWriteType
 #include "olap/tablet_schema.h" // TabletSchemaSPtr
 #include "olap/utils.h"                // BINLOG_*_COL
-#include "olap/utils.h"                // BINLOG_*_COL
 #include "vec/sink/autoinc_buffer.h"
 
 namespace doris {
 
-class AutoIncIDBuffer;
 struct PartialUpdateInfo;
 struct MowContext;
 
@@ -137,7 +135,7 @@ inline auto make_row_binlog_key(const TabletUid& tablet_uid, const RowsetId& row
 
 // Allocate per-row LSNs for row-binlog data.
 // The caller must provide a valid auto-inc buffer (typically from GlobalAutoIncBuffers).
-inline Status allocate_binlog_lsn(const std::shared_ptr<AutoIncIDBuffer>& lsn_buffer,
+inline Status allocate_binlog_lsn(const std::shared_ptr<vectorized::AutoIncIDBuffer>& lsn_buffer,
                                   size_t num_rows, std::vector<int64_t>& lsn_ids) {
     if (lsn_buffer == nullptr) {
         return Status::InternalError("binlog<row> try to get lsn buffer but null");

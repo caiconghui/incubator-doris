@@ -901,7 +901,7 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
             auto& binlog_ctx = const_cast<RowsetWriterContext&>(binlog_writer->context());
             if (binlog_ctx.write_binlog_opt().enable) {
                 const auto& src =
-                        assert_cast<const ColumnInt64&>(*lsn_block.get_by_position(0).column);
+                        assert_cast<const vectorized::ColumnInt64&>(*lsn_block.get_by_position(0).column);
                 auto lsn_ids = std::make_shared<std::vector<int64_t>>();
                 lsn_ids->reserve(sort_perm.size());
                 for (auto p : sort_perm) {

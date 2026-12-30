@@ -2254,12 +2254,12 @@ void SegmentIterator::_update_tso_col_if_needed(const std::vector<ColumnId>& col
     }
 
     DCHECK_EQ(_opts.commit_tso.start_tso(), _opts.commit_tso.end_tso());
-    Int64 commit_tso = _opts.commit_tso.end_tso() == -1 ? 0 : _opts.commit_tso.end_tso();
+    vectorized::Int64 commit_tso = _opts.commit_tso.end_tso() == -1 ? 0 : _opts.commit_tso.end_tso();
 
     if (_is_pred_column[tso_col_idx]) {
         // Nullable predicate column is represented as ColumnNullable(predicate_col)
         if (auto* tso_nullable =
-                    typeid_cast<ColumnNullable*>(_current_return_columns[tso_col_idx].get())) {
+                    typeid_cast<vectorized::ColumnNullable*>(_current_return_columns[tso_col_idx].get())) {
             _current_return_columns[tso_col_idx]->clear();
             auto value = commit_tso;
             for (size_t j = 0; j < num_rows; j++) {
@@ -2270,7 +2270,7 @@ void SegmentIterator::_update_tso_col_if_needed(const std::vector<ColumnId>& col
             return;
         }
 
-        auto* tso_column = assert_cast<PredicateColumnType<TYPE_BIGINT>*>(
+        auto* tso_column = assert_cast<vectorized::PredicateColumnType<TYPE_BIGINT>*>(
                 _current_return_columns[tso_col_idx].get());
         _current_return_columns[tso_col_idx]->clear();
         auto value = commit_tso;
@@ -2284,14 +2284,14 @@ void SegmentIterator::_update_tso_col_if_needed(const std::vector<ColumnId>& col
     auto column = Schema::get_data_type_ptr(*column_desc)->create_column();
     DCHECK(column_desc->type() == FieldType::OLAP_FIELD_TYPE_BIGINT);
 
-    if (auto* tso_nullable = typeid_cast<ColumnNullable*>(column.get())) {
-        auto* col_ptr = assert_cast<ColumnInt64*>(&tso_nullable->get_nested_column());
+    if (auto* tso_nullable = typeid_cast<vectorized::ColumnNullable*>(column.get())) {
+        auto* col_ptr = assert_cast<vectorized::ColumnInt64*>(&tso_nullable->get_nested_column());
         for (size_t j = 0; j < num_rows; j++) {
             col_ptr->insert_value(commit_tso);
             tso_nullable->get_null_map_data().emplace_back(0);
         }
     } else {
-        auto* col_ptr = assert_cast<ColumnInt64*>(column.get());
+        auto* col_ptr = assert_cast<vectorized::ColumnInt64*>(column.get());
         for (size_t j = 0; j < num_rows; j++) {
             col_ptr->insert_value(commit_tso);
         }

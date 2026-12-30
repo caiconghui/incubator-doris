@@ -149,7 +149,7 @@ Status RowBinlogSegmentWriter::append_block(const vectorized::Block* block, size
     }
 
     // get delete_sign_column from source block if has
-    const Int8* delete_sign_column_data = nullptr;
+    const vectorized::Int8* delete_sign_column_data = nullptr;
     int32_t delete_sign_column_id = source_schema->delete_sign_idx();
     int32_t seq_col_id = source_schema->sequence_col_idx();
     if (is_partial_update) {
