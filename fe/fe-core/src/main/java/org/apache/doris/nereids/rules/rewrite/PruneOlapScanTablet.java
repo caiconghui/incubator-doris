@@ -24,6 +24,7 @@ import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -33,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionColumnFilterConverter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.planner.HashDistributionPruner;
 import org.apache.doris.planner.PartitionColumnFilter;
@@ -53,7 +55,7 @@ import java.util.Optional;
 public class PruneOlapScanTablet extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
-        return logicalFilter(logicalOlapScan().when(scan -> scan.getSelectedTabletIds().isEmpty())).thenApply(ctx -> {
+        return logicalFilter(logicalOlapScan().when(this::canPrune)).thenApply(ctx -> {
             LogicalFilter<LogicalOlapScan> filter = ctx.root;
 
             LogicalOlapScan olapScan = filter.child();
@@ -78,7 +80,7 @@ public class PruneOlapScanTablet extends OneRewriteRuleFactory {
             if (olapScan.getManuallySpecifiedTabletIds().isEmpty()) {
                 for (Long id : olapScan.getSelectedPartitionIds()) {
                     Partition partition = table.getPartition(id);
-                    MaterializedIndex index = table.getPartitionIndex(partition, olapScan.getSelectedIndexId());
+                    MaterializedIndex index = getScannedIndex(olapScan, partition);
                     boolean isBaseIndexSelected = olapScan.getSelectedIndexId() == olapScan.getTable().getBaseIndexId();
                     Collection<Long> prunedTabletIds = getSelectedTabletIds(
                             olapScan.getTable().getSchemaByIndexId(olapScan.getSelectedIndexId()),
@@ -98,6 +100,23 @@ public class PruneOlapScanTablet extends OneRewriteRuleFactory {
             }
             return filter.withChildren(olapScan.withSelectedTabletIds(selectedTabletIds));
         }).toRule(RuleType.OLAP_SCAN_TABLET_PRUNE);
+    }
+
+    private boolean canPrune(LogicalOlapScan scan) {
+        // A stream scan reads the base index or the changelog index. NormalizeOlapTableStreamScan decides which.
+        boolean isScannedIndexKnown = !(scan instanceof LogicalOlapTableStreamScan)
+                || ((LogicalOlapTableStreamScan) scan).isNormalized();
+        return scan.getSelectedTabletIds().isEmpty() && isScannedIndexKnown;
+    }
+
+    private MaterializedIndex getScannedIndex(LogicalOlapScan scan, Partition partition) {
+        OlapTable table = scan.getTable();
+        if (scan instanceof LogicalOlapTableStreamScan && ((LogicalOlapTableStreamScan) scan).isIncrementalScan()) {
+            // Changelog tablets are bucketed like the base tablets, so the same filters prune them.
+            return partition.getIndex(
+                    ((OlapTableStreamWrapper) table).getBaseTable().getChangelogIndexMeta().getIndexId());
+        }
+        return table.getPartitionIndex(partition, scan.getSelectedIndexId());
     }
 
     private Collection<Long> getSelectedTabletIds(List<Column> schema, Map<String, PartitionColumnFilter> filterMap,
