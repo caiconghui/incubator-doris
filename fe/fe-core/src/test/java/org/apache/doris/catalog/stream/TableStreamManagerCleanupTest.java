@@ -161,7 +161,7 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
                 Assertions.assertTrue(updateDone.await(10, TimeUnit.SECONDS));
             }
             journalOrder.add(cleanupInfo);
-            return Mockito.mock(EditLog.EditLogItem.class);
+            return null;
         }).when(spyEditLog).logTableStreamCleanup(Mockito.any(TableStreamCleanupInfo.class));
         Env.getCurrentEnv().setEditLog(spyEditLog);
         try {
@@ -215,7 +215,7 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
         }).when(spyEditLog).logDropTable(Mockito.any(DropInfo.class));
         Mockito.doAnswer(invocation -> {
             journalOrder.add(invocation.getArgument(0));
-            return Mockito.mock(EditLog.EditLogItem.class);
+            return null;
         }).when(spyEditLog).logTableStreamCleanup(Mockito.any(TableStreamCleanupInfo.class));
         Mockito.doAnswer(invocation -> {
             journalOrder.add(invocation.getArgument(0));

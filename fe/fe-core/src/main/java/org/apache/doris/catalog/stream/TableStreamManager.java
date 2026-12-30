@@ -30,7 +30,6 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
-import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.TableStreamCleanupInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -136,7 +135,6 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
     public void cleanupStalePartitionOffsets() {
         List<Long> staleDbIds = new ArrayList<>();
         List<Pair<Long, Long>> staleStreamIds = new ArrayList<>();
-        List<EditLogItem> editLogItems = new ArrayList<>();
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
             Optional<Database> db = Env.getCurrentInternalCatalog().getDb(entry.getKey());
             if (!db.isPresent()) {
@@ -153,33 +151,32 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     staleStreamIds.add(Pair.of(db.get().getId(), tableId));
                     continue;
                 }
-                cleanupStalePartitionOffsets((OlapTableStream) table.get()).ifPresent(editLogItems::add);
+                cleanupStalePartitionOffsets((OlapTableStream) table.get());
             }
         }
         removeStaleDbAndStream(staleDbIds, staleStreamIds);
         if (!staleDbIds.isEmpty() || !staleStreamIds.isEmpty()) {
-            editLogItems.add(Env.getCurrentEnv().getEditLog().logTableStreamCleanup(
-                    new TableStreamCleanupInfo(Collections.emptyList(), staleDbIds, staleStreamIds)));
+            Env.getCurrentEnv().getEditLog().logTableStreamCleanup(
+                    new TableStreamCleanupInfo(Collections.emptyList(), staleDbIds, staleStreamIds));
         }
-        editLogItems.forEach(EditLogItem::await);
     }
 
-    private Optional<EditLogItem> cleanupStalePartitionOffsets(OlapTableStream stream) {
+    private void cleanupStalePartitionOffsets(OlapTableStream stream) {
         if (!stream.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("skip cleaning stream {} because stream read lock is busy", stream.getName());
             }
-            return Optional.empty();
+            return;
         }
         // stream read lock is held
         OlapTable baseTable;
         try {
             if (stream.isDisabled() || stream.isStale()) {
-                return Optional.empty();
+                return;
             }
             baseTable = stream.getBaseTableNullable();
             if (baseTable == null) {
-                return Optional.empty();
+                return;
             }
         } finally {
             stream.readUnlock();
@@ -190,13 +187,12 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 LOG.debug("skip cleaning stream {} because base table {} read lock is busy",
                         stream.getName(), baseTable.getName());
             }
-            return Optional.empty();
+            return;
         }
         Set<Long> stalePartitionIds;
-        EditLogItem editLogItem;
         try {
             if (baseTable.isDropped) {
-                return Optional.empty();
+                return;
             }
             Set<Long> validPartitionIds = new HashSet<>(baseTable.getPartitionIds());
             while (DebugPointUtil.getDebugParamOrDefault(
@@ -208,21 +204,21 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("skip cleaning stream {} because it is busy or dropped", stream.getName());
                 }
-                return Optional.empty();
+                return;
             }
             try {
                 if (stream.isDisabled() || stream.isStale()) {
-                    return Optional.empty();
+                    return;
                 }
                 stalePartitionIds = stream.unprotectedCollectStalePartitionOffsetIds(validPartitionIds);
                 if (stalePartitionIds.isEmpty()) {
-                    return Optional.empty();
+                    return;
                 }
                 stream.unprotectedPrunePartitionOffsets(stalePartitionIds);
                 TableStreamCleanupInfo.PartitionOffsetPruneEntry pruneEntry =
                         new TableStreamCleanupInfo.PartitionOffsetPruneEntry(
                                 stream.getDatabase().getId(), stream.getId(), stalePartitionIds);
-                editLogItem = Env.getCurrentEnv().getEditLog().logTableStreamCleanup(
+                Env.getCurrentEnv().getEditLog().logTableStreamCleanup(
                         new TableStreamCleanupInfo(Collections.singletonList(pruneEntry)));
             } finally {
                 stream.writeUnlock();
@@ -232,7 +228,6 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         }
         LOG.info("cleaned {} stale partition offset entries from stream {}.{} ({})",
                 stalePartitionIds.size(), stream.getDatabase().getFullName(), stream.getName(), stream.getId());
-        return Optional.of(editLogItem);
     }
 
     public void replayTableStreamCleanup(TableStreamCleanupInfo info) {
