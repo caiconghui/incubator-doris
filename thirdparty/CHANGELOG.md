@@ -2,6 +2,190 @@
 
 This file contains version of the third-party dependency libraries in the build-env image. The docker build-env image is apache/doris, and the tag is `build-env-${version}`
 
+## 20261124
+
+- Install pinned x86_64/aarch64 Flight SQL ADBC test drivers built from patched
+  ADBC 24 with a glibc 2.17 target. Ordinary Doris builds do not require Go.
+  Verify SHA-256 for both the binary archive and the extracted library, including
+  reused caches. The versioned release contains the standalone producer recipe,
+  patch, build provenance and dependency licenses. Connection-owned information maps
+  prevent native concurrent-map crashes and vendor leakage between servers. FE checks
+  the driver's connection-info isolation capability before vendor discovery;
+  operator-supplied Flight drivers need the same patch. Deploy the rebuilt library
+  to FE and BE hosts and restart processes that loaded the old library.
+
+## 20261110
+
+- Added Alibaba Cloud OSS C++ SDK V2 0.2.0 for BE and Recycler. To update an existing
+  third-party installation, run `thirdparty/build-thirdparty.sh oss_sdk`.
+
+## 20260921
+
+- Added: google-cloud-cpp 2.45.0 for OAuth2 authentication. Build static auth/common
+  REST components only, with the Google Cloud Storage SDK, examples, tests, and mocks
+  excluded.
+
+## 20260911
+
+- Modified: libunwind 1.6.2 -> 1.8.3. 1.6.2 hard-codes a 4 KiB page size in the
+  AArch64 memory validator (`mincore`/`msync` on 4 KiB-aligned addresses), so on a
+  64 KiB-page kernel every validation fails, `unw_step` falls back to a link register
+  that `getcontext_trace` never saved and dereferences it unvalidated. This crashed
+  every aarch64 BE on such kernels before `main()`, in bRPC's `backtrace()` warm-up.
+  1.8.x reads the page size at runtime, validates through the pipe-write probe only,
+  and validates addresses before the DWARF-failure fallback. The Doris PHDR-cache hook
+  patch is rebased onto 1.8.3; the test programs and man pages are no longer built.
+
+## 20260909
+
+- Modified: snappy 1.1.10 -> 1.2.1. Enable x86 SSE4.2 paths and AVX2 by default;
+  use `USE_AVX2=0` or `OFF` when building third-party libraries for a non-AVX2 BE.
+  Enable ARM CRC32 hashing through `ARM_MARCH` (default `armv8-a+crc`).
+  Retain RTTI for `SnappySlicesSource` and remove the sign-compare patch already
+  included upstream.
+
+## 20260824
+
+- Modified: thrift 0.16.0 -> 0.24.0
+
+## 20260819
+
+- Added: `installed/include/hadoop_hdfs` and `installed/lib/hadoop_hdfs` are symlinks to
+  their `hadoop_hdfs_3_4` counterparts, so a tree that still includes
+  `<hadoop_hdfs/hdfs.h>` or links `lib/hadoop_hdfs/native/libhdfs.a` - branch-3.0,
+  branch-3.1, the cloud module, anything outside this repository - builds against
+  3.4.2.4 rather than failing to find the prefix. This is a compatibility shim over a
+  single build, not a second one; drop it once nothing reads the old prefix.
+
+## 20260817
+
+- Removed: hadoop-libs 3.3.6.6, along with the `installed/{include,lib}/hadoop_hdfs/`
+  prefix it produced. hadoop-libs 3.4.2.4 under `hadoop_hdfs_3_4/` is the only libhdfs
+  built now.
+- Modified: azure-core 1.16.0 is now built on aarch64 and macOS as well, and only the
+  parts Doris links (azure-core, azure-identity, azure-storage-common,
+  azure-storage-blobs) are built. Its vcpkg dependency closure no longer contains
+  opentelemetry-cpp, protobuf, abseil, utf8-range, uAMQP, and vcpkg builds the
+  remaining ports release-only. `DISABLE_THIRDPARTY_BUILD_AZURE=ON` skips the package
+  during a third-party build; `DISABLE_BUILD_AZURE` now only decides whether BE and
+  the cloud meta-service link it.
+
+## 20260816
+
+- Modified: hadoop-libs 3.4.2.3 -> 3.4.2.4
+
+## 20260206
+
+- Modified: jindofs 6.8.2 -> 6.10.4
+
+## 20260202
+
+- Modified: snappy 1.1.8 -> 1.1.10
+- Modified: xxhash 0.8.1 -> 0.8.3
+
+## 20151222
+
+- Added: timsort (cpp-TimSort 3.x.y)
+
+## 20251127
+
+- Added: crc32c-1.1.2
+
+## 20251031
+
+- Modified: librdkafka 1.9.2 -> 2.11.0
+
+## 20251021
+
+- Modified: gtest 1.11.0 -> 1.12.1
+- Modified: zstd 1.5.5 -> 1.5.7
+- Modified: cctz 2.3 -> 2.5
+- Added: hadoop-libs 3.4.2.1
+
+## 20250720
+
+- Modified: zlib 1.2.11 -> 1.3.1
+- Modified: abseil 20230125.3. -> 20250512.1
+
+## 20250715
+
+- Modified: azure-core 1.10.3 -> 1.16.0
+
+## 20250617
+
+- Modified: simdjson 3.0.1 -> 3.11.6
+
+## 20250416
+
+- Mofified: patch re2 to set `ignore_replace_escape` option
+
+## 20250408
+
+- Modified: jindofs 6.3.4 -> 6.8.2
+
+## 20250405
+
+- Modified: libdivide 5.0 -> 5.2
+
+## 20250325
+
+- Added: jindofs 6.3.4 with jindofs ubuntu jar
+
+## 20250324
+
+- Added: pugixml 1.15, a C++ XML processing library.
+
+## 20250319
+
+- Added: jindofs 6.3.4
+
+## 20250318
+
+- Modified: hadoop-libs 3.3.6.5 -> 3.3.6.6
+
+## 20250225
+
+- Modified: hadoop-libs 3.3.6.4 -> 3.3.6.5
+
+## 20250123
+
+- Added: icu 75-1, develop ICU tokenizer based on ICU library.
+
+## 20241031
+
+- Modified: hadoop-libs 3.3.6.3 -> 3.3.6.4
+
+## 20240815
+
+- Modified: arrow 15.0.2 -> 17.0.0
+
+## 20240814
+
+- Modified: hadoop-libs 3.3.6.2 -> 3.3.6.3
+
+## 20240813
+
+- Modified: hadoop-libs 3.3.6.1 -> 3.3.6.2
+
+## 20240529
+
+- Added: azure-core 1.10.3
+
+## 20240325
+
+- Modified: arrow 13.0.0 -> 15.0.2
+
+## 20240112
+
+- Modified: hadoop libhdfs 3.3.4.6
+
+## v20231229
+
+- Added: streamvbyte 1.0.0
+
+## v20231210
+- Modified: librdkafka 1.8.2 -> 2.0.2
+
 ## v20231020
 - Added: avx2neon -> 1.0.0
 

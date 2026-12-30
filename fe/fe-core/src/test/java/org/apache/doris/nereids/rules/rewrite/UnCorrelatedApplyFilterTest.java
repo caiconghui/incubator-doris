@@ -30,7 +30,7 @@ class UnCorrelatedApplyFilterTest extends TestWithFeService implements Generated
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabase("testApplyFilter");
-        connectContext.setDatabase("default_cluster:testApplyFilter");
+        connectContext.setDatabase("testApplyFilter");
         createTables(
                 "CREATE TABLE t1 (col1 int, col2 int) DISTRIBUTED BY HASH(col2)\n" + "BUCKETS 1\n" + "PROPERTIES(\n"
                         + "    \"replication_num\"=\"1\"\n" + ");",
@@ -48,8 +48,7 @@ class UnCorrelatedApplyFilterTest extends TestWithFeService implements Generated
                 .applyBottomUp(new PullUpProjectUnderApply())
                 .applyBottomUp(new UnCorrelatedApplyFilter())
                 .matches(logicalApply()
-                        .when(e ->
-                                e.left() instanceof LogicalOlapScan && e.right() instanceof LogicalOlapScan));
+                        .when(e -> e.left() instanceof LogicalOlapScan && e.right() instanceof LogicalOlapScan));
     }
 
     @Test
@@ -62,8 +61,7 @@ class UnCorrelatedApplyFilterTest extends TestWithFeService implements Generated
                 .applyBottomUp(new PullUpProjectUnderApply())
                 .applyBottomUp(new UnCorrelatedApplyFilter())
                 .matches(logicalApply(any(), logicalFilter())
-                        .when(e ->
-                                    e.right().getPredicate().toSql().equals("(col1 > 0)")));
+                        .when(e -> e.right().getPredicate().toSql().equals("(col1 > 0)")));
     }
 
     @Override

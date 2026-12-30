@@ -23,7 +23,7 @@ import com.google.common.base.Strings;
 
 import java.io.StringWriter;
 
-public class Separator implements ParseNode {
+public class Separator {
     private static final String HEX_STRING = "0123456789ABCDEF";
 
     private final String oriSeparator;
@@ -32,6 +32,11 @@ public class Separator implements ParseNode {
     public Separator(String separator) {
         this.oriSeparator = separator;
         this.separator = null;
+    }
+
+    public Separator(String separator, String oriSeparator) {
+        this.oriSeparator = oriSeparator;
+        this.separator = separator;
     }
 
     public String getOriSeparator() {
@@ -59,11 +64,6 @@ public class Separator implements ParseNode {
     }
 
     public void analyze() throws AnalysisException {
-        analyze(null);
-    }
-
-    @Override
-    public void analyze(Analyzer analyzer) throws AnalysisException {
         this.separator = convertSeparator(oriSeparator);
     }
 
@@ -144,14 +144,8 @@ public class Separator implements ParseNode {
         return sb.toString();
     }
 
-    public String toSql() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("'").append(oriSeparator).append("'");
-        return sb.toString();
-    }
-
     @Override
     public String toString() {
-        return toSql();
+        return "'" + oriSeparator + "'";
     }
 }

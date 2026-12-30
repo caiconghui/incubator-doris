@@ -23,7 +23,6 @@
 #include <string>
 #include <unordered_set>
 
-#include "gutil/ref_counted.h"
 #include "util/countdown_latch.h"
 #include "util/hash_util.hpp" // IWYU pragma: keep
 
@@ -44,13 +43,13 @@ private:
     void ping(const TNetworkAddress& addr);
     void ping_worker();
 
-    ExecEnv* _exec_env;
+    ExecEnv* _exec_env = nullptr;
     std::string _client_id;
     std::mutex _mutex;
     std::unordered_set<TNetworkAddress> _broker_set;
 
     CountDownLatch _stop_background_threads_latch;
-    scoped_refptr<Thread> _ping_thread;
+    std::shared_ptr<Thread> _ping_thread;
 };
 
 } // namespace doris

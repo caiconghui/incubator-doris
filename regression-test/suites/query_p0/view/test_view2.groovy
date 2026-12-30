@@ -37,8 +37,7 @@ suite("test_view2") {
         "is_being_synced" = "false",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
     """
     sql """
@@ -61,8 +60,7 @@ suite("test_view2") {
         "is_being_synced" = "false",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
     """
 
@@ -72,6 +70,11 @@ suite("test_view2") {
     sql """sync"""
 
     sql """ DROP VIEW IF EXISTS rt_view;"""
+    sql """ DROP VIEW IF EXISTS tv;"""
+
+    sql """
+    create view tv (node comment "col node") as select node_name from tableA;
+    """
 
     sql """
     CREATE VIEW rt_view AS

@@ -19,11 +19,13 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
 import java.util.List;
@@ -42,7 +44,7 @@ public class PullUpCteAnchor extends DefaultPlanRewriter<List<LogicalCTEProducer
         return rewriteRoot(plan, producers);
     }
 
-    private Plan rewriteRoot(Plan plan, List<LogicalCTEProducer<Plan>> producers) {
+    public Plan rewriteRoot(Plan plan, List<LogicalCTEProducer<Plan>> producers) {
         Plan root = plan.accept(this, producers);
         for (LogicalCTEProducer<Plan> producer : producers) {
             root = new LogicalCTEAnchor<>(producer.getCteId(), producer, root);
@@ -65,10 +67,32 @@ public class PullUpCteAnchor extends DefaultPlanRewriter<List<LogicalCTEProducer
             List<LogicalCTEProducer<Plan>> producers) {
         List<LogicalCTEProducer<Plan>> childProducers = Lists.newArrayList();
         Plan child = cteProducer.child().accept(this, childProducers);
-        LogicalCTEProducer<Plan> newProducer = (LogicalCTEProducer<Plan>) cteProducer.withChildren(child);
+        LogicalCTEProducer<Plan> newProducer = (LogicalCTEProducer<Plan>) cteProducer;
+        if (child != cteProducer.child()) {
+            newProducer = (LogicalCTEProducer<Plan>) cteProducer.withChildren(child);
+        }
         // because current producer relay on it child's producers, so add current producer first.
         producers.add(newProducer);
         producers.addAll(childProducers);
         return newProducer;
+    }
+
+    @Override
+    public Plan visitLogicalApply(LogicalApply<? extends Plan, ? extends Plan> apply,
+            List<LogicalCTEProducer<Plan>> producers) {
+        Plan newApplyLeft = apply.left().accept(this, producers);
+        Plan applyRight = apply.right();
+        PullUpCteAnchor pullApplyRight = new PullUpCteAnchor();
+        List<LogicalCTEProducer<Plan>> childProducers = Lists.newArrayList();
+        Plan newApplyRight = pullApplyRight.rewriteRoot(applyRight, childProducers);
+        while (newApplyRight instanceof LogicalCTEAnchor) {
+            newApplyRight = ((LogicalCTEAnchor<?, ?>) newApplyRight).right();
+        }
+        producers.addAll(childProducers);
+        if (newApplyLeft != apply.left() || newApplyRight != apply.right()) {
+            return apply.withChildren(ImmutableList.of(newApplyLeft, newApplyRight));
+        } else {
+            return apply;
+        }
     }
 }

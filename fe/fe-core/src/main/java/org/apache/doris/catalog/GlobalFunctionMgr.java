@@ -19,9 +19,13 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.Text;
+import org.apache.doris.persist.gson.GsonPostProcessable;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
+import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -35,41 +39,49 @@ import java.util.concurrent.ConcurrentMap;
  * GlobalFunctionMgr will load all global functions at FE startup.
  * Provides management of global functions such as add, drop and other operations
  */
-public class GlobalFunctionMgr extends MetaObject {
+public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(GlobalFunctionMgr.class);
 
     // user define function
+    @SerializedName(value = "name2Function")
     private ConcurrentMap<String, ImmutableList<Function>> name2Function = Maps.newConcurrentMap();
 
     public static GlobalFunctionMgr read(DataInput in) throws IOException {
-        GlobalFunctionMgr globalFunctionMgr = new GlobalFunctionMgr();
-        globalFunctionMgr.readFields(in);
-        return globalFunctionMgr;
+        String json = Text.readString(in);
+        return GsonUtils.GSON.fromJson(json, GlobalFunctionMgr.class);
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
-        super.write(out);
         // write functions
-        FunctionUtil.write(out, name2Function);
+        Text.writeString(out, GsonUtils.GSON.toJson(this, GlobalFunctionMgr.class));
     }
 
-    @Override
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        FunctionUtil.readFields(in, null, name2Function);
+    public void gsonPostProcess() throws IOException {
+        // translate function to nereids
+        for (ImmutableList<Function> functions : name2Function.values()) {
+            for (Function function : functions) {
+                try {
+                    FunctionUtil.translateToNereids(null, function);
+                } catch (Exception e) {
+                    LOG.warn("Nereids add function failed", e);
+                }
+            }
+        }
     }
 
     public synchronized void addFunction(Function function, boolean ifNotExists) throws UserException {
         function.setGlobal(true);
         function.checkWritable();
         if (FunctionUtil.addFunctionImpl(function, ifNotExists, false, name2Function)) {
-            Env.getCurrentEnv().getEditLog().logAddGlobalFunction(function);
             try {
-                FunctionUtil.translateToNereids(null, function);
+                FunctionUtil.translateToNereidsThrows(null, function);
             } catch (Exception e) {
                 LOG.warn("Nereids add function failed", e);
+                FunctionUtil.removeFunctionImpl(function, true, name2Function);
+                throw e;
             }
+            Env.getCurrentEnv().getEditLog().logAddGlobalFunction(function);
         }
     }
 
@@ -84,25 +96,28 @@ public class GlobalFunctionMgr extends MetaObject {
         }
     }
 
-    public synchronized void dropFunction(FunctionSearchDesc function, boolean ifExists) throws UserException {
+    public synchronized List<Long> dropFunction(FunctionSearchDesc function, boolean ifExists) throws UserException {
+        Function droppedFunction = null;
+        try {
+            droppedFunction = FunctionUtil.getFunction(function, name2Function);
+        } catch (AnalysisException e) {
+            // Let dropFunctionImpl preserve the existing IF EXISTS and error behavior.
+        }
         if (FunctionUtil.dropFunctionImpl(function, ifExists, name2Function)) {
             Env.getCurrentEnv().getEditLog().logDropGlobalFunction(function);
             FunctionUtil.dropFromNereids(null, function);
+            return ImmutableList.of(droppedFunction.getId());
         }
+        return ImmutableList.of();
     }
 
     public synchronized void replayDropFunction(FunctionSearchDesc functionSearchDesc) {
         try {
-            FunctionUtil.dropFunctionImpl(functionSearchDesc, false, name2Function);
+            FunctionUtil.dropFunctionImpl(functionSearchDesc, true, name2Function);
             FunctionUtil.dropFromNereids(null, functionSearchDesc);
         } catch (UserException e) {
             throw new RuntimeException(e);
         }
-    }
-
-
-    public synchronized Function getFunction(Function desc, Function.CompareMode mode) {
-        return FunctionUtil.getFunction(desc, mode, name2Function);
     }
 
     public synchronized Function getFunction(FunctionSearchDesc function) throws AnalysisException {

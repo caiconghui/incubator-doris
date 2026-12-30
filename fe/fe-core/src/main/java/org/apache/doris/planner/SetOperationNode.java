@@ -17,16 +17,15 @@
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.SlotDescriptor;
-import org.apache.doris.analysis.SlotId;
-import org.apache.doris.analysis.SlotRef;
-import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToThriftVisitor;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleId;
-import org.apache.doris.common.CheckedMath;
-import org.apache.doris.common.UserException;
-import org.apache.doris.statistics.StatisticalType;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TExceptNode;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
@@ -38,14 +37,12 @@ import org.apache.doris.thrift.TUnionNode;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
-import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.collections4.CollectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -64,326 +61,59 @@ public abstract class SetOperationNode extends PlanNode {
     // determining passthrough-compatibility of children.
     protected List<Expr> setOpResultExprs;
 
-    // Expr lists corresponding to the input query stmts.
-    // The ith resultExprList belongs to the ith child.
-    // All exprs are resolved to base tables.
-    protected List<List<Expr>> resultExprLists = Lists.newArrayList();
-
-    // Expr lists that originate from constant select stmts.
-    // We keep them separate from the regular expr lists to avoid null children.
-    protected List<List<Expr>> constExprLists = Lists.newArrayList();
-
     // Materialized result/const exprs corresponding to materialized slots.
     // Set in finalize() and substituted against the corresponding child's output smap.
     protected List<List<Expr>> materializedResultExprLists = Lists.newArrayList();
     protected List<List<Expr>> materializedConstExprLists = Lists.newArrayList();
-
-    // Indicates if this UnionNode is inside a subplan.
-    protected boolean isInSubplan;
 
     // Index of the first non-passthrough child.
     protected int firstMaterializedChildIdx;
 
     protected final TupleId tupleId;
 
-    protected SetOperationNode(PlanNodeId id, TupleId tupleId, String planNodeName, StatisticalType statisticalType) {
-        super(id, tupleId.asList(), planNodeName, statisticalType);
-        this.setOpResultExprs = Lists.newArrayList();
-        this.tupleId = tupleId;
-        this.isInSubplan = false;
-    }
+    private boolean isColocate = false;
 
-    protected SetOperationNode(PlanNodeId id, TupleId tupleId, String planNodeName,
-                               List<Expr> setOpResultExprs, boolean isInSubplan, StatisticalType statisticalType) {
-        super(id, tupleId.asList(), planNodeName, statisticalType);
-        this.setOpResultExprs = setOpResultExprs;
-        this.tupleId = tupleId;
-        this.isInSubplan = isInSubplan;
-    }
+    private DistributionMode distributionMode = DistributionMode.PARTITIONED;
 
     protected SetOperationNode(PlanNodeId id, TupleId tupleId, String planNodeName) {
-        super(id, tupleId.asList(), planNodeName, StatisticalType.SET_OPERATION_NODE);
+        super(id, tupleId.asList(), planNodeName);
         this.setOpResultExprs = Lists.newArrayList();
         this.tupleId = tupleId;
-        this.isInSubplan = false;
     }
 
-    protected SetOperationNode(PlanNodeId id, TupleId tupleId, String planNodeName,
-                               List<Expr> setOpResultExprs, boolean isInSubplan) {
-        super(id, tupleId.asList(), planNodeName, StatisticalType.SET_OPERATION_NODE);
-        this.setOpResultExprs = setOpResultExprs;
-        this.tupleId = tupleId;
-        this.isInSubplan = isInSubplan;
+    public void setMaterializedConstExprLists(List<List<Expr>> exprs) {
+        this.materializedConstExprLists = exprs;
     }
 
-    public void addConstExprList(List<Expr> exprs) {
-        constExprLists.add(exprs);
-    }
-
-    public void addResultExprLists(List<Expr> exprs) {
-        resultExprLists.add(exprs);
-    }
-
-    /**
-     * Returns true if this UnionNode has only constant exprs.
-     */
-    public boolean isConstantUnion() {
-        return resultExprLists.isEmpty();
-    }
-
-    /**
-     * Add a child tree plus its corresponding unresolved resultExprs.
-     */
-    public void addChild(PlanNode node, List<Expr> resultExprs) {
-        super.addChild(node);
-        resultExprLists.add(resultExprs);
+    public void setMaterializedResultExprLists(List<List<Expr>> exprs) {
+        this.materializedResultExprLists = exprs;
     }
 
     public List<List<Expr>> getMaterializedResultExprLists() {
         return materializedResultExprLists;
     }
 
-    public List<List<Expr>> getMaterializedConstExprLists() {
-        return materializedConstExprLists;
+    public void setColocate(boolean colocate) {
+        this.isColocate = colocate;
     }
 
-    @Override
-    public void finalize(Analyzer analyzer) throws UserException {
-        super.finalize(analyzer);
-        // the resultExprLists should be substituted by child's output smap
-        // because the result exprs are column A, B, but the child output exprs are column B, A
-        // after substituted, the next computePassthrough method will get correct info to do its job
-        List<List<Expr>> substitutedResultExprLists = Lists.newArrayList();
-        for (int i = 0; i < resultExprLists.size(); ++i) {
-            substitutedResultExprLists.add(Expr.substituteList(
-                    resultExprLists.get(i), children.get(i).getOutputSmap(), analyzer, true));
-        }
-        resultExprLists = substitutedResultExprLists;
-        // In Doris-6380, moved computePassthrough() and the materialized position of resultExprs/constExprs
-        // from this.init() to this.finalize(), and will not call SetOperationNode::init() again at the end
-        // of createSetOperationNodeFragment().
-        //
-        // Reasons for move computePassthrough():
-        //      Because the byteSize of the tuple corresponding to OlapScanNode is updated after
-        //      singleNodePlanner.createSingleNodePlan() and before singleNodePlan.finalize(),
-        //      calling computePassthrough() in SetOperationNode::init() may not be able to accurately determine whether
-        //      the child is pass through. In the previous logic , Will call SetOperationNode::init() again
-        //      at the end of createSetOperationNodeFragment().
-        //
-        // Reasons for move materialized position of resultExprs/constExprs:
-        //     Because the output slot is materialized at various positions in the planner stage, this is to ensure that
-        //     eventually the resultExprs/constExprs and the corresponding output slot have the same materialized state.
-        //     And the order of materialized resultExprs must be the same as the order of child adjusted by
-        //     computePassthrough(), so resultExprs materialized must be placed after computePassthrough().
-
-        // except Node must not reorder the child
-        if (!(this instanceof ExceptNode)) {
-            computePassthrough(analyzer);
-        }
-        // drop resultExprs/constExprs that aren't getting materialized (= where the
-        // corresponding output slot isn't being materialized)
-        materializedResultExprLists.clear();
-        Preconditions.checkState(resultExprLists.size() == children.size());
-        List<SlotDescriptor> slots = analyzer.getDescTbl().getTupleDesc(tupleId).getSlots();
-        for (int i = 0; i < resultExprLists.size(); ++i) {
-            List<Expr> exprList = resultExprLists.get(i);
-            List<Expr> newExprList = Lists.newArrayList();
-            Preconditions.checkState(exprList.size() == slots.size());
-            for (int j = 0; j < exprList.size(); ++j) {
-                if (slots.get(j).isMaterialized()) {
-                    newExprList.add(exprList.get(j));
-                }
-            }
-            materializedResultExprLists.add(newExprList);
-        }
-        Preconditions.checkState(
-                materializedResultExprLists.size() == getChildren().size());
-
-        materializedConstExprLists.clear();
-        for (List<Expr> exprList : constExprLists) {
-            Preconditions.checkState(exprList.size() == slots.size());
-            List<Expr> newExprList = Lists.newArrayList();
-            for (int i = 0; i < exprList.size(); ++i) {
-                if (slots.get(i).isMaterialized()) {
-                    newExprList.add(exprList.get(i));
-                }
-            }
-            materializedConstExprLists.add(newExprList);
-        }
-        if (!resultExprLists.isEmpty()) {
-            List<Expr> exprs = resultExprLists.get(0);
-            TupleDescriptor tupleDescriptor = analyzer.getTupleDesc(tupleId);
-            for (int i = 0; i < exprs.size(); i++) {
-                boolean isNullable = exprs.get(i).isNullable();
-                for (int j = 1; j < resultExprLists.size(); j++) {
-                    isNullable = isNullable || resultExprLists.get(j).get(i).isNullable();
-                }
-                tupleDescriptor.getSlots().get(i).setIsNullable(
-                        tupleDescriptor.getSlots().get(i).getIsNullable() || isNullable);
-                tupleDescriptor.computeMemLayout();
-            }
-        }
+    public DistributionMode getDistributionMode() {
+        return distributionMode;
     }
 
-    @Override
-    public void computeStats(Analyzer analyzer) throws UserException {
-        super.computeStats(analyzer);
-        if (!analyzer.safeIsEnableJoinReorderBasedCost()) {
-            return;
-        }
-        computeCardinality();
-    }
-
-    @Override
-    protected void computeOldCardinality() {
-        computeCardinality();
-    }
-
-    private void computeCardinality() {
-        cardinality = constExprLists.size();
-        for (PlanNode child : children) {
-            // ignore missing child cardinality info in the hope it won't matter enough
-            // to change the planning outcome
-            if (child.cardinality > 0) {
-                cardinality = CheckedMath.checkedAdd(cardinality, child.cardinality);
-            }
-        }
-        // The number of nodes of a set operation node is -1 (invalid) if all the referenced tables
-        // are inline views (e.g. select 1 FROM (VALUES(1 x, 1 y)) a FULL OUTER JOIN
-        // (VALUES(1 x, 1 y)) b ON (a.x = b.y)). We need to set the correct value.
-        if (numNodes == -1) {
-            numNodes = 1;
-        }
-        capCardinalityAtLimit();
-        if (LOG.isDebugEnabled()) {
-            LOG.trace("stats Union: cardinality=" + cardinality);
-        }
-    }
-
-    /**
-     * Returns true if rows from the child with 'childTupleIds' and 'childResultExprs' can
-     * be returned directly by the set operation node (without materialization into a new tuple).
-     */
-    private boolean isChildPassthrough(
-            Analyzer analyzer, PlanNode childNode, List<Expr> childExprList) {
-        List<TupleId> childTupleIds = childNode.getTupleIds();
-        // Check that if the child outputs a single tuple, then it's not nullable. Tuple
-        // nullability can be considered to be part of the physical row layout.
-        Preconditions.checkState(childTupleIds.size() != 1
-                || !childNode.getNullableTupleIds().contains(childTupleIds.get(0)));
-        // If the Union node is inside a subplan, passthrough should be disabled to avoid
-        // performance issues by forcing tiny batches.
-        // TODO: Remove this as part of IMPALA-4179.
-        if (isInSubplan) {
-            return false;
-        }
-        // Pass through is only done for the simple case where the row has a single tuple. One
-        // of the motivations for this is that the output of a UnionNode is a row with a
-        // single tuple.
-        if (childTupleIds.size() != 1) {
-            return false;
-        }
-        Preconditions.checkState(!setOpResultExprs.isEmpty());
-
-        TupleDescriptor setOpTupleDescriptor = analyzer.getDescTbl().getTupleDesc(tupleId);
-        TupleDescriptor childTupleDescriptor =
-                analyzer.getDescTbl().getTupleDesc(childTupleIds.get(0));
-
-        // Verify that the set operation tuple descriptor has one slot for every expression.
-        Preconditions.checkState(setOpTupleDescriptor.getSlots().size() == setOpResultExprs.size());
-        // Verify that the set operation node has one slot for every child expression.
-        Preconditions.checkState(
-                setOpTupleDescriptor.getSlots().size() == childExprList.size());
-
-        if (setOpResultExprs.size() != childTupleDescriptor.getSlots().size()) {
-            return false;
-        }
-        if (setOpTupleDescriptor.getByteSize() != childTupleDescriptor.getByteSize()) {
-            return false;
-        }
-
-        for (int i = 0; i < setOpResultExprs.size(); ++i) {
-            if (!setOpTupleDescriptor.getSlots().get(i).isMaterialized()) {
-                if (childTupleDescriptor.getSlots().get(i).isMaterialized()) {
-                    return false;
-                }
-                continue;
-            }
-            SlotRef setOpSlotRef = setOpResultExprs.get(i).unwrapSlotRef(false);
-            SlotRef childSlotRef = childExprList.get(i).unwrapSlotRef(false);
-            Preconditions.checkNotNull(setOpSlotRef);
-            if (childSlotRef == null) {
-                return false;
-            }
-            if (childSlotRef.getDesc().getSlotOffset() != setOpSlotRef.getDesc().getSlotOffset()) {
-                return false;
-            }
-            if (childSlotRef.isNullable() != setOpSlotRef.isNullable()) {
-                return false;
-            }
-            if (childSlotRef.getDesc().getType() != setOpSlotRef.getDesc().getType()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Compute which children are passthrough and reorder them such that the passthrough
-     * children come before the children that need to be materialized. Also reorder
-     * 'resultExprLists_'. The children are reordered to simplify the implementation in the
-     * BE.
-     */
-    void computePassthrough(Analyzer analyzer) {
-        List<List<Expr>> newResultExprLists = Lists.newArrayList();
-        ArrayList<PlanNode> newChildren = Lists.newArrayList();
-        for (int i = 0; i < children.size(); i++) {
-            if (isChildPassthrough(analyzer, children.get(i), resultExprLists.get(i))) {
-                newResultExprLists.add(resultExprLists.get(i));
-                newChildren.add(children.get(i));
-            }
-        }
-        firstMaterializedChildIdx = newChildren.size();
-
-        for (int i = 0; i < children.size(); i++) {
-            if (!isChildPassthrough(analyzer, children.get(i), resultExprLists.get(i))) {
-                newResultExprLists.add(resultExprLists.get(i));
-                newChildren.add(children.get(i));
-            }
-        }
-
-        Preconditions.checkState(resultExprLists.size() == newResultExprLists.size());
-        resultExprLists = newResultExprLists;
-        Preconditions.checkState(children.size() == newChildren.size());
-        children = newChildren;
-    }
-
-    /**
-     * Must be called after addChild()/addConstExprList(). Computes the materialized
-     * result/const expr lists based on the materialized slots of this UnionNode's
-     * produced tuple. The UnionNode doesn't need an smap: like a ScanNode, it
-     * materializes an original tuple.
-     * There is no need to call assignConjuncts() because all non-constant conjuncts
-     * have already been assigned to the set operation operands, and all constant conjuncts have
-     * been evaluated during registration to set analyzer.hasEmptyResultSet_.
-     */
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        Preconditions.checkState(conjuncts.isEmpty());
-        createDefaultSmap(analyzer);
-        computeTupleStatAndMemLayout(analyzer);
-        computeStats(analyzer);
+    public void setDistributionMode(DistributionMode distributionMode) {
+        this.distributionMode = distributionMode;
     }
 
     protected void toThrift(TPlanNode msg, TPlanNodeType nodeType) {
         Preconditions.checkState(materializedResultExprLists.size() == children.size());
         List<List<TExpr>> texprLists = Lists.newArrayList();
         for (List<Expr> exprList : materializedResultExprLists) {
-            texprLists.add(Expr.treesToThrift(exprList));
+            texprLists.add(ExprToThriftVisitor.treesToThrift(exprList));
         }
         List<List<TExpr>> constTexprLists = Lists.newArrayList();
         for (List<Expr> constTexprList : materializedConstExprLists) {
-            constTexprLists.add(Expr.treesToThrift(constTexprList));
+            constTexprLists.add(ExprToThriftVisitor.treesToThrift(constTexprList));
         }
         Preconditions.checkState(firstMaterializedChildIdx <= children.size());
         switch (nodeType) {
@@ -395,11 +125,13 @@ public abstract class SetOperationNode extends PlanNode {
             case INTERSECT_NODE:
                 msg.intersect_node = new TIntersectNode(
                         tupleId.asInt(), texprLists, constTexprLists, firstMaterializedChildIdx);
+                msg.intersect_node.setIsColocate(isColocate);
                 msg.node_type = TPlanNodeType.INTERSECT_NODE;
                 break;
             case EXCEPT_NODE:
                 msg.except_node = new TExceptNode(
                         tupleId.asInt(), texprLists, constTexprLists, firstMaterializedChildIdx);
+                msg.except_node.setIsColocate(isColocate);
                 msg.node_type = TPlanNodeType.EXCEPT_NODE;
                 break;
             default:
@@ -420,10 +152,11 @@ public abstract class SetOperationNode extends PlanNode {
         if (CollectionUtils.isNotEmpty(conjuncts)) {
             output.append(prefix).append("predicates: ").append(getExplainString(conjuncts)).append("\n");
         }
-        if (CollectionUtils.isNotEmpty(constExprLists)) {
+        if (CollectionUtils.isNotEmpty(materializedConstExprLists)) {
             output.append(prefix).append("constant exprs: ").append("\n");
-            for (List<Expr> exprs : constExprLists) {
-                output.append(prefix).append("    ").append(exprs.stream().map(Expr::toSql)
+            for (List<Expr> exprs : materializedConstExprLists) {
+                output.append(prefix).append("    ").append(exprs.stream()
+                        .map(e -> e.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE))
                         .collect(Collectors.joining(" | "))).append("\n");
             }
         }
@@ -431,7 +164,8 @@ public abstract class SetOperationNode extends PlanNode {
             if (CollectionUtils.isNotEmpty(materializedResultExprLists)) {
                 output.append(prefix).append("child exprs: ").append("\n");
                 for (List<Expr> exprs : materializedResultExprLists) {
-                    output.append(prefix).append("    ").append(exprs.stream().map(Expr::toSql)
+                    output.append(prefix).append("    ").append(exprs.stream()
+                            .map(e -> e.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE))
                             .collect(Collectors.joining(" | "))).append("\n");
                 }
             }
@@ -461,59 +195,107 @@ public abstract class SetOperationNode extends PlanNode {
         return numInstances;
     }
 
-    public void initOutputSlotIds(Set<SlotId> requiredSlotIdSet, Analyzer analyzer) {
+    public boolean isBucketShuffle() {
+        return distributionMode.equals(DistributionMode.BUCKET_SHUFFLE);
     }
 
-    public void projectOutputTuple() {
+    public boolean isColocate() {
+        return isColocate;
     }
 
-    public Set<SlotId> computeInputSlotIds(Analyzer analyzer) {
-        Set<SlotId> results = Sets.newHashSet();
-        for (int i = 0; i < resultExprLists.size(); ++i) {
-            List<Expr> substituteList =
-                    Expr.substituteList(resultExprLists.get(i), children.get(i).getOutputSmap(), analyzer, true);
-            for (Expr expr : substituteList) {
-                List<SlotId> slotIdList = Lists.newArrayList();
-                expr.getIds(null, slotIdList);
-                results.addAll(slotIdList);
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(PlanTranslatorContext translatorContext,
+            PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        LocalExchangeTypeRequire requireChild;
+        LocalExchangeType outputType;
+        // COLOCATE / BUCKET_SHUFFLE: every child is distributed by the basic child's storage
+        // bucket function (basic side scans buckets directly, other sides come from
+        // bucket-shuffle exchanges), so all children must stay aligned by that bucket function
+        // locally. requireBucketHash keeps bucket-distributed children as-is and re-aligns a
+        // serial (NOOP-claim) child with a BUCKET_HASH_SHUFFLE local exchange — same pattern as
+        // HashJoinNode's colocate/bucket-shuffle branch. An execution-hash require here would
+        // locally re-partition one side by a different hash function and break the alignment.
+        boolean bucketAligned = AddLocalExchange.isColocated(this) || isBucketShuffle();
+        if (this instanceof UnionNode) {
+            // Propagate parent's hash requirement to children ONLY when a downstream operator
+            // requires shuffle for correctness (not just performance optimization). Matches BE's
+            // UnionSinkOperatorX which returns GLOBAL_HASH(_distribute_exprs) whenever
+            // _followed_by_shuffled_operator=true. The flag is propagated by enforceRequire
+            // from operators with requiresShuffleForCorrectness()=true (finalize agg, hash join,
+            // intersect/except) through hash/noop links.
+            // See PlanNode.requiresShuffleForCorrectness() for a chain-propagation example.
+            boolean canPropagateHash = translatorContext.hasShuffleForCorrectnessAncestor(this);
+            if (!canPropagateHash) {
+                requireChild = LocalExchangeTypeRequire.noRequire();
+                outputType = LocalExchangeType.NOOP;
+            } else if (bucketAligned) {
+                // A union does not need its branches aligned for its own semantics — it only
+                // concatenates — but the downstream correctness consumer does, and the generic
+                // hash require cannot deliver that for a bucket-aligned union: the branch that
+                // arrives through a bucket-shuffle exchange already satisfies it and keeps its
+                // bucket placement, while the branch that scans its own buckets is serial under
+                // a pooling scan, claims NOOP, and gets re-partitioned by execution hash. The
+                // same key then sits in two different pipeline tasks and the consumer computes
+                // per-task results — e.g. both rows of a window partition get row_number()=1.
+                requireChild = LocalExchangeTypeRequire.requireBucketHash();
+                outputType = LocalExchangeType.BUCKET_HASH_SHUFFLE;
+            } else {
+                requireChild = parentRequire.autoRequireHash();
+                outputType = AddLocalExchange.resolveExchangeType(requireChild);
+            }
+        } else if (bucketAligned) {
+            // Intersect / Except, colocate or bucket shuffle. Unlike a union these always need
+            // their children aligned, so there is no shuffle-for-correctness gate here.
+            requireChild = LocalExchangeTypeRequire.requireBucketHash();
+            outputType = LocalExchangeType.BUCKET_HASH_SHUFFLE;
+        } else {
+            // PARTITIONED intersect/except: all children enter via global hash
+            // exchange. Require GLOBAL so any inserted exchange matches the
+            // cross-fragment instance mapping, same as HashJoinNode's partitioned branch.
+            // Exception: a serial source sends to a single BE, so its
+            // shuffle_idx_to_instance_idx has only one entry and GLOBAL would route rows to
+            // indices that do not exist — fall back to the generic hash require, which
+            // resolves to LOCAL.
+            boolean serialSource = fragment != null
+                    && fragment.useSerialSource(translatorContext.getConnectContext());
+            requireChild = serialSource
+                    ? LocalExchangeTypeRequire.requireHash()
+                    : LocalExchangeTypeRequire.requireGlobalExecutionHash();
+            outputType = AddLocalExchange.resolveExchangeType(requireChild);
+        }
+
+        ArrayList<PlanNode> newChildren = Lists.newArrayList();
+        LocalExchangeType branchPlacement = null;
+        boolean branchesAgree = true;
+        for (int i = 0; i < children.size(); i++) {
+            Pair<PlanNode, LocalExchangeType> branch
+                    = enforceRequire(translatorContext, children.get(i), i, requireChild);
+            newChildren.add(branch.first);
+            if (i == 0) {
+                branchPlacement = branch.second;
+            } else if (branchPlacement != branch.second) {
+                branchesAgree = false;
             }
         }
-        return results;
+        this.children = newChildren;
+
+        // Only advertise a hash placement the branches really are on. requireBucketHash /
+        // requireGlobalExecutionHash pin the branches to one type, so those branches keep the
+        // outputType computed above; the generic requireHash is satisfied by GLOBAL / LOCAL /
+        // BUCKET alike, so a branch may keep an existing placement and the hardcoded type would
+        // be a claim about data that never moved. Report what the branches actually agreed on,
+        // and NOOP when they did not — a parent that needs one placement then inserts its own
+        // local exchange instead of trusting one branch's placement as the whole output's.
+        if (outputType.isHashShuffle() && !(branchesAgree && branchPlacement == outputType)) {
+            outputType = branchesAgree && branchPlacement != null && branchPlacement.isHashShuffle()
+                    ? branchPlacement
+                    : LocalExchangeType.NOOP;
+        }
+        return Pair.of(this, outputType);
     }
 
-    /**
-     * just for Nereids.
-     */
-    public void finalizeForNereids(List<SlotDescriptor> constExprSlots, List<SlotDescriptor> resultExprSlots) {
-        materializedConstExprLists.clear();
-        for (List<Expr> exprList : constExprLists) {
-            Preconditions.checkState(exprList.size() == constExprSlots.size());
-            List<Expr> newExprList = Lists.newArrayList();
-            for (int i = 0; i < exprList.size(); ++i) {
-                if (constExprSlots.get(i).isMaterialized()) {
-                    newExprList.add(exprList.get(i));
-                }
-            }
-            materializedConstExprLists.add(newExprList);
-        }
-
-        materializedResultExprLists.clear();
-        Preconditions.checkState(resultExprLists.size() == children.size());
-        for (int i = 0; i < resultExprLists.size(); ++i) {
-            List<Expr> exprList = resultExprLists.get(i);
-            List<Expr> newExprList = Lists.newArrayList();
-            Preconditions.checkState(exprList.size() == resultExprSlots.size());
-            for (int j = 0; j < exprList.size(); ++j) {
-                if (resultExprSlots.get(j).isMaterialized()) {
-                    newExprList.add(exprList.get(j));
-                    // TODO: reconsider this, we may change nullable info in previous nereids rules not here.
-                    resultExprSlots.get(j)
-                            .setIsNullable(resultExprSlots.get(j).getIsNullable() || exprList.get(j).isNullable());
-                }
-            }
-            materializedResultExprLists.add(newExprList);
-        }
-        Preconditions.checkState(
-                materializedResultExprLists.size() == getChildren().size());
+    @Override
+    protected boolean shouldResetSerialFlagForChild(int childIndex) {
+        return true;
     }
 }

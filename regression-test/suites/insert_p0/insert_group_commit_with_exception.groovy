@@ -22,7 +22,6 @@ import java.sql.PreparedStatement
 
 suite("insert_group_commit_with_exception") {
     def table = "insert_group_commit_with_exception"
-
     def getRowCount = { expectedRowCount ->
         def retry = 0
         while (retry < 30) {
@@ -37,20 +36,11 @@ suite("insert_group_commit_with_exception") {
     }
 
     def getAlterTableState = {
-        def retry = 0
-        while (true) {
-            sleep(2000)
-            def state = sql "show alter table column where tablename = '${table}' order by CreateTime desc "
-            logger.info("alter table state: ${state}")
-            if (state.size()> 0 && state[0][9] == "FINISHED") {
-                return true
-            }
-            retry++
-            if (retry >= 10) {
-                return false
-            }
+        waitForSchemaChangeDone {
+            sql """ SHOW ALTER TABLE COLUMN WHERE tablename='${table}' ORDER BY createtime DESC LIMIT 1 """
+            time 600
         }
-        return false
+        return true
     }
 
     try {
@@ -58,22 +48,21 @@ suite("insert_group_commit_with_exception") {
         sql """ drop table if exists ${table}; """
 
         sql """
-        CREATE TABLE `${table}` (
-            `id` int(11) NOT NULL,
-            `name` varchar(1100) NULL,
-            `score` int(11) NULL default "-1"
-        ) ENGINE=OLAP
-        DUPLICATE KEY(`id`, `name`)
-        DISTRIBUTED BY HASH(`id`) BUCKETS 1
-        PROPERTIES (
-            "replication_num" = "1"
-        );
-        """
+            CREATE TABLE `${table}` (
+                `id` int(11) NOT NULL,
+                `name` varchar(1100) NULL,
+                `score` int(11) NULL default "-1"
+            ) ENGINE=OLAP
+            DUPLICATE KEY(`id`, `name`)
+            DISTRIBUTED BY HASH(`id`) BUCKETS 1
+            PROPERTIES (
+                "group_commit_interval_ms" = "200",
+                "replication_num" = "1"
+            );
+            """
 
-        sql """ set enable_insert_group_commit = true; """
-        // TODO
-        sql """ set enable_nereids_dml = false; """
-
+        sql """ set group_commit = async_mode; """
+        sql "set enable_server_side_prepared_statement = true"
         // insert into without column
         try {
             def result = sql """ insert into ${table} values(1, 'a', 10, 100)  """
@@ -89,7 +78,7 @@ suite("insert_group_commit_with_exception") {
             assertTrue(e.getMessage().contains("Column count doesn't match value count"))
         }
 
-        result = sql """ insert into ${table} values(3, 'c', 30)  """
+        def result = sql """ insert into ${table} values(3, 'c', 30)  """
         logger.info("insert result: " + result)
 
         // insert into with column
@@ -122,12 +111,12 @@ suite("insert_group_commit_with_exception") {
 
         // prepare insert
         def db = context.config.defaultDb + "_insert_p0"
-        String url = getServerPrepareJdbcUrl(context.config.jdbcUrl, db)
+        String url = getServerPrepareJdbcUrl(context.config.jdbcUrl, db, false)
 
         try (Connection connection = DriverManager.getConnection(url, context.config.jdbcUser, context.config.jdbcPassword)) {
             Statement statement = connection.createStatement();
             statement.execute("use ${db}");
-            statement.execute("set enable_insert_group_commit = true;");
+            statement.execute("set group_commit = sync_mode");
             // without column
             try (PreparedStatement ps = connection.prepareStatement("insert into ${table} values(?, ?, ?, ?)")) {
                 ps.setObject(1, 8);
@@ -135,7 +124,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(3, 70);
                 ps.setObject(4, "a");
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 assertTrue(false)
             } catch (Exception e) {
                 assertTrue(e.getMessage().contains("Column count doesn't match value count"))
@@ -145,7 +134,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(1, 9);
                 ps.setObject(2, "f");
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 assertTrue(false)
             } catch (Exception e) {
                 assertTrue(e.getMessage().contains("Column count doesn't match value count"))
@@ -156,7 +145,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(2, "f");
                 ps.setObject(3, 90);
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 logger.info("prepare insert result: " + result)
             }
 
@@ -165,7 +154,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(1, 11);
                 ps.setObject(2, "f");
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 logger.info("prepare insert result: " + result)
             }
 
@@ -174,7 +163,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(2, "f");
                 ps.setObject(3, "f");
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 assertTrue(false)
             } catch (Exception e) {
                 assertTrue(e.getMessage().contains("Column count doesn't match value count"))
@@ -183,7 +172,7 @@ suite("insert_group_commit_with_exception") {
             try (PreparedStatement ps = connection.prepareStatement("insert into ${table}(id, name) values(?)")) {
                 ps.setObject(1, 13);
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 assertTrue(false)
             } catch (Exception e) {
                 assertTrue(e.getMessage().contains("Column count doesn't match value count"))
@@ -193,7 +182,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(1, 12);
                 ps.setObject(2, "f");
                 ps.addBatch();
-                int[] result = ps.executeBatch();
+                result = ps.executeBatch();
                 assertTrue(false)
             } catch (Exception e) {
                 assertTrue(e.getMessage().contains("Unknown column 'names'"))
@@ -208,7 +197,7 @@ suite("insert_group_commit_with_exception") {
                     ps.setObject(2, "f");
                     ps.setObject(3, 90);
                     ps.addBatch();
-                    int[] result = ps.executeBatch();
+                    result = ps.executeBatch();
                     logger.info("prepare insert result: " + result)
                 }
             }
@@ -224,7 +213,7 @@ suite("insert_group_commit_with_exception") {
                     ps.setObject(5, "f");
                     ps.setObject(6, 90);
                     ps.addBatch();
-                    int[] result = ps.executeBatch();
+                    result = ps.executeBatch();
                     logger.info("prepare insert result: " + result)
                 }
             }
@@ -236,7 +225,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(2, "f")
                 ps.setObject(3, 90)
                 ps.addBatch()
-                int[] result = ps.executeBatch()
+                result = ps.executeBatch()
                 logger.info("prepare insert result: " + result)
 
                 sql """ alter table ${table} ADD column age int after name; """
@@ -250,6 +239,7 @@ suite("insert_group_commit_with_exception") {
                     result = ps.executeBatch()
                     assertTrue(false)
                 } catch (Exception e) {
+                    logger.info("exception : " + e)
                     assertTrue(e.getMessage().contains("Column count doesn't match value count"))
                 }
             }
@@ -261,7 +251,7 @@ suite("insert_group_commit_with_exception") {
                 ps.setObject(2, "f")
                 ps.setObject(3, 90)
                 ps.addBatch()
-                int[] result = ps.executeBatch()
+                result = ps.executeBatch()
                 logger.info("prepare insert result: " + result)
 
                 sql """ alter table ${table} DROP column age; """
@@ -279,4 +269,5 @@ suite("insert_group_commit_with_exception") {
     } finally {
         // try_sql("DROP TABLE ${table}")
     }
+
 }

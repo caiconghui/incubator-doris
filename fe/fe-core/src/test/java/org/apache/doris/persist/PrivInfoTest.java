@@ -19,6 +19,7 @@ package org.apache.doris.persist;
 
 import org.apache.doris.analysis.PasswordOptions;
 import org.apache.doris.analysis.ResourcePattern;
+import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.TablePattern;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.FeMetaVersion;
@@ -26,9 +27,9 @@ import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mysql.privilege.PrivBitSet;
 import org.apache.doris.mysql.privilege.Privilege;
 
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -40,7 +41,7 @@ import java.util.Arrays;
 
 public class PrivInfoTest {
 
-    @Before
+    @BeforeEach
     public void setUp() {
         MetaContext metaContext = new MetaContext();
         metaContext.setMetaVersion(FeMetaVersion.VERSION_CURRENT);
@@ -50,7 +51,7 @@ public class PrivInfoTest {
     @Test
     public void test() throws IOException {
         PrivInfo privInfo = new PrivInfo(UserIdentity.ROOT, PrivBitSet.of(Privilege.ADMIN_PRIV),
-                new byte[] {'a', 'b', 'c'}, "role", PasswordOptions.UNSET_OPTION);
+                new byte[] {'a', 'b', 'c'}, "role", PasswordOptions.UNSET_OPTION, null, "");
 
         // 1. Write objects to file
         File file = new File("./privInfo");
@@ -63,8 +64,8 @@ public class PrivInfoTest {
         // 2. Read objects from file
         DataInputStream dis = new DataInputStream(new FileInputStream(file));
         PrivInfo anotherPrivInfo = PrivInfo.read(dis);
-        Assert.assertTrue(Arrays.equals(privInfo.getPasswd(), anotherPrivInfo.getPasswd()));
-        Assert.assertEquals(privInfo.getPasswordOptions().getExpirePolicySecond(), anotherPrivInfo.getPasswordOptions()
+        Assertions.assertTrue(Arrays.equals(privInfo.getPasswd(), anotherPrivInfo.getPasswd()));
+        Assertions.assertEquals(privInfo.getPasswordOptions().getExpirePolicySecond(), anotherPrivInfo.getPasswordOptions()
                 .getExpirePolicySecond());
         // 3. delete files
         dis.close();
@@ -87,9 +88,9 @@ public class PrivInfoTest {
         // 2. Read objects from file
         DataInputStream dis = new DataInputStream(new FileInputStream(file));
         PrivInfo anotherPrivInfo = PrivInfo.read(dis);
-        Assert.assertTrue(Arrays.equals(privInfo.getPasswd(), anotherPrivInfo.getPasswd()));
-        Assert.assertEquals(PasswordOptions.UNSET, anotherPrivInfo.getPasswordOptions().getExpirePolicySecond());
-        Assert.assertEquals(privInfo.getTblPattern().getTbl(), anotherPrivInfo.getTblPattern().getTbl());
+        Assertions.assertTrue(Arrays.equals(privInfo.getPasswd(), anotherPrivInfo.getPasswd()));
+        Assertions.assertEquals(PasswordOptions.UNSET, anotherPrivInfo.getPasswordOptions().getExpirePolicySecond());
+        Assertions.assertEquals(privInfo.getTblPattern().getTbl(), anotherPrivInfo.getTblPattern().getTbl());
 
         // 3. delete files
         dis.close();
@@ -98,7 +99,7 @@ public class PrivInfoTest {
 
     @Test
     public void testWithResourcePattern() throws IOException {
-        PrivInfo privInfo = new PrivInfo(UserIdentity.ROOT, new ResourcePattern("res1"),
+        PrivInfo privInfo = new PrivInfo(UserIdentity.ROOT, new ResourcePattern("res1", ResourceTypeEnum.GENERAL),
                 PrivBitSet.of(Privilege.DROP_PRIV), new byte[] {'a', 'b', 'c'}, "role");
 
         // 1. Write objects to file
@@ -112,9 +113,9 @@ public class PrivInfoTest {
         // 2. Read objects from file
         DataInputStream dis = new DataInputStream(new FileInputStream(file));
         PrivInfo anotherPrivInfo = PrivInfo.read(dis);
-        Assert.assertTrue(Arrays.equals(privInfo.getPasswd(), anotherPrivInfo.getPasswd()));
-        Assert.assertEquals(PasswordOptions.UNSET, anotherPrivInfo.getPasswordOptions().getExpirePolicySecond());
-        Assert.assertEquals(privInfo.getResourcePattern(), anotherPrivInfo.getResourcePattern());
+        Assertions.assertTrue(Arrays.equals(privInfo.getPasswd(), anotherPrivInfo.getPasswd()));
+        Assertions.assertEquals(PasswordOptions.UNSET, anotherPrivInfo.getPasswordOptions().getExpirePolicySecond());
+        Assertions.assertEquals(privInfo.getResourcePattern(), anotherPrivInfo.getResourcePattern());
 
         // 3. delete files
         dis.close();

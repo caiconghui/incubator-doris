@@ -19,10 +19,6 @@ package org.apache.doris.nereids.memo;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.cost.Cost;
-import org.apache.doris.nereids.metrics.EventChannel;
-import org.apache.doris.nereids.metrics.EventProducer;
-import org.apache.doris.nereids.metrics.consumer.LogConsumer;
-import org.apache.doris.nereids.metrics.event.CostStateUpdateEvent;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
@@ -30,11 +26,12 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.ObjectId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 
@@ -50,10 +47,7 @@ import java.util.stream.Collectors;
  * Representation for group expression in cascades optimizer.
  */
 public class GroupExpression {
-    private static final EventProducer COST_STATE_TRACER = new EventProducer(CostStateUpdateEvent.class,
-            EventChannel.getDefaultChannel().addConsumers(new LogConsumer(CostStateUpdateEvent.class,
-                    EventChannel.LOG)));
-    private Cost cost;
+    private Cost cost = null;
     private Group ownerGroup;
     private final List<Group> children;
     private final Plan plan;
@@ -97,11 +91,13 @@ public class GroupExpression {
         this.plan = Objects.requireNonNull(plan, "plan can not be null")
                 .withGroupExpression(Optional.of(this));
         this.children = Objects.requireNonNull(children, "children can not be null");
-        this.children.forEach(childGroup -> childGroup.addParentExpression(this));
         this.ruleMasks = new BitSet(RuleType.SENTINEL.ordinal());
         this.statDerived = false;
         this.lowestCostTable = Maps.newHashMap();
         this.requestPropertiesMap = Maps.newHashMap();
+        for (Group child : children) {
+            child.addParentExpression(this);
+        }
     }
 
     public PhysicalProperties getOutputProperties(PhysicalProperties requestProperties) {
@@ -222,7 +218,6 @@ public class GroupExpression {
      */
     public boolean updateLowestCostTable(PhysicalProperties outputProperties,
             List<PhysicalProperties> childrenInputProperties, Cost cost) {
-        COST_STATE_TRACER.log(CostStateUpdateEvent.of(this, cost.getValue(), outputProperties));
         if (lowestCostTable.containsKey(outputProperties)) {
             if (lowestCostTable.get(outputProperties).first.getValue() > cost.getValue()) {
                 lowestCostTable.put(outputProperties, Pair.of(cost, childrenInputProperties));
@@ -273,7 +268,27 @@ public class GroupExpression {
         this.getLowestCostTable()
                 .forEach((properties, pair) -> target.updateLowestCostTable(properties, pair.second, pair.first));
         // requestPropertiesMap
-        target.requestPropertiesMap.putAll(this.requestPropertiesMap);
+        // ATTN: when do merge, we should update target requestPropertiesMap
+        //   ONLY IF the cost of source's request property lower than target one.
+        //   Otherwise, the requestPropertiesMap will not sync with lowestCostTable.
+        //   Then, we will get wrong output property when get the final plan.
+        for (Map.Entry<PhysicalProperties, PhysicalProperties> entry : requestPropertiesMap.entrySet()) {
+            PhysicalProperties request = entry.getKey();
+            if (!target.requestPropertiesMap.containsKey(request)) {
+                target.requestPropertiesMap.put(entry.getKey(), entry.getValue());
+            } else {
+                PhysicalProperties sourceOutput = entry.getValue();
+                PhysicalProperties targetOutput = target.getRequestPropertiesMap().get(request);
+                if (this.getLowestCostTable().containsKey(sourceOutput)
+                        && target.getLowestCostTable().containsKey(targetOutput)) {
+                    Cost sourceCost = this.getLowestCostTable().get(sourceOutput).first;
+                    Cost targetCost = target.getLowestCostTable().get(targetOutput).first;
+                    if (sourceCost.getValue() < targetCost.getValue()) {
+                        target.requestPropertiesMap.put(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+        }
         // ruleMasks
         target.ruleMasks.or(this.ruleMasks);
 
@@ -305,7 +320,12 @@ public class GroupExpression {
 
     @Override
     public int hashCode() {
-        return Objects.hash(children, plan);
+        long hashCode = 1;
+        for (int i = 0; i < children.size(); i++) {
+            hashCode = 31 * hashCode + children.get(i).hashCode();
+        }
+        hashCode = hashCode * 31 + plan.hashCode();
+        return (int) hashCode;
     }
 
     public Statistics childStatistics(int idx) {
@@ -316,30 +336,90 @@ public class GroupExpression {
         this.estOutputRowCount = estOutputRowCount;
     }
 
+    public double getEstOutputRowCount() {
+        return estOutputRowCount;
+    }
+
+    /**
+     * Clear cost-related state (cost, lowestCostTable, requestPropertiesMap).
+     * Does NOT reset estOutputRowCount — that is stats state, set during the
+     * stats computation phase which runs before cost recomputation.
+     */
+    public void clearCostState() {
+        cost = null;
+        lowestCostTable.clear();
+        requestPropertiesMap.clear();
+    }
+
+    public Map<PhysicalProperties, PhysicalProperties> getRequestPropertiesMap() {
+        return ImmutableMap.copyOf(requestPropertiesMap);
+    }
+
     @Override
     public String toString() {
         DecimalFormat format = new DecimalFormat("#,###.##");
-        StringBuilder builder = new StringBuilder("id:");
-        builder.append(id.asInt());
+        StringBuilder builder = new StringBuilder();
+        String separator = " | ";
+        // Format ID
+        builder.append("id:").append(id.asInt());
         if (ownerGroup == null) {
             builder.append("OWNER GROUP IS NULL[]");
         } else {
             builder.append("#").append(ownerGroup.getGroupId().asInt());
         }
+        // Format cost information
+        builder.append(separator);
         if (cost != null) {
-            builder.append(" cost=").append(format.format((long) cost.getValue()) + " " + cost);
+            builder.append("cost=").append(format.format(cost.getValue()));
+            builder.append(" [cpu=").append(format.format(cost.getCpuCost()))
+                    .append(", mem=").append(format.format(cost.getMemoryCost()))
+                    .append(", net=").append(format.format(cost.getNetworkCost())).append("]");
         } else {
-            builder.append(" cost=null");
+            builder.append("cost=null");
         }
-        builder.append(" estRows=").append(format.format(estOutputRowCount));
-        builder.append(" children=[").append(Joiner.on(", ").join(
-                        children.stream().map(Group::getGroupId).collect(Collectors.toList())))
-                .append(" ]");
-        builder.append(" (plan=").append(plan.toString()).append(")");
+        // Format estimated rows
+        builder.append(separator);
+        builder.append("estRows=").append(format.format(estOutputRowCount));
+
+        // Format children
+        builder.append(separator);
+        if (!children.isEmpty()) {
+            builder.append("children=[").append(Joiner.on(", ").join(
+                    children.stream().map(Group::getGroupId).collect(Collectors.toList())))
+                    .append("]");
+        } else {
+            builder.append("children=[]");
+        }
+        // Format plan (simplified)
+        builder.append(separator).append(plan.toString());
         return builder.toString();
     }
 
     public ObjectId getId() {
         return id;
+    }
+
+    /**
+     * the first child plan of clazz
+     * @param clazz the operator type, like join/aggregate
+     * @return child operator of type clazz, if not found, return null
+     */
+    public Plan getFirstChildPlan(Class clazz) {
+        for (Group childGroup : children) {
+            for (GroupExpression logical : childGroup.getLogicalExpressions()) {
+                if (clazz.isInstance(logical.getPlan())) {
+                    return logical.getPlan();
+                }
+            }
+        }
+        // for dphyp
+        for (Group childGroup : children) {
+            for (GroupExpression physical : childGroup.getPhysicalExpressions()) {
+                if (clazz.isInstance(physical.getPlan())) {
+                    return physical.getPlan();
+                }
+            }
+        }
+        return null;
     }
 }

@@ -17,55 +17,44 @@
 
 package org.apache.doris.mysql;
 
-import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.cluster.ClusterNamespace;
-import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
-import org.apache.doris.common.LdapConfig;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
-import org.apache.doris.ldap.LdapAuthenticate;
-import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.qe.ConnectContextUtil;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.tls.server.TlsProtocolSet;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.List;
+import java.util.Optional;
 
 // MySQL protocol util
 public class MysqlProto {
     private static final Logger LOG = LogManager.getLogger(MysqlProto.class);
-    public static final boolean SERVER_USE_SSL = Config.enable_ssl;
+    public static final boolean SERVER_USE_SSL =
+            (Config.enable_tls && TlsProtocolSet.isProtocolIncluded(TlsProtocolSet.Protocol.MYSQL))
+                    || Config.enable_ssl;
+    private static final String CLIENT_CLOSED_CONNECTION_DURING_HANDSHAKE =
+            "Client closed connection during handshake";
 
-    // scramble: data receive from server.
-    // randomString: data send by server in plug-in data field
-    // user_name#HIGH@cluster_name
-    private static boolean authenticate(ConnectContext context, byte[] scramble,
-            byte[] randomString, String qualifiedUser) {
-        String remoteIp = context.getMysqlChannel().getRemoteIp();
-        List<UserIdentity> currentUserIdentity = Lists.newArrayList();
-
-        try {
-            Env.getCurrentEnv().getAuth().checkPassword(qualifiedUser, remoteIp,
-                    scramble, randomString, currentUserIdentity);
-        } catch (AuthenticationException e) {
-            ErrorReport.report(e.errorCode, e.msgs);
-            return false;
+    private static boolean failHandshake(ConnectContext context, String errMsg) {
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("{}: remote={}", errMsg, context.getMysqlChannel().getRemoteHostPortString());
         }
-
-        context.setCurrentUserIdentity(currentUserIdentity.get(0));
-        context.setRemoteIP(remoteIp);
-        return true;
+        context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, errMsg);
+        return false;
     }
+
 
     private static String parseUser(ConnectContext context, byte[] scramble, String user) {
         String usePasswd = scramble.length == 0 ? "NO" : "YES";
@@ -76,8 +65,6 @@ public class MysqlProto {
             return null;
         }
 
-        context.setCluster(SystemInfoService.DEFAULT_CLUSTER);
-
         // check workload group level. user name may contains workload group level.
         // eg:
         // ...@user_name#HIGH
@@ -87,9 +74,7 @@ public class MysqlProto {
             tmpUser = strList[0];
         }
 
-        String qualifiedUser = ClusterNamespace.getFullName(SystemInfoService.DEFAULT_CLUSTER, tmpUser);
-        context.setQualifiedUser(qualifiedUser);
-        return qualifiedUser;
+        return tmpUser;
     }
 
     // send response packet(OK/EOF/ERR).
@@ -105,25 +90,10 @@ public class MysqlProto {
         channel.sendAndFlush(serializer.toByteBuffer());
     }
 
-    private static boolean useLdapAuthenticate(String qualifiedUser) {
-        // The root and admin are used to set the ldap admin password and cannot use ldap authentication.
-        if (qualifiedUser.equals(Auth.ROOT_USER) || qualifiedUser.equals(Auth.ADMIN_USER)) {
-            return false;
-        }
-        // If LDAP authentication is enabled and the user exists in LDAP, use LDAP authentication,
-        // otherwise use Doris authentication.
-        return LdapConfig.ldap_authentication_enabled && Env.getCurrentEnv().getAuth().getLdapManager()
-                .doesUserExist(qualifiedUser);
-    }
-
     /**
      * negotiate with client, use MySQL protocol
      * server ---handshake---> client
      * server <--- authenticate --- client
-     * if enable ldap: {
-     * server ---AuthSwitch---> client
-     * server <--- clear text password --- client
-     * }
      * server --- response(OK/ERR) ---> client
      * Exception:
      * IOException:
@@ -137,15 +107,21 @@ public class MysqlProto {
         serializer.reset();
         MysqlHandshakePacket handshakePacket = new MysqlHandshakePacket(context.getConnectionId());
         handshakePacket.writeTo(serializer);
+        context.setMysqlHandshakePacket(handshakePacket);
         try {
             channel.sendAndFlush(serializer.toByteBuffer());
         } catch (IOException e) {
-            LOG.debug("Send and flush channel exception, ignore.", e);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Send and flush channel exception, ignore.", e);
+            }
             return false;
         }
 
         // Server receive request packet from client, we need to determine which request type it is.
         ByteBuffer clientRequestPacket = channel.fetchOnePacket();
+        if (clientRequestPacket == null) {
+            return failHandshake(context, CLIENT_CLOSED_CONNECTION_DURING_HANDSHAKE);
+        }
         MysqlCapability capability = new MysqlCapability(MysqlProto.readLowestInt4(clientRequestPacket));
 
         // Server receive SSL connection request packet from client.
@@ -154,18 +130,18 @@ public class MysqlProto {
         ByteBuffer handshakeResponse;
 
         if (capability.isClientUseSsl()) {
-            LOG.debug("client is using ssl connection.");
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("client is using ssl connection.");
+            }
             // During development, we set SSL mode to true by default.
             if (SERVER_USE_SSL) {
-                LOG.debug("server is also using ssl connection. Will use ssl mode for data exchange.");
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("server is also using ssl connection. Will use ssl mode for data exchange.");
+                }
                 MysqlSslContext mysqlSslContext = context.getMysqlSslContext();
                 mysqlSslContext.init();
                 channel.initSslBuffer();
                 sslConnectionRequest = clientRequestPacket;
-                if (sslConnectionRequest == null) {
-                    // receive response failed.
-                    return false;
-                }
                 MysqlSslPacket sslPacket = new MysqlSslPacket();
                 if (!sslPacket.readFrom(sslConnectionRequest)) {
                     ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
@@ -190,22 +166,28 @@ public class MysqlProto {
 
                 // Set channel mode to ssl mode to handle socket packet in ssl format.
                 channel.setSslMode(true);
-                LOG.debug("switch to ssl mode.");
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("switch to ssl mode.");
+                }
                 handshakeResponse = channel.fetchOnePacket();
             } else {
-                handshakeResponse = clientRequestPacket;
+                context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR,
+                        "Client requested TLS/SSL, but Doris FE MySQL SSL is disabled");
+                sendResponsePacket(context);
+                return false;
             }
         } else {
             handshakeResponse = clientRequestPacket;
         }
 
         if (handshakeResponse == null) {
-            // receive response failed.
-            return false;
+            return failHandshake(context, CLIENT_CLOSED_CONNECTION_DURING_HANDSHAKE);
         }
-        if (capability.isDeprecatedEOF()) {
-            context.getMysqlChannel().setClientDeprecatedEOF();
+        // we do not save client capability to context, so here we save CLIENT_MULTI_STATEMENTS to MysqlChannel
+        if (capability.isClientMultiStatements()) {
+            context.getMysqlChannel().setClientMultiStatements();
         }
+
         MysqlAuthPacket authPacket = new MysqlAuthPacket();
         if (!authPacket.readFrom(handshakeResponse)) {
             ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
@@ -222,7 +204,11 @@ public class MysqlProto {
         }
 
         // change the capability of serializer
-        context.setCapability(context.getServerCapability());
+        context.setCapability(new MysqlCapability(context.getServerCapability().getFlags()
+                & authPacket.getCapability().getFlags()));
+        if (context.getCapability().isDeprecatedEOF()) {
+            channel.setClientDeprecatedEOF();
+        }
         serializer.setCapability(context.getCapability());
 
         String qualifiedUser = parseUser(context, authPacket.getAuthResponse(), authPacket.getUser());
@@ -231,122 +217,61 @@ public class MysqlProto {
             return false;
         }
 
-        boolean useLdapAuthenticate;
-        try {
-            useLdapAuthenticate = useLdapAuthenticate(qualifiedUser);
-        } catch (Exception e) {
-            LOG.warn("Check if user exists in ldap error.", e);
+        //  authenticate
+        if (!Env.getCurrentEnv().getAuthenticatorManager()
+                .authenticate(context, qualifiedUser, channel, serializer, authPacket, handshakePacket)) {
+            if (context.getState().getStateType() == QueryState.MysqlStateType.ERR && !channel.isSend()) {
+                sendResponsePacket(context);
+            }
+            return false;
+        }
+        context.setConnectAttributes(authPacket.getConnectAttributes());
+        if (!initializeNamespace(context, authPacket.getDb())) {
+            return false;
+        }
+
+        // set resource tag if has
+        context.setComputeGroup(Env.getCurrentEnv().getAuth().getComputeGroup(qualifiedUser));
+        return true;
+    }
+
+    private static boolean initializeNamespace(ConnectContext context, String db) throws IOException {
+        if (context.isPasswordResetRequired()) {
+            // Keep bootstrap logins in the internal namespace until the password is set.
+            if (Strings.isNullOrEmpty(db)) {
+                return true;
+            }
+            context.getState().setError(ErrorCode.ERR_MUST_CHANGE_PASSWORD,
+                    ErrorCode.ERR_MUST_CHANGE_PASSWORD.formatErrorMsg());
             sendResponsePacket(context);
             return false;
         }
 
-        if (useLdapAuthenticate) {
-            LOG.debug("user:{} start to ldap authenticate.", qualifiedUser);
-            // server send authentication switch packet to request password clear text.
-            // https://dev.mysql.com/doc/internals/en/authentication-method-change.html
-            serializer.reset();
-            MysqlAuthSwitchPacket mysqlAuthSwitchPacket = new MysqlAuthSwitchPacket();
-            mysqlAuthSwitchPacket.writeTo(serializer);
-            channel.sendAndFlush(serializer.toByteBuffer());
-
-            // Server receive password clear text.
-            ByteBuffer authSwitchResponse = channel.fetchOnePacket();
-            if (authSwitchResponse == null) {
-                return false;
-            }
-            MysqlClearTextPacket clearTextPacket = new MysqlClearTextPacket();
-            if (!clearTextPacket.readFrom(authSwitchResponse)) {
-                ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
-                sendResponsePacket(context);
-                return false;
-            }
-            if (!LdapAuthenticate.authenticate(context, clearTextPacket.getPassword(), qualifiedUser)) {
-                sendResponsePacket(context);
-                return false;
-            }
-        } else {
-            // Starting with MySQL 8.0.4, MySQL changed the default authentication plugin for MySQL client
-            // from mysql_native_password to caching_sha2_password.
-            // ref: https://mysqlserverteam.com/mysql-8-0-4-new-default-authentication-plugin-caching_sha2_password/
-            // So, User use mysql client or ODBC Driver after 8.0.4 have problem to connect to Doris
-            // with password.
-            // So Doris support the Protocol::AuthSwitchRequest to tell client to keep the default password plugin
-            // which Doris is using now.
-            // Note: Check the authPacket whether support plugin auth firstly,
-            // before we check AuthPlugin between doris and client to compatible with older version: like mysql 5.1
-            if (authPacket.getCapability().isPluginAuth()
-                    && !handshakePacket.checkAuthPluginSameAsDoris(authPacket.getPluginName())) {
-                // 1. clear the serializer
-                serializer.reset();
-                // 2. build the auth switch request and send to the client
-                handshakePacket.buildAuthSwitchRequest(serializer);
-                channel.sendAndFlush(serializer.toByteBuffer());
-                // Server receive auth switch response packet from client.
-                ByteBuffer authSwitchResponse = channel.fetchOnePacket();
-                if (authSwitchResponse == null) {
-                    // receive response failed.
-                    return false;
+        // try to change catalog, if default_init_catalog inside user property is not 'internal'
+        try {
+            String userInitCatalog = Env.getCurrentEnv().getAuth().getInitCatalog(context.getQualifiedUser());
+            if (userInitCatalog != null && !userInitCatalog.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
+                CatalogIf catalogIf = context.getEnv().getCatalogMgr().getCatalog(userInitCatalog);
+                if (catalogIf != null) {
+                    context.getEnv().changeCatalog(context, userInitCatalog);
                 }
-                // 3. the client use default password plugin of Doris to dispose
-                // password
-                authPacket.setAuthResponse(readEofString(authSwitchResponse));
             }
-
-            // NOTE: when we behind proxy, we need random string sent by proxy.
-            byte[] randomString = handshakePacket.getAuthPluginData();
-            if (Config.proxy_auth_enable && authPacket.getRandomString() != null) {
-                randomString = authPacket.getRandomString();
-            }
-            // check authenticate
-            if (!authenticate(context, authPacket.getAuthResponse(), randomString, qualifiedUser)) {
-                sendResponsePacket(context);
-                return false;
-            }
+        } catch (DdlException e) {
+            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            sendResponsePacket(context);
+            return false;
         }
 
         // set database
-        String db = authPacket.getDb();
         if (!Strings.isNullOrEmpty(db)) {
-            String catalogName = null;
-            String dbName = null;
-            String[] dbNames = db.split("\\.");
-            if (dbNames.length == 1) {
-                dbName = db;
-            } else if (dbNames.length == 2) {
-                catalogName = dbNames[0];
-                dbName = dbNames[1];
-            } else if (dbNames.length > 2) {
-                context.getState().setError(ErrorCode.ERR_BAD_DB_ERROR, "Only one dot can be in the name: " + db);
-                return false;
-            }
-            String dbFullName = ClusterNamespace.getFullName(context.getClusterName(), dbName);
-
-            // check catalog and db exists
-            if (catalogName != null) {
-                CatalogIf catalogIf = context.getEnv().getCatalogMgr().getCatalogNullable(catalogName);
-                if (catalogIf == null) {
-                    context.getState().setError(ErrorCode.ERR_BAD_DB_ERROR, "No match catalog in doris: " + db);
-                    return false;
-                }
-                if (catalogIf.getDbNullable(dbFullName) == null) {
-                    context.getState().setError(ErrorCode.ERR_BAD_DB_ERROR, "No match database in doris: " + db);
-                    return false;
-                }
-            }
-            try {
-                if (catalogName != null) {
-                    context.getEnv().changeCatalog(context, catalogName);
-                }
-                Env.getCurrentEnv().changeDb(context, dbFullName);
-            } catch (DdlException e) {
-                context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            Optional<Pair<ErrorCode, String>> res = ConnectContextUtil.initCatalogAndDb(context, db);
+            if (res.isPresent()) {
+                context.getState().setError(res.get().first, res.get().second);
                 sendResponsePacket(context);
                 return false;
             }
         }
 
-        // set resource tag if has
-        context.setResourceTags(Env.getCurrentEnv().getAuth().getResourceTags(qualifiedUser));
         return true;
     }
 
@@ -424,6 +349,14 @@ public class MysqlProto {
 
     public static byte[] readLenEncodedString(ByteBuffer buffer) {
         long length = readVInt(buffer);
+        // The string payload must fit in the bytes actually remaining in the packet.
+        // Without this bound an attacker-controlled length is passed straight to
+        // new byte[(int) length], where the (int) cast can go negative or request
+        // up to ~2 GiB from a few bytes on the wire.
+        if (length < 0 || length > buffer.remaining()) {
+            throw new IllegalArgumentException("invalid length-encoded string length: " + length
+                    + ", remaining: " + buffer.remaining());
+        }
         byte[] buf = new byte[(int) length];
         buffer.get(buf);
         return buf;
@@ -443,5 +376,4 @@ public class MysqlProto {
         buffer.get();
         return buf;
     }
-
 }

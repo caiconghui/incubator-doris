@@ -22,9 +22,11 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.UnboundLogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
+import org.apache.doris.nereids.trees.plans.BlockFuncDepsPropagation;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -33,15 +35,21 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRelation;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
 /** UnboundTVFRelation */
-public class UnboundTVFRelation extends LogicalRelation implements TVFRelation, Unbound {
+public class UnboundTVFRelation extends LogicalRelation implements TVFRelation, Unbound,
+        BlockFuncDepsPropagation {
 
     private final String functionName;
     private final Properties properties;
+    private final Map<String, Placeholder> propertyParameters;
 
     public UnboundTVFRelation(RelationId id, String functionName, Properties properties) {
         this(id, functionName, properties, Optional.empty(), Optional.empty());
@@ -49,7 +57,19 @@ public class UnboundTVFRelation extends LogicalRelation implements TVFRelation, 
 
     public UnboundTVFRelation(RelationId id, String functionName, Properties properties,
             Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties) {
+        this(id, functionName, properties, ImmutableMap.of(), groupExpression, logicalProperties);
+    }
+
+    public UnboundTVFRelation(RelationId id, String functionName, Properties properties,
+            Map<String, Placeholder> propertyParameters) {
+        this(id, functionName, properties, propertyParameters, Optional.empty(), Optional.empty());
+    }
+
+    private UnboundTVFRelation(RelationId id, String functionName, Properties properties,
+            Map<String, Placeholder> propertyParameters, Optional<GroupExpression> groupExpression,
+            Optional<LogicalProperties> logicalProperties) {
         super(id, PlanType.LOGICAL_UNBOUND_TVF_RELATION, groupExpression, logicalProperties);
+        this.propertyParameters = ImmutableMap.copyOf(propertyParameters);
         this.functionName = Objects.requireNonNull(functionName, "functionName can not be null");
         this.properties = Objects.requireNonNull(properties, "properties can not be null");
     }
@@ -60,6 +80,15 @@ public class UnboundTVFRelation extends LogicalRelation implements TVFRelation, 
 
     public Properties getProperties() {
         return properties;
+    }
+
+    public Map<String, Placeholder> getPropertyParameters() {
+        return propertyParameters;
+    }
+
+    @Override
+    public List<Expression> getExpressions() {
+        return ImmutableList.copyOf(propertyParameters.values());
     }
 
     @Override
@@ -78,25 +107,26 @@ public class UnboundTVFRelation extends LogicalRelation implements TVFRelation, 
     }
 
     @Override
-    public List<? extends Expression> getExpressions() {
-        throw new UnsupportedOperationException(this.getClass().getSimpleName() + " don't support getExpression()");
-    }
-
-    @Override
     public List<Slot> computeOutput() {
         throw new UnboundException("output");
     }
 
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new UnboundTVFRelation(relationId, functionName, properties, groupExpression,
+        return new UnboundTVFRelation(relationId, functionName, properties, propertyParameters, groupExpression,
                 Optional.of(getLogicalProperties()));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new UnboundTVFRelation(relationId, functionName, properties, groupExpression, logicalProperties);
+        return new UnboundTVFRelation(relationId, functionName, properties, propertyParameters,
+                groupExpression, logicalProperties);
+    }
+
+    @Override
+    public UnboundTVFRelation withRelationId(RelationId relationId) {
+        throw new UnboundException("should not call UnboundTVFRelation's withRelationId method");
     }
 
     @Override
@@ -105,5 +135,12 @@ public class UnboundTVFRelation extends LogicalRelation implements TVFRelation, 
                 "functionName", functionName,
                 "arguments", properties
         );
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder(functionName);
+        sb.append("(?)");
+        return sb.toString();
     }
 }

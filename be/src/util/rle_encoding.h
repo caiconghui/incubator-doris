@@ -18,9 +18,11 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <limits> // IWYU pragma: keep
 
-#include "gutil/port.h"
+#include "common/cast_set.h"
 #include "util/bit_stream_utils.inline.h"
 #include "util/bit_util.h"
 
@@ -97,8 +99,21 @@ public:
 
     RleDecoder() {}
 
-    // Skip n values, and returns the number of non-zero entries skipped.
-    size_t Skip(size_t to_skip);
+    // Keep the count of non-zero values actually skipped, even at EOF.
+    size_t Skip(size_t to_skip) {
+        size_t set_count = 0;
+        (void)SkipAndCount(to_skip, &set_count);
+        return set_count;
+    }
+
+    // Null bitmaps need to distinguish a complete skip from a partial count at EOF.
+    [[nodiscard]] bool SkipAndCount(size_t to_skip, size_t* set_count) {
+        *set_count = 0;
+        return skip<true>(to_skip, set_count);
+    }
+
+    // Position-only skips can advance across packed literals without decoding them.
+    [[nodiscard]] bool SkipValues(size_t to_skip) { return skip<false>(to_skip, nullptr); }
 
     // Gets the next value.  Returns false if there are no more.
     bool Get(T* val);
@@ -120,8 +135,13 @@ public:
     // Get current repeated value, make sure that count equals repeated_count()
     T get_repeated_value(size_t count);
 
+    const BitReader& bit_reader() const { return bit_reader_; }
+
 private:
     bool ReadHeader();
+
+    template <bool count_nonzero>
+    bool skip(size_t to_skip, size_t* set_count);
 
     enum RewindState { REWIND_LITERAL, REWIND_RUN, CANT_REWIND };
 
@@ -153,6 +173,16 @@ public:
         DCHECK_LE(bit_width_, 64);
         Clear();
     }
+
+    // The largest number of values a single repeated run can describe.
+    //
+    // A repeated run is written as a vlq-encoded indicator holding
+    // `run_length << 1` (see FlushRepeatedRun) and read back into a uint32_t by
+    // BitReader::GetVlqInt. Capping the run length here keeps the indicator
+    // inside int32_t's positive range, which is exactly the range every released
+    // version could already encode, so the output stays byte-identical for any
+    // run length that used to work.
+    static constexpr int64_t MAX_VALUES_PER_REPEATED_RUN = (int64_t {1} << 30) - 1;
 
     // Reserve 'num_bytes' bytes for a plain encoded header, set each
     // byte with 'val': this is used for the RLE-encoded data blocks in
@@ -210,7 +240,7 @@ private:
     // if we are in a literal run.  If the repeat_count_ get high enough, we switch
     // to encoding repeated runs.
     uint64_t current_value_;
-    int repeat_count_;
+    int64_t repeat_count_;
 
     // Number of literals in the current run.  This does not include the literals
     // that might be in buffered_values_.  Only after we've got a group big enough
@@ -228,12 +258,12 @@ private:
 template <typename T>
 bool RleDecoder<T>::ReadHeader() {
     DCHECK(bit_reader_.is_initialized());
-    if (PREDICT_FALSE(literal_count_ == 0 && repeat_count_ == 0)) {
+    if (literal_count_ == 0 && repeat_count_ == 0) [[unlikely]] {
         // Read the next run's indicator int, it could be a literal or repeated run
         // The int is encoded as a vlq-encoded value.
         uint32_t indicator_value = 0;
         bool result = bit_reader_.GetVlqInt(&indicator_value);
-        if (PREDICT_FALSE(!result)) {
+        if (!result) [[unlikely]] {
             return false;
         }
 
@@ -243,11 +273,11 @@ bool RleDecoder<T>::ReadHeader() {
             literal_count_ = (indicator_value >> 1) * 8;
             DCHECK_GT(literal_count_, 0);
         } else {
+            if (UNLIKELY(!bit_reader_.GetAligned(BitUtil::Ceil(bit_width_, 8), &current_value_))) {
+                throw Exception(ErrorCode::CORRUPTION, "Truncated RLE repeated value");
+            }
             repeat_count_ = indicator_value >> 1;
             DCHECK_GT(repeat_count_, 0);
-            bool result = bit_reader_.GetAligned<T>(BitUtil::Ceil(bit_width_, 8),
-                                                    reinterpret_cast<T*>(&current_value_));
-            DCHECK(result);
         }
     }
     return true;
@@ -256,18 +286,19 @@ bool RleDecoder<T>::ReadHeader() {
 template <typename T>
 bool RleDecoder<T>::Get(T* val) {
     DCHECK(bit_reader_.is_initialized());
-    if (PREDICT_FALSE(!ReadHeader())) {
+    if (!ReadHeader()) [[unlikely]] {
         return false;
     }
 
-    if (PREDICT_TRUE(repeat_count_ > 0)) {
-        *val = current_value_;
+    if (repeat_count_ > 0) [[likely]] {
+        *val = cast_set<T>(current_value_);
         --repeat_count_;
         rewind_state_ = REWIND_RUN;
     } else {
         DCHECK(literal_count_ > 0);
-        bool result = bit_reader_.GetValue(bit_width_, val);
-        DCHECK(result);
+        if (!bit_reader_.GetValue(bit_width_, val)) [[unlikely]] {
+            return false;
+        }
         --literal_count_;
         rewind_state_ = REWIND_LITERAL;
     }
@@ -281,7 +312,7 @@ void RleDecoder<T>::RewindOne() {
 
     switch (rewind_state_) {
     case CANT_REWIND:
-        LOG(FATAL) << "Can't rewind more than once after each read!";
+        throw Exception(Status::FatalError("Can't rewind more than once after each read!"));
         break;
     case REWIND_RUN:
         ++repeat_count_;
@@ -303,11 +334,11 @@ size_t RleDecoder<T>::GetNextRun(T* val, size_t max_run) {
     size_t ret = 0;
     size_t rem = max_run;
     while (ReadHeader()) {
-        if (PREDICT_TRUE(repeat_count_ > 0)) {
-            if (PREDICT_FALSE(ret > 0 && *val != current_value_)) {
+        if (repeat_count_ > 0) [[likely]] {
+            if (ret > 0 && *val != current_value_) [[unlikely]] {
                 return ret;
             }
-            *val = current_value_;
+            *val = cast_set<T>(current_value_);
             if (repeat_count_ >= rem) {
                 // The next run is longer than the amount of remaining data
                 // that the caller wants to read. Only consume it partially.
@@ -358,13 +389,13 @@ size_t RleDecoder<T>::get_values(T* values, size_t num_values) {
             read_num += read_this_time;
         } else if (literal_count_ > 0) {
             read_this_time = std::min((size_t)literal_count_, read_this_time);
-            for (int i = 0; i < read_this_time; ++i) {
-                bool result = bit_reader_.GetValue(bit_width_, values);
-                DCHECK(result);
-                values++;
+            const size_t decoded = bit_reader_.GetValues(bit_width_, values, read_this_time);
+            values += decoded;
+            literal_count_ -= decoded;
+            read_num += decoded;
+            if (UNLIKELY(decoded != read_this_time)) {
+                return read_num;
             }
-            literal_count_ -= read_this_time;
-            read_num += read_this_time;
         } else {
             if (!ReadHeader()) {
                 return read_num;
@@ -393,37 +424,51 @@ T RleDecoder<T>::get_repeated_value(size_t count) {
 }
 
 template <typename T>
-size_t RleDecoder<T>::Skip(size_t to_skip) {
+template <bool count_nonzero>
+bool RleDecoder<T>::skip(size_t to_skip, size_t* set_count) {
     DCHECK(bit_reader_.is_initialized());
 
-    size_t set_count = 0;
     while (to_skip > 0) {
-        bool result = ReadHeader();
-        DCHECK(result);
+        if (!ReadHeader()) [[unlikely]] {
+            return false;
+        }
 
-        if (PREDICT_TRUE(repeat_count_ > 0)) {
+        if (repeat_count_ > 0) [[likely]] {
             size_t nskip = (repeat_count_ < to_skip) ? repeat_count_ : to_skip;
             repeat_count_ -= nskip;
             to_skip -= nskip;
-            if (current_value_ != 0) {
-                set_count += nskip;
+            if constexpr (count_nonzero) {
+                if (current_value_ != 0) {
+                    *set_count += nskip;
+                }
             }
         } else {
             DCHECK(literal_count_ > 0);
-            size_t nskip = (literal_count_ < to_skip) ? literal_count_ : to_skip;
+            const size_t nskip = std::min<size_t>(literal_count_, to_skip);
+            if constexpr (count_nonzero) {
+                for (size_t i = 0; i < nskip; ++i) {
+                    T value = 0;
+                    if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
+                        // Drain incomplete values so a subsequent Skip sees EOF.
+                        literal_count_ = 0;
+                        (void)bit_reader_.Advance(static_cast<int64_t>(bit_reader_.max_bytes()) *
+                                                          8 -
+                                                  bit_reader_.position());
+                        return false;
+                    }
+                    if (value != 0) {
+                        ++*set_count;
+                    }
+                }
+            } else if (!bit_reader_.Advance(static_cast<int64_t>(nskip) * bit_width_))
+                    [[unlikely]] {
+                return false;
+            }
             literal_count_ -= nskip;
             to_skip -= nskip;
-            for (; nskip > 0; nskip--) {
-                T value = 0;
-                bool result = bit_reader_.GetValue(bit_width_, &value);
-                DCHECK(result);
-                if (value != 0) {
-                    set_count++;
-                }
-            }
         }
     }
-    return set_count;
+    return true;
 }
 
 // This function buffers input values 8 at a time.  After seeing all 8 values,
@@ -432,17 +477,35 @@ template <typename T>
 void RleEncoder<T>::Put(T value, size_t run_length) {
     DCHECK(bit_width_ == 64 || value < (1LL << bit_width_));
 
-    // TODO(perf): remove the loop and use the repeat_count_
-    for (; run_length > 0; run_length--) {
-        if (PREDICT_TRUE(current_value_ == value)) {
-            ++repeat_count_;
-            if (repeat_count_ > 8) {
-                // This is just a continuation of the current run, no need to buffer the
-                // values.
-                // Note that this is the fast path for long repeated runs.
-                continue;
+    // Fast path: if this is a continuation of the current repeated run and
+    // we've already buffered enough values, just increment repeat_count_
+    if (current_value_ == value && repeat_count_ >= 8 && run_length > 0) [[likely]] {
+        repeat_count_ += static_cast<int64_t>(run_length);
+        return;
+    }
+
+    // Handle run_length > 1 more efficiently
+    while (run_length > 0) {
+        if (current_value_ == value) [[likely]] {
+            // Need to buffer values until we reach 8
+            size_t to_buffer = std::min(run_length, size_t(8 - num_buffered_values_));
+            for (size_t i = 0; i < to_buffer; ++i) {
+                buffered_values_[num_buffered_values_++] = value;
+                ++repeat_count_;
+            }
+            run_length -= to_buffer;
+            if (num_buffered_values_ == 8) {
+                DCHECK_EQ(literal_count_ % 8, 0);
+                FlushBufferedValues(false);
+                // After flushing, if we still have a repeated run and more values,
+                // we can add them directly to repeat_count_
+                if (repeat_count_ >= 8 && run_length > 0) {
+                    repeat_count_ += static_cast<int64_t>(run_length);
+                    return;
+                }
             }
         } else {
+            // Value changed
             if (repeat_count_ >= 8) {
                 // We had a run that was long enough but it has ended.  Flush the
                 // current repeated run.
@@ -451,12 +514,13 @@ void RleEncoder<T>::Put(T value, size_t run_length) {
             }
             repeat_count_ = 1;
             current_value_ = value;
-        }
 
-        buffered_values_[num_buffered_values_] = value;
-        if (++num_buffered_values_ == 8) {
-            DCHECK_EQ(literal_count_ % 8, 0);
-            FlushBufferedValues(false);
+            buffered_values_[num_buffered_values_++] = value;
+            --run_length;
+            if (num_buffered_values_ == 8) {
+                DCHECK_EQ(literal_count_ % 8, 0);
+                FlushBufferedValues(false);
+            }
         }
     }
 }
@@ -465,7 +529,7 @@ template <typename T>
 void RleEncoder<T>::FlushLiteralRun(bool update_indicator_byte) {
     if (literal_indicator_byte_idx_ < 0) {
         // The literal indicator byte has not been reserved yet, get one now.
-        literal_indicator_byte_idx_ = bit_writer_.GetByteIndexAndAdvance(1);
+        literal_indicator_byte_idx_ = cast_set<int>(bit_writer_.GetByteIndexAndAdvance(1));
         DCHECK_GE(literal_indicator_byte_idx_, 0);
     }
 
@@ -483,7 +547,8 @@ void RleEncoder<T>::FlushLiteralRun(bool update_indicator_byte) {
         int num_groups = BitUtil::Ceil(literal_count_, 8);
         int32_t indicator_value = (num_groups << 1) | 1;
         DCHECK_EQ(indicator_value & 0xFFFFFF00, 0);
-        bit_writer_.buffer()->data()[literal_indicator_byte_idx_] = indicator_value;
+        bit_writer_.buffer()->data()[literal_indicator_byte_idx_] =
+                cast_set<uint8_t>(indicator_value);
         literal_indicator_byte_idx_ = -1;
         literal_count_ = 0;
     }
@@ -492,11 +557,21 @@ void RleEncoder<T>::FlushLiteralRun(bool update_indicator_byte) {
 template <typename T>
 void RleEncoder<T>::FlushRepeatedRun() {
     DCHECK_GT(repeat_count_, 0);
-    // The lsb of 0 indicates this is a repeated run
-    int32_t indicator_value = repeat_count_ << 1 | 0;
-    bit_writer_.PutVlqInt(indicator_value);
-    bit_writer_.PutAligned(current_value_, BitUtil::Ceil(bit_width_, 8));
+    // A run longer than MAX_VALUES_PER_REPEATED_RUN cannot be described by a
+    // single indicator, so emit it as several back-to-back repeated runs of the
+    // same value. Decoders stitch those back together transparently
+    // (RleDecoder::GetNextRun merges adjacent runs carrying the same value), so
+    // splitting is invisible to readers.
+    while (repeat_count_ > 0) {
+        const int64_t run_length = std::min(repeat_count_, MAX_VALUES_PER_REPEATED_RUN);
+        // The lsb of 0 indicates this is a repeated run
+        bit_writer_.PutVlqInt(static_cast<uint32_t>(run_length) << 1);
+        bit_writer_.PutAligned(current_value_, BitUtil::Ceil(bit_width_, 8));
+        repeat_count_ -= run_length;
+    }
     num_buffered_values_ = 0;
+    // The loop above drains repeat_count_; assign it anyway so the postcondition
+    // holds even if it somehow entered non-positive.
     repeat_count_ = 0;
 }
 
@@ -637,6 +712,8 @@ void RleEncoder<T>::Clear() {
 // error is encountered then it is not valid to read any more data until
 // Reset() is called.
 
+//bit-packed-run-len and rle-run-len must be in the range [1, 2^31 - 1].
+// This means that a Parquet implementation can always store the run length in a signed 32-bit integer.
 template <typename T>
 class RleBatchDecoder {
 public:
@@ -672,7 +749,7 @@ public:
 
     // Consume 'num_values_to_consume' values and copy them to 'values'.
     // Returns the number of consumed values or 0 if an error occurred.
-    int32_t GetBatch(T* values, int32_t batch_num);
+    uint32_t GetBatch(T* values, uint32_t batch_num);
 
 private:
     // Called when both 'literal_count_' and 'repeat_count_' have been exhausted.
@@ -767,7 +844,7 @@ void RleBatchDecoder<T>::NextCounts() {
         // Use int64_t to avoid overflowing multiplication.
         int64_t literal_count = static_cast<int64_t>(run_len) * 8;
         if (UNLIKELY(literal_count > std::numeric_limits<int32_t>::max())) return;
-        literal_count_ = literal_count;
+        literal_count_ = cast_set<int32_t>(literal_count);
     } else {
         if (UNLIKELY(run_len == 0)) return;
         bool result = bit_reader_.GetBytes<T>(BitUtil::Ceil(bit_width_, 8), &repeated_value_);
@@ -832,11 +909,11 @@ bool RleBatchDecoder<T>::FillLiteralBuffer() {
 }
 
 template <typename T>
-int32_t RleBatchDecoder<T>::GetBatch(T* values, int32_t batch_num) {
-    int32_t num_consumed = 0;
+uint32_t RleBatchDecoder<T>::GetBatch(T* values, uint32_t batch_num) {
+    uint32_t num_consumed = 0;
     while (num_consumed < batch_num) {
         // Add RLE encoded values by repeating the current value this number of times.
-        int32_t num_repeats = NextNumRepeats();
+        uint32_t num_repeats = NextNumRepeats();
         if (num_repeats > 0) {
             int32_t num_repeats_to_set = std::min(num_repeats, batch_num - num_consumed);
             T repeated_value = GetRepeatedValue(num_repeats_to_set);
@@ -848,11 +925,11 @@ int32_t RleBatchDecoder<T>::GetBatch(T* values, int32_t batch_num) {
         }
 
         // Add remaining literal values, if any.
-        int32_t num_literals = NextNumLiterals();
+        uint32_t num_literals = NextNumLiterals();
         if (num_literals == 0) {
             break;
         }
-        int32_t num_literals_to_set = std::min(num_literals, batch_num - num_consumed);
+        uint32_t num_literals_to_set = std::min(num_literals, batch_num - num_consumed);
         if (!GetLiteralValues(num_literals_to_set, values + num_consumed)) {
             return 0;
         }
@@ -860,5 +937,4 @@ int32_t RleBatchDecoder<T>::GetBatch(T* values, int32_t batch_num) {
     }
     return num_consumed;
 }
-
 } // namespace doris

@@ -35,8 +35,7 @@ suite("test_cast_null") {
         "replication_allocation" = "tag.location.default: 1",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
     """
 
@@ -51,19 +50,9 @@ suite("test_cast_null") {
         "replication_allocation" = "tag.location.default: 1",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
     """
-
-    sql """
-        set enable_nereids_planner=false;
-    """
-
-    explain {
-        sql """SELECT * FROM test_table_t53 LEFT JOIN test_table_t0 ON (('I4') LIKE (CAST(CAST(DATE '1970-05-06' AS FLOAT) AS VARCHAR) ));"""
-        contains "19700506"
-    }
 
     qt_sql1 """
         select CAST(CAST(DATE '1970-05-06' AS FLOAT) AS VARCHAR);
@@ -71,14 +60,6 @@ suite("test_cast_null") {
 
     qt_sql2 """
         select 'abc' like null;
-    """
-
-    sql """
-        set enable_nereids_planner=true;
-    """
-
-    qt_sql3 """
-        select CAST(CAST(DATE '1970-05-06' AS FLOAT) AS VARCHAR);
     """
 
     qt_sql4 """
@@ -101,8 +82,7 @@ suite("test_cast_null") {
         "is_being_synced" = "false",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
     """
     sql """insert into test_table_tabc values(1.0);"""

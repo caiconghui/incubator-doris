@@ -14,14 +14,25 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+import java.util.concurrent.TimeUnit
+import org.awaitility.Awaitility
 
 suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change") {
     def tbName1 = "alter_table_column_dup_with_delete_drop_column_dup_key"
-    def getJobState = { tableName ->
-        def jobStateResult = sql """  SHOW ALTER TABLE COLUMN WHERE IndexName='${tableName}' ORDER BY createtime DESC LIMIT 1 """
-        return jobStateResult[0][9]
+    int maxTrySeconds = 1200
+    def waitForColumnState = { String tableName, String columnName, boolean shouldExist ->
+        Awaitility.with().pollInSameThread().await()
+                .atMost(maxTrySeconds, TimeUnit.SECONDS)
+                .pollDelay(100, TimeUnit.MILLISECONDS)
+                .pollInterval(100, TimeUnit.MILLISECONDS)
+                .until {
+                    def columns = sql "DESC `${tableName}`"
+                    boolean exists = columns.any { row ->
+                        row[0].toString().equalsIgnoreCase(columnName)
+                    }
+                    return exists == shouldExist
+                }
     }
-
 //=========================Test Normal Schema Change
     sql "DROP TABLE IF EXISTS ${tbName1}"
     sql """
@@ -47,21 +58,7 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
             ALTER TABLE ${tbName1} 
             DROP COLUMN value3;
         """
-    int max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+    waitForColumnState(tbName1, "value3", false)
     qt_sql "select * from ${tbName1} order by k1;"
 
      // drop value3
@@ -69,21 +66,7 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
             ALTER TABLE ${tbName1} 
             ADD COLUMN value3 CHAR(100) DEFAULT 'A';
         """
-    max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+    waitForColumnState(tbName1, "value3", true)
     qt_sql "select * from ${tbName1} order by k1;"
 
     sql "insert into ${tbName1} values(5,5,5,'B');"
@@ -104,11 +87,13 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
         """
 
     sql "insert into ${tbName1} values(1,1,1,1);"
-    sql "insert into ${tbName1} values(2,2,2,2);"
-    qt_sql "select * from ${tbName1} where value2=2 order by k1;"
+    sql "insert into ${tbName1} values(20,200,2000,2);"
+    qt_sql "select * from ${tbName1} where value2=2000 order by k1;"
 
     // test alter light schema change by the way
-    sql """ALTER TABLE ${tbName1} SET ("light_schema_change" = "true");"""
+    if (!isCloudMode()) {
+        sql """ALTER TABLE ${tbName1} SET ("light_schema_change" = "true");"""
+    }
 
     // delete value3 = 2
     sql "delete from ${tbName1} where value3 = 2;"
@@ -121,69 +106,52 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
             ALTER TABLE ${tbName1} 
             DROP COLUMN value3;
         """
-    max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+    waitForColumnState(tbName1, "value3", false)
     qt_sql "select * from ${tbName1} where value1=3 order by k1;"
 
-    // drop value3
+    // re-add value3 with a different type and unique ID
     sql """
             ALTER TABLE ${tbName1} 
             ADD COLUMN value3 CHAR(100) DEFAULT 'A';
         """
-    max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+    waitForColumnState(tbName1, "value3", true)
     qt_sql "select * from ${tbName1} where value1=4 order by k1;"
+
+    order_qt_project_other_after_delete_drop_readd """
+        SELECT value1
+        FROM ${tbName1}
+        ORDER BY value1
+    """
 
     sql "insert into ${tbName1} values(5,5,5,'B');"
     qt_sql "select * from ${tbName1} order by k1;"
+
+    // Keep the old delete predicate through light schema changes, then drop the same-name
+    // replacement so the following full schema change must resolve value3 historically.
+    sql """
+            ALTER TABLE ${tbName1}
+            DROP COLUMN value3;
+        """
+    waitForColumnState(tbName1, "value3", false)
+    order_qt_project_other_after_delete_drop_readd_drop_again """
+        SELECT value1
+        FROM ${tbName1}
+        ORDER BY value1
+    """
 
     // Do schema change that not do light weight schema change
     sql """
             ALTER TABLE ${tbName1} 
             ADD COLUMN k2 CHAR(10) KEY DEFAULT 'A';
         """
-    max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+    waitForColumnState(tbName1, "k2", true)
     qt_sql "select * from ${tbName1} where value1=4 order by k1;"
+    order_qt_project_other_after_delete_drop_readd_drop_again_full_schema_change """
+        SELECT value1
+        FROM ${tbName1}
+        ORDER BY value1
+    """
+
     sql "DROP TABLE ${tbName1} FORCE;"
 
 //======================= Test Light Weight Schema Change  with Compaction
@@ -204,7 +172,9 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
     qt_sql "select * from ${tbName1} order by k1;"
 
     // test alter light schema change by the way
-    sql """ALTER TABLE ${tbName1} SET ("light_schema_change" = "true");"""
+    if (!isCloudMode()) {
+        sql """ALTER TABLE ${tbName1} SET ("light_schema_change" = "true");"""
+    }
 
     // delete value3 = 2
     sql "delete from ${tbName1} where value3 = 2;"
@@ -217,21 +187,7 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
             ALTER TABLE ${tbName1} 
             DROP COLUMN value3;
         """
-    max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+    waitForColumnState(tbName1, "value3", false)
     qt_sql "select * from ${tbName1} order by k1;"
 
      // drop value3
@@ -239,21 +195,8 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
             ALTER TABLE ${tbName1} 
             ADD COLUMN value3 CHAR(100) DEFAULT 'A';
         """
-    max_try_secs = 1200
-    while (max_try_secs--) {
-        String res = getJobState(tbName1)
-        if (res == "FINISHED" || res == "CANCELLED") {
-            assertEquals("FINISHED", res)
-            sleep(3000)
-            break
-        } else {
-            Thread.sleep(100)
-            if (max_try_secs < 1) {
-                println "test timeout," + "state:" + res
-                assertEquals("FINISHED",res)
-            }
-        }
-    }
+
+    waitForColumnState(tbName1, "value3", true)
     qt_sql "select * from ${tbName1} order by k1;"
 
     sql "insert into ${tbName1} values(5,5,5,'B');"
@@ -264,7 +207,6 @@ suite("test_alter_table_column_with_delete_drop_column_dup_key", "schema_change"
     sql "insert into ${tbName1} values(5,5,5,'B');"
     sql "insert into ${tbName1} values(5,5,5,'B');"
 
-    Thread.sleep(5000)
     qt_sql "select * from ${tbName1} order by k1;"
     sql "DROP TABLE ${tbName1} FORCE;"
 

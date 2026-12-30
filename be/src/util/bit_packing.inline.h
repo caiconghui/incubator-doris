@@ -17,15 +17,25 @@
 
 // the implement of BitPacking is from impala
 
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+#include <algorithm>
+#include <array>
 #include <boost/preprocessor/repetition/repeat_from_to.hpp>
+#include <type_traits>
 
 #include "util/bit_packing.h"
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include "util/pdep_unpack.h"
+#endif
 
 namespace doris {
-
 inline int64_t BitPacking::NumValuesToUnpack(int bit_width, int64_t in_bytes, int64_t num_values) {
     // Check if we have enough input bytes to decode 'num_values'.
-    if (bit_width == 0 || BitUtil::RoundUpNumBytes(num_values * bit_width) <= in_bytes) {
+    if (bit_width == 0 ||
+        BitUtil::RoundUpNumBytes((uint32_t)(num_values * bit_width)) <= in_bytes) {
         // Limited by output space.
         return num_values;
     } else {
@@ -83,8 +93,25 @@ std::pair<const uint8_t*, int64_t> BitPacking::UnpackValues(const uint8_t* __res
     const uint8_t* in_pos = in;
     OutType* out_pos = out;
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    constexpr int MIN_PDEP_BATCHES = 4;
+    int64_t batches_read = 0;
+    if constexpr (PdepUnpack::should_use<OutType, BIT_WIDTH>()) {
+        if (batches_to_read >= MIN_PDEP_BATCHES && PdepUnpack::is_supported()) {
+            for (; batches_read < batches_to_read; ++batches_read) {
+                PdepUnpack::unpack32<OutType, BIT_WIDTH>(in_pos, out_pos);
+                in_pos += (BATCH_SIZE * BIT_WIDTH) / CHAR_BIT;
+                out_pos += BATCH_SIZE;
+                in_bytes -= (BATCH_SIZE * BIT_WIDTH) / CHAR_BIT;
+            }
+        }
+    }
+#else
+    constexpr int64_t batches_read = 0;
+#endif
+
     // First unpack as many full batches as possible.
-    for (int64_t i = 0; i < batches_to_read; ++i) {
+    for (int64_t i = batches_read; i < batches_to_read; ++i) {
         in_pos = Unpack32Values<OutType, BIT_WIDTH>(in_pos, in_bytes, out_pos);
         out_pos += BATCH_SIZE;
         in_bytes -= (BATCH_SIZE * BIT_WIDTH) / CHAR_BIT;
@@ -92,8 +119,8 @@ std::pair<const uint8_t*, int64_t> BitPacking::UnpackValues(const uint8_t* __res
 
     // Then unpack the final partial batch.
     if (remainder_values > 0) {
-        in_pos =
-                UnpackUpTo31Values<OutType, BIT_WIDTH>(in_pos, in_bytes, remainder_values, out_pos);
+        in_pos = UnpackUpTo31Values<OutType, BIT_WIDTH>(in_pos, in_bytes, (int)remainder_values,
+                                                        out_pos);
     }
     return std::make_pair(in_pos, values_to_read);
 }
@@ -172,7 +199,7 @@ std::pair<const uint8_t*, int64_t> BitPacking::UnpackAndDecodeValues(
 // avoid buffer overflow (if we are unpacking 32 values, we can safely assume an input
 // buffer of length 32 * BIT_WIDTH).
 template <int BIT_WIDTH, int VALUE_IDX, bool FULL_BATCH>
-uint64_t UnpackValue(const uint8_t* __restrict__ in_buf) {
+uint64_t NO_SANITIZE_UNDEFINED UnpackValue(const uint8_t* __restrict__ in_buf) {
     if (BIT_WIDTH == 0) return 0;
 
     constexpr int FIRST_BIT_IDX = VALUE_IDX * BIT_WIDTH;
@@ -239,6 +266,42 @@ const uint8_t* BitPacking::Unpack32Values(const uint8_t* __restrict__ in, int64_
     DCHECK_LE(BIT_WIDTH, sizeof(OutType) * CHAR_BIT) << "BIT_WIDTH too high for output";
     constexpr int BYTES_TO_READ = BitUtil::RoundUpNumBytes(32 * BIT_WIDTH);
     DCHECK_GE(in_bytes, BYTES_TO_READ);
+
+#ifdef __AVX2__
+    if constexpr (std::is_same_v<OutType, uint32_t> && BIT_WIDTH >= 4 && BIT_WIDTH <= 24 &&
+                  BIT_WIDTH != 8 && BIT_WIDTH != 16) {
+        // Four packed values fit in a 16-byte lane. Clamp the last loads to this
+        // batch, shuffle each value into a word, then discard the adjacent bits.
+        constexpr auto start = [](int row) {
+            return std::min(row * BIT_WIDTH / 8, BYTES_TO_READ - 16);
+        };
+        static constexpr auto shuffle = [=] {
+            std::array<uint8_t, 128> bytes {};
+            for (int row = 0; row < 32; ++row) {
+                const int first = row * BIT_WIDTH / 8 - start(row / 4 * 4);
+                for (int j = 0; j < 4; ++j) {
+                    bytes[4 * row + j] = static_cast<uint8_t>(first + j < 16 ? first + j : 0x80);
+                }
+            }
+            return bytes;
+        }();
+        const auto shifts =
+                _mm256_and_si256(_mm256_mullo_epi32(_mm256_set1_epi32(BIT_WIDTH),
+                                                    _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)),
+                                 _mm256_set1_epi32(7));
+        const auto mask = _mm256_set1_epi32((1 << BIT_WIDTH) - 1);
+        for (int i = 0; i < 32; i += 8) {
+            const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + start(i)));
+            const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + start(i + 4)));
+            const auto indices =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(shuffle.data() + 4 * i));
+            const auto words = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), indices);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
+                                _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask));
+        }
+        return in + BYTES_TO_READ;
+    }
+#endif
 
     // Call UnpackValue for 0 <= i < 32.
 #pragma push_macro("UNPACK_VALUE_CALL")
@@ -383,5 +446,4 @@ const uint8_t* BitPacking::UnpackAndDecodeUpTo31Values(const uint8_t* __restrict
     return in + BYTES_TO_READ;
 #pragma pop_macro("DECODE_VALUES_CASE")
 }
-
 } // namespace doris

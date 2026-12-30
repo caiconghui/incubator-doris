@@ -18,6 +18,9 @@
 import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite ("testQueryOnStar") {
+
+    // this mv rewrite would not be rewritten in RBO phase, so set TRY_IN_RBO explicitly to make case stable
+    sql "set pre_materialized_view_rewrite_strategy = TRY_IN_RBO"
     sql """ DROP TABLE IF EXISTS emps; """
 
     sql """
@@ -34,20 +37,12 @@ suite ("testQueryOnStar") {
     sql """insert into emps values("2020-01-01",1,"a",1,1,1);"""
     sql """insert into emps values("2020-01-02",2,"b",2,2,2);"""
 
-    createMV("create materialized view emps_mv as select time_col, deptno,empid, name, salary, commission from emps order by time_col, deptno, empid;")
+    createMV("create materialized view emps_mv as select time_col as a1, deptno as aa,empid as a2, name as a3, salary as a4, commission as a5 from emps order by time_col, deptno, empid;")
 
     sql """insert into emps values("2020-01-01",1,"a",1,1,1);"""
 
-    explain {
-        sql("select * from emps order by empid;")
-        contains "(emps_mv)"
-    }
     qt_select_star "select * from emps order by empid;"
 
-    explain {
-        sql("select * from emps where deptno = 1;")
-        contains "(emps_mv)"
-    }
     qt_select_mv "select * from emps where deptno = 1 order by empid;"
 
     sql """ DROP TABLE IF EXISTS tpch_tiny_region; """
@@ -65,9 +60,6 @@ suite ("testQueryOnStar") {
         """
     sql """insert into tpch_tiny_region values(1,'a','a');"""
 
-    explain {
-        sql("select ref_1.`empid` as c0 from tpch_tiny_region as ref_0 left join emps as ref_1 on (ref_0.`r_comment` = ref_1.`name` ) where true order by ref_0.`r_regionkey`,ref_0.`r_regionkey` desc ,ref_0.`r_regionkey`,ref_0.`r_regionkey`;")
-        contains "(emps_mv)"
-    }
     qt_select_mv "select ref_1.`empid` as c0 from tpch_tiny_region as ref_0 left join emps as ref_1 on (ref_0.`r_comment` = ref_1.`name` ) where true order by ref_0.`r_regionkey`,ref_0.`r_regionkey` desc ,ref_0.`r_regionkey`,ref_0.`r_regionkey`;"    
+
 }

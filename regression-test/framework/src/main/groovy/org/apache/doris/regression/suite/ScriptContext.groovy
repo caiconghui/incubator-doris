@@ -21,6 +21,7 @@ import groovy.transform.CompileStatic
 import groovy.util.logging.Slf4j
 import org.apache.doris.regression.Config
 import org.apache.doris.regression.suite.event.EventListener
+import org.apache.doris.regression.util.Http
 
 import java.lang.reflect.UndeclaredThrowableException
 import java.util.concurrent.ExecutorService
@@ -62,6 +63,16 @@ class ScriptContext implements Closeable {
         def outputRelativePath = path.substring(0, path.lastIndexOf(".")) + ".out"
         this.outputFile = new File(new File(config.dataPath), outputRelativePath)
         this.dataPath = this.outputFile.getParentFile().getCanonicalFile()
+        Http.configure(
+                (config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false,
+                config.otherConfigs.get("tlsVerifyMode")?.toString()?.toLowerCase() ?: "strict",
+                config.otherConfigs.get("trustStorePath")?.toString(),
+                config.otherConfigs.get("trustStorePassword")?.toString(),
+                config.otherConfigs.get("trustStoreType")?.toString() ?: "PKCS12",
+                config.otherConfigs.get("keyStorePath")?.toString(),
+                config.otherConfigs.get("keyStorePassword")?.toString(),
+                config.otherConfigs.get("keyStoreType")?.toString() ?: "PKCS12"
+        )
     }
 
     private final synchronized Suite newSuite(String suiteName, String group) {
@@ -73,7 +84,8 @@ class ScriptContext implements Closeable {
             throw new IllegalStateException("Can not create suite after close scriptContext")
         }
 
-        SuiteContext suiteContext = new SuiteContext(file, suiteName, group, this,
+        SuiteCluster suiteCluster = new SuiteCluster(suiteName, config);
+        SuiteContext suiteContext = new SuiteContext(file, suiteName, group, this, suiteCluster,
                 suiteExecutors, actionExecutors, config) {
             @Override
             void close() {
@@ -85,7 +97,7 @@ class ScriptContext implements Closeable {
                 }
             }
         }
-        Suite suite = new Suite(suiteName, group, suiteContext)
+        Suite suite = new Suite(suiteName, group, suiteContext, suiteCluster)
         // count up, register suite thread
         phaser.register()
         return suite

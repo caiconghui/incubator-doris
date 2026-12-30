@@ -17,14 +17,16 @@
 
 package org.apache.doris.paimon;
 
-import org.apache.doris.common.jni.vec.ColumnType;
-import org.apache.doris.common.jni.vec.ColumnType.Type;
+import org.apache.doris.jni.spi.vec.ColumnType;
+import org.apache.doris.jni.spi.vec.ColumnType.Type;
 
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
+import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.CharType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeDefaultVisitor;
 import org.apache.paimon.types.DateType;
@@ -42,17 +44,36 @@ import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.types.VariantType;
+import org.apache.paimon.types.VectorType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Convert paimon type to doris type.
  */
 public class PaimonTypeUtils {
+    static boolean containsBlob(DataType type) {
+        switch (type.getTypeRoot()) {
+            case BLOB:
+                return true;
+            case ARRAY:
+                return containsBlob(((ArrayType) type).getElementType());
+            case MAP:
+                MapType mapType = (MapType) type;
+                return containsBlob(mapType.getKeyType()) || containsBlob(mapType.getValueType());
+            case ROW:
+                return ((RowType) type).getFields().stream().anyMatch(field -> containsBlob(field.type()));
+            default:
+                return false;
+        }
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(PaimonTypeUtils.class);
 
     private PaimonTypeUtils() {
@@ -63,7 +84,9 @@ public class PaimonTypeUtils {
         ColumnType columnType = new ColumnType(columnName, paimonColumnType.getType(), paimonColumnType.getLength(),
                 paimonColumnType.getPrecision(),
                 paimonColumnType.getScale());
-        columnType.setChildTypes(paimonColumnType.getChildTypes());
+        if (!columnType.isFile()) {
+            columnType.setChildTypes(paimonColumnType.getChildTypes());
+        }
         return columnType;
     }
 
@@ -98,7 +121,16 @@ public class PaimonTypeUtils {
 
         @Override
         public PaimonColumnType visit(DecimalType decimalType) {
-            return new PaimonColumnType(Type.DECIMAL128, decimalType.getPrecision(), decimalType.getScale());
+            int precision = decimalType.getPrecision();
+            Type type;
+            if (precision <= ColumnType.MAX_DECIMAL32_PRECISION) {
+                type = Type.DECIMAL32;
+            } else if (precision <= ColumnType.MAX_DECIMAL64_PRECISION) {
+                type = Type.DECIMAL64;
+            } else {
+                type = Type.DECIMAL128;
+            }
+            return new PaimonColumnType(type, decimalType.getPrecision(), decimalType.getScale());
         }
 
         @Override
@@ -158,6 +190,16 @@ public class PaimonTypeUtils {
         }
 
         @Override
+        public PaimonColumnType visit(BlobType blobType) {
+            return new PaimonColumnType(Type.FILE);
+        }
+
+        @Override
+        public PaimonColumnType visit(VariantType variantType) {
+            return new PaimonColumnType(Type.VARIANT);
+        }
+
+        @Override
         public PaimonColumnType visit(ArrayType arrayType) {
             PaimonColumnType paimonColumnType = new PaimonColumnType(Type.ARRAY);
             ColumnType elementColumnType = fromPaimonType("dummy-element", arrayType.getElementType());
@@ -171,6 +213,11 @@ public class PaimonTypeUtils {
         }
 
         @Override
+        public PaimonColumnType visit(VectorType vectorType) {
+            return visit(new ArrayType(vectorType.getElementType()));
+        }
+
+        @Override
         public PaimonColumnType visit(MapType mapType) {
             PaimonColumnType paimonColumnType = new PaimonColumnType(Type.MAP);
             ColumnType key = fromPaimonType("dummy-key", mapType.getKeyType());
@@ -181,7 +228,13 @@ public class PaimonTypeUtils {
 
         @Override
         public PaimonColumnType visit(RowType rowType) {
-            return this.defaultMethod(rowType);
+            PaimonColumnType paimonColumnType = new PaimonColumnType(Type.STRUCT);
+            List<DataField> fields = rowType.getFields();
+            List<ColumnType> childTypes = fields.stream()
+                    .map(field -> fromPaimonType(field.name(), field.type()))
+                    .collect(Collectors.toList());
+            paimonColumnType.setChildTypes(childTypes);
+            return paimonColumnType;
         }
 
         @Override

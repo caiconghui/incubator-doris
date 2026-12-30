@@ -18,11 +18,14 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.util.DebugPointUtil;
 
 import com.google.common.base.Function;
 import com.google.common.base.Joiner;
+import com.google.common.base.Objects;
 import com.google.common.collect.Lists;
 
+import java.util.ArrayList;
 import java.util.List;
 
 // Describe the partition key values in create table or add partition clause
@@ -116,7 +119,7 @@ public class PartitionKeyDesc {
     }
 
     public List<PartitionValue> getUpperValues() {
-        return upperValues;
+        return upperValues == null ? new ArrayList<>() : upperValues;
     }
 
     public List<List<PartitionValue>> getInValues() {
@@ -131,16 +134,12 @@ public class PartitionKeyDesc {
         return this == DUMMY_KEY_DESC;
     }
 
-    public boolean hasLowerValues() {
-        return lowerValues != null;
-    }
-
-    public boolean hasUpperValues() {
-        return upperValues != null;
-    }
-
     public PartitionKeyValueType getPartitionType() {
         return partitionKeyValueType;
+    }
+
+    public boolean hasInValues() {
+        return inValues != null;
     }
 
     public void analyze(int partColNum) throws AnalysisException {
@@ -169,6 +168,23 @@ public class PartitionKeyDesc {
             for (PartitionValue upperVal : upperValues) {
                 if (upperVal.isMax()) {
                     throw new AnalysisException("Not support MAXVALUE in multi partition range values.");
+                }
+            }
+        }
+
+        // MAXVALUE is only meaningful as the open upper bound of a RANGE partition
+        // ('VALUES LESS THAN (MAXVALUE)'). A LIST partition enumerates concrete values, so a
+        // MAXVALUE key can never be matched on load and breaks partition serialization and
+        // pruning afterwards. Reject it at DDL time; tables created by older versions keep
+        // working (see the load/prune handling that skips MAXVALUE keys).
+        if (inValues != null && !DebugPointUtil.isEnable("FE.skipCheckMaxValueInListPartition")) {
+            for (List<PartitionValue> inValue : inValues) {
+                for (PartitionValue value : inValue) {
+                    if (value.isMax()) {
+                        throw new AnalysisException("MAXVALUE is not allowed in LIST partition values: "
+                                + toSql() + ". MAXVALUE can only be used in RANGE partition with "
+                                + "'VALUES LESS THAN (MAXVALUE)'. Please use explicit values or NULL instead.");
+                    }
                 }
             }
         }
@@ -222,5 +238,27 @@ public class PartitionKeyDesc {
             }
         })).append(")");
         return sb.toString();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        PartitionKeyDesc that = (PartitionKeyDesc) o;
+        return Objects.equal(lowerValues, that.lowerValues)
+                && Objects.equal(upperValues, that.upperValues)
+                && Objects.equal(inValues, that.inValues)
+                && partitionKeyValueType == that.partitionKeyValueType
+                && Objects.equal(timeInterval, that.timeInterval)
+                && Objects.equal(timeType, that.timeType);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hashCode(lowerValues, upperValues, inValues, partitionKeyValueType, timeInterval, timeType);
     }
 }

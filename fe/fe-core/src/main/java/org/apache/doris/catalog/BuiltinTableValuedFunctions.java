@@ -19,15 +19,31 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.nereids.trees.expressions.functions.table.Backends;
 import org.apache.doris.nereids.trees.expressions.functions.table.Catalogs;
+import org.apache.doris.nereids.trees.expressions.functions.table.CdcStream;
+import org.apache.doris.nereids.trees.expressions.functions.table.Changelog;
+import org.apache.doris.nereids.trees.expressions.functions.table.File;
 import org.apache.doris.nereids.trees.expressions.functions.table.Frontends;
 import org.apache.doris.nereids.trees.expressions.functions.table.FrontendsDisks;
+import org.apache.doris.nereids.trees.expressions.functions.table.FullTextSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.GroupCommit;
 import org.apache.doris.nereids.trees.expressions.functions.table.Hdfs;
-import org.apache.doris.nereids.trees.expressions.functions.table.IcebergMeta;
+import org.apache.doris.nereids.trees.expressions.functions.table.Http;
+import org.apache.doris.nereids.trees.expressions.functions.table.HttpStream;
+import org.apache.doris.nereids.trees.expressions.functions.table.IndexDiskUsage;
+import org.apache.doris.nereids.trees.expressions.functions.table.Jobs;
 import org.apache.doris.nereids.trees.expressions.functions.table.Local;
+import org.apache.doris.nereids.trees.expressions.functions.table.MvInfos;
 import org.apache.doris.nereids.trees.expressions.functions.table.Numbers;
+import org.apache.doris.nereids.trees.expressions.functions.table.ParquetBloomProbe;
+import org.apache.doris.nereids.trees.expressions.functions.table.ParquetFileMetadata;
+import org.apache.doris.nereids.trees.expressions.functions.table.ParquetKvMetadata;
+import org.apache.doris.nereids.trees.expressions.functions.table.ParquetMeta;
+import org.apache.doris.nereids.trees.expressions.functions.table.PartitionValues;
+import org.apache.doris.nereids.trees.expressions.functions.table.Partitions;
+import org.apache.doris.nereids.trees.expressions.functions.table.Query;
 import org.apache.doris.nereids.trees.expressions.functions.table.S3;
-import org.apache.doris.nereids.trees.expressions.functions.table.WorkloadGroups;
+import org.apache.doris.nereids.trees.expressions.functions.table.Tasks;
+import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
 
 import com.google.common.collect.ImmutableList;
 
@@ -40,16 +56,33 @@ import com.google.common.collect.ImmutableList;
 public class BuiltinTableValuedFunctions implements FunctionHelper {
     public final ImmutableList<TableValuedFunc> tableValuedFunctions = ImmutableList.of(
             tableValued(Backends.class, "backends"),
+            // ATTN(changelog-rename): formerly "binlog"
+            tableValued(Changelog.class, "changelog"),
             tableValued(Catalogs.class, "catalogs"),
             tableValued(Frontends.class, "frontends"),
             tableValued(FrontendsDisks.class, "frontends_disks"),
             tableValued(GroupCommit.class, "group_commit"),
             tableValued(Local.class, "local"),
-            tableValued(IcebergMeta.class, "iceberg_meta"),
             tableValued(Hdfs.class, "hdfs"),
+            tableValued(HttpStream.class, "http_stream"),
             tableValued(Numbers.class, "numbers"),
             tableValued(S3.class, "s3"),
-            tableValued(WorkloadGroups.class, "workload_groups")
+            tableValued(MvInfos.class, "mv_infos"),
+            tableValued(Partitions.class, "partitions"),
+            tableValued(IndexDiskUsage.class, "index_disk_usage"),
+            tableValued(Jobs.class, "jobs"),
+            tableValued(Tasks.class, "tasks"),
+            tableValued(Query.class, "query"),
+            tableValued(PartitionValues.class, "partition_values"),
+            tableValued(File.class, "file"),
+            tableValued(Http.class, "http"),
+            tableValued(ParquetMeta.class, "parquet_meta"),
+            tableValued(ParquetFileMetadata.class, "parquet_file_metadata"),
+            tableValued(ParquetKvMetadata.class, "parquet_kv_metadata"),
+            tableValued(ParquetBloomProbe.class, "parquet_bloom_probe"),
+            tableValued(CdcStream.class, "cdc_stream"),
+            tableValued(VectorSearch.class, "vector_search"),
+            tableValued(FullTextSearch.class, "full_text_search")
     );
 
     public static final BuiltinTableValuedFunctions INSTANCE = new BuiltinTableValuedFunctions();
@@ -57,4 +90,3 @@ public class BuiltinTableValuedFunctions implements FunctionHelper {
     // Note: Do not add any code here!
     private BuiltinTableValuedFunctions() {}
 }
-

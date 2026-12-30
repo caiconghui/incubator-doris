@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions;
 
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ExpectsInputTypes;
 import org.apache.doris.nereids.types.DataType;
@@ -24,7 +25,6 @@ import org.apache.doris.nereids.types.DataType;
 import com.google.common.collect.ImmutableList;
 
 import java.util.List;
-import java.util.Objects;
 
 /**
  * Abstract for all binary operator, include binary arithmetic, compound predicate, comparison predicate.
@@ -34,7 +34,11 @@ public abstract class BinaryOperator extends Expression implements BinaryExpress
     protected final String symbol;
 
     public BinaryOperator(List<Expression> children, String symbol) {
-        super(children);
+        this(children, symbol, false);
+    }
+
+    public BinaryOperator(List<Expression> children, String symbol, boolean inferred) {
+        super(children, inferred);
         this.symbol = symbol;
     }
 
@@ -46,7 +50,7 @@ public abstract class BinaryOperator extends Expression implements BinaryExpress
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         return "(" + left().toSql() + " " + symbol + " " + right().toSql() + ")";
     }
 
@@ -56,24 +60,36 @@ public abstract class BinaryOperator extends Expression implements BinaryExpress
     }
 
     @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(left().toDigest());
+        sb.append(" ").append(symbol).append(" ");
+        sb.append(right().toDigest());
+        return sb.toString();
+    }
+
+    @Override
+    public String getFingerprint() {
+        String leftFingerprint = left().toString();
+        String rightFingerprint = right().toString();
+        // 1. expression with function will not be parameterized:
+        // case: cast(c1 as varchar(20)) = "31904"
+        // leftFingerprint: "substring(cast(c1#48 as VARCHAR(20)), 1, 20)"
+        // above '1' and '20' will not and should not be parameterized.
+        // 2. foldable expression likes "substring("3190400", 1, 5)"
+        // will not be seen since it has been folded as '31904' at former stage,
+        // so it is safe during the plan matching and runtime stats recording.
+        if (left() instanceof Literal) {
+            leftFingerprint = ((Literal) left()).getFingerprint();
+        }
+        if (right() instanceof Literal) {
+            rightFingerprint = ((Literal) right()).getFingerprint();
+        }
+        return "(" + leftFingerprint + " " + symbol + " " + rightFingerprint + ")";
+    }
+
+    @Override
     public String shapeInfo() {
         return "(" + left().shapeInfo() + " " + symbol + " " + right().shapeInfo() + ")";
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(symbol, left(), right());
-    }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (o == null || getClass() != o.getClass()) {
-            return false;
-        }
-        BinaryOperator other = (BinaryOperator) o;
-        return Objects.equals(left(), other.left()) && Objects.equals(right(), other.right());
     }
 }

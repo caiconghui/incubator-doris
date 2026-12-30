@@ -17,15 +17,12 @@
 
 package org.apache.doris.system;
 
-import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FeDiskInfo;
 
 import com.google.gson.annotations.SerializedName;
 
-import java.io.DataInput;
-import java.io.IOException;
 import java.util.List;
 
 /**
@@ -47,6 +44,7 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     private long feStartTime;
     private long processUUID;
     private List<FeDiskInfo> diskInfos;
+    private String localResourceGroup;
 
     public FrontendHbResponse() {
         super(HeartbeatResponse.Type.FRONTEND);
@@ -55,7 +53,7 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     public FrontendHbResponse(String name, int queryPort, int rpcPort, int arrowFlightSqlPort,
             long replayedJournalId, long hbTime, String version,
             long feStartTime, List<FeDiskInfo> diskInfos,
-            long processUUID) {
+            long processUUID, String localResourceGroup) {
         super(HeartbeatResponse.Type.FRONTEND);
         this.status = HbStatus.OK;
         this.name = name;
@@ -65,9 +63,10 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
         this.replayedJournalId = replayedJournalId;
         this.hbTime = hbTime;
         this.version = version;
-        this.processUUID = processUUID;
+        this.feStartTime = feStartTime;
         this.diskInfos = diskInfos;
         this.processUUID = processUUID;
+        this.localResourceGroup = localResourceGroup;
     }
 
     public FrontendHbResponse(String name, String errMsg) {
@@ -114,14 +113,8 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
         return diskInfos;
     }
 
-    @Override
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        name = Text.readString(in);
-        queryPort = in.readInt();
-        rpcPort = in.readInt();
-        arrowFlightSqlPort = in.readInt();
-        replayedJournalId = in.readLong();
+    public String getLocalResourceGroup() {
+        return localResourceGroup;
     }
 
     @Override
@@ -134,7 +127,9 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
         sb.append(", rpcPort: ").append(rpcPort);
         sb.append(", arrowFlightSqlPort: ").append(arrowFlightSqlPort);
         sb.append(", replayedJournalId: ").append(replayedJournalId);
-        sb.append(", festartTime: ").append(processUUID);
+        sb.append(", feStartTime: ").append(feStartTime);
+        sb.append(", processUUID: ").append(processUUID);
+        sb.append(", localResourceGroup: ").append(localResourceGroup);
         return sb.toString();
     }
 

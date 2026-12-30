@@ -19,7 +19,15 @@ package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
+import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.types.coercion.DateLikeType;
+
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.util.Optional;
 
 /**
  * Date type in Nereids.
@@ -27,15 +35,34 @@ import org.apache.doris.nereids.types.coercion.DateLikeType;
 public class DateType extends DateLikeType {
 
     public static final DateType INSTANCE = new DateType();
+    public static final DateType NOT_CONVERSION = new DateType(false);
 
     private static final int WIDTH = 16;
 
+    private final boolean shouldConversion;
+
     private DateType() {
+        this.shouldConversion = true;
+    }
+
+    private DateType(boolean shouldConversion) {
+        this.shouldConversion = shouldConversion;
+    }
+
+    @Override
+    public boolean isInjectiveCastTo(DataType target) {
+        // BE converts DATE to YYYYMMDD for numeric targets. The largest value fits in INT and is
+        // below 2^53, so INT and wider integers as well as DOUBLE preserve every DATE exactly.
+        return target instanceof DateType || target instanceof DateV2Type
+                || target instanceof DateTimeType || target instanceof DateTimeV2Type
+                || target instanceof IntegerType || target instanceof BigIntType
+                || target instanceof LargeIntType || target instanceof DoubleType
+                || target instanceof CharacterType;
     }
 
     @Override
     public DataType conversion() {
-        if (Config.enable_date_conversion) {
+        if (Config.enable_date_conversion && shouldConversion) {
             return DateV2Type.INSTANCE;
         }
         return this;
@@ -50,5 +77,26 @@ public class DateType extends DateLikeType {
     public int width() {
         return WIDTH;
     }
-}
 
+    @Override
+    public double rangeLength(double high, double low) {
+        if (high == low) {
+            return 0;
+        }
+        if (Double.isInfinite(high) || Double.isInfinite(low)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        try {
+            LocalDate to = toLocalDate(high);
+            LocalDate from = toLocalDate(low);
+            return ChronoUnit.DAYS.between(from, to);
+        } catch (DateTimeException e) {
+            return Double.POSITIVE_INFINITY;
+        }
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new DateLiteral(0, 1, 1));
+    }
+}

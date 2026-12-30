@@ -18,6 +18,10 @@
 package org.apache.doris.regression.suite
 
 import com.google.common.collect.Maps
+import com.mysql.cj.NativeSession
+import com.mysql.cj.jdbc.JdbcConnection
+import com.mysql.cj.protocol.a.NativeConstants
+import com.mysql.cj.protocol.a.NativePacketPayload
 import groovy.transform.CompileStatic
 import org.apache.doris.regression.Config
 import org.apache.doris.regression.util.OutputUtils
@@ -26,8 +30,10 @@ import groovy.util.logging.Slf4j
 import java.lang.reflect.UndeclaredThrowableException
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.function.Function
+import org.apache.doris.regression.util.JdbcUtils
 
 class ConnectionInfo {
     Connection conn
@@ -43,14 +49,27 @@ class SuiteContext implements Closeable {
     public final String group
     public final String dbName
     public final ThreadLocal<ConnectionInfo> threadLocalConn = new ThreadLocal<>()
-    public final ThreadLocal<Connection> threadHiveDockerConn = new ThreadLocal<>()
+    public final ThreadLocal<ConnectionInfo> threadLocalMasterConn = new ThreadLocal<>()
+    public final ThreadLocal<ConnectionInfo> threadArrowFlightSqlConn = new ThreadLocal<>()
+    public final ThreadLocal<Connection> threadHive2DockerConn = new ThreadLocal<>()
+    public final ThreadLocal<Connection> threadHive3DockerConn = new ThreadLocal<>()
     public final ThreadLocal<Connection> threadHiveRemoteConn = new ThreadLocal<>()
+    public final ThreadLocal<Connection> threadSparkIcebergConn = new ThreadLocal<>()
+    public final ThreadLocal<Connection> threadDB2DockerConn = new ThreadLocal<>()
+    // Every Doris connection the thread-local accessors above opened, with the thread that opened it.
+    // Only the suite thread and the threads Suite.thread() runs end with closeThreadLocal(); a thread
+    // the suite created itself (a Thread, an Executors pool) never does, so its connection stayed open
+    // on the frontend until the client JVM garbage-collected it - seconds or minutes later, at the
+    // JVM's whim. Now the next connection the suite opens closes the connections of threads that have
+    // finished (closeConnectionsOfFinishedThreads), and close() closes whatever is left.
+    private final Map<Connection, Thread> openedDorisConnections = new ConcurrentHashMap<>()
     private final ThreadLocal<Syncer> syncer = new ThreadLocal<>()
     public final Config config
     public final File dataPath
     public final File outputFile
     public final File realOutputFile
     public final ScriptContext scriptContext
+    public final SuiteCluster cluster
     public final String flowName
     public final String flowId
     public final ThreadLocal<OutputUtils.OutputBlocksIterator> threadLocalOutputIterator = new ThreadLocal<>()
@@ -61,14 +80,16 @@ class SuiteContext implements Closeable {
     private long startTime
     private long finishTime
     private volatile Throwable throwable
+    public volatile Boolean isMultiDockerClusterRunning = false
 
-    SuiteContext(File file, String suiteName, String group, ScriptContext scriptContext,
+    SuiteContext(File file, String suiteName, String group, ScriptContext scriptContext, SuiteCluster cluster,
                  ExecutorService suiteExecutors, ExecutorService actionExecutors, Config config) {
         this.file = file
         this.suiteName = suiteName
         this.group = group
         this.config = config
         this.scriptContext = scriptContext
+        this.cluster = cluster
 
         String packageName = getPackageName()
         String className = getClassName()
@@ -126,11 +147,20 @@ class SuiteContext implements Closeable {
         return getConnection()
     }
 
+    boolean useArrowFlightSql() {
+        if (group.contains("arrow_flight_sql") && config.groups.contains("arrow_flight_sql")) {
+            return true
+        }
+        return false
+    }
+
+    // jdbc:mysql
     Connection getConnection() {
+        closeConnectionsOfFinishedThreads()
         def threadConnInfo = threadLocalConn.get()
         if (threadConnInfo == null) {
             threadConnInfo = new ConnectionInfo()
-            threadConnInfo.conn = config.getConnectionByDbName(dbName)
+            threadConnInfo.conn = trackDorisConnection(getConnectionByDbName(dbName))
             threadConnInfo.username = config.jdbcUser
             threadConnInfo.password = config.jdbcPassword
             threadLocalConn.set(threadConnInfo)
@@ -138,20 +168,164 @@ class SuiteContext implements Closeable {
         return threadConnInfo.conn
     }
 
-    Connection getHiveDockerConnection(){
-        def threadConn = threadHiveDockerConn.get()
-        if (threadConn == null) {
-            threadConn = getConnectionByHiveDockerConfig()
-            threadHiveDockerConn.set(threadConn)
-        }
-        return threadConn
+    private Connection trackDorisConnection(Connection conn) {
+        openedDorisConnections.put(conn, Thread.currentThread())
+        return conn
     }
 
-    Connection getHiveRemoteConnection(){
+    // Closes a connection one of the thread-local accessors opened, and forgets it (see openedDorisConnections).
+    void closeDorisConnection(Connection conn, String what) {
+        openedDorisConnections.remove(conn)
+        closeQuietly(conn, what)
+    }
+
+    private static void closeQuietly(Connection conn, String what) {
+        try {
+            conn.close()
+        } catch (Throwable t) {
+            log.warn("Close ${what} failed".toString(), t)
+        }
+    }
+
+    // A thread the suite created itself took its thread-local connection to the grave: nothing on that
+    // thread runs closeThreadLocal() once it has finished. Called on every statement, this closes those
+    // connections, so a suite that starts a thread per step (Thread.start { streamLoad ... }; join) holds
+    // at most the connections of the threads still running, not one per step until the suite ends.
+    private void closeConnectionsOfFinishedThreads() {
+        int closed = 0
+        for (Map.Entry<Connection, Thread> entry : openedDorisConnections.entrySet()) {
+            if (!entry.value.isAlive() && openedDorisConnections.remove(entry.key, entry.value)) {
+                closeQuietly(entry.key, "connection of finished thread ${entry.value.name}".toString())
+                closed++
+            }
+        }
+        if (closed > 0) {
+            log.info("Closed ${closed} connection(s) opened on threads of suite ${suiteName} that have finished"
+                    .toString())
+        }
+    }
+
+    // The connections still open once the suite is over, whichever thread opened them (see
+    // openedDorisConnections). The warning names the suite: a `sql` on a thread the suite created
+    // itself and left running (an Executors pool it never shut down) is what leaves them behind.
+    private void closeLeftoverDorisConnections() {
+        List<Connection> leftover = new ArrayList<>(openedDorisConnections.keySet())
+        openedDorisConnections.clear()
+        if (leftover.isEmpty()) {
+            return
+        }
+        log.warn("Suite ${suiteName} left ${leftover.size()} connection(s) open on threads of its own, "
+                + "closing them now".toString())
+        for (Connection conn : leftover) {
+            closeQuietly(conn, "leftover connection")
+        }
+    }
+
+    Connection getConnectionByDbName(String dbName) {
+        def jdbcUrl = getJdbcUrl()
+        if (isTlsEnabled()) {
+            jdbcUrl = Config.buildTlsJdbcUrl(jdbcUrl,
+                    config.otherConfigs.get("keyStorePath")?.toString(),
+                    config.otherConfigs.get("keyStorePassword")?.toString(),
+                    config.otherConfigs.get("trustStorePath")?.toString(),
+                    config.otherConfigs.get("trustStorePassword")?.toString())
+        }
+        def jdbcConn = DriverManager.getConnection(jdbcUrl, config.jdbcUser, config.jdbcPassword)
+        try {
+            String sql = "CREATE DATABASE IF NOT EXISTS ${dbName}"
+            log.info("Try to create db, sql: ${sql}".toString())
+            if (!config.dryRun) {
+                jdbcConn.withCloseable { conn -> JdbcUtils.executeToList(conn, sql) }
+            }
+        } catch (Throwable t) {
+            throw new IllegalStateException(
+                    "Create database failed, jdbcUrl: ${Config.sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
+        }
+        def dbUrl = isTlsEnabled()
+                ? Config.buildUrlWithDbImpl(jdbcUrl, dbName)
+                : Config.buildUrlWithDb(jdbcUrl, dbName)
+        log.info("connect to ${Config.sanitizeJdbcUrlForLogging(dbUrl)}".toString())
+        return DriverManager.getConnection(dbUrl, config.jdbcUser, config.jdbcPassword)
+    }
+
+    String getJdbcUrl() {
+        if (isMultiDockerClusterRunning) {
+            throw new IllegalStateException("In dockers() context, please use connectWithDockerCluster() to setup connection")
+        }
+        if (cluster.isRunning()) {
+            return cluster.jdbcUrl
+        } else {
+            return config.jdbcUrl
+        }
+    }
+
+    // like getConnection, but connect to FE master
+    Connection getMasterConnection() {
+        def threadConnInfo = threadLocalMasterConn.get()
+        if (threadConnInfo == null) {
+            threadConnInfo = new ConnectionInfo()
+            threadConnInfo.conn = trackDorisConnection(getMasterConnectionByDbName(dbName))
+            threadConnInfo.username = config.jdbcUser
+            threadConnInfo.password = config.jdbcPassword
+            threadLocalMasterConn.set(threadConnInfo)
+        }
+        return threadConnInfo.conn
+    }
+
+    Connection getArrowFlightSqlConnection() {
+        def threadConnInfo = threadArrowFlightSqlConn.get()
+        if (threadConnInfo == null) {
+            threadConnInfo = new ConnectionInfo()
+            threadConnInfo.conn = trackDorisConnection(config.getConnectionByArrowFlightSqlDbName(dbName))
+            threadConnInfo.username = config.jdbcUser
+            threadConnInfo.password = config.jdbcPassword
+            threadArrowFlightSqlConn.set(threadConnInfo)
+        }
+        println("Use arrow flight sql connection")
+        return threadConnInfo.conn
+    }
+
+    Connection getHiveDockerConnection(String hivePrefix) {
+        if (hivePrefix == "hive2") {
+            def threadConn = threadHive2DockerConn.get()
+            if (threadConn == null) {
+                threadConn = getConnectionByHiveDockerConfig(hivePrefix)
+                threadHive2DockerConn.set(threadConn)
+            }
+            return threadConn
+        } else if (hivePrefix == "hive3") {
+            def threadConn = threadHive3DockerConn.get()
+            if (threadConn == null) {
+                threadConn = getConnectionByHiveDockerConfig(hivePrefix)
+                threadHive3DockerConn.set(threadConn)
+            }
+            return threadConn
+        }
+    }
+
+    Connection getHiveRemoteConnection() {
         def threadConn = threadHiveRemoteConn.get()
         if (threadConn == null) {
             threadConn = getConnectionByHiveRemoteConfig()
             threadHiveRemoteConn.set(threadConn)
+        }
+        return threadConn
+    }
+
+    Connection getSparkIcebergConnection() {
+        def threadConn = threadSparkIcebergConn.get()
+        if (threadConn == null) {
+            threadConn = getConnectionBySparkIcebergConfig()
+            threadSparkIcebergConn.set(threadConn)
+        }
+        return threadConn
+    }
+
+    Connection getDB2DockerConnection() {
+        def threadConn = threadDB2DockerConn.get()
+        if (threadConn == null) {
+            threadConn = getConnectionByDB2DockerConfig()
+            threadDB2DockerConn.set(threadConn)
         }
         return threadConn
     }
@@ -161,9 +335,14 @@ class SuiteContext implements Closeable {
         return subJdbc.substring(0, subJdbc.indexOf("/"))
     }
 
-    private Map<String, String> getSpec() {
+    private String getDownstreamJdbcNetInfo() {
+        String subJdbc = config.ccrDownstreamUrl.substring(config.ccrDownstreamUrl.indexOf("://") + 3)
+        return subJdbc.substring(0, subJdbc.indexOf("/"))
+    }
+
+    private Map<String, String> getSpec(String[] jdbc) {
         Map<String, String> spec = Maps.newHashMap()
-        String[] jdbc = getJdbcNetInfo().split(":")
+
         spec.put("host", jdbc[0])
         spec.put("port", jdbc[1])
         spec.put("user", config.feSyncerUser)
@@ -173,26 +352,34 @@ class SuiteContext implements Closeable {
         return spec
     }
 
-    Map<String, String> getSrcSpec() {
-        Map<String, String> spec = getSpec()
+    Map<String, String> getSrcSpec(String db = null) {
+        if (db == null) {
+            db = dbName
+        }
+        String[] jdbc = getJdbcNetInfo().split(":")
+        Map<String, String> spec = getSpec(jdbc)
         spec.put("thrift_port", config.feSourceThriftNetworkAddress.port.toString())
-        spec.put("database", dbName)
+        spec.put("database", db)
 
         return spec
     }
 
-    Map<String, String> getDestSpec() {
-        Map<String, String> spec = getSpec()
+    Map<String, String> getDestSpec(String db = null) {
+        if (db == null) {
+            db = dbName
+        }
+        String[] jdbc = getDownstreamJdbcNetInfo().split(":")
+        Map<String, String> spec = getSpec(jdbc)
         spec.put("thrift_port", config.feTargetThriftNetworkAddress.port.toString())
-        spec.put("database", "TEST_" + dbName)
+        spec.put("database", "TEST_" + db)
 
         return spec
     }
 
-    Connection getConnectionByHiveDockerConfig() {
+    Connection getConnectionByHiveDockerConfig(String hivePrefix) {
         Class.forName("org.apache.hive.jdbc.HiveDriver");
         String hiveHost = config.otherConfigs.get("externalEnvIp")
-        String hivePort = config.otherConfigs.get("hiveServerPort")
+        String hivePort = config.otherConfigs.get(hivePrefix + "ServerPort")
         String hiveJdbcUrl = "jdbc:hive2://${hiveHost}:${hivePort}/default"
         String hiveJdbcUser =  "hadoop"
         String hiveJdbcPassword = "hadoop"
@@ -209,18 +396,68 @@ class SuiteContext implements Closeable {
         return DriverManager.getConnection(hiveJdbcUrl, hiveJdbcUser, hiveJdbcPassword)
     }
 
+    Connection getConnectionBySparkIcebergConfig() {
+        Class.forName("org.apache.hive.jdbc.HiveDriver");
+        String sparkJdbcUser =  "hadoop"
+        String sparkJdbcPassword = "hadoop"
+        String sparkJdbcUrl = getSparkIcebergJdbcUrl()
+        log.info("Create Spark Iceberg JDBC connection to ${sparkJdbcUrl}".toString())
+        return DriverManager.getConnection(sparkJdbcUrl, sparkJdbcUser, sparkJdbcPassword)
+    }
+
+    String getSparkIcebergJdbcUrl() {
+        String sparkHost = config.otherConfigs.get("externalEnvIp")
+        String sparkPort = config.otherConfigs.get("iceberg_spark_thrift_port") ?: "11000"
+        return "jdbc:hive2://${sparkHost}:${sparkPort}/default"
+    }
+
+    Connection getConnectionByDB2DockerConfig() {
+        Class.forName("com.ibm.db2.jcc.DB2Driver");
+        String db2Host = config.otherConfigs.get("externalEnvIp")
+        String db2Port = config.otherConfigs.get("db2_11_port")
+        String db2JdbcUrl = "jdbc:db2://${db2Host}:${db2Port}/doris"
+        String db2JdbcUser =  "db2inst1"
+        String db2JdbcPassword = "123456"
+        return DriverManager.getConnection(db2JdbcUrl, db2JdbcUser, db2JdbcPassword)
+    }
+
     Connection getTargetConnection(Suite suite) {
         def context = getSyncer(suite).context
         if (context.targetConnection == null) {
-            context.targetConnection = config.getConnectionByDbName("TEST_" + dbName)
+            context.targetConnection = config.getDownstreamConnectionByDbName("TEST_" + dbName)
         }
         return context.targetConnection
+    }
+
+    InetSocketAddress getFeHttpAddress() {
+        if (cluster.isRunning()) {
+            def fe = cluster.getMasterFe()
+            return new InetSocketAddress(fe.host, fe.httpPort)
+        } else {
+            return config.feHttpInetSocketAddress
+        }
+    }
+
+    // Use this explicitly for Doris FE connections. Generic connect must also support external
+    // databases and TLS tests that intentionally supply their own (or no) certificates.
+    public <T> T connectToDoris(String user, String password, String url, Closure<T> actionSupplier) {
+        if (!url.startsWith("jdbc:mysql:")) {
+            throw new IllegalArgumentException("Doris FE connections require a MySQL JDBC URL")
+        }
+        if (isTlsEnabled()) {
+            url = Config.buildTlsJdbcUrl(url,
+                    config.otherConfigs.get("keyStorePath")?.toString(),
+                    config.otherConfigs.get("keyStorePassword")?.toString(),
+                    config.otherConfigs.get("trustStorePath")?.toString(),
+                    config.otherConfigs.get("trustStorePassword")?.toString())
+        }
+        return connect(user, password, url, actionSupplier)
     }
 
     public <T> T connect(String user, String password, String url, Closure<T> actionSupplier) {
         def originConnection = threadLocalConn.get()
         try {
-            log.info("Create new connection for user '${user}'")
+            log.info("Create new connection for user '${user}' to '${Config.sanitizeJdbcUrlForLogging(url)}'")
             return DriverManager.getConnection(url, user, password).withCloseable { newConn ->
                 def newConnInfo = new ConnectionInfo()
                 newConnInfo.conn = newConn
@@ -230,13 +467,120 @@ class SuiteContext implements Closeable {
                 return actionSupplier.call()
             }
         } finally {
-            log.info("Recover original connection")
+            log.info("Recover original connection to '${Config.sanitizeJdbcUrlForLogging(url)}'")
             if (originConnection == null) {
                 threadLocalConn.remove()
             } else {
                 threadLocalConn.set(originConnection)
             }
         }
+    }
+
+    private boolean isTlsEnabled() {
+        return (config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
+    }
+
+    Connection getMasterConnectionByDbName(String dbName) {
+        def result = JdbcUtils.executeToMapArray(getConnection(), "SHOW FRONTENDS")
+        def master = null
+        for (def row : result) {
+            if (row.IsMaster == "true") {
+                master = row
+                break
+            }
+        }
+        if (master) {
+            log.info("master found: ${master.Host}:${master.HttpPort}")
+            def url = isTlsEnabled()
+                    ? Config.buildUrlWithDb(
+                            master.Host as String,
+                            master.QueryPort as Integer,
+                            dbName,
+                            config.otherConfigs.get("keyStorePath")?.toString(),
+                            config.otherConfigs.get("keyStorePassword")?.toString(),
+                            config.otherConfigs.get("trustStorePath")?.toString(),
+                            config.otherConfigs.get("trustStorePassword")?.toString())
+                    : Config.buildUrlWithDb(master.Host as String, master.QueryPort as Integer, dbName)
+            def username = config.jdbcUser
+            def password = config.jdbcPassword
+
+            return DriverManager.getConnection(url, username, password)
+        } else {
+            throw new Exception("No master found to reconnect")
+        }
+    }
+
+    def reconnectToMasterFe = { ->
+        log.info("Reconnecting to a new master frontend...")
+        def result = JdbcUtils.executeToMapArray(getConnection(), "SHOW FRONTENDS")
+        def master = null
+        for (def row : result) {
+            if (row.IsMaster == "true") {
+                master = row
+                break
+            }
+        }
+        if (master) {
+            log.info("master found: ${master.Host}:${master.HttpPort}")
+            def url = isTlsEnabled()
+                    ? Config.buildUrlWithDb(
+                            master.Host as String,
+                            master.QueryPort as Integer,
+                            dbName,
+                            config.otherConfigs.get("keyStorePath")?.toString(),
+                            config.otherConfigs.get("keyStorePassword")?.toString(),
+                            config.otherConfigs.get("trustStorePath")?.toString(),
+                            config.otherConfigs.get("trustStorePassword")?.toString())
+                    : Config.buildUrlWithDb(master.Host as String, master.QueryPort as Integer, dbName)
+            ConnectionInfo connInfo = threadLocalConn.get()
+            def userName = null
+            def userPass = null
+            if (connInfo) {
+                userName = connInfo.username
+                userPass = connInfo.password
+            } else {
+                userName = config.jdbcUser
+                userPass = config.jdbcPassword
+            }
+            connectTo(url, userName, userPass)
+            log.info("Successfully reconnected to the master")
+        } else {
+            throw new Exception("No master found to reconnect")
+        }
+    }
+
+    public void reconnectFe() {
+        ConnectionInfo connInfo = threadLocalConn.get()
+        if (connInfo == null) {
+            return
+        }
+        connectTo(connInfo.conn.getMetaData().getURL(), connInfo.username, connInfo.password);
+    }
+
+    public void resetConnection() {
+        ConnectionInfo connInfo = threadLocalConn.get()
+        if (connInfo == null) {
+            return
+        }
+        NativeSession session = (NativeSession) connInfo.conn.unwrap(JdbcConnection.class).getSession()
+        // COM_RESET_CONNECTION has no payload besides the command byte.
+        NativePacketPayload packet = new NativePacketPayload(1)
+        packet.writeInteger(NativeConstants.IntegerDataType.INT1, 0x1f)
+        session.sendCommand(packet, false, 0)
+    }
+
+    public void connectTo(String url, String username, String password) {
+        ConnectionInfo oldConn = threadLocalConn.get()
+        if (oldConn != null) {
+            threadLocalConn.remove()
+            closeDorisConnection(oldConn.conn, "connection")
+        }
+
+        def newConnInfo = new ConnectionInfo()
+        newConnInfo.conn = trackDorisConnection(DriverManager.getConnection(url, username, password))
+        newConnInfo.username = username
+        newConnInfo.password = password
+        threadLocalConn.set(newConnInfo)
     }
 
     OutputUtils.OutputBlocksIterator getOutputIterator() {
@@ -328,18 +672,36 @@ class SuiteContext implements Closeable {
         ConnectionInfo conn = threadLocalConn.get()
         if (conn != null) {
             threadLocalConn.remove()
+            closeDorisConnection(conn.conn, "connection")
+        }
+
+        ConnectionInfo master_conn = threadLocalMasterConn.get()
+        if (master_conn != null) {
+            threadLocalMasterConn.remove()
+            closeDorisConnection(master_conn.conn, "master connection")
+        }
+
+        ConnectionInfo arrow_flight_sql_conn = threadArrowFlightSqlConn.get()
+        if (arrow_flight_sql_conn != null) {
+            threadArrowFlightSqlConn.remove()
+            closeDorisConnection(arrow_flight_sql_conn.conn, "arrow flight sql connection")
+        }
+
+        Connection hive2_docker_conn = threadHive2DockerConn.get()
+        if (hive2_docker_conn != null) {
+            threadHive2DockerConn.remove()
             try {
-                conn.conn.close()
+                hive2_docker_conn.close()
             } catch (Throwable t) {
                 log.warn("Close connection failed", t)
             }
         }
-        
-        Connection hive_docker_conn = threadHiveDockerConn.get()
-        if (hive_docker_conn != null) {
-            threadHiveDockerConn.remove()
+
+        Connection hive3_docker_conn = threadHive3DockerConn.get()
+        if (hive3_docker_conn != null) {
+            threadHive3DockerConn.remove()
             try {
-                hive_docker_conn.close()
+                hive3_docker_conn.close()
             } catch (Throwable t) {
                 log.warn("Close connection failed", t)
             }
@@ -350,6 +712,16 @@ class SuiteContext implements Closeable {
             threadHiveRemoteConn.remove()
             try {
                 hive_remote_conn.close()
+            } catch (Throwable t) {
+                log.warn("Close connection failed", t)
+            }
+        }
+
+        Connection spark_iceberg_conn = threadSparkIcebergConn.get()
+        if (spark_iceberg_conn != null) {
+            threadSparkIcebergConn.remove()
+            try {
+                spark_iceberg_conn.close()
             } catch (Throwable t) {
                 log.warn("Close connection failed", t)
             }
@@ -380,6 +752,7 @@ class SuiteContext implements Closeable {
     @Override
     void close() {
         closeThreadLocal()
+        closeLeftoverDorisConnections()
 
         if (outputBlocksWriter != null) {
             outputBlocksWriter.close()

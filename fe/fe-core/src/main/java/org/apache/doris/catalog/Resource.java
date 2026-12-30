@@ -17,7 +17,7 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.analysis.CreateResourceStmt;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -25,12 +25,18 @@ import org.apache.doris.common.io.DeepCopy;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.proc.BaseProcResult;
-import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.nereids.trees.plans.commands.CreateResourceCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateResourceInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -46,8 +52,6 @@ import java.util.stream.Collectors;
 public abstract class Resource implements Writable, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(OdbcCatalogResource.class);
     public static final String REFERENCE_SPLIT = "@";
-    public static final String INCLUDE_DATABASE_LIST = "include_database_list";
-    public static final String EXCLUDE_DATABASE_LIST = "exclude_database_list";
 
     public enum ResourceType {
         UNKNOWN,
@@ -57,9 +61,14 @@ public abstract class Resource implements Writable, GsonPostProcessable {
         JDBC,
         HDFS,
         HMS,
-        ES;
+        ES,
+        AZURE,
+        AI;
 
         public static ResourceType fromString(String resourceType) {
+            if ("jfs".equalsIgnoreCase(resourceType) || "juicefs".equalsIgnoreCase(resourceType)) {
+                return HDFS;
+            }
             for (ResourceType type : ResourceType.values()) {
                 if (type.name().equalsIgnoreCase(resourceType)) {
                     return type;
@@ -109,6 +118,9 @@ public abstract class Resource implements Writable, GsonPostProcessable {
         lock.readLock().unlock();
     }
 
+    // https://programmerr47.medium.com/gson-unsafe-problem-d1ff29d4696f
+    // Resource subclass also MUST define default ctor, otherwise when reloading object from json
+    // some not serialized field (i.e. `lock`) will be `null`.
     public Resource() {
     }
 
@@ -117,11 +129,19 @@ public abstract class Resource implements Writable, GsonPostProcessable {
         this.type = type;
     }
 
-    public static Resource fromStmt(CreateResourceStmt stmt) throws DdlException {
-        Resource resource = getResourceInstance(stmt.getResourceType(), stmt.getResourceName());
+    public static Resource fromCommand(CreateResourceCommand command) throws DdlException {
+        return fromCommand(command, null);
+    }
+
+    public static Resource fromCommand(CreateResourceCommand command, UserIdentity creator) throws DdlException {
+        CreateResourceInfo info = command.getInfo();
+        Resource resource = getResourceInstance(info.getResourceType(), info.getResourceName());
         resource.id = Env.getCurrentEnv().getNextId();
         resource.version = 0;
-        resource.setProperties(stmt.getProperties());
+        resource.setProperties(info.getProperties());
+        if (resource instanceof AIResource) {
+            ((AIResource) resource).setCreatedByRoot(creator != null && creator.isRootUser());
+        }
         return resource;
     }
 
@@ -163,14 +183,14 @@ public abstract class Resource implements Writable, GsonPostProcessable {
     private static Resource getResourceInstance(ResourceType type, String name) throws DdlException {
         Resource resource;
         switch (type) {
-            case SPARK:
-                resource = new SparkResource(name);
-                break;
             case ODBC_CATALOG:
                 resource = new OdbcCatalogResource(name);
                 break;
             case S3:
                 resource = new S3Resource(name);
+                break;
+            case AZURE:
+                resource = new AzureResource(name);
                 break;
             case JDBC:
                 resource = new JdbcResource(name);
@@ -179,10 +199,11 @@ public abstract class Resource implements Writable, GsonPostProcessable {
                 resource = new HdfsResource(name);
                 break;
             case HMS:
-                resource = new HMSResource(name);
-                break;
+                throw new DdlException("HMS resource is no longer supported. Please use Hive Catalog instead.");
             case ES:
-                resource = new EsResource(name);
+                throw new DdlException("ES resource is no longer supported. Please use ES Catalog instead.");
+            case AI:
+                resource = new AIResource(name);
                 break;
             default:
                 throw new DdlException("Unknown resource type: " + type);
@@ -224,7 +245,7 @@ public abstract class Resource implements Writable, GsonPostProcessable {
     /**
      * Set and check the properties in child resources
      */
-    protected abstract void setProperties(Map<String, String> properties) throws DdlException;
+    protected abstract void setProperties(ImmutableMap<String, String> properties) throws DdlException;
 
     public abstract Map<String, String> getCopiedProperties();
 
@@ -255,7 +276,67 @@ public abstract class Resource implements Writable, GsonPostProcessable {
 
     public static Resource read(DataInput in) throws IOException {
         String json = Text.readString(in);
+        json = addLegacyClazzIfMissing(json);
         return GsonUtils.GSON.fromJson(json, Resource.class);
+    }
+
+    // Compatibility for legacy Resource JSON written without RuntimeTypeAdapterFactory's "clazz"
+    // discriminator. This can be removed after such old metadata no longer needs to be supported.
+    static String addLegacyClazzIfMissing(String json) {
+        JsonElement jsonElement = JsonParser.parseString(json);
+        if (!jsonElement.isJsonObject()) {
+            return json;
+        }
+
+        JsonObject jsonObject = jsonElement.getAsJsonObject();
+        if (addLegacyClazzIfMissing(jsonObject)) {
+            return jsonObject.toString();
+        }
+        return json;
+    }
+
+    static boolean addLegacyClazzIfMissing(JsonObject jsonObject) {
+        if (jsonObject.has("clazz") || !jsonObject.has("type")) {
+            return false;
+        }
+
+        JsonElement typeElement = jsonObject.get("type");
+        if (!typeElement.isJsonPrimitive()) {
+            return false;
+        }
+
+        ResourceType resourceType = ResourceType.fromString(typeElement.getAsString());
+        String clazz = getLegacyClazz(resourceType);
+        if (clazz == null) {
+            return false;
+        }
+        jsonObject.addProperty("clazz", clazz);
+        return true;
+    }
+
+    private static String getLegacyClazz(ResourceType resourceType) {
+        switch (resourceType) {
+            case SPARK:
+                return SparkResource.class.getSimpleName();
+            case ODBC_CATALOG:
+                return OdbcCatalogResource.class.getSimpleName();
+            case S3:
+                return S3Resource.class.getSimpleName();
+            case JDBC:
+                return JdbcResource.class.getSimpleName();
+            case HDFS:
+                return HdfsResource.class.getSimpleName();
+            case HMS:
+                return HMSResource.class.getSimpleName();
+            case ES:
+                return EsResource.class.getSimpleName();
+            case AZURE:
+                return AzureResource.class.getSimpleName();
+            case AI:
+                return AIResource.class.getSimpleName();
+            default:
+                return null;
+        }
     }
 
     @Override
@@ -279,21 +360,17 @@ public abstract class Resource implements Writable, GsonPostProcessable {
     private void notifyUpdate(Map<String, String> properties) {
         references.entrySet().stream().collect(Collectors.groupingBy(Entry::getValue)).forEach((type, refs) -> {
             if (type == ReferenceType.CATALOG) {
-                for (Map.Entry<String, ReferenceType> ref : refs) {
-                    String catalogName = ref.getKey().split(REFERENCE_SPLIT)[0];
-                    CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
-                    if (catalog == null) {
-                        LOG.warn("Can't find the reference catalog {} for resource {}", catalogName, name);
-                        continue;
-                    }
-                    if (!name.equals(catalog.getResource())) {
-                        LOG.warn("Failed to update catalog {} for different resource "
-                                + "names(resource={}, catalog.resource={})", catalogName, name, catalog.getResource());
-                        continue;
-                    }
-                    catalog.notifyPropertiesUpdated(properties);
-                }
+                // No longer support resource in Catalog.
             }
         });
+    }
+
+    public void applyDefaultProperties() {}
+
+    public static void registerUsedAIResourceName(String resourceName) {
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx != null && ctx.getStatementContext() != null) {
+            ctx.getStatementContext().registerUsedAIResourceName(resourceName);
+        }
     }
 }

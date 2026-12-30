@@ -1,4 +1,2 @@
-/*
 -- database: presto; groups: no_from
-SELECT COUNT(*), 1 WHERE FALSE
-*/
+SELECT COUNT(*), 1 WHERE FALSE;

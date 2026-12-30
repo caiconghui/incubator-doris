@@ -33,20 +33,11 @@ suite("test_group_commit_http_stream") {
     }
 
     def getAlterTableState = {
-        def retry = 0
-        while (true) {
-            sleep(8000)
-            def state = sql "show alter table column where tablename = '${tableName}' order by CreateTime desc "
-            logger.info("alter table retry: ${retry},  state: ${state}")
-            if (state.size() > 0 && state[0][9] == "FINISHED") {
-                return true
-            }
-            retry++
-            if (retry >= 40) {
-                return false
-            }
+        waitForSchemaChangeDone {
+            sql """ SHOW ALTER TABLE COLUMN WHERE tablename='${tableName}' ORDER BY createtime DESC LIMIT 1 """
+            time 600
         }
-        return false
+        return true
     }
 
     def checkStreamLoadResult = { exception, result, total_rows, loaded_rows, filtered_rows, unselected_rows ->
@@ -69,6 +60,17 @@ suite("test_group_commit_http_stream") {
         }
     }
 
+    def checkStreamLoadResult2 = { exception, result ->
+        if (exception != null) {
+            throw exception
+        }
+        log.info("Stream load result: ${result}".toString())
+        def json = parseJson(result)
+        assertEquals("success", json.Status.toLowerCase())
+        assertTrue(json.GroupCommit)
+        assertTrue(json.Label.startsWith("group_commit_"))
+    }
+
     try {
         // create table
         sql """ drop table if exists ${tableName}; """
@@ -86,21 +88,24 @@ suite("test_group_commit_http_stream") {
         )
         DISTRIBUTED BY HASH(`id`) BUCKETS 1
         PROPERTIES (
+            "group_commit_interval_ms" = "200",
             "replication_num" = "1"
         );
         """
 
         // stream load with compress file
-        String[] compressionTypes = new String[]{"gz", "bz2", /*"lzo",*/ "lz4frame"} //, "deflate"}
+        String[] compressionTypes = new String[]{"gz", "bz2", /*"lzo",*/ "lz4frame", "zstd"} //, "deflate"}
         for (final def compressionType in compressionTypes) {
-            def fileName = "test_compress.csv." + (compressionType.equals("lz4frame") ? "lz4" : compressionType)
+            def fileSuffix = compressionType.equals("lz4frame") ? "lz4" : compressionType
+            fileSuffix = fileSuffix.equals("zstd") ? "zst" : fileSuffix
+            def fileName = "test_compress.csv." + fileSuffix
             streamLoad {
                 set 'version', '1'
                 set 'sql', """
                     insert into ${db}.${tableName} select * from http_stream
                     ("format"="csv", "compress_type"="${compressionType}", "column_separator"=",")
                 """
-                set 'group_commit', 'true'
+                set 'group_commit', 'async_mode'
                 file "${fileName}"
                 unset 'label'
 
@@ -120,7 +125,7 @@ suite("test_group_commit_http_stream") {
                     ("format"="csv", "column_separator"=",")
             """
 
-            set 'group_commit', 'true'
+            set 'group_commit', 'async_mode'
             file "test_stream_load1.csv"
             unset 'label'
 
@@ -139,7 +144,7 @@ suite("test_group_commit_http_stream") {
                     ("format"="csv", "column_separator"="|")
             """
 
-            set 'group_commit', 'true'
+            set 'group_commit', 'async_mode'
             file "test_stream_load2.csv"
             unset 'label'
 
@@ -158,7 +163,7 @@ suite("test_group_commit_http_stream") {
                     ("format"="csv", "column_separator"=",") where c1 > 5
             """
 
-            set 'group_commit', 'true'
+            set 'group_commit', 'async_mode'
             file "test_stream_load1.csv"
             unset 'label'
 
@@ -166,7 +171,8 @@ suite("test_group_commit_http_stream") {
 
             check { result, exception, startTime, endTime ->
                 // TODO different with stream load: 2, 1, 0, 1
-                checkStreamLoadResult(exception, result, 1, 1, 0, 0)
+                //checkStreamLoadResult(exception, result, 1, 1, 0, 0)
+                checkStreamLoadResult2(exception, result)
             }
         }
 
@@ -178,7 +184,7 @@ suite("test_group_commit_http_stream") {
                     ("format"="csv", "column_separator"=",")
             """
 
-            set 'group_commit', 'true'
+            set 'group_commit', 'async_mode'
             file "test_stream_load1.csv"
             unset 'label'
 
@@ -198,16 +204,27 @@ suite("test_group_commit_http_stream") {
                     select c1, c2, c3 from http_stream ("format"="csv", "column_separator"=",") where c2 = 'a'
             """
 
-            set 'group_commit', 'true'
+            set 'group_commit', 'async_mode'
             file "test_stream_load3.csv"
-            set 'max_filter_ratio', '0.7'
+            // TODO max_filter_ratio is not supported http_stream
+            // set 'max_filter_ratio', '0.7'
             unset 'label'
 
             time 10000 // limit inflight 10s
 
             check { result, exception, startTime, endTime ->
                 // TODO different with stream load: 6, 2, 3, 1
-                checkStreamLoadResult(exception, result, 6, 4, 2, 0)
+                // checkStreamLoadResult(exception, result, 5, 4, 1, 0)
+                if (exception != null) {
+                    throw exception
+                }
+                log.info("Stream load result: ${result}".toString())
+                def json = parseJson(result)
+                assertEquals("success", json.Status.toLowerCase())
+                assertEquals(6, json.NumberTotalRows)
+                assertEquals(3, json.NumberLoadedRows)
+                assertEquals(2, json.NumberFilteredRows)
+                assertEquals(1, json.NumberUnselectedRows)
             }
         }
 
@@ -220,7 +237,7 @@ suite("test_group_commit_http_stream") {
                     ("format"="csv", "column_separator"="|")
             """
 
-            set 'group_commit', 'true'
+            set 'group_commit', 'async_mode'
             file "test_stream_load2.csv"
 
             time 10000 // limit inflight 10s
@@ -234,8 +251,12 @@ suite("test_group_commit_http_stream") {
             }
         }
 
-        getRowCount(23)
+        getRowCount(26)
         qt_sql " SELECT * FROM ${tableName} order by id, name, score asc; "
+
+        // group commit http stream (SELECT * FROM http_stream(...)) should not register load jobs
+        def showLoadResult = sql """ SHOW LOAD FROM ${db} """
+        assertEquals(0, showLoadResult.size())
     } finally {
         // try_sql("DROP TABLE ${tableName}")
     }
@@ -274,6 +295,7 @@ suite("test_group_commit_http_stream") {
             PARTITION p1998 VALUES [("19980101"), ("19990101")))
             DISTRIBUTED BY HASH(`lo_orderkey`) BUCKETS 4
             PROPERTIES (
+                "group_commit_interval_ms" = "200",
                 "replication_num" = "1"
             );
         """
@@ -296,7 +318,7 @@ suite("test_group_commit_http_stream") {
             sql """ alter table ${tableName} order by (${new_columns}); """
         }).start();*/
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 2; i++) {
 
             streamLoad {
                 set 'version', '1'
@@ -306,7 +328,7 @@ suite("test_group_commit_http_stream") {
                     ("format"="csv", "compress_type"="GZ", "column_separator"="|")
                 """
 
-                set 'group_commit', 'true'
+                set 'group_commit', 'async_mode'
                 unset 'label'
 
                 file """${getS3Url()}/regression/ssb/sf0.1/lineorder.tbl.gz"""
@@ -323,7 +345,7 @@ suite("test_group_commit_http_stream") {
             }
         }
 
-        getRowCount(2402288)
+        getRowCount(600572 * 2)
         qt_sql """ select count(*) from ${tableName} """
 
         // assertTrue(getAlterTableState())

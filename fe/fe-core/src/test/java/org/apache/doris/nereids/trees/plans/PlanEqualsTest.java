@@ -19,11 +19,11 @@ package org.apache.doris.nereids.trees.plans;
 
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.properties.DistributionSpecHash;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.OrderKey;
-import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.properties.RequireProperties;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -34,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
@@ -49,9 +50,9 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
-import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Optional;
@@ -59,7 +60,14 @@ import java.util.Optional;
 class PlanEqualsTest {
     /* *************************** Logical *************************** */
     @Test
-    void testLogicalAggregate(@Mocked Plan child) {
+    void testLogicalAggregate() {
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                    new RelationId(1),
+                    ImmutableList.of(
+                            new Alias(Literal.of(1L), "a"),
+                            new Alias(Literal.of(2L), "b")
+                    )
+        );
         LogicalAggregate<Plan> actual = new LogicalAggregate<>(Lists.newArrayList(), ImmutableList.of(
                 new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList())),
                 child);
@@ -91,7 +99,14 @@ class PlanEqualsTest {
     }
 
     @Test
-    void testLogicalFilter(@Mocked Plan child) {
+    void testLogicalFilter() {
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         LogicalFilter<Plan> actual = new LogicalFilter<>(ImmutableSet.of(new EqualTo(Literal.of(1), Literal.of(1))), child);
 
         LogicalFilter<Plan> expected = new LogicalFilter<>(ImmutableSet.of(new EqualTo(Literal.of(1), Literal.of(1))), child);
@@ -102,27 +117,46 @@ class PlanEqualsTest {
     }
 
     @Test
-    void testLogicalJoin(@Mocked Plan left, @Mocked Plan right) {
+    void testLogicalJoin() {
+        LogicalOneRowRelation left = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a")
+                )
+        );
+        LogicalOneRowRelation right = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         LogicalJoin<Plan, Plan> actual = new LogicalJoin<>(JoinType.INNER_JOIN, Lists.newArrayList(new EqualTo(
                 new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList()),
                 new SlotReference(new ExprId(1), "b", BigIntType.INSTANCE, true, Lists.newArrayList()))),
-                left, right);
+                left, right, null);
 
         LogicalJoin<Plan, Plan> expected = new LogicalJoin<>(JoinType.INNER_JOIN, Lists.newArrayList(new EqualTo(
                 new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList()),
                 new SlotReference(new ExprId(1), "b", BigIntType.INSTANCE, true, Lists.newArrayList()))),
-                left, right);
+                left, right, null);
         Assertions.assertEquals(expected, actual);
 
         LogicalJoin<Plan, Plan> unexpected = new LogicalJoin<>(JoinType.INNER_JOIN, Lists.newArrayList(new EqualTo(
                 new SlotReference(new ExprId(2), "a", BigIntType.INSTANCE, false, Lists.newArrayList()),
                 new SlotReference(new ExprId(3), "b", BigIntType.INSTANCE, true, Lists.newArrayList()))),
-                left, right);
+                left, right, null);
         Assertions.assertNotEquals(unexpected, actual);
     }
 
     @Test
-    void testLogicalProject(@Mocked Plan child) {
+    void testLogicalProject() {
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         LogicalProject<Plan> actual = new LogicalProject<>(
                 ImmutableList.of(
                         new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList())),
@@ -148,7 +182,14 @@ class PlanEqualsTest {
     }
 
     @Test
-    void testLogicalSort(@Mocked Plan child) {
+    void testLogicalSort() {
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         LogicalSort<Plan> actual = new LogicalSort<>(
                 ImmutableList.of(new OrderKey(
                         new SlotReference(new ExprId(1), "b", BigIntType.INSTANCE, true, Lists.newArrayList()), true,
@@ -171,7 +212,14 @@ class PlanEqualsTest {
     }
 
     @Test
-    void testLogicalResultSink(@Mocked Plan child) {
+    void testLogicalResultSink() {
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         LogicalResultSink<Plan> actual = new LogicalResultSink<>(
                 ImmutableList.of(new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList())),
                 child);
@@ -189,19 +237,27 @@ class PlanEqualsTest {
 
     /* *************************** Physical *************************** */
     @Test
-    void testPhysicalAggregate(@Mocked Plan child, @Mocked LogicalProperties logicalProperties) {
+    void testPhysicalAggregate() {
+        LogicalProperties logicalProperties = Mockito.mock(LogicalProperties.class);
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         List<NamedExpression> outputExpressionList = ImmutableList.of(
                 new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList()));
         PhysicalHashAggregate<Plan> actual = new PhysicalHashAggregate<>(Lists.newArrayList(), outputExpressionList,
                 new AggregateParam(AggPhase.LOCAL, AggMode.INPUT_TO_RESULT), true, logicalProperties,
-                RequireProperties.of(PhysicalProperties.GATHER), child);
+                false, child);
 
         List<NamedExpression> outputExpressionList1 = ImmutableList.of(
                 new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList()));
         PhysicalHashAggregate<Plan> expected = new PhysicalHashAggregate<>(Lists.newArrayList(),
                 outputExpressionList1,
                 new AggregateParam(AggPhase.LOCAL, AggMode.INPUT_TO_RESULT), true, logicalProperties,
-                RequireProperties.of(PhysicalProperties.GATHER), child);
+                false, child);
         Assertions.assertEquals(expected, actual);
 
         List<NamedExpression> outputExpressionList2 = ImmutableList.of(
@@ -209,12 +265,20 @@ class PlanEqualsTest {
         PhysicalHashAggregate<Plan> unexpected = new PhysicalHashAggregate<>(Lists.newArrayList(),
                 outputExpressionList2,
                 new AggregateParam(AggPhase.LOCAL, AggMode.INPUT_TO_RESULT), false, logicalProperties,
-                RequireProperties.of(PhysicalProperties.GATHER), child);
+                false, child);
         Assertions.assertNotEquals(unexpected, actual);
     }
 
     @Test
-    void testPhysicalFilter(@Mocked Plan child, @Mocked LogicalProperties logicalProperties) {
+    void testPhysicalFilter() {
+        LogicalProperties logicalProperties = Mockito.mock(LogicalProperties.class);
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         PhysicalFilter<Plan> actual = new PhysicalFilter<>(ImmutableSet.of(new EqualTo(Literal.of(1), Literal.of(2))),
                 logicalProperties, child);
 
@@ -228,33 +292,47 @@ class PlanEqualsTest {
     }
 
     @Test
-    void testPhysicalJoin(@Mocked Plan left, @Mocked Plan right, @Mocked LogicalProperties logicalProperties) {
+    void testPhysicalJoin() {
+        LogicalProperties logicalProperties = Mockito.mock(LogicalProperties.class);
+        LogicalOneRowRelation left = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a")
+                )
+        );
+        LogicalOneRowRelation right = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         PhysicalHashJoin<Plan, Plan> actual = new PhysicalHashJoin<>(JoinType.INNER_JOIN,
                 Lists.newArrayList(new EqualTo(
                         new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList()),
                         new SlotReference(new ExprId(1), "b", BigIntType.INSTANCE, true, Lists.newArrayList()))),
-                ExpressionUtils.EMPTY_CONDITION, JoinHint.NONE, Optional.empty(), logicalProperties, left, right);
+                ExpressionUtils.EMPTY_CONDITION, new DistributeHint(DistributeType.NONE), Optional.empty(), logicalProperties, left, right);
 
         PhysicalHashJoin<Plan, Plan> expected = new PhysicalHashJoin<>(JoinType.INNER_JOIN,
                 Lists.newArrayList(new EqualTo(
                         new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList()),
                         new SlotReference(new ExprId(1), "b", BigIntType.INSTANCE, true, Lists.newArrayList()))),
-                ExpressionUtils.EMPTY_CONDITION, JoinHint.NONE, Optional.empty(), logicalProperties, left, right);
+                ExpressionUtils.EMPTY_CONDITION, new DistributeHint(DistributeType.NONE), Optional.empty(), logicalProperties, left, right);
         Assertions.assertEquals(expected, actual);
 
         PhysicalHashJoin<Plan, Plan> unexpected = new PhysicalHashJoin<>(JoinType.INNER_JOIN,
                 Lists.newArrayList(new EqualTo(
                         new SlotReference(new ExprId(2), "a", BigIntType.INSTANCE, false, Lists.newArrayList()),
                         new SlotReference(new ExprId(3), "b", BigIntType.INSTANCE, true, Lists.newArrayList()))),
-                ExpressionUtils.EMPTY_CONDITION, JoinHint.NONE, Optional.empty(), logicalProperties, left, right);
+                ExpressionUtils.EMPTY_CONDITION, new DistributeHint(DistributeType.NONE), Optional.empty(), logicalProperties, left, right);
         Assertions.assertNotEquals(unexpected, actual);
     }
 
     @Test
-    void testPhysicalOlapScan(
-            @Mocked LogicalProperties logicalProperties,
-            @Mocked OlapTable olapTable,
-            @Mocked DistributionSpecHash distributionSpecHash) {
+    void testPhysicalOlapScan() {
+        LogicalProperties logicalProperties = Mockito.mock(LogicalProperties.class);
+        OlapTable olapTable = Mockito.mock(OlapTable.class);
+        DistributionSpecHash distributionSpecHash = Mockito.mock(DistributionSpecHash.class);
+        Mockito.when(olapTable.getAllPartitions()).thenReturn(ImmutableList.of());
 
         List<Long> selectedTabletId = Lists.newArrayList();
         for (Partition partition : olapTable.getAllPartitions()) {
@@ -266,23 +344,37 @@ class PlanEqualsTest {
         PhysicalOlapScan actual = new PhysicalOlapScan(id, olapTable, Lists.newArrayList("a"),
                 1L, selectedTabletId, olapTable.getPartitionIds(), distributionSpecHash,
                 PreAggStatus.on(), ImmutableList.of(), Optional.empty(), logicalProperties,
-                Optional.empty());
+                Optional.empty(),
+                ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), Optional.empty(),
+                Optional.empty(), ImmutableList.of(), Optional.empty());
 
         PhysicalOlapScan expected = new PhysicalOlapScan(id, olapTable, Lists.newArrayList("a"),
                 1L, selectedTabletId, olapTable.getPartitionIds(), distributionSpecHash,
                 PreAggStatus.on(), ImmutableList.of(), Optional.empty(), logicalProperties,
-                Optional.empty());
+                Optional.empty(),
+                ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), Optional.empty(),
+                Optional.empty(), ImmutableList.of(), Optional.empty());
         Assertions.assertEquals(expected, actual);
 
         PhysicalOlapScan unexpected = new PhysicalOlapScan(id, olapTable, Lists.newArrayList("b"),
                 12345L, selectedTabletId, olapTable.getPartitionIds(), distributionSpecHash,
                 PreAggStatus.on(), ImmutableList.of(), Optional.empty(), logicalProperties,
-                Optional.empty());
+                Optional.empty(),
+                ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), Optional.empty(),
+                Optional.empty(), ImmutableList.of(), Optional.empty());
         Assertions.assertNotEquals(unexpected, actual);
     }
 
     @Test
-    void testPhysicalProject(@Mocked Plan child, @Mocked LogicalProperties logicalProperties) {
+    void testPhysicalProject() {
+        LogicalProperties logicalProperties = Mockito.mock(LogicalProperties.class);
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
         PhysicalProject<Plan> actual = new PhysicalProject<>(
                 ImmutableList.of(
                         new SlotReference(new ExprId(0), "a", BigIntType.INSTANCE, true, Lists.newArrayList())),
@@ -312,7 +404,15 @@ class PlanEqualsTest {
     }
 
     @Test
-    void testPhysicalSort(@Mocked Plan child, @Mocked LogicalProperties logicalProperties) {
+    void testPhysicalSort() {
+        LogicalProperties logicalProperties = Mockito.mock(LogicalProperties.class);
+        LogicalOneRowRelation child = new LogicalOneRowRelation(
+                new RelationId(1),
+                ImmutableList.of(
+                        new Alias(Literal.of(1L), "a"),
+                        new Alias(Literal.of(2L), "b")
+                )
+        );
 
         PhysicalQuickSort<Plan> actual = new PhysicalQuickSort<>(
                 ImmutableList.of(new OrderKey(

@@ -17,8 +17,7 @@
 
 package org.apache.doris.policy;
 
-import org.apache.doris.analysis.DropPolicyStmt;
-import org.apache.doris.common.AnalysisException;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -26,6 +25,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import com.google.gson.annotations.SerializedName;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
+import lombok.Setter;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -36,19 +36,50 @@ import java.io.IOException;
  **/
 @AllArgsConstructor
 @Getter
+@Setter
 public class DropPolicyLog implements Writable {
+
+    @Deprecated
+    @SerializedName(value = "dbId")
+    private long dbId;
+
+    @Deprecated
+    @SerializedName(value = "tableId")
+    private long tableId;
+
+    @SerializedName(value = "ctlName")
+    private String ctlName;
+    @SerializedName(value = "dbName")
+    private String dbName;
+    @SerializedName(value = "tableName")
+    private String tableName;
+
     @SerializedName(value = "type")
     private PolicyTypeEnum type;
 
     @SerializedName(value = "policyName")
     private String policyName;
 
+    @SerializedName(value = "user")
+    private UserIdentity user;
 
-    /**
-     * Generate delete logs through stmt.
-     **/
-    public static DropPolicyLog fromDropStmt(DropPolicyStmt stmt) throws AnalysisException {
-        return new DropPolicyLog(stmt.getType(), stmt.getPolicyName());
+    @SerializedName(value = "roleName")
+    private String roleName;
+
+    public DropPolicyLog(PolicyTypeEnum type, String policyName) {
+        this.type = type;
+        this.policyName = policyName;
+    }
+
+    public DropPolicyLog(String ctlName, String dbName, String tableName, PolicyTypeEnum type, String policyName,
+            UserIdentity user, String roleName) {
+        this.ctlName = ctlName;
+        this.dbName = dbName;
+        this.tableName = tableName;
+        this.type = type;
+        this.policyName = policyName;
+        this.user = user;
+        this.roleName = roleName;
     }
 
     @Override

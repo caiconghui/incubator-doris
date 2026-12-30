@@ -17,11 +17,18 @@
 
 package org.apache.doris.nereids.jobs.cascades;
 
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.jobs.Job;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.JobType;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.rules.Rule;
+import org.apache.doris.nereids.rules.RuleSet;
+import org.apache.doris.nereids.rules.exploration.join.JoinCommute;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableList.Builder;
 
 import java.util.Collections;
 import java.util.List;
@@ -39,9 +46,12 @@ public class OptimizeGroupExpressionJob extends Job {
 
     @Override
     public void execute() {
-        countJobExecutionTimesOfGroupExpressions(groupExpression);
-        List<Rule> implementationRules = getRuleSet().getImplementationRules();
-        List<Rule> explorationRules = getExplorationRules();
+        if (groupExpression.isUnused()) {
+            return;
+        }
+
+        List<Rule> implementationRules = getImplementationRules();
+        List<Rule> explorationRules = getExplorationRules(context.getCascadesContext());
 
         for (Rule rule : explorationRules) {
             if (rule.isInvalid(disableRules, groupExpression)) {
@@ -58,25 +68,55 @@ public class OptimizeGroupExpressionJob extends Job {
         }
     }
 
-    private List<Rule> getExplorationRules() {
+    private List<Rule> getImplementationRules() {
+        if (context.getCascadesContext().getStatementContext().isDpHyp()) {
+            return getRuleSet().getDphyperImplementationRules();
+        } else {
+            return getRuleSet().getImplementationRules();
+        }
+    }
+
+    private List<Rule> getExplorationRules(CascadesContext cascadesContext) {
+        Builder<Rule> ruleBuilder = ImmutableList.<Rule>builder().addAll(getJoinRules());
+        if (!MaterializedViewUtils.containMaterializedViewHook(cascadesContext.getStatementContext())
+                || cascadesContext.getStatementContext().isPreMvRewritten()) {
+            return ruleBuilder.build();
+        }
+        if (cascadesContext.getStatementContext().isNeedPreMvRewrite()) {
+            ruleBuilder.addAll(RuleSet.MATERIALIZED_VIEW_IN_RBO_RULES);
+        } else {
+            ruleBuilder.addAll(RuleSet.MATERIALIZED_VIEW_IN_CBO_RULES);
+        }
+        return ruleBuilder.build();
+    }
+
+    private List<Rule> getJoinRules() {
         boolean isDisableJoinReorder = context.getCascadesContext().getConnectContext().getSessionVariable()
                 .isDisableJoinReorder()
-                || context.getCascadesContext().getMemo().getGroupExpressionsSize() > context.getCascadesContext()
-                .getConnectContext().getSessionVariable().memoMaxGroupExpressionSize;
+                || context.getCascadesContext().isLeadingDisableJoinReorder();
         boolean isDpHyp = context.getCascadesContext().getStatementContext().isDpHyp();
-        boolean isOtherJoinReorder = context.getCascadesContext().getStatementContext().isOtherJoinReorder();
+        boolean isAfterDpHyper = context.getCascadesContext().getStatementContext().isAfterDpHyper();
         boolean isEnableBushyTree = context.getCascadesContext().getConnectContext().getSessionVariable()
                 .isEnableBushyTree();
+        boolean isLeftZigZagTree = context.getCascadesContext().getConnectContext()
+                .getSessionVariable().isEnableLeftZigZag()
+                || (groupExpression.getOwnerGroup() != null && !groupExpression.getOwnerGroup().isStatsReliable());
         int joinNumBushyTree = context.getCascadesContext().getConnectContext()
                 .getSessionVariable().getMaxJoinNumBushyTree();
         if (isDisableJoinReorder) {
+            CascadesContext cascadesContext = context.getCascadesContext();
+            if (cascadesContext.getStatementContext().isIvmMTMVRewrite()
+                    && cascadesContext.getStatementContext().isJoinReorderDisabledByStats()
+                    && !cascadesContext.isLeadingDisableJoinReorder()) {
+                return Collections.singletonList(JoinCommute.IVM_NULL_REPAIR);
+            }
             return Collections.emptyList();
         } else if (isDpHyp) {
-            if (isOtherJoinReorder) {
-                return getRuleSet().getDPHypReorderRules();
-            } else {
-                return Collections.emptyList();
-            }
+            return getRuleSet().getDPHypReorderRules();
+        } else if (isAfterDpHyper) {
+            return getRuleSet().getAfterDPHypReorderRules();
+        } else if (isLeftZigZagTree) {
+            return getRuleSet().getLeftZigZagTreeJoinReorder();
         } else if (isEnableBushyTree) {
             return getRuleSet().getBushyTreeJoinReorder();
         } else if (context.getCascadesContext().getStatementContext().getMaxNAryInnerJoin() <= joinNumBushyTree) {

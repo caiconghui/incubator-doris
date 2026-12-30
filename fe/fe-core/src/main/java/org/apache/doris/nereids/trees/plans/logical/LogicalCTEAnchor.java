@@ -18,10 +18,12 @@
 package org.apache.doris.nereids.trees.plans.logical;
 
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -30,6 +32,7 @@ import org.apache.doris.nereids.util.Utils;
 import com.google.common.collect.ImmutableList;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -52,7 +55,8 @@ public class LogicalCTEAnchor<LEFT_CHILD_TYPE extends Plan,
 
     @Override
     public Plan withChildren(List<Plan> children) {
-        return new LogicalCTEAnchor<>(cteId, children.get(0), children.get(1));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalCTEAnchor<>(cteId, children.get(0), children.get(1)));
     }
 
     @Override
@@ -67,13 +71,15 @@ public class LogicalCTEAnchor<LEFT_CHILD_TYPE extends Plan,
 
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalCTEAnchor<>(cteId, groupExpression, Optional.of(getLogicalProperties()), left(), right());
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalCTEAnchor<>(cteId, groupExpression, Optional.of(getLogicalProperties()), left(), right()));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new LogicalCTEAnchor<>(cteId, groupExpression, logicalProperties, children.get(0), children.get(1));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalCTEAnchor<>(cteId, groupExpression, logicalProperties, children.get(0), children.get(1)));
     }
 
     @Override
@@ -89,5 +95,51 @@ public class LogicalCTEAnchor<LEFT_CHILD_TYPE extends Plan,
     public String toString() {
         return Utils.toSqlString("LogicalCteAnchor[" + id.asInt() + "]",
                 "cteId", cteId);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        LogicalCTEAnchor that = (LogicalCTEAnchor) o;
+        return Objects.equals(cteId, that.cteId);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(cteId);
+    }
+
+    @Override
+    public DataTrait computeDataTrait() {
+        return right().getLogicalProperties().getTrait();
+    }
+
+    // This function is useless, actually.
+    @Override
+    public void computeUnique(DataTrait.Builder builder) {
+        builder.addUniqueSlot(right().getLogicalProperties().getTrait());
+    }
+
+    // This function is useless, actually.
+    @Override
+    public void computeUniform(DataTrait.Builder builder) {
+        builder.addUniformSlot(right().getLogicalProperties().getTrait());
+    }
+
+    // This function is useless, actually.
+    @Override
+    public void computeEqualSet(DataTrait.Builder builder) {
+        builder.addEqualSet(right().getLogicalProperties().getTrait());
+    }
+
+    // This function is useless, actually.
+    @Override
+    public void computeFd(DataTrait.Builder builder) {
+        builder.addFuncDepsDG(right().getLogicalProperties().getTrait());
     }
 }

@@ -37,7 +37,7 @@ suite("test_index_range_smaller_and_equal_select", "inverted_index_select"){
                 INDEX name_idx(name) USING INVERTED COMMENT 'name index',
                 INDEX age_idx(age) USING INVERTED COMMENT 'age index',
                 INDEX grade_idx(grade) USING INVERTED PROPERTIES("parser"="none") COMMENT 'grade index',
-                INDEX tearchComment_idx(tearchComment) USING INVERTED PROPERTIES("parser"="english") COMMENT 'tearchComment index',
+                INDEX tearchComment_idx(tearchComment) using inverted properties("support_phrase" = "true", "parser" = "english", "lower_case" = "true") COMMENT 'tearchComment index',
                 INDEX studentInfo_idx(studentInfo) USING INVERTED PROPERTIES("parser"="standard") COMMENT 'studentInfo index',
                 INDEX selfComment_idx(selfComment) USING INVERTED PROPERTIES("parser"="standard") COMMENT 'studentInfo index',
                 INDEX fatherName_idx(fatherName) USING INVERTED PROPERTIES("parser"="standard") COMMENT ' fatherName index'
@@ -54,7 +54,7 @@ suite("test_index_range_smaller_and_equal_select", "inverted_index_select"){
         ("san zhang", 10, "grade 5", "2017-10-01", "tall:100cm, weight: 30kg, hobbies:", "", "", "", "", ""),
         ("li sisi", 11, "grade 6", "2016-10-01", "tall:150cm, weight: 40kg, hobbies: sing, dancing, running", "good at handiwork and beaty", "", "li ba", "li liuliu", "")
     """
-
+    sql """ set enable_segment_limit_pushdown = true; """
     // case1. test <=
     // case1.0: test only <=
     qt_sql "select * from ${indexTbName1} where name<='' order by name"
@@ -72,7 +72,7 @@ suite("test_index_range_smaller_and_equal_select", "inverted_index_select"){
     qt_sql """ select * from ${indexTbName1} where selfComment<="" order by name"""
     qt_sql """ select * from ${indexTbName1} where tearchComment<="" order by name"""
     qt_sql """ select * from ${indexTbName1} where fatherName<="" order by name"""
-    
+
     // case1.1: test only <= some condition
     qt_sql "select * from ${indexTbName1} where name<='zhang' order by name"
     qt_sql "select * from ${indexTbName1} where age<=8 order by name"
@@ -81,7 +81,7 @@ suite("test_index_range_smaller_and_equal_select", "inverted_index_select"){
     qt_sql "select * from ${indexTbName1} where selfComment<='i like' order by name"
     qt_sql "select * from ${indexTbName1} where tearchComment<='A' order by name"
     qt_sql "select * from ${indexTbName1} where fatherName<= 'zhang yi' order by name"
-    
+
     // case1.1 test index colume and common colume mix select
     qt_sql """ select * from ${indexTbName1} where name<='zhang' and registDate="2017-10-01" order by name"""
     qt_sql """ select * from ${indexTbName1} where age<=8 and registDate="2017-10-01" order by name"""
@@ -98,7 +98,7 @@ suite("test_index_range_smaller_and_equal_select", "inverted_index_select"){
     qt_sql """ select * from ${indexTbName1} where selfComment<='i like' or registDate="2017-10-01" order by name"""
     qt_sql """ select * from ${indexTbName1} where tearchComment<='A' or registDate="2017-10-01" order by name"""
     qt_sql """ select * from ${indexTbName1} where fatherName<= 'zhang yi' or registDate="2017-10-01" order by name"""
-    
+
     // case1.2 test different index mix select
     // case1.2.0 data index colume and string index mix select;
     qt_sql """ select * from ${indexTbName1} where age<=10 and name<="zhang san" order by name"""

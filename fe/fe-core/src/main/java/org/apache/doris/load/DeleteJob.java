@@ -18,15 +18,21 @@
 package org.apache.doris.load;
 
 import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IsNullPredicate;
-import org.apache.doris.analysis.LiteralExpr;
+import org.apache.doris.analysis.LiteralExprUtils;
 import org.apache.doris.analysis.Predicate;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnToThrift;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Index;
+import org.apache.doris.catalog.IndexToThriftConvertor;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
@@ -49,20 +55,23 @@ import org.apache.doris.planner.ListPartitionPrunerV2;
 import org.apache.doris.planner.PartitionPruner;
 import org.apache.doris.planner.RangePartitionPrunerV2;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.PushTask;
 import org.apache.doris.thrift.TColumn;
+import org.apache.doris.thrift.TOlapTableIndex;
 import org.apache.doris.thrift.TPriority;
 import org.apache.doris.thrift.TPushType;
 import org.apache.doris.thrift.TTaskType;
 import org.apache.doris.transaction.AbstractTxnStateChangeCallback;
-import org.apache.doris.transaction.GlobalTransactionMgr;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
@@ -72,10 +81,12 @@ import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -95,9 +106,9 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     // jobId(listenerId). use in beginTransaction to callback function
     private final long id;
-    // transaction id.
-    private long signature;
-    private final String label;
+    protected static final long INVALID_TXN_ID = -1L;
+    protected long transactionId = INVALID_TXN_ID;
+    protected String label;
     private final Set<Long> totalTablets;
     private final Set<Long> quorumTablets;
     private final Set<Long> finishedTablets;
@@ -109,7 +120,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     private Database targetDb;
 
-    private OlapTable targetTbl;
+    protected OlapTable targetTbl;
 
     private List<Partition> partitions;
 
@@ -117,10 +128,12 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     private MarkedCountDownLatch<Long, Long> countDownLatch;
 
+    private long timeoutS = 300L;
+
     public DeleteJob(long id, long transactionId, String label,
                      Map<Long, Short> partitionReplicaNum, DeleteInfo deleteInfo) {
         this.id = id;
-        this.signature = transactionId;
+        this.transactionId = transactionId;
         this.label = label;
         this.deleteInfo = deleteInfo;
         totalTablets = Sets.newHashSet();
@@ -178,7 +191,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
         LOG.info("check delete job quorum, transaction id: {}, total tablets: {},"
                         + " quorum tablets: {}, dropped tablets: {}",
-                signature, totalTablets.size(), quorumTablets.size(), dropCounter);
+                transactionId, totalTablets.size(), quorumTablets.size(), dropCounter);
 
         if (finishedTablets.containsAll(totalTablets)) {
             this.state = DeleteState.FINISHED;
@@ -229,7 +242,11 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     @Override
     public void afterAborted(TransactionState txnState, boolean txnOperated, String txnStatusChangeReason) {
-        // just to clean the callback
+        if (!txnOperated && !Config.isCloudMode()) {
+            // A rejected shared-nothing abort may still become visible and needs afterVisible().
+            return;
+        }
+        // Cloud aborts must also clean up transactions that MS already aborted (txnOperated=false).
         Env.getCurrentGlobalTransactionMgr().getCallbackFactory().removeCallback(getId());
     }
 
@@ -240,11 +257,15 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
     }
 
     public long getTransactionId() {
-        return this.signature;
+        return this.transactionId;
     }
 
     public Collection<TabletDeleteInfo> getTabletDeleteInfo() {
         return tabletDeleteInfoMap.values();
+    }
+
+    public void setTimeoutS(long timeoutS) {
+        this.timeoutS = timeoutS;
     }
 
     public long getTimeoutMs() {
@@ -252,9 +273,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
             // for making unit test run fast
             return 1000;
         }
-        // timeout is between 30 seconds to 5 min
-        long timeout = Math.max(totalTablets.size() * Config.tablet_delete_timeout_second * 1000L, 30000L);
-        return Math.min(timeout, Config.delete_job_max_timeout_second * 1000L);
+        return timeoutS * 1000L;
     }
 
     public void setTargetDb(Database targetDb) {
@@ -281,10 +300,11 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
     public long beginTxn() throws Exception {
         long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(deleteInfo.getDbId(),
                 Lists.newArrayList(deleteInfo.getTableId()), label, null,
-                new TransactionState.TxnCoordinator(
-                        TransactionState.TxnSourceType.FE, FrontendOptions.getLocalHostAddress()),
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0,
+                        FrontendOptions.getLocalHostAddress(),
+                        ExecuteEnv.getInstance().getStartupTime()),
                 TransactionState.LoadJobSourceType.FRONTEND, id, Config.stream_load_default_timeout_second);
-        this.signature = txnId;
+        this.transactionId = txnId;
         Env.getCurrentGlobalTransactionMgr().getCallbackFactory().addCallback(this);
         return txnId;
     }
@@ -293,14 +313,44 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
     public void dispatch() throws Exception {
         // task sent to be
         AgentBatchTask batchTask = new AgentBatchTask();
+        String vaultId = targetTbl.getStorageVaultId();
         for (Partition partition : partitions) {
-            for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+            for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL,
+                    true)) {
                 long indexId = index.getId();
-                int schemaHash = targetTbl.getSchemaHashByIndexId(indexId);
-
+                MaterializedIndexMeta indexMeta = targetTbl.getIndexMetaByIndexId(indexId);
+                int schemaVersion = indexMeta.getSchemaVersion();
+                int schemaHash = indexMeta.getSchemaHash();
                 List<TColumn> columnsDesc = Lists.newArrayList();
-                for (Column column : targetTbl.getSchemaByIndexId(indexId)) {
-                    columnsDesc.add(column.toThrift());
+                Map<String, TColumn> colNameToColDesc = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+                List<Column> columns = indexMeta.getSchema(true);
+                // using to update schema of the rowset, so full columns should be included
+                for (Column column : columns) {
+                    TColumn tCol = ColumnToThrift.toThrift(column);
+                    columnsDesc.add(tCol);
+                    String colName = column.tryGetBaseColumnName();
+                    colNameToColDesc.put(colName, tCol);
+                }
+
+                for (Predicate condition : deleteConditions) {
+                    SlotRef slotRef = (SlotRef) condition.getChild(0);
+                    String columnName = slotRef.getColumnName();
+                    TColumn column = colNameToColDesc.get(slotRef.getColumnName());
+                    if (column == null) {
+                        if (partition.isRollupIndex(index.getId())) {
+                            throw new AnalysisException("If MV or rollup index exists, do not support delete."
+                                    + "Drop existing rollup or MV and try again.");
+                        }
+                        throw new AnalysisException(
+                                "condition's column not founded in index, column=" + columnName + " , index=" + index);
+                    }
+                }
+
+                List<Index> indexList = indexMeta.getIndexes();
+                List<TOlapTableIndex> tIndexList = new ArrayList<TOlapTableIndex>();
+                for (Index idx : indexList) {
+                    TOlapTableIndex tIndex = IndexToThriftConvertor.toThrift(idx, columns);
+                    tIndexList.add(tIndex);
                 }
 
                 for (Tablet tablet : index.getTablets()) {
@@ -315,18 +365,21 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                         countDownLatch.addMark(backendId, tabletId);
 
                         // create push task for each replica
+                        // To ensure that upgrading to new signature generating algo does not conflict with the old
+                        // signature, adding 10 billion to `getNextId`. We are confident that the old signature
+                        // generated will not exceed this number.
                         PushTask pushTask = new PushTask(null,
-                                replica.getBackendId(), targetDb.getId(), targetTbl.getId(),
+                                backendId, targetDb.getId(), targetTbl.getId(),
                                 partition.getId(), indexId,
                                 tabletId, replicaId, schemaHash,
                                 -1, "", -1, 0,
                                 -1, type, deleteConditions,
                                 true, TPriority.NORMAL,
                                 TTaskType.REALTIME_PUSH,
-                                signature,
-                                Env.getCurrentGlobalTransactionMgr()
-                                        .getTransactionIDGenerator().getNextTransactionId(),
-                                columnsDesc);
+                                transactionId,
+                                Env.getCurrentEnv().getNextId() + 10000000000L,
+                                columnsDesc, colNameToColDesc,
+                                vaultId, schemaVersion, tIndexList);
                         pushTask.setIsSchemaChanging(false);
                         pushTask.setCountDownLatch(countDownLatch);
 
@@ -351,7 +404,16 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
         long timeoutMs = getTimeoutMs();
         boolean ok = countDownLatch.await(timeoutMs, TimeUnit.MILLISECONDS);
         if (ok) {
-            return;
+            checkAndUpdateQuorum();
+            if (state == DeleteState.QUORUM_FINISHED || state == DeleteState.FINISHED) {
+                return;
+            }
+            if (!countDownLatch.getStatus().ok()) {
+                // encounter some errors that don't need to retry, abort directly
+                LOG.warn("delete job failed, errmsg={}", countDownLatch.getStatus().getErrorMsg());
+                throw new UserException(String.format("delete job failed, errmsg:%s",
+                        countDownLatch.getStatus().getErrorMsg()));
+            }
         }
 
         //handle failure
@@ -367,46 +429,35 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
         switch (state) {
             case UN_QUORUM:
                 LOG.warn("delete job timeout: transactionId {}, timeout {}, {}",
-                        signature, timeoutMs, errMsg);
+                        transactionId, timeoutMs, errMsg);
                 throw new UserException(String.format("delete job timeout, timeout(ms):%s, msg:%s", timeoutMs, errMsg));
             case QUORUM_FINISHED:
             case FINISHED:
-                long nowQuorumTimeMs = System.currentTimeMillis();
-                long endQuorumTimeoutMs = nowQuorumTimeMs + timeoutMs / 2;
-                // if job's state is quorum_finished then wait for a period of time and commit it.
-                while (state == DeleteState.QUORUM_FINISHED
-                        && endQuorumTimeoutMs > nowQuorumTimeMs) {
-                    checkAndUpdateQuorum();
-                    Thread.sleep(1000);
-                    nowQuorumTimeMs = System.currentTimeMillis();
-                    LOG.debug("wait for quorum finished delete job: {}, txn id: {}",
-                            id, signature);
-                }
                 break;
             default:
                 throw new IllegalStateException("wrong delete job state: " + state.name());
         }
     }
 
-    @Override
-    public String commit() throws Exception {
-        TabletInvertedIndex currentInvertedIndex = Env.getCurrentInvertedIndex();
+    protected List<TabletCommitInfo> generateTabletCommitInfos() {
         List<TabletCommitInfo> tabletCommitInfos = Lists.newArrayList();
         tabletDeleteInfoMap.forEach((tabletId, deleteInfo) -> deleteInfo.getFinishedReplicas()
                 .forEach(replica -> {
-                    if (currentInvertedIndex.getTabletIdByReplica(replica.getId()) == null) {
-                        LOG.warn("could not find tablet id for replica {}, the tablet maybe dropped", replica);
-                        return;
-                    }
-                    tabletCommitInfos.add(new TabletCommitInfo(tabletId, replica.getBackendId()));
+                    tabletCommitInfos.add(new TabletCommitInfo(tabletId, replica.getBackendIdWithoutException()));
                 }));
+        return tabletCommitInfos;
+    }
+
+    @Override
+    public String commit() throws Exception {
+        List<TabletCommitInfo> tabletCommitInfos = generateTabletCommitInfos();
         boolean visible = Env.getCurrentGlobalTransactionMgr()
                 .commitAndPublishTransaction(targetDb, Lists.newArrayList(targetTbl),
-                        signature, tabletCommitInfos, getTimeoutMs());
+                        transactionId, tabletCommitInfos, getTimeoutMs());
 
         StringBuilder sb = new StringBuilder();
         sb.append("{'label':'").append(label);
-        sb.append("', 'txnId':'").append(signature)
+        sb.append("', 'txnId':'").append(transactionId)
                 .append("', 'status':'");
         if (visible) {
             sb.append(TransactionStatus.VISIBLE.name()).append("'");
@@ -423,19 +474,19 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     @Override
     public void cancel(String reason) {
-        GlobalTransactionMgr globalTransactionMgr = Env.getCurrentGlobalTransactionMgr();
+        GlobalTransactionMgrIface globalTransactionMgr = Env.getCurrentGlobalTransactionMgr();
         try {
-            globalTransactionMgr.abortTransaction(deleteInfo.getDbId(), signature, reason);
+            globalTransactionMgr.abortTransaction(deleteInfo.getDbId(), transactionId, reason);
         } catch (Exception e) {
             TransactionState state = globalTransactionMgr.getTransactionState(
-                    deleteInfo.getDbId(), signature);
+                    deleteInfo.getDbId(), transactionId);
             if (state == null) {
                 LOG.warn("cancel delete job failed because txn not found, transactionId: {}",
-                        signature);
+                        transactionId);
             } else if (state.getTransactionStatus() == TransactionStatus.COMMITTED
                     || state.getTransactionStatus() == TransactionStatus.VISIBLE) {
                 LOG.warn("cancel delete job failed because it has been committed, transactionId: {}",
-                        signature);
+                        transactionId);
             } else {
                 LOG.warn("errors while abort transaction", e);
             }
@@ -459,6 +510,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
         private final Collection<String> partitionNames;
 
         private final List<Predicate> deleteConditions;
+        private final List<Partition> selectedPartitions;
 
         public BuildParams(Database db, OlapTable table,
                            Collection<String> partitionNames,
@@ -467,6 +519,18 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
             this.table = table;
             this.partitionNames = partitionNames;
             this.deleteConditions = deleteConditions;
+            this.selectedPartitions = null;
+        }
+
+        public BuildParams(Database db, OlapTable table,
+                List<String> partitionNames,
+                List<Partition> selectedPartitions,
+                List<Predicate> deleteConditions) {
+            this.db = db;
+            this.table = table;
+            this.partitionNames = partitionNames;
+            this.deleteConditions = deleteConditions;
+            this.selectedPartitions = selectedPartitions;
         }
 
         public OlapTable getTable() {
@@ -484,13 +548,17 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
         public List<Predicate> getDeleteConditions() {
             return deleteConditions;
         }
+
+        public List<Partition> getSelectedPartitions() {
+            return selectedPartitions;
+        }
     }
 
     public static class Builder {
 
-        public DeleteJob buildWith(BuildParams params) throws Exception {
-            List<Partition> partitions = getSelectedPartitions(params.getTable(),
-                    params.getPartitionNames(), params.getDeleteConditions());
+        public DeleteJob buildWithNereids(BuildParams params) {
+            boolean noPartitionSpecified = params.getPartitionNames().isEmpty();
+            List<Partition> partitions = params.getSelectedPartitions();
             Map<Long, Short> partitionReplicaNum = partitions.stream()
                     .collect(Collectors.toMap(
                             Partition::getId,
@@ -503,15 +571,61 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
             String label = DELETE_PREFIX + UUID.randomUUID();
             //generate jobId
             long jobId = Env.getCurrentEnv().getNextId();
+            List<String> partitionNames = partitions.stream().map(Partition::getName).collect(Collectors.toList());
+            List<Long> partitionIds = partitions.stream().map(Partition::getId).collect(Collectors.toList());
             DeleteInfo deleteInfo = new DeleteInfo(params.getDb().getId(), params.getTable().getId(),
-                    params.getTable().getName(), getDeleteCondString(params.getDeleteConditions()));
-            DeleteJob deleteJob = new DeleteJob(jobId, -1, label, partitionReplicaNum, deleteInfo);
+                    params.getTable().getName(), getDeleteCondString(params.getDeleteConditions()),
+                    noPartitionSpecified, partitionIds, partitionNames);
+            DeleteJob deleteJob = ConnectContext.get() != null && ConnectContext.get().isTxnModel()
+                    ? new TxnDeleteJob(jobId, -1, label, partitionReplicaNum, deleteInfo)
+                    : new DeleteJob(jobId, -1, label, partitionReplicaNum, deleteInfo);
             long replicaNum = partitions.stream().mapToLong(Partition::getAllReplicaCount).sum();
             deleteJob.setPartitions(partitions);
             deleteJob.setDeleteConditions(params.getDeleteConditions());
             deleteJob.setTargetDb(params.getDb());
             deleteJob.setTargetTbl(params.getTable());
             deleteJob.setCountDownLatch(new MarkedCountDownLatch<>((int) replicaNum));
+            ConnectContext connectContext = ConnectContext.get();
+            if (connectContext != null) {
+                deleteJob.setTimeoutS(connectContext.getExecTimeoutS());
+            }
+            return deleteJob;
+        }
+
+        public DeleteJob buildWith(BuildParams params) throws Exception {
+            boolean noPartitionSpecified = params.getPartitionNames().isEmpty();
+            List<Partition> partitions = getSelectedPartitions(params.getTable(), params.getPartitionNames(),
+                    params.getDeleteConditions());
+            Map<Long, Short> partitionReplicaNum = partitions.stream()
+                    .collect(Collectors.toMap(
+                            Partition::getId,
+                            partition ->
+                                    params.getTable()
+                                            .getPartitionInfo()
+                                            .getReplicaAllocation(partition.getId())
+                                            .getTotalReplicaNum()));
+            // generate label
+            String label = DELETE_PREFIX + UUID.randomUUID();
+            //generate jobId
+            long jobId = Env.getCurrentEnv().getNextId();
+            List<String> partitionNames = partitions.stream().map(Partition::getName).collect(Collectors.toList());
+            List<Long> partitionIds = partitions.stream().map(Partition::getId).collect(Collectors.toList());
+            DeleteInfo deleteInfo = new DeleteInfo(params.getDb().getId(), params.getTable().getId(),
+                    params.getTable().getName(), getDeleteCondString(params.getDeleteConditions()),
+                    noPartitionSpecified, partitionIds, partitionNames);
+            DeleteJob deleteJob = ConnectContext.get() != null && ConnectContext.get().isTxnModel()
+                    ? new TxnDeleteJob(jobId, -1, label, partitionReplicaNum, deleteInfo)
+                    : new DeleteJob(jobId, -1, label, partitionReplicaNum, deleteInfo);
+            long replicaNum = partitions.stream().mapToLong(Partition::getAllReplicaCount).sum();
+            deleteJob.setPartitions(partitions);
+            deleteJob.setDeleteConditions(params.getDeleteConditions());
+            deleteJob.setTargetDb(params.getDb());
+            deleteJob.setTargetTbl(params.getTable());
+            deleteJob.setCountDownLatch(new MarkedCountDownLatch<>((int) replicaNum));
+            ConnectContext connectContext = ConnectContext.get();
+            if (connectContext != null) {
+                deleteJob.setTimeoutS(connectContext.getExecTimeoutS());
+            }
             return deleteJob;
         }
 
@@ -523,7 +637,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                 if (olapTable.getPartitionInfo().getType() == PartitionType.RANGE
                         || olapTable.getPartitionInfo().getType() == PartitionType.LIST) {
                     Set<String> partitionColumnNameSet = olapTable.getPartitionColumnNames();
-                    Map<String, ColumnRange> columnNameToRange = Maps.newHashMap();
+                    Map<String, ColumnRange> columnNameToRange = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
                     for (String colName : partitionColumnNameSet) {
                         ColumnRange columnRange = createColumnRange(olapTable, colName, deleteConditions);
                         // Not all partition columns are involved in predicate conditions
@@ -560,7 +674,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                     }
                 } else if (olapTable.getPartitionInfo().getType() == PartitionType.UNPARTITIONED) {
                     // this is an un-partitioned table, use table name as partition name
-                    partitionNames.add(olapTable.getName());
+                    partitionNames.add(olapTable.getDisplayName());
                 } else {
                     throw new UserException("Unknown partition type: " + olapTable.getPartitionInfo().getType());
                 }
@@ -615,7 +729,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                     return null;
                 }
                 ColumnBound bound = ColumnBound.of(
-                        LiteralExpr.create(binaryPredicate.getChild(1).getStringValue(), type));
+                        LiteralExprUtils.createLiteral(binaryPredicate.getChild(1).getStringValue(), type));
                 switch (binaryPredicate.getOp()) {
                     case EQ:
                         result.add(Range.closed(bound, bound));
@@ -652,8 +766,8 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                     return null;
                 }
                 for (int i = 1; i <= inPredicate.getInElementNum(); i++) {
-                    ColumnBound bound = ColumnBound.of(LiteralExpr
-                            .create(inPredicate.getChild(i).getStringValue(), type));
+                    ColumnBound bound = ColumnBound.of(LiteralExprUtils.createLiteral(
+                            inPredicate.getChild(i).getStringValue(), type));
                     result.add(Range.closed(bound, bound));
                 }
             } else {
@@ -693,7 +807,8 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                     String notStr = inPredicate.isNotIn() ? "NOT " : "";
                     strBuilder.append(columnName).append(" ").append(notStr).append("IN (");
                     for (int i = 1; i <= inPredicate.getInElementNum(); ++i) {
-                        strBuilder.append(inPredicate.getChild(i).toSql());
+                        strBuilder.append(inPredicate.getChild(i)
+                                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
                         strBuilder.append((i != inPredicate.getInElementNum()) ? ", " : "");
                     }
                     strBuilder.append(")");
@@ -702,5 +817,10 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
             }
             return deleteConditions;
         }
+    }
+
+    protected void addTableIndexes(TransactionState state) {
+        state.registerWriteSchema(transactionId,
+                TxnWriteSchemaSnapshot.capture(targetTbl, false));
     }
 }

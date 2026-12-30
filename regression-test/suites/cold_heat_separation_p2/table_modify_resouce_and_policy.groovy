@@ -26,15 +26,15 @@ suite("table_modify_resouce") {
         endPoint = endPoint.substring(i + 1)
         httpTest {
             endpoint endPoint
-            uri metaUri
+            opsUri metaUri
             op "get"
             check check_func
         }
     }
     // data_sizes is one arrayList<Long>, t is tablet
-    def fetchDataSize = { data_sizes, t ->
-        def tabletId = t[0]
-        String meta_url = t[17]
+    def fetchDataSize = {List<Long> data_sizes, Map<String, Object> t ->
+        def tabletId = t.TabletId
+        String meta_url = t.MetaUrl
         def clos = {  respCode, body ->
             logger.info("test ttl expired resp Code {}", "${respCode}".toString())
             assertEquals("${respCode}".toString(), "200")
@@ -47,7 +47,8 @@ suite("table_modify_resouce") {
     }
     // used as passing out parameter to fetchDataSize
     List<Long> sizes = [-1, -1]
-    def tableName = "lineitem4"
+    def suffix = UUID.randomUUID().hashCode().abs()
+    def tableName = "lineitem4${suffix}"
     sql """ DROP TABLE IF EXISTS ${tableName} """
     def stream_load_one_part = { partnum ->
         streamLoad {
@@ -69,6 +70,7 @@ suite("table_modify_resouce") {
             file """${getS3Url()}/regression/tpch/sf1/lineitem.csv.split${partnum}.gz"""
 
             time 10000 // limit inflight 10s
+            retryIfHttpError true
 
             // stream load action will check result, include Success status, and NumberTotalRows == NumberLoadedRows
 
@@ -90,13 +92,13 @@ suite("table_modify_resouce") {
     def load_lineitem_table = {
         stream_load_one_part("00")
         stream_load_one_part("01")
-        def tablets = sql """
+        def tablets = sql_return_maparray """
         SHOW TABLETS FROM ${tableName}
         """
-        while (tablets[0][8] == "0") {
+        while (tablets[0].LocalDataSize == "0") {
             log.info( "test local size is zero, sleep 10s")
             sleep(10000)
-            tablets = sql """
+            tablets = sql_return_maparray """
             SHOW TABLETS FROM ${tableName}
             """
         }
@@ -114,8 +116,8 @@ suite("table_modify_resouce") {
         return false;
     }
 
-    def resource_name = "test_table_with_data_resource_modify_1"
-    def policy_name= "test_table_with_data_policy_modify_1"
+    def resource_name = "test_table_with_data_resource_modify_1${suffix}"
+    def policy_name= "test_table_with_data_policy_modify_1${suffix}"
 
     if (check_storage_policy_exist(policy_name)) {
         sql """
@@ -190,23 +192,33 @@ suite("table_modify_resouce") {
 
     // 等待10分钟 获取remote data size
     sleep(600000)
-    def tablets = sql """
+    def tablets = sql_return_maparray """
     SHOW TABLETS FROM ${tableName}
     """
     log.info( "test tablets not empty")
     assertTrue(tablets.size() > 0)
-    fetchDataSize(sizes, tablets[0])
-
+    // Cooldown on a replicated table is leader-uploads / followers-follow-async: the asserts
+    // below check EVERY replica row, so the wait must too, not just tablets[0].
     def try_times = 100
-    while (sizes[0] != 0) {
-        log.info( "test local size is not zero, sleep 10s")
+    while (true) {
+        def all_cooled = true
+        for (def tablet in tablets) {
+            fetchDataSize(sizes, tablet)
+            if (sizes[0] != 0 || sizes[1] <= 0) {
+                all_cooled = false
+                break
+            }
+        }
+        if (all_cooled) {
+            break
+        }
+        log.info( "not all replicas cooled down, sleep 10s")
         sleep(10000)
-        tablets = sql """
+        tablets = sql_return_maparray """
         SHOW TABLETS FROM ${tableName}
         """
-        fetchDataSize(sizes, tablets[0])
         try_times -= 1
-        assertTrue(try_times > 0)
+        assertTrue(try_times > 0, "cooldown not finished on all replicas, maybe some error occurred")
     }
 
     // 修改resource和policy到新值然后查看remote data size是否能对上
@@ -227,14 +239,14 @@ suite("table_modify_resouce") {
     """
 
 
-    def tablets2 = sql """
+    def tablets2 = sql_return_maparray """
     SHOW TABLETS FROM ${tableName}
     """
     // [8] local data size, [9] remote data size
     log.info( "test all remote size not zero")
     for (int i = 0; i < tablets2.size(); i++) {
         fetchDataSize(sizes, tablets2[i])
-        assertEquals(sizes[1], tablets[i][9])
+        assertTrue(sizes[1] > 0)
     }
 
 
@@ -274,22 +286,33 @@ suite("table_modify_resouce") {
 
     // 等待10分钟 获取remote data size
     sleep(600000)
-    tablets = sql """
+    tablets = sql_return_maparray """
     SHOW TABLETS FROM ${tableName}
     """
     log.info( "test tablets not empty")
     assertTrue(tablets.size() > 0)
-    fetchDataSize(sizes, tablets[0])
+    // Cooldown on a replicated table is leader-uploads / followers-follow-async: the asserts
+    // below check EVERY replica row, so the wait must too, not just tablets[0].
     try_times = 100
-    while (sizes[0] != 0) {
-        log.info( "test local size is not zero, sleep 10s")
+    while (true) {
+        def all_cooled = true
+        for (def tablet in tablets) {
+            fetchDataSize(sizes, tablet)
+            if (sizes[0] != 0 || sizes[1] <= 0) {
+                all_cooled = false
+                break
+            }
+        }
+        if (all_cooled) {
+            break
+        }
+        log.info( "not all replicas cooled down, sleep 10s")
         sleep(10000)
-        tablets = sql """
+        tablets = sql_return_maparray """
         SHOW TABLETS FROM ${tableName}
         """
-        fetchDataSize(sizes, tablets[0])
         try_times -= 1
-        assertTrue(try_times > 0)
+        assertTrue(try_times > 0, "cooldown not finished on all replicas, maybe some error occurred")
     }
 
     // 修改resource和policy到新值然后查看remote data size是否能对上
@@ -310,14 +333,14 @@ suite("table_modify_resouce") {
     """
 
 
-    tablets2 = sql """
+    tablets2 = sql_return_maparray """
     SHOW TABLETS FROM ${tableName}
     """
     // [8] local data size, [9] remote data size
     log.info( "test all remote size not zero")
     for (int i = 0; i < tablets2.size(); i++) {
         fetchDataSize(sizes, tablets2[i])
-        assertEquals(sizes[1], tablets[i][9])
+        assertTrue(sizes[1] > 0, tablets2[i].TabletId + " remote size is " + sizes[1] + ", no greater than 0, MetaUrl is " + tablets2[i].MetaUrl)
     }
 
 

@@ -17,20 +17,32 @@
 
 package org.apache.doris.clone;
 
+import org.apache.doris.catalog.CatalogRecycleBin;
+import org.apache.doris.catalog.ColocateTableIndex;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.changelog.ChangelogTabletLocality;
 import org.apache.doris.clone.TabletScheduler.PathSlot;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentTask;
 import org.apache.doris.thrift.TStorageMedium;
 
+import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import com.google.common.collect.Table;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Map;
-
+import java.util.Set;
 
 /*
  * Rebalancer is responsible for
@@ -46,14 +58,29 @@ import java.util.Map;
  * 2. If you want to make sure the move is succeed, you can assume that it's succeed when getToDeleteReplicaId called.
  */
 public abstract class Rebalancer {
+    private static final Logger LOG = LogManager.getLogger(Rebalancer.class);
     // When Rebalancer init, the statisticMap is usually empty. So it's no need to be an arg.
     // Only use updateLoadStatistic() to load stats.
     protected Map<Tag, LoadStatisticForTag> statisticMap = Maps.newHashMap();
     protected Map<Long, PathSlot> backendsWorkingSlots;
     protected TabletInvertedIndex invertedIndex;
     protected SystemInfoService infoService;
+    // Owned by TabletScheduler, which injects itself via setSchedulerStat() after construction.
+    // Defaults to a standalone instance so that unit tests can build a Rebalancer on its own.
+    protected TabletSchedulerStat schedulerStat = new TabletSchedulerStat();
     // be id -> end time of prio
     protected Map<Long, Long> prioBackends = Maps.newConcurrentMap();
+
+    protected boolean canBalanceColocateTable = false;
+    private Set<Long> alterTableIds = Sets.newHashSet();
+
+    // tag -> (medium, timestamp)
+    private Table<Tag, TStorageMedium, Long> lastPickTimeTable = HashBasedTable.create();
+
+    // for ut
+    public Table<Tag, TStorageMedium, Long> getLastPickTimeTable() {
+        return lastPickTimeTable;
+    }
 
     public Rebalancer(SystemInfoService infoService, TabletInvertedIndex invertedIndex,
             Map<Long, PathSlot> backendsWorkingSlots) {
@@ -66,7 +93,12 @@ public abstract class Rebalancer {
         List<TabletSchedCtx> alternativeTablets = Lists.newArrayList();
         for (Map.Entry<Tag, LoadStatisticForTag> entry : statisticMap.entrySet()) {
             for (TStorageMedium medium : TStorageMedium.values()) {
-                alternativeTablets.addAll(selectAlternativeTabletsForCluster(entry.getValue(), medium));
+                List<TabletSchedCtx> candidates =
+                        selectAlternativeTabletsForCluster(entry.getValue(), medium);
+                alternativeTablets.addAll(candidates);
+                if (!candidates.isEmpty()) {
+                    lastPickTimeTable.put(entry.getKey(), medium, System.currentTimeMillis());
+                }
             }
         }
         return alternativeTablets;
@@ -76,6 +108,35 @@ public abstract class Rebalancer {
     // later(when createBalanceTask called).
     protected abstract List<TabletSchedCtx> selectAlternativeTabletsForCluster(
             LoadStatisticForTag clusterStat, TStorageMedium medium);
+
+    // 5mins
+    protected boolean unPickOverLongTime(Tag tag, TStorageMedium medium) {
+        Long lastPickTime = lastPickTimeTable.get(tag, medium);
+        Long now = System.currentTimeMillis();
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("tag={}, medium={}, lastPickTime={}, now={}", tag, medium, lastPickTime, now);
+        }
+        return lastPickTime == null || now - lastPickTime >= Config.be_rebalancer_idle_seconds * 1000L;
+    }
+
+    protected boolean canBalanceTablet(TabletMeta tabletMeta) {
+        // Clone ut mocked env, but CatalogRecycleBin is not mockable (it extends from Thread)
+        // so in clone ut recycleBin need to set to null.
+        ColocateTableIndex colocateTableIndex = Env.getCurrentColocateIndex();
+        CatalogRecycleBin recycleBin = null;
+        if (!FeConstants.runningUnitTest) {
+            recycleBin = Env.getCurrentRecycleBin();
+        }
+        // The metadata flag rejects the companion without a catalog lookup. The dynamic check below
+        // is still required to reject its paired base tablet.
+        return tabletMeta != null
+                && !tabletMeta.isChangelog()
+                && !alterTableIds.contains(tabletMeta.getTableId())
+                && (canBalanceColocateTable || !colocateTableIndex.isColocateTable(tabletMeta.getTableId()))
+                && (recycleBin == null || !recycleBin.isRecyclePartition(tabletMeta.getDbId(),
+                        tabletMeta.getTableId(), tabletMeta.getPartitionId()))
+                && ChangelogTabletLocality.canMoveTabletIndependently(tabletMeta);
+    }
 
     public AgentTask createBalanceTask(TabletSchedCtx tabletCtx)
             throws SchedException {
@@ -100,6 +161,9 @@ public abstract class Rebalancer {
         return -1L;
     }
 
+    public void invalidateToDeleteReplicaId(TabletSchedCtx tabletCtx) {
+    }
+
     public void onTabletFailed(TabletSchedCtx tabletCtx) {
     }
 
@@ -107,10 +171,18 @@ public abstract class Rebalancer {
         this.statisticMap = statisticMap;
     }
 
+    public void setSchedulerStat(TabletSchedulerStat schedulerStat) {
+        this.schedulerStat = schedulerStat;
+    }
+
+    public void updateAlterTableIds(Set<Long> alterTableIds) {
+        this.alterTableIds = alterTableIds;
+    }
+
     public void addPrioBackends(List<Backend> backends, long timeoutS) {
         long currentTimeMillis = System.currentTimeMillis();
         for (Backend backend : backends) {
-            prioBackends.put(backend.getId(), currentTimeMillis + timeoutS);
+            prioBackends.put(backend.getId(), currentTimeMillis + timeoutS * 1000L);
         }
     }
 

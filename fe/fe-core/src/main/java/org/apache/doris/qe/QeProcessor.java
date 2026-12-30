@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.common.UserException;
+import org.apache.doris.qe.QeProcessorImpl.QueryInfo;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TReportExecStatusParams;
 import org.apache.doris.thrift.TReportExecStatusResult;
@@ -30,13 +31,26 @@ public interface QeProcessor {
 
     TReportExecStatusResult reportExecStatus(TReportExecStatusParams params, TNetworkAddress beAddr);
 
-    void registerQuery(TUniqueId queryId, Coordinator coord) throws UserException;
-
     void registerQuery(TUniqueId queryId, QeProcessorImpl.QueryInfo info) throws UserException;
 
     void registerInstances(TUniqueId queryId, Integer instancesNum) throws UserException;
 
     void unregisterQuery(TUniqueId queryId);
+
+    /**
+     * Register a callback to run when the given query finishes (is unregistered).
+     * Connector-agnostic: lets a connector hook query completion (for example to
+     * commit a read transaction / release a metastore lock) without fe-core
+     * naming the connector in its generic query-cleanup path.
+     */
+    void registerQueryFinishCallback(String queryId, Runnable callback);
+
+    /**
+     * Release resources of a finished attempt, including planning-only attempts without a coordinator.
+     * Coordinator-backed queries also call this from unregisterQuery; repeated calls are harmless.
+     */
+    void finishQueryCallbacks(TUniqueId queryId);
+
 
     Map<String, QueryStatisticsItem> getQueryStatistics();
 
@@ -45,4 +59,6 @@ public interface QeProcessor {
     Coordinator getCoordinator(TUniqueId queryId);
 
     List<Coordinator> getAllCoordinators();
+
+    Map<String, QueryInfo> getQueryInfoMap();
 }

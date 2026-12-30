@@ -27,15 +27,21 @@ import com.google.common.collect.ImmutableList;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Abstract class for all logical plan that have no child.
  */
 public abstract class LogicalLeaf extends AbstractLogicalPlan implements LeafPlan, OutputSavePoint {
 
-    public LogicalLeaf(PlanType nodeType, Optional<GroupExpression> groupExpression,
-                           Optional<LogicalProperties> logicalProperties) {
+    protected LogicalLeaf(PlanType nodeType, Optional<GroupExpression> groupExpression,
+            Optional<LogicalProperties> logicalProperties) {
         super(nodeType, groupExpression, logicalProperties, ImmutableList.of());
+    }
+
+    protected LogicalLeaf(PlanType nodeType, Optional<GroupExpression> groupExpression,
+            Supplier<LogicalProperties> logicalPropertiesSupplier, boolean useZeroId) {
+        super(nodeType, groupExpression, logicalPropertiesSupplier, ImmutableList.of(), useZeroId);
     }
 
     public abstract List<Slot> computeOutput();

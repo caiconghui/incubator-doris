@@ -16,6 +16,7 @@
 // under the License.
 
 suite("test_join5", "query,p0") {
+    sql "set runtime_filter_wait_time_ms = 5"
     def DBname = "regression_test_join5"
     sql "DROP DATABASE IF EXISTS ${DBname}"
     sql "CREATE DATABASE IF NOT EXISTS ${DBname}"
@@ -100,6 +101,8 @@ suite("test_join5", "query,p0") {
             where f2 = 53;
         """
 
+    // Avoid exposing a dangling view to concurrent information_schema scans.
+    sql "DROP VIEW IF EXISTS ${tbName7};"
     sql "DROP TABLE IF EXISTS ${tbName4};"
     sql "DROP TABLE IF EXISTS ${tbName5};"
     sql "DROP TABLE IF EXISTS ${tbName6};"

@@ -39,14 +39,6 @@ class value;
 
 namespace doris {
 
-enum JsonFunctionType {
-    JSON_FUN_INT = 0,
-    JSON_FUN_DOUBLE,
-    JSON_FUN_STRING,
-
-    JSON_FUN_UNKNOWN //The last
-};
-
 struct JsonPath {
     std::string key; // key of a json object
     int idx;         // array index of a json array, -1 means not set, -2 means *
@@ -108,6 +100,15 @@ public:
     static Status extract_from_object(simdjson::ondemand::object& obj,
                                       const std::vector<JsonPath>& jsonpath,
                                       simdjson::ondemand::value* value) noexcept;
+    // src:    {"a" : "b" {"c" : 1}, "e" : 123}
+    // dst:    {"a" : "b" {"d" : 1}}
+    // merged: {"a" : "b" : {"c" : 1, "d" : 1}, "e" : 123}
+    static void merge_objects(rapidjson::Value& dst_object, rapidjson::Value& src_object,
+                              rapidjson::Document::AllocatorType& allocator);
+
+    static std::string print_json_value(const rapidjson::Value& value);
+
+    static bool is_root_path(const std::vector<JsonPath>& json_path);
 
 private:
     static rapidjson::Value* match_value(const std::vector<JsonPath>& parsed_paths,

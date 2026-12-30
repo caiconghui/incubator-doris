@@ -22,21 +22,22 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_nestedtypes_json_insert_into_with_s3", "p0") {
     sql 'use regression_test_datatype_p0_nested_types'
-    sql 'set enable_nereids_planner=false'
     sql 'set max_allowed_packet=4194304'
-    sql """ADMIN SET FRONTEND CONFIG ('disable_nested_complex_type' = 'false')"""
+    sql 'set topn_opt_limit_threshold=10000'
 
     String ak = getS3AK()
     String sk = getS3SK()
     String s3_endpoint = getS3Endpoint()
     String bucket = context.config.otherConfigs.get("s3BucketName");
 
+    def dataFilePath = "s3://${bucket}/regression/datalake"
+    if (!s3_endpoint.startsWith("https://") && !s3_endpoint.startsWith("http://")) {
+        s3_endpoint = "https://${s3_endpoint}"
+    }
 
-    def dataFilePath = "https://"+"${bucket}"+"."+"${s3_endpoint}"+"/regression/datalake"
-
-    ArrayList<String> json_files = ["${dataFilePath}/amory_array_scala.json", "${dataFilePath}/amory_arr_arr.json",
-                                           "${dataFilePath}/amory_map_scala_scala.json","${dataFilePath}/amory_arr_map.json",
-                                            "${dataFilePath}/amory_map_array.json"]
+    ArrayList<String> json_files = ["${dataFilePath}/as.json", "${dataFilePath}/aa.json",
+                                           "${dataFilePath}/ms.json","${dataFilePath}/am.json",
+                                            "${dataFilePath}/ma.json"]
 
     List<String> table_names = new ArrayList<>()
     def nested_table_dup = "tbl_json_array_nested_types_s3"
@@ -200,20 +201,25 @@ suite("test_nestedtypes_json_insert_into_with_s3", "p0") {
     // step2. insert into doris table
     // step2. query and check
 
+    sql "set enable_insert_strict=false;"
     for (int i = 0; i < 3; ++i) {
         qt_sql_arr_json_without_quote_s3 """
         select * from s3("uri" = "${json_files[i]}",
+                "s3.endpoint" = "${s3_endpoint}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
                 "format" = "json",
+                "provider" = "${getS3Provider()}",
                 "read_json_by_line"="true") order by k1 limit 1;
             """
 
         sql """
         insert into ${table_names[i]} select * from s3("uri" = "${json_files[i]}",
+                "s3.endpoint" = "${s3_endpoint}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
                 "format" = "json",
+                "provider" = "${getS3Provider()}",
                 "read_json_by_line"="true")
              """
 
@@ -227,15 +233,18 @@ suite("test_nestedtypes_json_insert_into_with_s3", "p0") {
         qt_sql_arr_json_without_quote_s3 """
         select * from s3(
                 "uri" = "${json_files[i]}",
+                "s3.endpoint" = "${s3_endpoint}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
                 "format" = "json",
+                "provider" = "${getS3Provider()}",
                 "read_json_by_line"="true") order by k1 limit 1;
             """
 
         sql """
         insert into ${table_names[i]} select * from s3 (
                "uri" = "${json_files[i]}",
+                "s3.endpoint" = "${s3_endpoint}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
                 "format" = "json",

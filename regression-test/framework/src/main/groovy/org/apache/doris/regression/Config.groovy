@@ -33,13 +33,27 @@ import static org.apache.doris.regression.ConfigOptions.*
 
 import org.apache.doris.thrift.TNetworkAddress;
 
+enum RunMode {
+    UNKNOWN,
+    NOT_CLOUD,
+    CLOUD
+}
+
 @Slf4j
 @CompileStatic
 class Config {
+    private static final Set<String> AWS_FIXTURE_KEYS =
+            ["awsBucket", "awsEndpoint", "awsRegion", "awsAccessKey", "awsSecretKey"] as Set<String>
+
     public String jdbcUrl
     public String jdbcUser
     public String jdbcPassword
+
     public String defaultDb
+
+    public String ccrDownstreamUrl
+    public String ccrDownstreamUser
+    public String ccrDownstreamPassword
 
     public String feSourceThriftAddress
     public String feTargetThriftAddress
@@ -51,7 +65,17 @@ class Config {
     public String feHttpUser
     public String feHttpPassword
 
+    public String feCloudHttpAddress
+    public String feCloudHttpUser
+    public String feCloudHttpPassword
+
+    public String instanceId
+    public String cloudUniqueId
     public String metaServiceHttpAddress
+    public String recycleServiceHttpAddress
+    public String recycleBeforeTest
+
+    public RunMode runMode = RunMode.UNKNOWN
 
     public String suitePath
     public String dataPath
@@ -62,7 +86,9 @@ class Config {
     public String sslCertificatePath
     public String dorisComposePath
     public String image
+    public String dockerCoverageOutputDir
     public Boolean dockerEndDeleteFiles
+    public Boolean dockerEndNoKill
     public Boolean excludeDockerTest
 
     public String testGroups
@@ -91,21 +117,150 @@ class Config {
     public TNetworkAddress feTargetThriftNetworkAddress
     public TNetworkAddress syncerNetworkAddress
     public InetSocketAddress feHttpInetSocketAddress
+    public InetSocketAddress feCloudHttpInetSocketAddress
     public InetSocketAddress metaServiceHttpInetSocketAddress
+    public InetSocketAddress recycleServiceHttpInetSocketAddress
     public Integer parallel
     public Integer suiteParallel
+    public Integer dockerSuiteParallel
     public Integer actionParallel
     public Integer times
     public boolean withOutLoadData
+    public boolean runNonConcurrent
+    public String caseNamePrefix
+    public String validateBackupPrefix
+    public boolean isSmokeTest
+    public String multiClusterBes
+    public String metaServiceToken
+    public String multiClusterInstance
+    public String upgradeNewBeIp
+    public String upgradeNewBeHbPort
+    public String upgradeNewBeHttpPort
+    public String upgradeNewBeUniqueId
+
+    public String stageIamEndpoint
+    public String stageIamRegion
+    public String stageIamBucket
+    public String stageIamPolicy
+    public String stageIamRole
+    public String stageIamArn
+    public String stageIamAk
+    public String stageIamSk
+    public String stageIamUserId
+
+    public String clusterDir
+    public String kafkaBrokerList
+    public String cloudVersion
+
+    public String s3Source
+
+    // for aws role arn regression test
+    public String awsRoleArn
+    public String awsExternalId
+    public String awsEndpoint
+    public String awsRegion
+    public String awsBucket
+    public String awsPrefix
+    public String awsAccessKey
+    public String awsSecretKey
+
+    public String regressionAwsRoleArn
+    public String regressionAwsExternalId
+    public String regressionAwsEndpoint
+    public String regressionAwsRegion
+    public String regressionAwsBucket
+    public String regressionAwsPrefix
+
+    public String tdeAk
+    public String tdeSk
+    public String tdeAwsAk
+    public String tdeAwsSk
+    public String tdeAliyunAk
+    public String tdeAliyunSk
+    public String tdeKeyEndpoint
+    public String tdeKeyRegion
+    public String tdeKeyProvider
+    public String tdeAlgorithm
+    public String tdeKeyId
+
+    // for multi version status and cluster snapshot
+    public boolean enableMultiVersionStatus
+    public boolean enableClusterSnapshot
 
     Config() {}
 
-    Config(String defaultDb, String jdbcUrl, String jdbcUser, String jdbcPassword,
-           String feSourceThriftAddress, String feTargetThriftAddress, String feSyncerUser, String feSyncerPassword,
-           String syncerPassword, String feHttpAddress, String feHttpUser, String feHttpPassword, String metaServiceHttpAddress,
-           String suitePath, String dataPath, String realDataPath, String cacheDataPath, Boolean enableCacheData,
-           String testGroups, String excludeGroups, String testSuites, String excludeSuites,
-           String testDirectories, String excludeDirectories, String pluginPath, String sslCertificatePath) {
+    Config(
+            String s3Source,
+            String caseNamePrefix,
+            String validateBackupPrefix,
+            String defaultDb, 
+            String jdbcUrl, 
+            String jdbcUser,
+            String jdbcPassword,
+            String feSourceThriftAddress,
+            String feTargetThriftAddress,
+            String feSyncerUser,
+            String feSyncerPassword,
+            String syncerPassword,
+            String feHttpAddress,
+            String feHttpUser,
+            String feHttpPassword, 
+            String feCloudHttpAddress,
+            String feCloudHttpUser,
+            String feCloudHttpPassword,
+            String instanceId,
+            String cloudUniqueId,
+            String metaServiceHttpAddress,
+            String recycleServiceHttpAddress,
+            String recycleBeforeTest,
+            String suitePath,
+            String dataPath,
+            String realDataPath,
+            String cacheDataPath,
+            Boolean enableCacheData,
+            String testGroups,
+            String excludeGroups,
+            String testSuites, 
+            String excludeSuites,
+            String testDirectories,
+            String excludeDirectories, 
+            String pluginPath,
+            String sslCertificatePath,
+            String multiClusterBes,
+            String metaServiceToken,
+            String multiClusterInstance,
+            String upgradeNewBeIp, 
+            String upgradeNewBeHbPort,
+            String upgradeNewBeHttpPort,
+            String upgradeNewBeUniqueId,
+            String stageIamEndpoint,
+            String stageIamRegion,
+            String stageIamBucket,
+            String stageIamPolicy,
+            String stageIamRole,
+            String stageIamArn,
+            String stageIamAk,
+            String stageIamSk,
+            String stageIamUserId,
+            String clusterDir, 
+            String kafkaBrokerList, 
+            String cloudVersion,
+            String tdeAk,
+            String tdeSk,
+            String tdeAwsAk,
+            String tdeAwsSk,
+            String tdeAliyunAk,
+            String tdeAliyunSk,
+            String tdeKeyEndpoint,
+            String tdeKeyRegion,
+            String tdeKeyProvider,
+            String tdeAlgorithm,
+            String tdeKeyId,
+            boolean enableMultiVersionStatus,
+            boolean enableClusterSnapshot) {
+        this.s3Source = s3Source
+        this.caseNamePrefix = caseNamePrefix
+        this.validateBackupPrefix = validateBackupPrefix
         this.defaultDb = defaultDb
         this.jdbcUrl = jdbcUrl
         this.jdbcUser = jdbcUser
@@ -118,7 +273,14 @@ class Config {
         this.feHttpAddress = feHttpAddress
         this.feHttpUser = feHttpUser
         this.feHttpPassword = feHttpPassword
+        this.feCloudHttpAddress = feCloudHttpAddress
+        this.feCloudHttpUser = feCloudHttpUser
+        this.feCloudHttpPassword = feCloudHttpPassword
+        this.instanceId = instanceId
+        this.cloudUniqueId = cloudUniqueId
         this.metaServiceHttpAddress = metaServiceHttpAddress
+        this.recycleServiceHttpAddress = recycleServiceHttpAddress
+        this.recycleBeforeTest = recycleBeforeTest
         this.suitePath = suitePath
         this.dataPath = dataPath
         this.realDataPath = realDataPath
@@ -132,9 +294,72 @@ class Config {
         this.excludeDirectories = excludeDirectories
         this.pluginPath = pluginPath
         this.sslCertificatePath = sslCertificatePath
+        this.multiClusterBes = multiClusterBes
+        this.metaServiceToken = metaServiceToken
+        this.multiClusterInstance = multiClusterInstance
+        this.upgradeNewBeIp = upgradeNewBeIp
+        this.upgradeNewBeHbPort = upgradeNewBeHbPort
+        this.upgradeNewBeHttpPort = upgradeNewBeHttpPort
+        this.upgradeNewBeUniqueId = upgradeNewBeUniqueId
+        this.stageIamEndpoint = stageIamEndpoint
+        this.stageIamRegion = stageIamRegion
+        this.stageIamBucket = stageIamBucket
+        this.stageIamPolicy = stageIamPolicy
+        this.stageIamRole = stageIamRole
+        this.stageIamArn = stageIamArn
+        this.stageIamAk = stageIamAk
+        this.stageIamSk = stageIamSk
+        this.stageIamUserId = stageIamUserId
+        this.clusterDir = clusterDir
+        this.kafkaBrokerList = kafkaBrokerList
+        this.cloudVersion = cloudVersion
+        this.tdeAk = tdeAk
+        this.tdeSk = tdeSk
+        this.tdeAwsAk = tdeAwsAk
+        this.tdeAwsSk = tdeAwsSk
+        this.tdeAliyunAk = tdeAliyunAk
+        this.tdeAliyunSk = tdeAliyunSk
+        this.tdeKeyEndpoint = tdeKeyEndpoint
+        this.tdeKeyRegion = tdeKeyRegion
+        this.tdeKeyProvider = tdeKeyProvider
+        this.tdeAlgorithm = tdeAlgorithm
+        this.tdeKeyId = tdeKeyId
+        this.enableMultiVersionStatus = enableMultiVersionStatus
+        this.enableClusterSnapshot = enableClusterSnapshot
+    }
+
+    static String secretStatus(String value) {
+        return value == null || value == "" ? "unset" : "set"
+    }
+
+    static String removeDirectoryPrefix(String str) {
+        def prefixes = ["./regression-test/suites/", "regression-test/suites/"]
+
+        def prefix = prefixes.find { str.startsWith(it) }
+        if (prefix) {
+            return str.substring(prefix.length())
+        }
+
+        return str
     }
 
     static Config fromCommandLine(CommandLine cmd) {
+        Config config = parseCommandLine(cmd)
+        // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
+        config.createDefaultDb()
+
+        try {
+            config.fetchCloudMode()
+        } catch (Exception e) {
+            // docker suite no need external cluster.
+            // so can ignore error here.
+        }
+        config.excludeUnsupportedCase()
+        return config
+    }
+
+    // Configuration tests need the same merge and validation without opening JDBC connections.
+    static Config parseCommandLine(CommandLine cmd) {
         String confFilePath = cmd.getOptionValue(confFileOpt, "")
         File confFile = new File(confFilePath)
         Config config = new Config()
@@ -152,17 +377,41 @@ class Config {
             }
             config = Config.fromConfigObject(configObj)
         }
+        config.otherConfigs.putAll(cmd.getOptionProperties("conf"))
+        config.isSmokeTest = config.isSmokeTest || cmd.hasOption(isSmokeTestOpt)
+        config.feCloudHttpAddress = cmd.getOptionValue(feCloudHttpAddressOpt, config.feCloudHttpAddress)
+        String smokeAddress = config.feCloudHttpAddress
         fillDefaultConfig(config)
+        if (config.isSmokeTest) {
+            // Smoke tests require an explicit address, even when other profiles can use localhost.
+            checkCloudSmokeEnv(config.otherConfigs, smokeAddress)
+            config.otherConfigs.put("feCloudHttpAddress", smokeAddress)
+        }
 
         config.suitePath = FileUtils.getCanonicalPath(cmd.getOptionValue(pathOpt, config.suitePath))
         config.dataPath = FileUtils.getCanonicalPath(cmd.getOptionValue(dataOpt, config.dataPath))
         config.realDataPath = FileUtils.getCanonicalPath(cmd.getOptionValue(realDataOpt, config.realDataPath))
         config.cacheDataPath = cmd.getOptionValue(cacheDataOpt, config.cacheDataPath)
-        config.enableCacheData = Boolean.parseBoolean(cmd.getOptionValue(enableCacheDataOpt, "true"))
+        config.enableCacheData = Boolean.parseBoolean(cmd.getOptionValue(enableCacheDataOpt, config.enableCacheData.toString()))
         config.pluginPath = FileUtils.getCanonicalPath(cmd.getOptionValue(pluginOpt, config.pluginPath))
         config.sslCertificatePath = FileUtils.getCanonicalPath(cmd.getOptionValue(sslCertificateOpt, config.sslCertificatePath))
         config.dorisComposePath = FileUtils.getCanonicalPath(config.dorisComposePath)
         config.image = cmd.getOptionValue(imageOpt, config.image)
+        config.dockerEndNoKill = cmd.hasOption(noKillDockerOpt)
+        if (cmd.hasOption(runModeOpt)) {
+            String runMode = cmd.getOptionValue(runModeOpt, "unknown")
+            if (runMode.equalsIgnoreCase("unknown")) {
+                config.runMode = RunMode.UNKNOWN;
+            } else if (runMode.equalsIgnoreCase("cloud")) {
+                config.runMode = RunMode.CLOUD;
+            } else if (runMode.equalsIgnoreCase("not_cloud")) {
+                config.runMode = RunMode.NOT_CLOUD;
+            } else {
+                throw new IllegalStateException("Bad runMode: ${runMode}, should be one of unknown/cloud/not_cloud, "
+                        + "if is unknown, fetch it from fe")
+            }
+        }
+        log.info("runMode: ${config.runMode}")
         config.suiteWildcard = cmd.getOptionValue(suiteOpt, config.testSuites)
                 .split(",")
                 .collect({s -> s.trim()})
@@ -175,7 +424,9 @@ class Config {
                 .toSet()
         config.directories = cmd.getOptionValue(directoriesOpt, config.testDirectories)
                 .split(",")
-                .collect({d -> d.trim()})
+                .collect({d -> 
+                    d.trim()
+                    removeDirectoryPrefix(d)})
                 .findAll({d -> d != null && d.length() > 0})
                 .toSet()
         config.excludeSuiteWildcard = cmd.getOptionValue(excludeSuiteOpt, config.excludeSuites)
@@ -236,6 +487,21 @@ class Config {
             throw new IllegalStateException("Can not parse stream load address: ${config.feHttpAddress}", t)
         }
 
+        try {
+            Inet4Address host = Inet4Address.getByName(config.feCloudHttpAddress.split(":")[0]) as Inet4Address
+            int port = Integer.valueOf(config.feCloudHttpAddress.split(":")[1])
+            config.feCloudHttpInetSocketAddress = new InetSocketAddress(host, port)
+        } catch (Throwable t) {
+            throw new IllegalStateException("Can not parse fe cloud http address: ${config.feCloudHttpAddress}", t)
+        }
+        log.info("feCloudHttpAddress : $config.feCloudHttpAddress, socketAddr : $config.feCloudHttpInetSocketAddress")
+
+        config.instanceId = cmd.getOptionValue(instanceIdOpt, config.instanceId)
+        log.info("instanceId : ${config.instanceId}")
+
+        config.cloudUniqueId = cmd.getOptionValue(cloudUniqueIdOpt, config.cloudUniqueId)
+        log.info("cloudUniqueId : ${config.cloudUniqueId}")
+
         config.metaServiceHttpAddress = cmd.getOptionValue(metaServiceHttpAddressOpt, config.metaServiceHttpAddress)
         try {
             Inet4Address host = Inet4Address.getByName(config.metaServiceHttpAddress.split(":")[0]) as Inet4Address
@@ -246,6 +512,83 @@ class Config {
         }
         log.info("msAddr : $config.metaServiceHttpAddress, socketAddr : $config.metaServiceHttpInetSocketAddress")
 
+                config.multiClusterBes = cmd.getOptionValue(multiClusterBesOpt, config.multiClusterBes)
+        log.info("multiClusterBes is ${config.multiClusterBes}".toString())
+
+        config.metaServiceToken = cmd.getOptionValue(metaServiceTokenOpt, config.metaServiceToken)
+        log.info("metaServiceToken is ${config.metaServiceToken}".toString())
+
+        config.multiClusterInstance = cmd.getOptionValue(multiClusterInstanceOpt, config.multiClusterInstance)
+        log.info("multiClusterInstance is ${config.multiClusterInstance}".toString())
+
+        config.upgradeNewBeIp = cmd.getOptionValue(upgradeNewBeIpOpt, config.upgradeNewBeIp)
+        log.info("upgradeNewBeIp is ${config.upgradeNewBeIp}".toString())
+
+        config.upgradeNewBeHbPort = cmd.getOptionValue(upgradeNewBeHbPortOpt, config.upgradeNewBeHbPort)
+        log.info("upgradeNewBeHbPort is ${config.upgradeNewBeHbPort}".toString())
+
+        config.upgradeNewBeHttpPort = cmd.getOptionValue(upgradeNewBeHttpPortOpt, config.upgradeNewBeHttpPort)
+        log.info("upgradeNewBeHttpPort is ${config.upgradeNewBeHttpPort}".toString())
+
+        config.upgradeNewBeUniqueId = cmd.getOptionValue(upgradeNewBeUniqueIdOpt, config.upgradeNewBeUniqueId)
+        log.info("upgradeNewBeUniqueId is ${config.upgradeNewBeUniqueId}".toString())
+
+        config.stageIamEndpoint = cmd.getOptionValue(stageIamEndpointOpt, config.stageIamEndpoint)
+        log.info("stageIamEndpoint is ${config.stageIamEndpoint}".toString())
+        config.stageIamRegion = cmd.getOptionValue(stageIamRegionOpt, config.stageIamRegion)
+        log.info("stageIamRegion is ${config.stageIamRegion}".toString())
+        config.stageIamBucket = cmd.getOptionValue(stageIamBucketOpt, config.stageIamBucket)
+        log.info("stageIamBucket is ${config.stageIamBucket}".toString())
+        config.stageIamPolicy = cmd.getOptionValue(stageIamPolicyOpt, config.stageIamPolicy)
+        log.info("stageIamPolicy is ${config.stageIamPolicy}".toString())
+        config.stageIamRole = cmd.getOptionValue(stageIamRoleOpt, config.stageIamRole)
+        log.info("stageIamRole is ${config.stageIamRole}".toString())
+        config.stageIamArn = cmd.getOptionValue(stageIamArnOpt, config.stageIamArn)
+        log.info("stageIamArn is ${config.stageIamArn}".toString())
+        config.stageIamAk = cmd.getOptionValue(stageIamAkOpt, config.stageIamAk)
+        log.info("stageIamAk is ${config.stageIamAk}".toString())
+        config.stageIamSk = cmd.getOptionValue(stageIamSkOpt, config.stageIamSk)
+        log.info("stageIamSk is ${config.stageIamSk}".toString())
+        config.stageIamUserId = cmd.getOptionValue(stageIamUserIdOpt, config.stageIamUserId)
+        log.info("stageIamUserId is ${config.stageIamUserId}".toString())
+        config.cloudVersion = cmd.getOptionValue(cloudVersionOpt, config.cloudVersion)
+        log.info("cloudVersion is ${config.cloudVersion}".toString())
+
+        config.tdeAk = cmd.getOptionValue(tdeAkOpt, config.tdeAk)
+        log.info("tdeAk is ${secretStatus(config.tdeAk)}".toString())
+        config.tdeSk = cmd.getOptionValue(tdeSkOpt, config.tdeSk)
+        log.info("tdeSk is ${secretStatus(config.tdeSk)}".toString())
+        config.tdeAwsAk = cmd.getOptionValue(tdeAwsAkOpt, config.tdeAwsAk)
+        log.info("tdeAwsAk is ${secretStatus(config.tdeAwsAk)}".toString())
+        config.tdeAwsSk = cmd.getOptionValue(tdeAwsSkOpt, config.tdeAwsSk)
+        log.info("tdeAwsSk is ${secretStatus(config.tdeAwsSk)}".toString())
+        config.tdeAliyunAk = cmd.getOptionValue(tdeAliyunAkOpt, config.tdeAliyunAk)
+        log.info("tdeAliyunAk is ${secretStatus(config.tdeAliyunAk)}".toString())
+        config.tdeAliyunSk = cmd.getOptionValue(tdeAliyunSkOpt, config.tdeAliyunSk)
+        log.info("tdeAliyunSk is ${secretStatus(config.tdeAliyunSk)}".toString())
+        config.tdeKeyEndpoint = cmd.getOptionValue(tdeKeyEndpointOpt, config.tdeKeyEndpoint)
+        log.info("tdeKeyEndpoint is ${config.tdeKeyEndpoint}".toString())
+        config.tdeKeyRegion = cmd.getOptionValue(tdeKeyRegionOpt, config.tdeKeyRegion)
+        log.info("tdeKeyRegion is ${config.tdeKeyRegion}".toString())
+        config.tdeKeyProvider = cmd.getOptionValue(tdeKeyProviderOpt, config.tdeKeyProvider)
+        log.info("tdeKeyProvider is ${config.tdeKeyProvider}".toString())
+        config.tdeAlgorithm = cmd.getOptionValue(tdeAlgorithmOpt, config.tdeAlgorithm)
+        log.info("tdeAlgorithm is ${config.tdeAlgorithm}".toString())
+        config.tdeKeyId = cmd.getOptionValue(tdeKeyIdOpt, config.tdeKeyId)
+        log.info("tdeKeyId is ${config.tdeKeyId}".toString())
+
+        config.kafkaBrokerList = cmd.getOptionValue(kafkaBrokerListOpt, config.kafkaBrokerList)
+
+        config.recycleServiceHttpAddress = cmd.getOptionValue(recycleServiceHttpAddressOpt, config.recycleServiceHttpAddress)
+        try {
+            Inet4Address host = Inet4Address.getByName(config.recycleServiceHttpAddress.split(":")[0]) as Inet4Address
+            int port = Integer.valueOf(config.recycleServiceHttpAddress.split(":")[1])
+            config.recycleServiceHttpInetSocketAddress = new InetSocketAddress(host, port)
+        } catch (Throwable t) {
+            throw new IllegalStateException("Can not parse recycle service address: ${config.recycleServiceHttpAddress}", t)
+        }
+        log.info("recycleAddr : $config.recycleServiceHttpAddress, socketAddr : $config.recycleServiceHttpInetSocketAddress")
+
         config.defaultDb = cmd.getOptionValue(defaultDbOpt, config.defaultDb)
         config.jdbcUrl = cmd.getOptionValue(jdbcOpt, config.jdbcUrl)
         config.jdbcUser = cmd.getOptionValue(userOpt, config.jdbcUser)
@@ -254,33 +597,48 @@ class Config {
         config.feSyncerPassword = cmd.getOptionValue(feSyncerPasswordOpt, config.feSyncerPassword)
         config.feHttpUser = cmd.getOptionValue(feHttpUserOpt, config.feHttpUser)
         config.feHttpPassword = cmd.getOptionValue(feHttpPasswordOpt, config.feHttpPassword)
+        config.feCloudHttpUser = cmd.getOptionValue(feHttpUserOpt, config.feCloudHttpUser)
+        config.feCloudHttpPassword = cmd.getOptionValue(feHttpPasswordOpt, config.feCloudHttpPassword)
         config.generateOutputFile = cmd.hasOption(genOutOpt)
         config.forceGenerateOutputFile = cmd.hasOption(forceGenOutOpt)
         config.parallel = Integer.parseInt(cmd.getOptionValue(parallelOpt, "10"))
         config.suiteParallel = Integer.parseInt(cmd.getOptionValue(suiteParallelOpt, "10"))
+        config.dockerSuiteParallel = Integer.parseInt(cmd.getOptionValue(dockerSuiteParallelOpt, "1"))
         config.actionParallel = Integer.parseInt(cmd.getOptionValue(actionParallelOpt, "10"))
         config.times = Integer.parseInt(cmd.getOptionValue(timesOpt, "1"))
         config.randomOrder = cmd.hasOption(randomOrderOpt)
         config.stopWhenFail = cmd.hasOption(stopWhenFailOpt)
         config.withOutLoadData = cmd.hasOption(withOutLoadDataOpt)
+        config.runNonConcurrent = Boolean.parseBoolean(cmd.getOptionValue(runNonConcurrentOpt, "True"))
+        config.caseNamePrefix = cmd.getOptionValue(caseNamePrefixOpt, config.caseNamePrefix)
+        config.validateBackupPrefix = cmd.getOptionValue(validateBackupPrefixOpt, config.validateBackupPrefix)
         config.dryRun = cmd.hasOption(dryRunOpt)
 
         log.info("randomOrder is ${config.randomOrder}".toString())
         log.info("stopWhenFail is ${config.stopWhenFail}".toString())
         log.info("withOutLoadData is ${config.withOutLoadData}".toString())
+        log.info("runNonConcurrent is ${config.runNonConcurrent}".toString())
+        log.info("caseNamePrefix is ${config.caseNamePrefix}".toString())
+        log.info("validateBackupPrefix is ${config.validateBackupPrefix}".toString())
         log.info("dryRun is ${config.dryRun}".toString())
-
-        Properties props = cmd.getOptionProperties("conf")
-        config.otherConfigs.putAll(props)
-
-        config.tryCreateDbIfNotExist()
-        config.buildUrlWithDefaultDb()
+        def s3Sources = ["aliyun", "aliyun-internal", "tencent", "huawei", "aws", "azure", "gcp"]
+        if (config.s3Source != null && !s3Sources.contains(config.s3Source)) {
+            throw new IllegalArgumentException("Invalid s3Source '${config.s3Source}'; expected one of ${s3Sources}")
+        }
+        log.info("s3Source is ${config.s3Source}".toString())
+        log.info("s3Provider is ${config.otherConfigs.get('s3Provider')}".toString())
+        log.info("s3BucketName is ${config.otherConfigs.get('s3BucketName')}".toString())
+        log.info("s3Region is ${config.otherConfigs.get('s3Region')}".toString())
+        log.info("s3Endpoint is ${config.otherConfigs.get('s3Endpoint')}".toString())
 
         return config
     }
 
     static Config fromConfigObject(ConfigObject obj) {
         def config = new Config(
+            configToString(obj.s3Source),
+            configToString(obj.caseNamePrefix),
+            configToString(obj.validateBackupPrefix),
             configToString(obj.defaultDb),
             configToString(obj.jdbcUrl),
             configToString(obj.jdbcUser),
@@ -293,7 +651,14 @@ class Config {
             configToString(obj.feHttpAddress),
             configToString(obj.feHttpUser),
             configToString(obj.feHttpPassword),
+            configToString(obj.feCloudHttpAddress),
+            configToString(obj.feCloudHttpUser),
+            configToString(obj.feCloudHttpPassword),
+            configToString(obj.instanceId),
+            configToString(obj.cloudUniqueId),
             configToString(obj.metaServiceHttpAddress),
+            configToString(obj.recycleServiceHttpAddress),
+            configToString(obj.recycleBeforeTest),
             configToString(obj.suitePath),
             configToString(obj.dataPath),
             configToString(obj.realDataPath),
@@ -306,12 +671,67 @@ class Config {
             configToString(obj.testDirectories),
             configToString(obj.excludeDirectories),
             configToString(obj.pluginPath),
-            configToString(obj.sslCertificatePath)
+            configToString(obj.sslCertificatePath),
+            configToString(obj.multiClusterBes),
+            configToString(obj.metaServiceToken),
+            configToString(obj.multiClusterInstance),
+            configToString(obj.upgradeNewBeIp),
+            configToString(obj.upgradeNewBeHbPort),
+            configToString(obj.upgradeNewBeHttpPort),
+            configToString(obj.upgradeNewBeUniqueId),
+            configToString(obj.stageIamEndpoint),
+            configToString(obj.stageIamRegion),
+            configToString(obj.stageIamBucket),
+            configToString(obj.stageIamPolicy),
+            configToString(obj.stageIamRole),
+            configToString(obj.stageIamArn),
+            configToString(obj.stageIamAk),
+            configToString(obj.stageIamSk),
+            configToString(obj.stageIamUserId),
+            configToString(obj.clusterDir),
+            configToString(obj.kafkaBrokerList),
+            configToString(obj.cloudVersion),
+            configToString(obj.tdeAk),
+            configToString(obj.tdeSk),
+            configToString(obj.tdeAwsAk),
+            configToString(obj.tdeAwsSk),
+            configToString(obj.tdeAliyunAk),
+            configToString(obj.tdeAliyunSk),
+            configToString(obj.tdeKeyEndpoint),
+            configToString(obj.tdeKeyRegion),
+            configToString(obj.tdeKeyProvider),
+            configToString(obj.tdeAlgorithm),
+            configToString(obj.tdeKeyId),
+            configToBoolean(obj.enableMultiVersionStatus),
+            configToBoolean(obj.enableClusterSnapshot)
         )
 
+        config.ccrDownstreamUrl = configToString(obj.ccrDownstreamUrl)
+        config.ccrDownstreamUser = configToString(obj.ccrDownstreamUser)
+        config.ccrDownstreamPassword = configToString(obj.ccrDownstreamPassword)
         config.image = configToString(obj.image)
+        config.dorisComposePath = configToString(obj.dorisComposePath)
+        config.dockerCoverageOutputDir = configToString(obj.dockerCoverageOutputDir)
         config.dockerEndDeleteFiles = configToBoolean(obj.dockerEndDeleteFiles)
+        config.dockerEndNoKill = configToBoolean(obj.dockerEndNoKill)
         config.excludeDockerTest = configToBoolean(obj.excludeDockerTest)
+
+        config.awsRoleArn = configToString(obj.awsRoleArn)
+        config.awsExternalId = configToString(obj.awsExternalId)
+        config.awsPrefix = configToString(obj.awsPrefix)
+        config.awsEndpoint = configToString(obj.awsEndpoint)
+        config.awsRegion = configToString(obj.awsRegion)
+        config.awsBucket = configToString(obj.awsBucket)
+        config.awsAccessKey = configToString(obj.awsAccessKey)
+        config.awsSecretKey = configToString(obj.awsSecretKey)
+        config.awsPrefix = configToString(obj.awsPrefix)
+
+        config.regressionAwsRoleArn = configToString(obj.regressionAwsRoleArn)
+        config.regressionAwsExternalId = configToString(obj.regressionAwsExternalId)
+        config.regressionAwsEndpoint = configToString(obj.regressionAwsEndpoint)
+        config.regressionAwsRegion = configToString(obj.regressionAwsRegion)
+        config.regressionAwsBucket = configToString(obj.regressionAwsBucket)
+        config.regressionAwsPrefix = configToString(obj.regressionAwsPrefix)
 
         def declareFileNames = config.getClass()
                 .getDeclaredFields()
@@ -319,14 +739,85 @@ class Config {
                 .toSet()
         for (def kv : obj.toProperties().entrySet()) {
             String key = kv.getKey() as String
-            if (!declareFileNames.contains(key)) {
+            // Storage fixtures also use these typed AWS settings through Suite.getConf.
+            if (!declareFileNames.contains(key) || AWS_FIXTURE_KEYS.contains(key)) {
                 config.otherConfigs.put(key, kv.getValue())
             }
         }
+
+        config.isSmokeTest = configToBoolean(obj.isSmokeTest) ?: false
         return config
     }
 
+    static void checkCloudSmokeEnv(Properties properties, String feCloudHttpAddress) {
+        // external stage obj info
+        String s3Endpoint = properties.getOrDefault("s3Endpoint", "")
+        String s3Region = properties.getOrDefault("s3Region", "")
+        String s3BucketName = properties.getOrDefault("s3BucketName", "")
+        String s3AK = properties.getOrDefault("ak", "")
+        String s3SK = properties.getOrDefault("sk", "")
+
+        def items = [
+                fecloudHttpAddrConf:feCloudHttpAddress,
+                s3RegionConf:s3Region,
+                s3EndpointConf:s3Endpoint,
+                s3BucketConf:s3BucketName,
+                s3AKConf:s3AK,
+                s3SKConf:s3SK
+        ]
+        for (final def item in items) {
+            if (item.value == null || item.value.isEmpty()) {
+                throw new IllegalStateException("cloud smoke conf err, plz check " + item.key)
+            }
+        }
+    }
+
     static void fillDefaultConfig(Config config) {
+        StorageConfig.normalizeCosEndpoint(config.otherConfigs)
+        String fixtureSource = StorageConfig.selectFixtureProvider(config.otherConfigs)
+        if (fixtureSource != null) {
+            config.s3Source = fixtureSource
+        }
+
+        // Older configs may also derive fixture coordinates without sharing credentials.
+        if (config.s3Source != null) {
+            def providers = [aliyun: "OSS", "aliyun-internal": "OSS", tencent: "COS",
+                             huawei: "OBS", aws: "S3", azure: "Azure", gcp: "GCP"]
+            def provider = providers[config.s3Source]
+            if (provider && !config.otherConfigs.get("s3Provider")) {
+                config.otherConfigs.put("s3Provider", provider)
+            }
+
+            def ossKeys = ["ossBucket", "ossRegion", "ossEndpoint"]
+            def storageKeys = [
+                aliyun: ossKeys,
+                "aliyun-internal": ossKeys,
+                tencent: ["cosBucket", "cosRegion", "cosEndpoint"],
+                huawei: ["obsBucket", "obsRegion", "obsEndpoint"],
+                aws: ["awsBucket", "awsRegion", "awsEndpoint"],
+                azure: ["azureContainer", "azureRegion", "azureBlobEndpoint"],
+                gcp: ["gcsBucket", "gcsRegion", "gcsEndpoint"],
+            ][config.s3Source]
+            ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
+                def value = storageKeys == null ? null : config.otherConfigs.get(storageKeys[index])
+                if (!config.otherConfigs.get(key) && value) {
+                    config.otherConfigs.put(key, value)
+                }
+            }
+        }
+
+        StorageConfig.normalizeAzureEndpoint(config.otherConfigs)
+
+        if (config.caseNamePrefix == null) {
+            config.caseNamePrefix = ""
+            log.info("set caseNamePrefix to '' because not specify.".toString())
+        }
+
+        if (config.validateBackupPrefix == null) {
+            config.validateBackupPrefix = "regression/doris_validate_backup"
+            log.info("set validateBackupPrefix to 'regression/doris_validate_backup' because not specify.".toString())
+        }
+
         if (config.defaultDb == null) {
             config.defaultDb = "regression_test"
             log.info("Set defaultDb to '${config.defaultDb}' because not specify.".toString())
@@ -363,9 +854,29 @@ class Config {
             log.info("Set feHttpAddress to '${config.feHttpAddress}' because not specify.".toString())
         }
 
+        if (config.instanceId == null) {
+            config.instanceId = "instance_xxx"
+            log.info("Set instanceId to '${config.instanceId}' because not specify.".toString())
+        }
+
+        if (config.cloudUniqueId == null) {
+            config.cloudUniqueId = "cloud_unique_id_xxx"
+            log.info("Set cloudUniqueId to '${config.cloudUniqueId}' because not specify.".toString())
+        }
+
         if (config.metaServiceHttpAddress == null) {
             config.metaServiceHttpAddress = "127.0.0.1:5000"
             log.info("Set metaServiceHttpAddress to '${config.metaServiceHttpAddress}' because not specify.".toString())
+        }
+
+        if (config.recycleServiceHttpAddress == null) {
+            config.recycleServiceHttpAddress = "127.0.0.1:5001"
+            log.info("Set recycleServiceHttpAddress to '${config.recycleServiceHttpAddress}' because not specify.".toString())
+        }
+
+        if (config.recycleBeforeTest == null) {
+            config.recycleBeforeTest = "false"
+            log.info("Set recycleBeforeTest to '${config.recycleBeforeTest}' because not specify.".toString())
         }
 
         if (config.feSyncerUser == null) {
@@ -391,6 +902,22 @@ class Config {
         if (config.feHttpPassword == null) {
             config.feHttpPassword = ""
             log.info("Set feHttpPassword to empty because not specify.".toString())
+        }
+
+
+        if (config.feCloudHttpAddress == null) {
+            config.feCloudHttpAddress = "127.0.0.1:8876"
+            log.info("Set feCloudHttpAddress to '${config.feCloudHttpAddress}' because not specify.".toString())
+        }
+
+        if (config.feCloudHttpUser == null) {
+            config.feCloudHttpUser = "root"
+            log.info("Set feCloudHttpUser to '${config.feCloudHttpUser}' because not specify.".toString())
+        }
+
+        if (config.feCloudHttpPassword == null) {
+            config.feCloudHttpPassword = ""
+            log.info("Set feCloudHttpPassword to empty because not specify.".toString())
         }
 
         if (config.suitePath == null) {
@@ -420,7 +947,7 @@ class Config {
 
         if (config.pluginPath == null) {
             config.pluginPath = "regression-test/plugins"
-            log.info("Set dataPath to '${config.pluginPath}' because not specify.".toString())
+            log.info("Set pluginPath to '${config.pluginPath}' because not specify.".toString())
         }
 
         if (config.sslCertificatePath == null) {
@@ -444,7 +971,11 @@ class Config {
         }
 
         if (config.testGroups == null) {
-            config.testGroups = "default"
+            if (config.isSmokeTest){
+                config.testGroups = "smoke"
+            } else {
+                config.testGroups = "default"
+            }
             log.info("Set testGroups to '${config.testGroups}' because not specify.".toString())
         }
 
@@ -483,9 +1014,24 @@ class Config {
             log.info("Set suiteParallel to 1 because not specify.".toString())
         }
 
+        if (config.dockerSuiteParallel == null) {
+            config.dockerSuiteParallel = 1
+            log.info("Set dockerSuiteParallel to 1 because not specify.".toString())
+        }
+
         if (config.actionParallel == null) {
             config.actionParallel = 10
             log.info("Set actionParallel to 10 because not specify.".toString())
+        }
+
+        if (config.enableMultiVersionStatus == null) {
+            config.enableMultiVersionStatus = false
+            log.info("Set enableMultiVersionStatus to '${config.enableMultiVersionStatus}' because not specify.".toString())
+        }
+
+        if (config.enableClusterSnapshot == null) {
+            config.enableClusterSnapshot = false
+            log.info("Set enableClusterSnapshot to '${config.enableClusterSnapshot}' because not specify.".toString())
         }
     }
 
@@ -507,7 +1053,44 @@ class Config {
         return null
     }
 
-    void tryCreateDbIfNotExist(String dbName = defaultDb) {
+    void createDefaultDb() {
+        boolean enableTLS = (otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
+
+        def buildUrl = { String db ->
+            enableTLS ?
+                    buildUrlWithDb(
+                            jdbcUrl, db,
+                            otherConfigs.get("keyStorePath").toString(),
+                            otherConfigs.get("keyStorePassword").toString(),
+                            otherConfigs.get("trustStorePath").toString(),
+                            otherConfigs.get("trustStorePassword").toString()
+                    )
+                    : buildUrlWithDb(jdbcUrl, db)
+        }
+
+        // init URL without dbName
+        String dbName = null
+        jdbcUrl = buildUrl(dbName)
+
+        try {
+            tryCreateDbIfNotExist(defaultDb)
+            dbName = defaultDb
+        } catch (Exception e) {
+            // defaultDb is not need for most cases.
+            // when run docker suites without external fe/be,  createDefaultDb will fail, but can ignore this exception.
+            // Infact, only mainly auth_xxx cases use defaultDb, and they just use jdbcUrl in connect function.
+            // And they can avoid using defaultDb too. But modify all these cases take a lot work.
+            // We better delete all the usage of defaultDb in suites later, and all suites should use their own db, not the defaultDb.
+            log.warn("create default db failed ${defaultDb}")
+        }
+
+        //  final URL with dbName
+        jdbcUrl = buildUrl(dbName)
+
+        log.info("Reset jdbcUrl to ${sanitizeJdbcUrlForLogging(jdbcUrl)}")
+    }
+
+    void tryCreateDbIfNotExist(String dbName) {
         // connect without specify default db
         try {
             String sql = "CREATE DATABASE IF NOT EXISTS ${dbName}"
@@ -518,7 +1101,89 @@ class Config {
                 }
             }
         } catch (Throwable t) {
-            throw new IllegalStateException("Create database failed, jdbcUrl: ${jdbcUrl}", t)
+            throw new IllegalStateException(
+                    "Create database failed, jdbcUrl: ${sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
+        }
+    }
+
+    void tryCreateDownstreamDbIfNotExist(String dbName = defaultDb) {
+        // connect without specify default db
+        try {
+            String sql = "CREATE DATABASE IF NOT EXISTS ${dbName}"
+            log.info("Try to create db, sql: ${sql}".toString())
+            if (!dryRun) {
+                getDownstreamConnection().withCloseable { conn ->
+                    JdbcUtils.executeToList(conn, sql)
+                }
+            }
+        } catch (Throwable t) {
+            throw new IllegalStateException(
+                    "Create database failed, ccrDownstreamUrl: ${sanitizeJdbcUrlForLogging(ccrDownstreamUrl)}", t)
+        }
+    }
+
+    boolean isCloudMode() {
+        fetchCloudMode()
+        return runMode == RunMode.CLOUD
+    }
+
+    void fetchCloudMode() {
+        if (runMode == RunMode.UNKNOWN) {
+            try {
+                def result = getRootConnection().withCloseable { conn ->
+                    JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                }
+                runMode = result[0].Value.toString().isEmpty() ? RunMode.NOT_CLOUD : RunMode.CLOUD
+            } catch (Throwable t) {
+                throw new IllegalStateException(
+                        "Fetch server config 'cloud_unique_id' failed, jdbcUrl: ${sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
+            }
+        }
+    }
+
+    boolean isClusterKeyEnabled() {
+        try {
+            def result = getRootConnection().withCloseable { conn ->
+                JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'random_add_order_by_keys_for_mow'")
+            }
+            log.info("show random_add_order_by_keys_for_mow config: ${result}".toString())
+            return result[0].Value.toString().equalsIgnoreCase("true")
+        } catch (Throwable t) {
+            log.warn("Fetch server config 'random_add_order_by_keys_for_mow' failed, jdbcUrl: "
+                    + sanitizeJdbcUrlForLogging(jdbcUrl), t)
+            return false
+        }
+    }
+
+    void excludeUnsupportedCase() {
+        boolean isCKEnabled = isClusterKeyEnabled()
+        log.info("random_add_order_by_keys_for_mow in fe.conf: ${isCKEnabled}".toString())
+        if (isCKEnabled) {
+            excludeDirectorySet.add("unique_with_mow_p0/partial_update")
+            excludeDirectorySet.add("unique_with_mow_p0/flexible")
+            excludeDirectorySet.add("fault_injection_p0/partial_update")
+            excludeDirectorySet.add("fault_injection_p0/flexible")
+            excludeDirectorySet.add("doc")
+            excludeDirectorySet.add("schema_change")
+            excludeDirectorySet.add("schema_change_p0")
+            excludeDirectorySet.add("schema_change_p2")
+            List<String> excludeCases = ["test_table_properties", "test_create_table"
+                , "test_default_hll", "test_default_pi", "test_default_bitmap_empty"
+                , "test_full_compaction", "test_full_compaction_by_table_id"
+                // schema change
+                , "test_alter_muti_modify_column"
+                // partial update
+                , "test_txn_values_partial_update"
+                , "txn_insert", "test_update_schema_change", "test_generated_column_update", "test_nested_type_with_rowstore", "test_partial_update_generated_column", "nereids_partial_update_native_insert_stmt"
+                , "partial_update", "nereids_update_on_current_timestamp", "update_on_current_timestamp", "nereids_delete_mow_partial_update", "delete_mow_partial_update", "test_unique_table_auto_inc"
+                , "test_unique_table_auto_inc_partial_update_correct_insert", "partial_update_seq_col", "nereids_partial_update_native_insert_stmt_complex", "regression_test_variant_delete_and_update"
+                , "test_unique_table_auto_inc_partial_update_correct_stream_load", "test_update_mow", "test_new_update", "test_update_unique", "nereids_partial_update_native_insert_seq_col"
+                , "test_partial_update_rowset_not_found_fault_injection", "test_primary_key_partial_update_broker_load"]
+            for (def excludeCase in excludeCases) {
+                excludeSuiteWildcard.add(excludeCase)
+            }
+            log.info("excludeDirectorySet: ${excludeDirectorySet}".toString())
+            log.info("excludeSuiteWildcard: ${excludeSuiteWildcard}".toString())
         }
     }
 
@@ -526,11 +1191,70 @@ class Config {
         return DriverManager.getConnection(jdbcUrl, jdbcUser, jdbcPassword)
     }
 
+    String getRootPassword() {
+        return (jdbcUser == 'root' && jdbcPassword) ? jdbcPassword : ''
+    }
+
+    Connection getRootConnection() {
+        return DriverManager.getConnection(jdbcUrl, 'root', getRootPassword())
+    }
+
     Connection getConnectionByDbName(String dbName) {
-        String dbUrl = buildUrlWithDb(jdbcUrl, dbName)
+        String dbUrl = getConnectionUrlByDbName(dbName)
         tryCreateDbIfNotExist(dbName)
-        log.info("connect to ${dbUrl}".toString())
+        log.info("connect to ${sanitizeJdbcUrlForLogging(dbUrl)}".toString())
         return DriverManager.getConnection(dbUrl, jdbcUser, jdbcPassword)
+    }
+
+    String getConnectionUrlByDbName(String dbName) {
+        def connection = buildUrlWithDb(jdbcUrl, dbName)
+        return connection
+    }
+
+    Connection getConnectionByArrowFlightSqlDbName(String dbName) {
+        Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver")
+        String arrowFlightSqlHost = otherConfigs.get("extArrowFlightSqlHost")
+        String arrowFlightSqlPort = otherConfigs.get("extArrowFlightSqlPort")
+        String arrowFlightSqlUrl = getArrowFlightSqlJdbcUrl(arrowFlightSqlHost, arrowFlightSqlPort, dbName)
+        tryCreateDbIfNotExist(dbName)
+        log.info("connect to ${arrowFlightSqlUrl}".toString())
+        String arrowFlightSqlJdbcUser = otherConfigs.get("extArrowFlightSqlUser")
+        String arrowFlightSqlJdbcPassword = otherConfigs.get("extArrowFlightSqlPassword")
+        return DriverManager.getConnection(arrowFlightSqlUrl, arrowFlightSqlJdbcUser, arrowFlightSqlJdbcPassword)
+    }
+
+    String getArrowFlightSqlJdbcUrl(String host, String port, String dbName = null) {
+        // Arrow 17.0.0-rc03 supports selecting the database with /catalog=<dbName>.
+        // Flight JDBC uses useEncryption and PEM paths rather than MySQL's useSSL/key stores.
+        String catalog = dbName?.trim() ? "catalog=${dbName}" : ""
+        boolean enableTls = otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true") ?: false
+        String url = "jdbc:arrow-flight-sql://${host}:${port}/${catalog}?useServerPrepStmts=false&useEncryption=${enableTls}"
+        if (enableTls) {
+            String verifyMode = otherConfigs.get("tlsVerifyMode")?.toString()?.toLowerCase() ?: "strict"
+            if (verifyMode == "none") {
+                url += "&disableCertificateVerification=true"
+            } else if (otherConfigs.get("trustCACert")) {
+                url += "&tlsRootCerts=${otherConfigs.get('trustCACert')}"
+            }
+            if (otherConfigs.get("trustCert") && otherConfigs.get("trustCAKey")) {
+                url += "&clientCertificate=${otherConfigs.get('trustCert')}" +
+                        "&clientKey=${otherConfigs.get('trustCAKey')}"
+            }
+        }
+        return url
+    }
+
+    Connection getDownstreamConnection() {
+        return DriverManager.getConnection(ccrDownstreamUrl, ccrDownstreamUser, ccrDownstreamPassword)
+    }
+
+    Connection getDownstreamConnectionByDbName(String dbName) {
+        log.info("get downstream connection, url: ${sanitizeJdbcUrlForLogging(ccrDownstreamUrl)}, "
+                + "db: ${dbName}, user: ${ccrDownstreamUser}, passwd: ***")
+        String dbUrl = buildUrlWithDb(ccrDownstreamUrl, dbName)
+        tryCreateDownstreamDbIfNotExist(dbName)
+        log.info("connect to ${sanitizeJdbcUrlForLogging(dbUrl)}".toString())
+        return DriverManager.getConnection(dbUrl, ccrDownstreamUser, ccrDownstreamPassword)
     }
 
     String getDbNameByFile(File suiteFile) {
@@ -581,36 +1305,95 @@ class Config {
         }
     }
 
-    public void buildUrlWithDefaultDb() {
-        this.jdbcUrl = buildUrlWithDb(jdbcUrl, defaultDb)
-        log.info("Reset jdbcUrl to ${jdbcUrl}".toString())
+    String getCatalogJdbcUrl() {
+        // The regression client needs LOCAL INFILE for LOAD DATA. Catalog fixtures do not.
+        int queryStart = jdbcUrl.indexOf('?') + 1
+        if (queryStart == 0) {
+            return jdbcUrl
+        }
+        int fragmentStart = jdbcUrl.indexOf('#', queryStart)
+        int queryEnd = fragmentStart < 0 ? jdbcUrl.length() : fragmentStart
+        String options = jdbcUrl.substring(queryStart, queryEnd)
+        return jdbcUrl.substring(0, queryStart) +
+                options.replaceAll(/(?i)((?:^|&)allowLoadLocalInfile=)[^&]*/, '$1false') + jdbcUrl.substring(queryEnd)
+    }
+
+    public static String buildUrlWithDbImpl(String jdbcUrl, String dbName) {
+        if (!dbName?.trim()) {
+            return jdbcUrl
+        }
+
+        int authorityStart = jdbcUrl.indexOf("://") + 3
+        int queryStart = jdbcUrl.indexOf("?", authorityStart)
+        int pathStart = jdbcUrl.indexOf("/", authorityStart)
+        if (pathStart >= 0 && (queryStart < 0 || pathStart < queryStart)) {
+            return jdbcUrl.substring(0, pathStart + 1) + dbName +
+                    (queryStart >= 0 ? jdbcUrl.substring(queryStart) : "")
+        }
+        if (queryStart >= 0) {
+            return jdbcUrl.substring(0, queryStart) + "/" + dbName + jdbcUrl.substring(queryStart)
+        }
+        return jdbcUrl + "/" + dbName
     }
 
     public static String buildUrlWithDb(String jdbcUrl, String dbName) {
-        String urlWithDb = jdbcUrl
-        String urlWithoutSchema = jdbcUrl.substring(jdbcUrl.indexOf("://") + 3)
-        if (urlWithoutSchema.indexOf("/") >= 0) {
-            if (jdbcUrl.contains("?")) {
-                // e.g: jdbc:mysql://locahost:8080/?a=b
-                urlWithDb = jdbcUrl.substring(0, jdbcUrl.lastIndexOf("?"))
-                urlWithDb = urlWithDb.substring(0, urlWithDb.lastIndexOf("/"))
-                urlWithDb += ("/" + dbName) + jdbcUrl.substring(jdbcUrl.lastIndexOf("?"))
-            } else {
-                // e.g: jdbc:mysql://locahost:8080/
-                urlWithDb += dbName
-            }
-        } else {
-            // e.g: jdbc:mysql://locahost:8080
-            urlWithDb += ("/" + dbName)
-        }
+        String urlWithDb = buildUrlWithDbImpl(jdbcUrl, dbName);
         urlWithDb = addSslUrl(urlWithDb);
         urlWithDb = addTimeoutUrl(urlWithDb);
 
         return urlWithDb
     }
 
+    public static String buildUrlWithDb (String jdbcUrl, String dbName, String keyStorePath, String keyStorePassword, String trustStorePath, String trustStorePassword) {
+        String urlWithDb = buildUrlWithDbImpl(jdbcUrl, dbName);
+        urlWithDb = buildTlsJdbcUrl(urlWithDb, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword);
+        return urlWithDb
+    }
+
+    public static String buildUrlWithDb(String host, int queryPort, String dbName) {
+        def url = String.format(
+            "jdbc:mysql://%s:%s/?useLocalSessionState=true&allowLoadLocalInfile=false",
+            host, queryPort)
+        url = buildUrlWithDb(url, dbName)
+        return url
+    }
+
+    public static String buildUrlWithDb(String host, int queryPort, String dbName,
+                                        String keyStorePath, String keyStorePassword,
+                                        String trustStorePath, String trustStorePassword) {
+        def url = String.format(
+            "jdbc:mysql://%s:%s/?useLocalSessionState=true&allowLoadLocalInfile=false",
+            host, queryPort)
+        url = buildUrlWithDb(url, dbName, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword)
+        return url
+    }
+
+    public static String buildTlsJdbcUrl(String jdbcUrl, String keyStorePath, String keyStorePassword,
+                                         String trustStorePath, String trustStorePassword) {
+        String tlsUrl = addTlsUrl(jdbcUrl, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword)
+        return addTimeoutUrl(tlsUrl)
+    }
+
+    public static String sanitizeJdbcUrlForLogging(String jdbcUrl) {
+        if (jdbcUrl == null) {
+            return null
+        }
+        // Connector/J accepts passwords inside parenthesized host properties. Omit the
+        // whole host list because quoted values can themselves contain parentheses.
+        def hostProperties = jdbcUrl =~ /(?i)^(jdbc:[a-z0-9:+.-]+:\/\/)[^\/?#]*\(/
+        if (hostProperties.find()) {
+            return hostProperties.group(1) + "***"
+        }
+        String sanitized = jdbcUrl.replaceFirst("(?i)^(jdbc:[^:]+://)[^/@?#]+@", '$1***@')
+        return sanitized.replaceAll(
+                "(?i)([?&][^=&]*(?:password|passwd|secret|token)[^=&]*=)[^&#]*", '$1***')
+    }
+
     private static String addSslUrl(String url) {
-        if (url.contains("TLS")) {
+        // A configured TLS URL already has its own verification policy and key stores.
+        // Appending the optional-SSL defaults would override requireSSL and certificate verification.
+        if (url.contains("useSSL=") || url.contains("sslMode=") ||
+                url.contains("clientCertificateKeyStoreUrl=") || url.contains("trustCertificateKeyStoreUrl=")) {
             return url
         }
         // ssl-mode = PREFERRED
@@ -631,6 +1414,36 @@ class Config {
         }
     }
 
+    private static String addTlsUrl(String url, String keyStorePath, String keyStorePassword, String trustStorePath, String trustStorePassword) {
+        int queryStart = url.indexOf('?')
+        String baseUrl = queryStart >= 0 ? url.substring(0, queryStart) : url
+        List<String> options = new ArrayList<>()
+        Set<String> tlsOptions = new HashSet<>(Arrays.asList(
+                "sslMode", "useSSL", "requireSSL", "verifyServerCertificate",
+                "clientCertificateKeyStoreUrl", "clientCertificateKeyStorePassword",
+                "trustCertificateKeyStoreUrl", "trustCertificateKeyStorePassword"))
+        if (queryStart >= 0) {
+            for (String option : url.substring(queryStart + 1).split('&')) {
+                if (option.isEmpty()) {
+                    continue
+                }
+                int equals = option.indexOf('=')
+                String name = equals >= 0 ? option.substring(0, equals) : option
+                if (!tlsOptions.contains(name)) {
+                    options.add(option)
+                }
+            }
+        }
+        options.add("useSSL=true")
+        options.add("requireSSL=true")
+        options.add("verifyServerCertificate=true")
+        options.add("clientCertificateKeyStoreUrl=file:" + keyStorePath)
+        options.add("clientCertificateKeyStorePassword=" + keyStorePassword)
+        options.add("trustCertificateKeyStoreUrl=file:" + trustStorePath)
+        options.add("trustCertificateKeyStorePassword=" + trustStorePassword)
+        return baseUrl + "?" + String.join("&", options)
+    }
+
     private static String addTimeoutUrl(String url) {
         if (url.contains("connectTimeout=") || url.contains("socketTimeout="))
         {
@@ -639,7 +1452,7 @@ class Config {
 
         Integer connectTimeout = 5000
         Integer socketTimeout = 1000 * 60 * 30
-        String s = String.format("connectTimeout=%d&socketTimeout=%d", connectTimeout, socketTimeout)
+        String s = String.format("connectTimeout=%d&socketTimeout=%d&tcpKeepAlive=true", connectTimeout, socketTimeout)
         if (url.charAt(url.length() - 1) == '?') {
             return url + s
             // e.g: jdbc:mysql://locahost:8080/dbname?a=b

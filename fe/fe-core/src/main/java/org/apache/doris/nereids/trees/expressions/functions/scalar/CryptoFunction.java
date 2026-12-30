@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.expressions.functions.scalar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
+import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.qe.ConnectContext;
 
@@ -27,10 +28,11 @@ import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
+import java.util.Locale;
 
 /** CryptoFunction */
 public abstract class CryptoFunction extends ScalarFunction
-        implements ExplicitlyCastableSignature, AlwaysNullable {
+        implements ExplicitlyCastableSignature, AlwaysNullable, PropagateNullLiteral {
 
     public CryptoFunction(String name, Expression... arguments) {
         super(name, arguments);
@@ -40,8 +42,18 @@ public abstract class CryptoFunction extends ScalarFunction
         super(name, arguments);
     }
 
+    /** constructor for withChildren and reuse signature */
+    protected CryptoFunction(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     @Override
-    public String toSql() {
+    public Expression withChildren(List<Expression> children) {
+        throw new UnsupportedOperationException("Please implement withChildren");
+    }
+
+    @Override
+    public String computeToSql() {
         List<String> args = Lists.newArrayList();
         for (int i = 0; i < arity(); i++) {
             if (i == 1) {
@@ -75,6 +87,6 @@ public abstract class CryptoFunction extends ScalarFunction
         if (StringUtils.isAllBlank(blockEncryptionMode)) {
             blockEncryptionMode = defaultMode;
         }
-        return new StringLiteral(blockEncryptionMode);
+        return new StringLiteral(blockEncryptionMode.toUpperCase(Locale.ROOT));
     }
 }

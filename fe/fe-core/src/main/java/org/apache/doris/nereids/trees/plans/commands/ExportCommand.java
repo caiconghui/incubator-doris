@@ -18,17 +18,17 @@
 package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.BrokerDesc;
-import org.apache.doris.analysis.LoadStmt;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.Separator;
+import org.apache.doris.analysis.StmtType;
 import org.apache.doris.analysis.StorageBackend;
-import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.BrokerMgr;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
@@ -37,6 +37,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.load.ExportJob;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -70,9 +71,11 @@ import java.util.stream.Collectors;
  *          [PROPERTIES("key"="value")]
  *          WITH BROKER 'broker_name' [( $broker_attrs)]
  */
-public class ExportCommand extends Command implements ForwardWithSync {
+public class ExportCommand extends Command implements NeedAuditEncryption, ForwardWithSync {
     public static final String PARALLELISM = "parallelism";
     public static final String LABEL = "label";
+    public static final String DATA_CONSISTENCY = "data_consistency";
+    public static final String COMPRESS_TYPE = "compress_type";
     private static final String DEFAULT_COLUMN_SEPARATOR = "\t";
     private static final String DEFAULT_LINE_DELIMITER = "\n";
     private static final String DEFAULT_PARALLELISM = "1";
@@ -81,13 +84,17 @@ public class ExportCommand extends Command implements ForwardWithSync {
     private static final ImmutableSet<String> PROPERTIES_SET = new ImmutableSet.Builder<String>()
             .add(LABEL)
             .add(PARALLELISM)
-            .add(LoadStmt.KEY_IN_PARAM_COLUMNS)
+            .add(DATA_CONSISTENCY)
+            .add(LoadCommand.KEY_IN_PARAM_COLUMNS)
             .add(OutFileClause.PROP_MAX_FILE_SIZE)
             .add(OutFileClause.PROP_DELETE_EXISTING_FILES)
             .add(PropertyAnalyzer.PROPERTIES_COLUMN_SEPARATOR)
             .add(PropertyAnalyzer.PROPERTIES_LINE_DELIMITER)
             .add(PropertyAnalyzer.PROPERTIES_TIMEOUT)
             .add("format")
+            .add(ParquetFileFormatProperties.ENABLE_INT96_TIMESTAMPS)
+            .add(OutFileClause.PROP_WITH_BOM)
+            .add(COMPRESS_TYPE)
             .build();
 
     private final List<String> nameParts;
@@ -111,43 +118,44 @@ public class ExportCommand extends Command implements ForwardWithSync {
                 Objects.requireNonNull(fileProperties, "fileProperties should not be null"),
                 String.CASE_INSENSITIVE_ORDER);
         this.expr = expr;
-        if (!brokerDesc.isPresent()) {
-            this.brokerDesc = Optional.of(new BrokerDesc("local", StorageBackend.StorageType.LOCAL, null));
-        } else {
-            this.brokerDesc = brokerDesc;
-        }
+        this.brokerDesc = brokerDesc;
     }
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         // get tblName
         List<String> qualifiedTableName = RelationUtil.getQualifierName(ctx, this.nameParts);
-        TableName tblName = new TableName(qualifiedTableName.get(0), qualifiedTableName.get(1),
+        TableNameInfo tableNameInfo = new TableNameInfo(qualifiedTableName.get(0), qualifiedTableName.get(1),
                 qualifiedTableName.get(2));
 
         // check auth
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, tblName.getDb(), tblName.getTbl(),
-                PrivPredicate.SELECT)) {
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(), tableNameInfo.getTbl(),
+                        PrivPredicate.SELECT)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "EXPORT",
                     ctx.getQualifiedUser(),
                     ctx.getRemoteIP(),
-                    tblName.getDb() + ": " + tblName.getTbl());
+                    tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
+        }
+
+        if (!brokerDesc.isPresent()) {
+            throw new AnalysisException("EXPORT requires a remote storage destination");
         }
 
         // check phases
-        checkAllParameters(ctx, tblName, fileProperties);
+        checkAllParameters(ctx, tableNameInfo, fileProperties);
 
-        ExportJob exportJob = generateExportJob(ctx, fileProperties, tblName);
+        ExportJob exportJob = generateExportJob(ctx, fileProperties, tableNameInfo);
         // register job
         ctx.getEnv().getExportMgr().addExportJobAndRegisterTask(exportJob);
     }
 
-    private void checkAllParameters(ConnectContext ctx, TableName tblName, Map<String, String> fileProperties)
+    private void checkAllParameters(ConnectContext ctx, TableNameInfo tableNameInfo, Map<String, String> fileProperties)
             throws UserException {
         checkPropertyKey(fileProperties);
-        checkPartitions(ctx, tblName);
+        checkPartitions(ctx, tableNameInfo);
         checkBrokerDesc(ctx);
-        checkFileProperties(ctx, fileProperties, tblName);
+        checkFileProperties(ctx, fileProperties, tableNameInfo);
     }
 
     // check property key
@@ -160,20 +168,25 @@ public class ExportCommand extends Command implements ForwardWithSync {
     }
 
     // check partitions specified by user are belonged to the table.
-    private void checkPartitions(ConnectContext ctx, TableName tblName) throws AnalysisException, UserException {
+    private void checkPartitions(ConnectContext ctx, TableNameInfo tableNameInfo)
+            throws AnalysisException, UserException {
         if (this.partitionsNames.isEmpty()) {
             return;
         }
 
-        CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalogOrAnalysisException(tblName.getCtl());
+        CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalogOrAnalysisException(tableNameInfo.getCtl());
         // As for external table, we do not support export PARTITION
         if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalog.getType())) {
-            throw new AnalysisException("Table[" + tblName.getTbl() + "] is EXTERNAL TABLE type, "
+            throw new AnalysisException("Table[" + tableNameInfo.getTbl() + "] is EXTERNAL TABLE type, "
                     + "do not support export PARTITION.");
         }
 
-        DatabaseIf db = catalog.getDbOrAnalysisException(tblName.getDb());
-        Table table = (Table) db.getTableOrAnalysisException(tblName.getTbl());
+        DatabaseIf db = catalog.getDbOrAnalysisException(tableNameInfo.getDb());
+        Table table = (Table) db.getTableOrAnalysisException(tableNameInfo.getTbl());
+        if (table.isTemporary()) {
+            throw new AnalysisException("Table[" + tableNameInfo.getTbl() + "] is "
+                    + "temporary table, do not support EXPORT.");
+        }
 
         if (this.partitionsNames.size() > Config.maximum_number_of_export_partitions) {
             throw new AnalysisException("The partitions number of this export job is larger than the maximum number"
@@ -188,10 +201,13 @@ public class ExportCommand extends Command implements ForwardWithSync {
                 case ODBC:
                 case JDBC:
                 case OLAP:
+                    if (table.isTemporary()) {
+                        throw new AnalysisException("Do not support exporting temporary partitions");
+                    }
                     break;
                 case VIEW: // We support export view, so we do not need to check partition here.
                     if (this.partitionsNames.size() > 0) {
-                        throw new AnalysisException("Table[" + tblName.getTbl() + "] is VIEW type, "
+                        throw new AnalysisException("Table[" + tableNameInfo.getTbl() + "] is " + tblType + " type, "
                                 + "do not support export PARTITION.");
                     }
                     return;
@@ -199,18 +215,18 @@ public class ExportCommand extends Command implements ForwardWithSync {
                 case SCHEMA:
                 case INLINE_VIEW:
                 default:
-                    throw new AnalysisException("Table[" + tblName.getTbl() + "] is "
+                    throw new AnalysisException("Table[" + tableNameInfo.getTbl() + "] is "
                             + tblType + " type, do not support EXPORT.");
             }
             // check table
-            if (!table.isPartitioned()) {
-                throw new AnalysisException("Table[" + tblName.getTbl() + "] is not partitioned.");
+            if (!table.isPartitionedTable()) {
+                throw new AnalysisException("Table[" + tableNameInfo.getTbl() + "] is not partitioned.");
             }
             for (String partitionName : this.partitionsNames) {
                 Partition partition = table.getPartition(partitionName);
                 if (partition == null) {
                     throw new AnalysisException("Partition [" + partitionName + "] does not exist "
-                            + "in Table[" + tblName.getTbl() + "]");
+                            + "in Table[" + tableNameInfo.getTbl() + "]");
                 }
             }
         } finally {
@@ -220,7 +236,7 @@ public class ExportCommand extends Command implements ForwardWithSync {
 
     private void checkBrokerDesc(ConnectContext ctx) throws UserException {
         // check path is valid
-        StorageBackend.checkPath(this.path, this.brokerDesc.get().getStorageType());
+        StorageBackend.checkPath(this.path, this.brokerDesc.get().getStorageType(), null);
 
         if (brokerDesc.get().getStorageType() == StorageBackend.StorageType.BROKER) {
             BrokerMgr brokerMgr = ctx.getEnv().getBrokerMgr();
@@ -233,25 +249,34 @@ public class ExportCommand extends Command implements ForwardWithSync {
         }
     }
 
-    private ExportJob generateExportJob(ConnectContext ctx, Map<String, String> fileProperties, TableName tblName)
+    private ExportJob generateExportJob(ConnectContext ctx, Map<String, String> fileProperties,
+                                            TableNameInfo tableNameInfo)
             throws UserException {
-        ExportJob exportJob = new ExportJob();
+        ExportJob exportJob = new ExportJob(Env.getCurrentEnv().getNextId());
         // set export job and check catalog/db/table
-        CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalogOrAnalysisException(tblName.getCtl());
-        DatabaseIf db = catalog.getDbOrAnalysisException(tblName.getDb());
-        TableIf table = db.getTableOrAnalysisException(tblName.getTbl());
+        CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalogOrAnalysisException(tableNameInfo.getCtl());
+        DatabaseIf db = catalog.getDbOrAnalysisException(tableNameInfo.getDb());
+        TableIf table = db.getTableOrAnalysisException(tableNameInfo.getTbl());
+        if (table.isTemporary()) {
+            throw new AnalysisException("Table[" + tableNameInfo.getTbl() + "] is "
+                    + "temporary table, do not support export.");
+        }
 
         exportJob.setDbId(db.getId());
-        exportJob.setTableName(tblName);
+        exportJob.setTableName(tableNameInfo);
         exportJob.setExportTable(table);
         exportJob.setTableId(table.getId());
-
         // set partitions
         exportJob.setPartitionNames(this.partitionsNames);
         // set where expression
         exportJob.setWhereExpression(this.expr);
+        exportJob.setWhereStr(this.expr.isPresent() ? this.expr.get().toSql() : "");
         // set path
-        exportJob.setExportPath(this.path);
+        try {
+            exportJob.setExportPath(this.brokerDesc.get().getFileLocationForExport(this.path));
+        } catch (RuntimeException e) {
+            throw new AnalysisException("Invalid export path: " + this.path + ", " + e.getMessage(), e);
+        }
 
         // set column separator
         String columnSeparator = Separator.convertSeparator(fileProperties.getOrDefault(
@@ -264,8 +289,17 @@ public class ExportCommand extends Command implements ForwardWithSync {
         exportJob.setLineDelimiter(lineDelimiter);
 
         // set format
-        exportJob.setFormat(fileProperties.getOrDefault(LoadStmt.KEY_IN_PARAM_FORMAT_TYPE, "csv")
+        exportJob.setFormat(fileProperties.getOrDefault(LoadCommand.KEY_IN_PARAM_FORMAT_TYPE, "csv")
                 .toLowerCase());
+
+        String enableInt96Timestamps = fileProperties.get(ParquetFileFormatProperties.ENABLE_INT96_TIMESTAMPS);
+        if (enableInt96Timestamps != null) {
+            ParquetFileFormatProperties.parseEnableInt96Timestamps(enableInt96Timestamps);
+        }
+        exportJob.setEnableInt96Timestamps(enableInt96Timestamps);
+
+        // set withBom
+        exportJob.setWithBom(fileProperties.getOrDefault(OutFileClause.PROP_WITH_BOM, "false"));
 
         // set parallelism
         int parallelism;
@@ -283,14 +317,11 @@ public class ExportCommand extends Command implements ForwardWithSync {
 
         // set max_file_size
         exportJob.setMaxFileSize(fileProperties.getOrDefault(OutFileClause.PROP_MAX_FILE_SIZE, ""));
-        // set delete_existing_files
-        exportJob.setDeleteExistingFiles(fileProperties.getOrDefault(
-                OutFileClause.PROP_DELETE_EXISTING_FILES, ""));
 
         // null means not specified
         // "" means user specified zero columns
         // if fileProperties contains KEY_IN_PARAM_COLUMNS, the columns have been checked in check phases
-        String columns = fileProperties.getOrDefault(LoadStmt.KEY_IN_PARAM_COLUMNS, null);
+        String columns = fileProperties.getOrDefault(LoadCommand.KEY_IN_PARAM_COLUMNS, null);
         exportJob.setColumns(columns);
         if (columns != null) {
             Splitter split = Splitter.on(',').trimResults().omitEmptyStrings();
@@ -300,9 +331,32 @@ public class ExportCommand extends Command implements ForwardWithSync {
         // set broker desc
         exportJob.setBrokerDesc(this.brokerDesc.get());
 
+        // set delete_existing_files
+        exportJob.setDeleteExistingFiles(fileProperties.getOrDefault(
+                OutFileClause.PROP_DELETE_EXISTING_FILES, ""));
+
+        if (!Config.enable_delete_existing_files && exportJob.getDeleteExistingFiles().equalsIgnoreCase("true")) {
+            throw new AnalysisException(("Deleting existing files is not allowed."
+                    + " To enable this feature, you need to add `enable_delete_existing_files=true`"
+                    + " in fe.conf"));
+        }
+
         // set sessions
         exportJob.setQualifiedUser(ctx.getQualifiedUser());
         exportJob.setUserIdentity(ctx.getCurrentUserIdentity());
+
+        // set data consistency
+        if (fileProperties.containsKey(DATA_CONSISTENCY)) {
+            String dataConsistencyStr = fileProperties.get(DATA_CONSISTENCY);
+            if (ExportJob.CONSISTENT_NONE.equalsIgnoreCase(dataConsistencyStr)) {
+                exportJob.setDataConsistency(ExportJob.CONSISTENT_NONE);
+            } else if (ExportJob.CONSISTENT_PARTITION.equalsIgnoreCase(dataConsistencyStr)) {
+                exportJob.setDataConsistency(ExportJob.CONSISTENT_PARTITION);
+            } else {
+                throw new AnalysisException("The value of data_consistency is invalid, please use `"
+                        + ExportJob.CONSISTENT_PARTITION + "`/`" + ExportJob.CONSISTENT_NONE + "`");
+            }
+        }
 
         // Must copy session variable, because session variable may be changed during export job running.
         SessionVariable clonedSessionVariable = VariableMgr.cloneSessionVariable(Optional.ofNullable(
@@ -318,48 +372,23 @@ public class ExportCommand extends Command implements ForwardWithSync {
         } catch (NumberFormatException e) {
             throw new UserException("The value of timeout is invalid!");
         }
-
         exportJob.setTimeoutSecond(timeoutSecond);
+
+        // set compress_type
+        if (fileProperties.containsKey(COMPRESS_TYPE)) {
+            exportJob.setCompressType(fileProperties.get(COMPRESS_TYPE));
+        }
 
         // exportJob generate outfile sql
         exportJob.generateOutfileLogicalPlans(RelationUtil.getQualifierName(ctx, this.nameParts));
         return exportJob;
     }
 
-    private void checkFileProperties(ConnectContext ctx, Map<String, String> fileProperties, TableName tblName)
+    private void checkFileProperties(ConnectContext ctx, Map<String, String> fileProperties, TableNameInfo tblName)
             throws UserException {
-        // check user specified columns
-        if (fileProperties.containsKey(LoadStmt.KEY_IN_PARAM_COLUMNS)) {
-            checkColumns(ctx, fileProperties.get(LoadStmt.KEY_IN_PARAM_COLUMNS), tblName);
-        }
-
         // check user specified label
         if (fileProperties.containsKey(LABEL)) {
             FeNameFormat.checkLabel(fileProperties.get(LABEL));
-        }
-    }
-
-    private void checkColumns(ConnectContext ctx, String columns, TableName tblName)
-            throws AnalysisException, UserException {
-        if (columns.isEmpty()) {
-            throw new AnalysisException("columns can not be empty");
-        }
-
-        CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalogOrAnalysisException(tblName.getCtl());
-        DatabaseIf db = catalog.getDbOrAnalysisException(tblName.getDb());
-        TableIf table = db.getTableOrAnalysisException(tblName.getTbl());
-
-        // As for external table
-        // their base schemas are equals to full schemas
-        List<String> tableColumns = table.getBaseSchema().stream().map(column -> column.getName())
-                .collect(Collectors.toList());
-        Splitter split = Splitter.on(',').trimResults().omitEmptyStrings();
-
-        List<String> columnsSpecified = split.splitToList(columns.toLowerCase());
-        for (String columnName : columnsSpecified) {
-            if (!tableColumns.contains(columnName)) {
-                throw new AnalysisException("unknown column [" + columnName + "] in table [" + tblName.getTbl() + "]");
-            }
         }
     }
 
@@ -371,8 +400,34 @@ public class ExportCommand extends Command implements ForwardWithSync {
         return this.nameParts;
     }
 
+    public Optional<Expression> getExpr() {
+        return expr;
+    }
+
     @Override
     public <R, C> R accept(PlanVisitor<R, C> visitor, C context) {
         return visitor.visitExportCommand(this, context);
+    }
+
+    @Override
+    public StmtType stmtType() {
+        return StmtType.EXPORT;
+    }
+
+    @Override
+    public boolean needAuditEncryption() {
+        return true;
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder("EXPORT TABLE ");
+        sb.append(nameParts.stream().collect(Collectors.joining(".")));
+        if (expr.isPresent()) {
+            sb.append(" WHERE ")
+                    .append(expr.get().toDigest());
+        }
+        sb.append(" TO ?");
+        return sb.toString();
     }
 }

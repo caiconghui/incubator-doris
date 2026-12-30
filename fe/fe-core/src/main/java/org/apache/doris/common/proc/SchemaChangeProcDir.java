@@ -22,6 +22,7 @@ import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.alter.SchemaChangeJobV2;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.DateLiteral;
+import org.apache.doris.analysis.DateLiteralUtils;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.LimitElement;
 import org.apache.doris.analysis.StringLiteral;
@@ -30,6 +31,22 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.OrderByPair;
+import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.LessThanEqual;
+import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
+import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.coercion.DateLikeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
@@ -42,6 +59,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 public class SchemaChangeProcDir implements ProcDirInterface {
     public static final ImmutableList<String> TITLE_NAMES = new ImmutableList.Builder<String>()
@@ -83,12 +102,13 @@ public class SchemaChangeProcDir implements ProcDirInterface {
                     type = Type.DATETIMEV2;
                     break;
                 case DATETIMEV2:
+                case TIMESTAMPTZ:
                     type = subExpr.getChild(1).getType();
                     break;
                 default:
                     throw new AnalysisException("Invalid date type: " + subExpr.getChild(1).getType());
             }
-            Long leftVal = (new DateLiteral((String) element, type)).getLongValue();
+            Long leftVal = (DateLiteralUtils.createDateLiteral((String) element, type)).getLongValue();
             Long rightVal = ((DateLiteral) subExpr.getChild(1)).getLongValue();
             switch (binaryPredicate.getOp()) {
                 case EQ:
@@ -109,6 +129,154 @@ public class SchemaChangeProcDir implements ProcDirInterface {
             }
         }
         return true;
+    }
+
+    boolean filterResultExpression(String columnName, Comparable element,
+                                       HashMap<String, Expression> filter) throws AnalysisException {
+        if (filter == null) {
+            return true;
+        }
+        Expression subExpr = filter.get(columnName.toLowerCase());
+        if (subExpr == null) {
+            return true;
+        }
+
+        return evaluateFilterExpression(subExpr, element);
+    }
+
+    private boolean evaluateFilterExpression(Expression expr, Comparable element) throws AnalysisException {
+        if (expr instanceof And) {
+            for (Expression child : expr.children()) {
+                if (!evaluateFilterExpression(child, element)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (expr instanceof ComparisonPredicate) {
+            return filterSubExpression(expr, element);
+        }
+
+        if (expr instanceof Not) {
+            Expression childExpr = expr.child(0);
+            if (childExpr instanceof EqualTo) {
+                return !filterSubExpression(childExpr, element);
+            }
+        }
+
+        return false;
+    }
+
+    boolean filterSubExpression(Expression expr, Comparable element) throws AnalysisException {
+        // BinaryPredicate binaryPredicate = (BinaryPredicate) subExpr;
+        if (expr instanceof EqualTo && expr.child(1) instanceof StringLikeLiteral) {
+            return ((StringLikeLiteral) expr.child(1)).getValue().equals(element);
+        }
+
+        long leftVal;
+        long rightVal;
+        if (expr.child(1) instanceof org.apache.doris.nereids.trees.expressions.literal.DateLiteral) {
+            DateLikeType dateLikeType;
+            if (expr.child(1) instanceof DateV2Literal) {
+                leftVal = (new org.apache.doris.nereids.trees.expressions.literal.DateV2Literal(
+                        (String) element)).getValue();
+            } else if (expr.child(1) instanceof DateTimeLiteral) {
+                leftVal = (new org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral(
+                        (String) element)).getValue();
+            } else if (expr.child(1) instanceof DateTimeV2Literal) {
+                dateLikeType = DateTimeV2Type.MAX;
+                leftVal = (new org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal(
+                        (DateTimeV2Type) dateLikeType, (String) element)).getValue();
+            } else {
+                throw new AnalysisException("Invalid date type: " + expr.child(1).getDataType());
+            }
+            rightVal = ((org.apache.doris.nereids.trees.expressions.literal.DateLiteral) expr.child(1)).getValue();
+            if (expr instanceof EqualTo) {
+                return leftVal == rightVal;
+            } else if (expr instanceof NullSafeEqual) {
+                return leftVal == rightVal;
+            } else if (expr instanceof GreaterThan) {
+                return leftVal > rightVal;
+            } else if (expr instanceof GreaterThanEqual) {
+                return leftVal >= rightVal;
+            } else if (expr instanceof LessThan) {
+                return leftVal < rightVal;
+            } else if (expr instanceof LessThanEqual) {
+                return leftVal <= rightVal;
+            } else {
+                Preconditions.checkState(false, "No defined binary operator.");
+            }
+        }
+        return true;
+    }
+
+    public ProcResult fetchResultByFilterExpression(HashMap<String, Expression> filter,
+                                                    ArrayList<OrderByPair> orderByPairs,
+                                                    LimitElement limitElement) throws AnalysisException {
+        Preconditions.checkNotNull(db);
+        Preconditions.checkNotNull(schemaChangeHandler);
+
+        List<List<Comparable>> schemaChangeJobInfos = schemaChangeHandler.getAlterJobInfosByDb(db);
+
+        //where
+        List<List<Comparable>> jobInfos;
+        if (filter == null || filter.size() == 0) {
+            jobInfos = schemaChangeJobInfos;
+        } else {
+            jobInfos = Lists.newArrayList();
+
+            // if filter's keys do not contain any title, we should do nothing
+            Set<String> lowercaseKeys = filter.keySet().stream()
+                    .map(String::toLowerCase)
+                    .collect(Collectors.toSet());
+            boolean containsAnyTitle = TITLE_NAMES.stream()
+                    .map(String::toLowerCase)
+                    .anyMatch(lowercaseKeys::contains);
+            if (containsAnyTitle) {
+                for (List<Comparable> infoStr : schemaChangeJobInfos) {
+                    if (infoStr.size() != TITLE_NAMES.size()) {
+                        LOG.warn("SchemaChangeJobInfos.size() " + schemaChangeJobInfos.size()
+                                + " not equal TITLE_NAMES.size() " + TITLE_NAMES.size());
+                        continue;
+                    }
+                    boolean isNeed = true;
+                    for (int i = 0; i < infoStr.size(); i++) {
+                        isNeed = filterResultExpression(TITLE_NAMES.get(i), infoStr.get(i), filter);
+                        if (!isNeed) {
+                            break;
+                        }
+                    }
+                    if (isNeed) {
+                        jobInfos.add(infoStr);
+                    }
+                }
+            }
+        }
+
+        // order by
+        if (orderByPairs != null) {
+            ListComparator<List<Comparable>> comparator = null;
+            OrderByPair[] orderByPairArr = new OrderByPair[orderByPairs.size()];
+            comparator = new ListComparator<List<Comparable>>(orderByPairs.toArray(orderByPairArr));
+            Collections.sort(jobInfos, comparator);
+        }
+
+        //limit
+        if (limitElement != null && limitElement.hasLimit()) {
+            jobInfos = limitElement.applyTo(jobInfos);
+        }
+
+        BaseProcResult result = new BaseProcResult();
+        result.setNames(TITLE_NAMES);
+        for (List<Comparable> jobInfo : jobInfos) {
+            List<String> oneResult = new ArrayList<String>(jobInfos.size());
+            for (Comparable column : jobInfo) {
+                oneResult.add(column.toString());
+            }
+            result.addRow(oneResult);
+        }
+        return result;
     }
 
     public ProcResult fetchResultByFilter(HashMap<String, Expr> filter, ArrayList<OrderByPair> orderByPairs,
@@ -153,12 +321,7 @@ public class SchemaChangeProcDir implements ProcDirInterface {
 
         //limit
         if (limitElement != null && limitElement.hasLimit()) {
-            int beginIndex = (int) limitElement.getOffset();
-            int endIndex = (int) (beginIndex + limitElement.getLimit());
-            if (endIndex > jobInfos.size()) {
-                endIndex = jobInfos.size();
-            }
-            jobInfos = jobInfos.subList(beginIndex, endIndex);
+            jobInfos = limitElement.applyTo(jobInfos);
         }
 
         BaseProcResult result = new BaseProcResult();

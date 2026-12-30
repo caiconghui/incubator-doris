@@ -17,16 +17,26 @@
 
 package org.apache.doris.nereids.rules.expression;
 
+import org.apache.doris.nereids.rules.expression.rules.AddMinMax;
 import org.apache.doris.nereids.rules.expression.rules.ArrayContainToArrayOverlap;
+import org.apache.doris.nereids.rules.expression.rules.BetweenToEqual;
+import org.apache.doris.nereids.rules.expression.rules.CaseWhenToCompoundPredicate;
 import org.apache.doris.nereids.rules.expression.rules.CaseWhenToIf;
+import org.apache.doris.nereids.rules.expression.rules.CondReplaceNullWithFalse;
+import org.apache.doris.nereids.rules.expression.rules.DateFunctionRewrite;
 import org.apache.doris.nereids.rules.expression.rules.DistinctPredicatesRule;
 import org.apache.doris.nereids.rules.expression.rules.ExtractCommonFactorRule;
-import org.apache.doris.nereids.rules.expression.rules.OrToIn;
+import org.apache.doris.nereids.rules.expression.rules.LikeToEqualRewrite;
+import org.apache.doris.nereids.rules.expression.rules.NestedCaseWhenCondToLiteral;
+import org.apache.doris.nereids.rules.expression.rules.NullSafeEqualToEqual;
+import org.apache.doris.nereids.rules.expression.rules.PushIntoCaseWhenBranch;
 import org.apache.doris.nereids.rules.expression.rules.SimplifyComparisonPredicate;
-import org.apache.doris.nereids.rules.expression.rules.SimplifyDecimalV3Comparison;
+import org.apache.doris.nereids.rules.expression.rules.SimplifyConflictCompound;
 import org.apache.doris.nereids.rules.expression.rules.SimplifyInPredicate;
 import org.apache.doris.nereids.rules.expression.rules.SimplifyRange;
-import org.apache.doris.nereids.rules.expression.rules.TopnToMax;
+import org.apache.doris.nereids.rules.expression.rules.SimplifySelfComparison;
+import org.apache.doris.nereids.rules.expression.rules.SimplifyTimeFieldFromUnixtime;
+import org.apache.doris.nereids.rules.expression.rules.StringEmptyToLengthRule;
 
 import com.google.common.collect.ImmutableList;
 
@@ -36,18 +46,48 @@ import java.util.List;
  * optimize expression of plan rule set.
  */
 public class ExpressionOptimization extends ExpressionRewrite {
-    public static final List<ExpressionRewriteRule> OPTIMIZE_REWRITE_RULES = ImmutableList.of(
-            ExtractCommonFactorRule.INSTANCE,
-            DistinctPredicatesRule.INSTANCE,
-            SimplifyComparisonPredicate.INSTANCE,
-            SimplifyInPredicate.INSTANCE,
-            SimplifyDecimalV3Comparison.INSTANCE,
-            SimplifyRange.INSTANCE,
-            OrToIn.INSTANCE,
-            ArrayContainToArrayOverlap.INSTANCE,
-            CaseWhenToIf.INSTANCE,
-            TopnToMax.INSTANCE
+    public static final List<ExpressionRewriteRule<ExpressionRewriteContext>> OPTIMIZE_REWRITE_RULES = ImmutableList.of(
+            bottomUp(
+                    SimplifyInPredicate.INSTANCE,
+
+                    // comparison predicates
+                    SimplifyComparisonPredicate.INSTANCE,
+                    SimplifySelfComparison.INSTANCE,
+
+                    // compound predicates
+                    SimplifyRange.INSTANCE,
+                    SimplifyConflictCompound.INSTANCE,
+                    SimplifyTimeFieldFromUnixtime.INSTANCE,
+                    DistinctPredicatesRule.INSTANCE,
+                    ExtractCommonFactorRule.INSTANCE,
+
+                    DateFunctionRewrite.INSTANCE,
+                    ArrayContainToArrayOverlap.INSTANCE,
+                    CondReplaceNullWithFalse.INSTANCE,
+                    NestedCaseWhenCondToLiteral.INSTANCE,
+                    CaseWhenToIf.INSTANCE,
+                    CaseWhenToCompoundPredicate.INSTANCE,
+                    PushIntoCaseWhenBranch.INSTANCE,
+                    NullSafeEqualToEqual.INSTANCE,
+                    LikeToEqualRewrite.INSTANCE,
+                    BetweenToEqual.INSTANCE,
+                    StringEmptyToLengthRule.INSTANCE
+            )
     );
+
+    /**
+     * don't use it with PushDownFilterThroughJoin, it may cause dead loop:
+     *   LogicalFilter(origin expr)
+     *      => LogicalFilter((origin expr) and (add min max range))
+     *      => LogicalFilter((origin expr)) // use PushDownFilterThroughJoin
+     *      => ...
+     */
+    public static final List<ExpressionRewriteRule<ExpressionRewriteContext>> ADD_RANGE = ImmutableList.of(
+            bottomUp(
+                    AddMinMax.INSTANCE
+            )
+    );
+
     private static final ExpressionRuleExecutor EXECUTOR = new ExpressionRuleExecutor(OPTIMIZE_REWRITE_RULES);
 
     public ExpressionOptimization() {

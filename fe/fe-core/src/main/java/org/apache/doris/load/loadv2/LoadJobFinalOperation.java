@@ -17,29 +17,33 @@
 
 package org.apache.doris.load.loadv2;
 
-import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.load.EtlStatus;
 import org.apache.doris.load.FailMsg;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TxnCommitAttachment;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
+import com.google.gson.annotations.SerializedName;
 
 /**
  * This object will be created when job finished or cancelled.
  * It is used to edit the job final state.
  */
 public class LoadJobFinalOperation extends TxnCommitAttachment implements Writable {
+    @SerializedName(value = "id")
     private long id;
+    @SerializedName(value = "ls")
     private EtlStatus loadingStatus = new EtlStatus();
+    @SerializedName(value = "pro")
     private int progress;
+    @SerializedName(value = "lst")
     private long loadStartTimestamp;
+    @SerializedName(value = "ft")
     private long finishTimestamp;
+    @SerializedName(value = "js")
     private JobState jobState;
     // optional
+    @SerializedName(value = "fm")
     private FailMsg failMsg;
 
     public LoadJobFinalOperation() {
@@ -84,37 +88,6 @@ public class LoadJobFinalOperation extends TxnCommitAttachment implements Writab
 
     public FailMsg getFailMsg() {
         return failMsg;
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-        out.writeLong(id);
-        loadingStatus.write(out);
-        out.writeInt(progress);
-        out.writeLong(loadStartTimestamp);
-        out.writeLong(finishTimestamp);
-        Text.writeString(out, jobState.name());
-        if (failMsg == null) {
-            out.writeBoolean(false);
-        } else {
-            out.writeBoolean(true);
-            failMsg.write(out);
-        }
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        id = in.readLong();
-        loadingStatus.readFields(in);
-        progress = in.readInt();
-        loadStartTimestamp = in.readLong();
-        finishTimestamp = in.readLong();
-        jobState = JobState.valueOf(Text.readString(in));
-        if (in.readBoolean()) {
-            failMsg = new FailMsg();
-            failMsg.readFields(in);
-        }
     }
 
     @Override

@@ -17,19 +17,35 @@
 
 package org.apache.doris.nereids.trees.plans.visitor;
 
-import org.apache.doris.nereids.analyzer.UnboundOlapTableSink;
+import org.apache.doris.nereids.analyzer.UnboundBlackholeSink;
+import org.apache.doris.nereids.analyzer.UnboundConnectorTableSink;
+import org.apache.doris.nereids.analyzer.UnboundDictionarySink;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.analyzer.UnboundTVFTableSink;
+import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalDeferMaterializeResultSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalBlackholeSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalConnectorTableSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalDictionarySink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalDeferMaterializeResultSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTVFTableSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTableSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalBlackholeSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalConnectorTableSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDictionarySink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalResultSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFTableSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTableSink;
 
 /**
  * sink visitor
@@ -48,12 +64,28 @@ public interface SinkVisitor<R, C> {
     // unbound
     // *******************************
 
-    default R visitUnboundOlapTableSink(UnboundOlapTableSink<? extends Plan> unboundOlapTableSink, C context) {
-        return visitLogicalSink(unboundOlapTableSink, context);
+    default R visitUnboundTableSink(UnboundTableSink<? extends Plan> unboundTableSink, C context) {
+        return visitLogicalSink(unboundTableSink, context);
+    }
+
+    default R visitUnboundConnectorTableSink(UnboundConnectorTableSink<? extends Plan> unboundTableSink, C context) {
+        return visitLogicalSink(unboundTableSink, context);
     }
 
     default R visitUnboundResultSink(UnboundResultSink<? extends Plan> unboundResultSink, C context) {
         return visitLogicalSink(unboundResultSink, context);
+    }
+
+    default R visitUnboundDictionarySink(UnboundDictionarySink<? extends Plan> unboundDictionarySink, C context) {
+        return visitLogicalSink(unboundDictionarySink, context);
+    }
+
+    default R visitUnboundBlackholeSink(UnboundBlackholeSink<? extends Plan> unboundBlackholeSink, C context) {
+        return visitLogicalSink(unboundBlackholeSink, context);
+    }
+
+    default R visitUnboundTVFTableSink(UnboundTVFTableSink<? extends Plan> unboundTVFTableSink, C context) {
+        return visitLogicalSink(unboundTVFTableSink, context);
     }
 
     // *******************************
@@ -64,37 +96,93 @@ public interface SinkVisitor<R, C> {
         return visitLogicalSink(fileSink, context);
     }
 
+    default R visitLogicalTableSink(LogicalTableSink<? extends Plan> logicalTableSink, C context) {
+        return visitLogicalSink(logicalTableSink, context);
+    }
+
     default R visitLogicalOlapTableSink(LogicalOlapTableSink<? extends Plan> olapTableSink, C context) {
-        return visitLogicalSink(olapTableSink, context);
+        return visitLogicalTableSink(olapTableSink, context);
+    }
+
+    default R visitLogicalExternalRowLevelDeleteSink(
+            LogicalExternalRowLevelDeleteSink<? extends Plan> deleteSink, C context) {
+        return visitLogicalTableSink(deleteSink, context);
+    }
+
+    default R visitLogicalExternalRowLevelMergeSink(
+            LogicalExternalRowLevelMergeSink<? extends Plan> mergeSink, C context) {
+        return visitLogicalTableSink(mergeSink, context);
+    }
+
+    default R visitLogicalConnectorTableSink(LogicalConnectorTableSink<? extends Plan> connectorTableSink,
+            C context) {
+        return visitLogicalTableSink(connectorTableSink, context);
     }
 
     default R visitLogicalResultSink(LogicalResultSink<? extends Plan> logicalResultSink, C context) {
         return visitLogicalSink(logicalResultSink, context);
     }
 
-    default R visitLogicalDeferMaterializeResultSink(
-            LogicalDeferMaterializeResultSink<? extends Plan> logicalDeferMaterializeResultSink, C context) {
-        return visitLogicalSink(logicalDeferMaterializeResultSink, context);
+    default R visitLogicalDictionarySink(LogicalDictionarySink<? extends Plan> logicalDictionarySink, C context) {
+        return visitLogicalTableSink(logicalDictionarySink, context);
+    }
+
+    default R visitLogicalBlackholeSink(
+            LogicalBlackholeSink<? extends Plan> logicalBlackholeSink, C context) {
+        return visitLogicalSink(logicalBlackholeSink, context);
+    }
+
+    default R visitLogicalTVFTableSink(
+            LogicalTVFTableSink<? extends Plan> logicalTVFTableSink, C context) {
+        return visitLogicalSink(logicalTVFTableSink, context);
     }
 
     // *******************************
     // physical
     // *******************************
 
+    default R visitPhysicalBlackholeSink(
+            PhysicalBlackholeSink<? extends Plan> sink, C context) {
+        return visitPhysicalSink(sink, context);
+    }
+
     default R visitPhysicalFileSink(PhysicalFileSink<? extends Plan> fileSink, C context) {
         return visitPhysicalSink(fileSink, context);
     }
 
+    default R visitPhysicalTableSink(PhysicalTableSink<? extends Plan> physicalTableSink, C context) {
+        return visitPhysicalSink(physicalTableSink, context);
+    }
+
     default R visitPhysicalOlapTableSink(PhysicalOlapTableSink<? extends Plan> olapTableSink, C context) {
-        return visitPhysicalSink(olapTableSink, context);
+        return visitPhysicalTableSink(olapTableSink, context);
+    }
+
+    default R visitPhysicalExternalRowLevelDeleteSink(
+            PhysicalExternalRowLevelDeleteSink<? extends Plan> deleteSink, C context) {
+        return visitPhysicalTableSink(deleteSink, context);
+    }
+
+    default R visitPhysicalExternalRowLevelMergeSink(
+            PhysicalExternalRowLevelMergeSink<? extends Plan> mergeSink, C context) {
+        return visitPhysicalTableSink(mergeSink, context);
+    }
+
+    default R visitPhysicalConnectorTableSink(PhysicalConnectorTableSink<? extends Plan> connectorTableSink,
+            C context) {
+        return visitPhysicalTableSink(connectorTableSink, context);
+    }
+
+    default R visitPhysicalDictionarySink(PhysicalDictionarySink<? extends Plan> dictionarySink, C context) {
+        return visitPhysicalTableSink(dictionarySink, context);
     }
 
     default R visitPhysicalResultSink(PhysicalResultSink<? extends Plan> physicalResultSink, C context) {
         return visitPhysicalSink(physicalResultSink, context);
     }
 
-    default R visitPhysicalDeferMaterializeResultSink(
-            PhysicalDeferMaterializeResultSink<? extends Plan> sink, C context) {
-        return visitPhysicalSink(sink, context);
+    default R visitPhysicalTVFTableSink(
+            PhysicalTVFTableSink<? extends Plan> tvfTableSink, C context) {
+        return visitPhysicalSink(tvfTableSink, context);
     }
 }

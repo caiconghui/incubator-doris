@@ -16,9 +16,8 @@
 // under the License.
 
 suite("test_agg_state_nereids") {
-    sql "set global enable_agg_state=true"
+    sql "set enable_agg_state=true"
     sql "set enable_nereids_planner=true;"
-    sql "set enable_fallback_to_original_planner=false;"
 
     sql """ DROP TABLE IF EXISTS d_table; """
     sql """
@@ -48,26 +47,26 @@ suite("test_agg_state_nereids") {
     sql """
             create table a_table(
                 k1 int null,
-                k2 agg_state max_by(int not null,int)
+                k2 agg_state<max_by(int not null, int)> generic
             )
             aggregate key (k1)
             distributed BY hash(k1) buckets 3
             properties("replication_num" = "1");
         """
 
-    sql 'set enable_fallback_to_original_planner=true'
+    qt_desc "desc a_table;"
+
+    sql "explain insert into a_table select 1,max_by_state(1,3);"
+
     sql "insert into a_table select 1,max_by_state(1,3);"
     sql "insert into a_table select 1,max_by_state(2,2);"
     sql "insert into a_table select 1,max_by_state(3,1);"
-    sql 'set enable_fallback_to_original_planner=false'
 
     qt_length1 """select k1,length(k2) from a_table order by k1;"""
     qt_group1 """select k1,max_by_merge(k2) from a_table group by k1 order by k1;"""
     qt_merge1 """select max_by_merge(k2) from a_table;"""
 
-    sql 'set enable_fallback_to_original_planner=true'
     sql "insert into a_table select k1+1, max_by_state(k2,k1+10) from d_table;"
-    sql 'set enable_fallback_to_original_planner=false'
 
     qt_length2 """select k1,length(k2) from a_table order by k1;"""
     qt_group2 """select k1,max_by_merge(k2) from a_table group by k1 order by k1;"""
@@ -75,4 +74,39 @@ suite("test_agg_state_nereids") {
     
     qt_union """ select max_by_merge(kstate) from (select k1,max_by_union(k2) kstate from a_table group by k1 order by k1) t; """
     qt_max_by_null """ select max_by_merge(max_by_state(k1,null)),min_by_merge(min_by_state(null,k3)) from d_table; """
+
+    test {
+        sql """
+            SELECT percentile_approx_merge(percentile_approx_state(k1, k2 / 10.0))
+            FROM d_table
+        """
+        exception "percentile_approx requires second parameter must be a constant"
+    }
+
+    test {
+        sql """
+            SELECT percentile_approx_union(percentile_approx_state(k1, k2 / 10.0))
+            FROM d_table
+        """
+        exception "percentile_approx requires second parameter must be a constant"
+    }
+
+    qt_percentile_approx_merge_after_subquery """
+        SELECT percentile_approx_merge(state)
+        FROM (
+            SELECT percentile_approx_state(k1, 0.5) AS state
+            FROM d_table
+        ) states
+    """
+
+    qt_percentile_approx_union_after_subquery """
+        SELECT percentile_approx_merge(state)
+        FROM (
+            SELECT percentile_approx_union(state) AS state
+            FROM (
+                SELECT percentile_approx_state(k1, 0.5) AS state
+                FROM d_table
+            ) states
+        ) unions
+    """
 }

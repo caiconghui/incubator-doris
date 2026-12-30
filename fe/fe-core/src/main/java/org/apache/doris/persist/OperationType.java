@@ -27,12 +27,14 @@ public class OperationType {
     // OP_LOCAL_EOF is only for local edit log, to indicate the end of a edit log run.
     public static final short OP_LOCAL_EOF = -1;
     public static final short OP_SAVE_NEXTID = 0;
-    public static final short OP_CREATE_DB = 1;
+    @Deprecated
+    public static final short OP_CREATE_DB = 1; // deprecated, use OP_NEW_CREATE_DB instead
     public static final short OP_DROP_DB = 2;
     public static final short OP_ALTER_DB = 3;
     public static final short OP_ERASE_DB = 4;
     public static final short OP_RECOVER_DB = 5;
     public static final short OP_RENAME_DB = 6;
+    public static final short OP_NEW_CREATE_DB = 7;
 
     // 10~19 110~119 210~219 ...
     public static final short OP_CREATE_TABLE = 10;
@@ -54,15 +56,23 @@ public class OperationType {
     public static final short OP_REPLACE_TEMP_PARTITION = 210;
     public static final short OP_BATCH_MODIFY_PARTITION = 211;
     public static final short OP_REPLACE_TABLE = 212;
+    public static final short OP_BRANCH_OR_TAG = 213;
 
     // 20~29 120~129 220~229 ...
+    @Deprecated
     public static final short OP_START_ROLLUP = 20;
+    @Deprecated
     public static final short OP_FINISH_ROLLUP = 21;
+    @Deprecated
     public static final short OP_CANCEL_ROLLUP = 23;
     public static final short OP_DROP_ROLLUP = 24;
+    @Deprecated
     public static final short OP_START_SCHEMA_CHANGE = 25;
+    @Deprecated
     public static final short OP_FINISH_SCHEMA_CHANGE = 26;
+    @Deprecated
     public static final short OP_CANCEL_SCHEMA_CHANGE = 27;
+    @Deprecated
     public static final short OP_CLEAR_ROLLUP_INFO = 28;
     public static final short OP_FINISH_CONSISTENCY_CHECK = 29;
     public static final short OP_RENAME_ROLLUP = 120;
@@ -83,11 +93,17 @@ public class OperationType {
 
     // 30~39 130~139 230~239 ...
     // load job for only hadoop load
+    @Deprecated
     public static final short OP_LOAD_START = 30;
+    @Deprecated
     public static final short OP_LOAD_ETL = 31;
+    @Deprecated
     public static final short OP_LOAD_LOADING = 32;
+    @Deprecated
     public static final short OP_LOAD_QUORUM = 33;
+    @Deprecated
     public static final short OP_LOAD_DONE = 34;
+    @Deprecated
     public static final short OP_LOAD_CANCEL = 35;
     public static final short OP_EXPORT_CREATE = 36;
     public static final short OP_EXPORT_UPDATE_STATE = 37;
@@ -115,6 +131,7 @@ public class OperationType {
     public static final short OP_ADD_FRONTEND = 55;
     public static final short OP_ADD_FIRST_FRONTEND = 56;
     public static final short OP_REMOVE_FRONTEND = 57;
+    @Deprecated
     public static final short OP_SET_LOAD_ERROR_HUB = 58;
     public static final short OP_HEARTBEAT = 59;
     public static final short OP_CREATE_USER = 62;
@@ -136,19 +153,28 @@ public class OperationType {
     @Deprecated
     // remove be removed in 3.0
     public static final short OP_CREATE_CLUSTER = 74;
+    @Deprecated
     public static final short OP_DROP_CLUSTER = 75;
+    @Deprecated
     public static final short OP_EXPAND_CLUSTER = 76;
+    @Deprecated
     public static final short OP_MIGRATE_CLUSTER = 77;
+    @Deprecated
     public static final short OP_LINK_CLUSTER = 78;
+    @Deprecated
     public static final short OP_ENTER_CLUSTER = 79;
+    @Deprecated
     public static final short OP_SHOW_CLUSTERS = 80;
+    @Deprecated
     public static final short OP_UPDATE_DB = 82;
+    @Deprecated
     public static final short OP_DROP_LINKDB = 83;
     public static final short OP_GLOBAL_VARIABLE_V2 = 84;
 
     public static final short OP_ADD_BROKER = 85;
     public static final short OP_DROP_BROKER = 86;
     public static final short OP_DROP_ALL_BROKER = 87;
+    @Deprecated
     public static final short OP_UPDATE_CLUSTER_AND_BACKENDS = 88;
     public static final short OP_CREATE_REPOSITORY = 89;
     public static final short OP_DROP_REPOSITORY = 90;
@@ -169,7 +195,9 @@ public class OperationType {
     @Deprecated
     // use OP_BATCH_REMOVE_TXNS_V2 instead
     public static final short OP_DELETE_TRANSACTION_STATE = 101;
+    @Deprecated
     public static final short OP_FINISHING_ROLLUP = 102;
+    @Deprecated
     public static final short OP_FINISHING_SCHEMA_CHANGE = 103;
     public static final short OP_SAVE_TRANSACTION_ID = 104;
     @Deprecated
@@ -178,6 +206,7 @@ public class OperationType {
     public static final short OP_BATCH_REMOVE_TXNS_V2 = 106;
 
     // routine load 110~120
+    @Deprecated
     public static final short OP_ROUTINE_LOAD_JOB = 110;
     public static final short OP_ALTER_ROUTINE_LOAD_JOB = 111;
 
@@ -186,6 +215,7 @@ public class OperationType {
     public static final short OP_DROP_FUNCTION = 131;
     public static final short OP_ADD_GLOBAL_FUNCTION = 132;
     public static final short OP_DROP_GLOBAL_FUNCTION = 133;
+    public static final short OP_ADD_FUNCTIONS = 134;
 
     // modify database/table/tablet/replica meta
     public static final short OP_SET_REPLICA_VERSION = 141;
@@ -204,9 +234,11 @@ public class OperationType {
     public static final short OP_UPDATE_LOAD_JOB = 232;
     // fetch stream load record
     public static final short OP_FETCH_STREAM_LOAD_RECORD = 233;
-    // create sync job
+    // Note: The features related to 234 and 235 (SYNC JOB) have been removed from the kernel code.
+    // These operation types are kept for compatibility, but the corresponding functionality no longer exists.
+    @Deprecated
     public static final short OP_CREATE_SYNC_JOB = 234;
-    // update sync job state
+    @Deprecated
     public static final short OP_UPDATE_SYNC_JOB_STATE = 235;
 
     // small files 251~260
@@ -224,8 +256,8 @@ public class OperationType {
     // The actual opcode now represents
     // modify table properties: inMemory, StoragePolicy, IsBeingSynced, CompactionPolicy,
     // TimeSeriesCompactionFileCountThreshold, SeriesCompactionTimeThresholdSeconds,
-    // SkipWriteIndexOnLoad, EnableSingleReplicaCompaction.
-    public static final short OP_MODIFY_IN_MEMORY = 267;
+    // SkipWriteIndexOnLoad.
+    public static final short OP_MODIFY_TABLE_PROPERTIES = 267;
 
     // set table default distribution bucket num
     public static final short OP_MODIFY_DISTRIBUTION_BUCKET_NUM = 268;
@@ -264,48 +296,51 @@ public class OperationType {
     public static final short OP_ALTER_CATALOG_NAME = 322;
     public static final short OP_ALTER_CATALOG_PROPS = 323;
     public static final short OP_REFRESH_CATALOG = 324;
+    @Deprecated
     public static final short OP_INIT_CATALOG = 325;
+    @Deprecated
+    public static final short OP_INIT_CATALOG_COMP = 10325; // compatible with old cloud code.
     public static final short OP_REFRESH_EXTERNAL_DB = 326;
+    @Deprecated
     public static final short OP_INIT_EXTERNAL_DB = 327;
     public static final short OP_REFRESH_EXTERNAL_TABLE = 328;
     @Deprecated
     public static final short OP_INIT_EXTERNAL_TABLE = 329;
 
-    @Deprecated
-    public static final short OP_CREATE_MTMV_JOB = 330;
-    @Deprecated
-    public static final short OP_DROP_MTMV_JOB = 331;
-    @Deprecated
-    public static final short OP_CHANGE_MTMV_JOB = 332;
-    @Deprecated
-    public static final short OP_CREATE_MTMV_TASK = 340;
-    @Deprecated
-    public static final short OP_DROP_MTMV_TASK = 341;
-    @Deprecated
-    public static final short OP_CHANGE_MTMV_TASK = 342;
-    @Deprecated
-    public static final short OP_ALTER_MTMV_STMT = 345;
+    public static final short OP_ADD_CONSTRAINT = 346;
+    public  static final short OP_DROP_CONSTRAINT = 347;
 
+    @Deprecated
     public static final short OP_DROP_EXTERNAL_TABLE = 350;
+    @Deprecated
     public static final short OP_DROP_EXTERNAL_DB = 351;
+    @Deprecated
     public static final short OP_CREATE_EXTERNAL_TABLE = 352;
+    @Deprecated
     public static final short OP_CREATE_EXTERNAL_DB = 353;
+    @Deprecated
     public static final short OP_ADD_EXTERNAL_PARTITIONS = 354;
+    @Deprecated
     public static final short OP_DROP_EXTERNAL_PARTITIONS = 355;
+    @Deprecated
     public static final short OP_REFRESH_EXTERNAL_PARTITIONS = 356;
 
     public static final short OP_ALTER_USER = 400;
     // cooldown related
     public static final short OP_UPDATE_COOLDOWN_CONF = 401;
     public static final short OP_COOLDOWN_DELETE = 402;
+    @Deprecated
     public static final short OP_ALTER_LIGHT_SCHEMA_CHANGE = 403;
 
     // workload group 410 ~ 419
     public static final short OP_CREATE_WORKLOAD_GROUP = 410;
     public static final short OP_DROP_WORKLOAD_GROUP = 411;
     public static final short OP_ALTER_WORKLOAD_GROUP = 412;
+    public static final short OP_CREATE_WORKLOAD_SCHED_POLICY = 413;
+    public static final short OP_ALTER_WORKLOAD_SCHED_POLICY = 414;
+    public static final short OP_DROP_WORKLOAD_SCHED_POLICY = 415;
 
-    // query stats 440 ~ 424
+    // query stats 420 ~ 424
     public static final short OP_CLEAN_QUERY_STATS = 420;
 
     // update binlog config
@@ -313,6 +348,7 @@ public class OperationType {
 
     public static final short OP_CREATE_ANALYSIS_TASK = 430;
 
+    @Deprecated
     public static final short OP_DELETE_ANALYSIS_TASK = 431;
 
     public static final short OP_CREATE_ANALYSIS_JOB = 432;
@@ -340,11 +376,67 @@ public class OperationType {
 
     public static final short OP_UPDATE_TABLE_STATS = 455;
 
+    @Deprecated
     public static final short OP_PERSIST_AUTO_JOB = 456;
 
     public static final short OP_DELETE_TABLE_STATS = 457;
 
     public static final short OP_ALTER_CATALOG_COMMENT = 458;
+
+    public static final short OP_ALTER_MTMV = 459;
+
+    public static final short OP_ALTER_REPOSITORY = 460;
+
+    public static final short OP_INSERT_OVERWRITE = 461;
+
+    public static final short OP_LOG_UPDATE_ROWS = 462;
+
+    public static final short OP_LOG_NEW_PARTITION_LOADED = 463;
+
+    public static final short OP_LOG_ALTER_COLUMN_STATS = 464;
+
+    public static final short OP_ADD_META_ID_MAPPINGS = 470;
+
+    // plsql 471 ~ 479
+    public static final short OP_ADD_PLSQL_STORED_PROCEDURE = 471;
+
+    public static final short OP_DROP_PLSQL_STORED_PROCEDURE = 472;
+
+    public static final short OP_ADD_PLSQL_PACKAGE = 473;
+
+    public static final short OP_DROP_PLSQL_PACKAGE = 474;
+
+    public static final short OP_ALTER_ROLE = 475;
+
+    // dictionary 480~489
+    public static final short OP_CREATE_DICTIONARY = 480;
+    public static final short OP_DROP_DICTIONARY = 481;
+    public static final short OP_DICTIONARY_INC_VERSION = 482;
+    public static final short OP_DICTIONARY_DEC_VERSION = 483;
+
+    // index policy 490 ~ 499
+    public static final short OP_CREATE_INDEX_POLICY = 490;
+    public static final short OP_DROP_INDEX_POLICY = 491;
+
+    public static final short OP_OPERATE_KEY = 492;
+    public static final short OP_CREATE_AUTHENTICATION_INTEGRATION = 493;
+    public static final short OP_ALTER_AUTHENTICATION_INTEGRATION = 494;
+    public static final short OP_DROP_AUTHENTICATION_INTEGRATION = 495;
+    public static final short OP_CREATE_ROLE_MAPPING = 496;
+    public static final short OP_DROP_ROLE_MAPPING = 497;
+
+    public static final short OP_TABLE_STREAM_CLEANUP = 498;
+
+    // For cloud.
+    public static final short OP_UPDATE_CLOUD_REPLICA = 1000;
+    @Deprecated
+    public static final short OP_MODIFY_TTL_SECONDS = 1001;
+    public static final short OP_MODIFY_CLOUD_WARM_UP_JOB = 1002;
+
+    public static final short OP_BEGIN_SNAPSHOT = 1100;
+    public static final short OP_META_SYNC_POINT = 1101;
+
+    public static final short OP_TSO_TIMESTAMP_WINDOW_END = 1200;
 
     /**
      * Get opcode name by op code.

@@ -17,14 +17,14 @@
 
 package org.apache.doris.httpv2.controller;
 
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.HashMap;
 import java.util.Map;
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
 
 @RestController
 @RequestMapping("/rest/v1")
@@ -32,7 +32,11 @@ public class LoginController extends BaseController {
 
     @RequestMapping(path = "/login", method = RequestMethod.POST)
     public Object login(HttpServletRequest request, HttpServletResponse response) {
-        checkAuthWithCookie(request, response);
+        // Login only establishes who the caller is. What the account may reach is decided on each /rest/v1 request
+        // that follows, where the session issued here is checked for the required privilege; this lets the UI
+        // tell an account that lacks it apart from a failed sign-in.
+        ActionAuthorizationInfo authInfo = checkWithCookie(request, response, false);
+        checkInstanceOverdueIfCloud(authInfo.userIdentity);
         Map<String, Object> msg = new HashMap<>();
         msg.put("code", 200);
         msg.put("msg", "Login success!");

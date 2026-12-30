@@ -19,11 +19,13 @@
 
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
+#include <thrift/transport/TSSLSocket.h>
 #include <thrift/transport/TSocket.h>
 
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -38,12 +40,20 @@ class TTransport;
 } // namespace apache
 
 namespace doris {
+class TPaloBrokerServiceClient;
+
+#define THRIFT_MOVE_VALUES(thrift, member, value) \
+    thrift.__isset.member = true;                 \
+    thrift.member = std::move(value);
+
 // Super class for templatized thrift clients.
 class ThriftClientImpl {
 public:
     virtual ~ThriftClientImpl() { close(); }
     const std::string& ipaddress() { return _ipaddress; }
     int port() const { return _port; }
+
+    void set_peer_hostname(const std::string& hostname);
 
     // Open the connection to the remote server. May be called
     // repeatedly, is idempotent unless there is a failure to connect.
@@ -57,19 +67,35 @@ public:
     void close();
 
     // Set the connect timeout
-    void set_conn_timeout(int ms) { _socket->setConnTimeout(ms); }
+    void set_conn_timeout(int ms) {
+        if (!_socket) {
+            LOG(WARNING) << "socket is nullptr";
+            return;
+        }
+        _socket->setConnTimeout(ms);
+    }
 
     // Set the receive timeout
-    void set_recv_timeout(int ms) { _socket->setRecvTimeout(ms); }
+    void set_recv_timeout(int ms) {
+        if (!_socket) {
+            LOG(WARNING) << "socket is nullptr";
+            return;
+        }
+        _socket->setRecvTimeout(ms);
+    }
 
     // Set the send timeout
-    void set_send_timeout(int ms) { _socket->setSendTimeout(ms); }
+    void set_send_timeout(int ms) {
+        if (!_socket) {
+            LOG(WARNING) << "socket is nullptr";
+            return;
+        }
+        _socket->setSendTimeout(ms);
+    }
 
 protected:
-    ThriftClientImpl(const std::string& ipaddress, int port)
-            : _ipaddress(ipaddress),
-              _port(port),
-              _socket(new apache::thrift::transport::TSocket(ipaddress, port)) {}
+    ThriftClientImpl(const std::string& ipaddress, int port);
+    ThriftClientImpl(const std::string& ipaddress, int port, bool internal_rpc);
 
     std::string _ipaddress;
     int _port;
@@ -88,6 +114,8 @@ public:
     ThriftClient(const std::string& ipaddress, int port);
 
     ThriftClient(const std::string& ipaddress, int port, ThriftServer::ServerType server_type);
+    ThriftClient(const std::string& ipaddress, int port, ThriftServer::ServerType server_type,
+                 bool internal_rpc);
 
     // Returns the object used to actually make RPCs against the remote server
     InterfaceType* iface() { return _iface.get(); }
@@ -98,8 +126,10 @@ private:
 
 template <class InterfaceType>
 ThriftClient<InterfaceType>::ThriftClient(const std::string& ipaddress, int port)
-        : ThriftClientImpl(ipaddress, port) {
+        : ThriftClientImpl(ipaddress, port,
+                           !std::is_same_v<InterfaceType, TPaloBrokerServiceClient>) {
     _transport.reset(new apache::thrift::transport::TBufferedTransport(_socket));
+    _transport->getConfiguration()->setMaxMessageSize(config::thrift_max_message_size);
     _protocol.reset(new apache::thrift::protocol::TBinaryProtocol(_transport));
     _iface.reset(new InterfaceType(_protocol));
 }
@@ -107,14 +137,22 @@ ThriftClient<InterfaceType>::ThriftClient(const std::string& ipaddress, int port
 template <class InterfaceType>
 ThriftClient<InterfaceType>::ThriftClient(const std::string& ipaddress, int port,
                                           ThriftServer::ServerType server_type)
-        : ThriftClientImpl(ipaddress, port) {
+        : ThriftClient(ipaddress, port, server_type,
+                       !std::is_same_v<InterfaceType, TPaloBrokerServiceClient>) {}
+
+template <class InterfaceType>
+ThriftClient<InterfaceType>::ThriftClient(const std::string& ipaddress, int port,
+                                          ThriftServer::ServerType server_type, bool internal_rpc)
+        : ThriftClientImpl(ipaddress, port, internal_rpc) {
     switch (server_type) {
     case ThriftServer::NON_BLOCKING:
         _transport.reset(new apache::thrift::transport::TFramedTransport(_socket));
+        _transport->getConfiguration()->setMaxMessageSize(config::thrift_max_message_size);
         break;
     case ThriftServer::THREADED:
     case ThriftServer::THREAD_POOL:
         _transport.reset(new apache::thrift::transport::TBufferedTransport(_socket));
+        _transport->getConfiguration()->setMaxMessageSize(config::thrift_max_message_size);
         break;
     default:
         std::stringstream error_msg;

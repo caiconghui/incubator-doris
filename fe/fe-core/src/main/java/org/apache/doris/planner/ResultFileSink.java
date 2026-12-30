@@ -21,6 +21,7 @@ import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.common.util.FileFormatConstants;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TExplainLevel;
@@ -35,7 +36,8 @@ import java.util.ArrayList;
 
 public class ResultFileSink extends DataSink {
     private PlanNodeId exchNodeId;
-    private TResultFileSinkOptions fileSinkOptions;
+    private final OutFileClause outFileClause;
+    private final TResultFileSinkOptions fileSinkOptions;
     private String brokerName;
     private StorageBackend.StorageType storageType;
     private DataPartition outputPartition;
@@ -45,11 +47,10 @@ public class ResultFileSink extends DataSink {
 
     private ResultFileSink(PlanNodeId exchNodeId, OutFileClause outFileClause) {
         this.exchNodeId = exchNodeId;
+        this.outFileClause = outFileClause;
         this.fileSinkOptions = outFileClause.toSinkOptions();
-        this.brokerName = outFileClause.getBrokerDesc() == null ? null :
-                outFileClause.getBrokerDesc().getName();
-        this.storageType = outFileClause.getBrokerDesc() == null ? StorageBackend.StorageType.LOCAL :
-                outFileClause.getBrokerDesc().getStorageType();
+        this.brokerName = outFileClause.getBrokerDesc().getName();
+        this.storageType = outFileClause.getBrokerDesc().getStorageType();
     }
 
     //gen header names
@@ -65,11 +66,21 @@ public class ResultFileSink extends DataSink {
 
     public ResultFileSink(PlanNodeId exchNodeId, OutFileClause outFileClause, ArrayList<String> labels) {
         this(exchNodeId, outFileClause);
-        if (outFileClause.getHeaderType().equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES)
-                || outFileClause.getHeaderType().equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES_AND_TYPES)) {
-            header = genNames(labels, outFileClause.getColumnSeparator(), outFileClause.getLineDelimiter());
+        if (Util.isCsvFormat(outFileClause.getFileFormatType())) {
+            if (outFileClause.getHeaderType().equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES)
+                    || outFileClause.getHeaderType().equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES_AND_TYPES)) {
+                header = genNames(labels, outFileClause.getColumnSeparator(), outFileClause.getLineDelimiter());
+            }
+            headerType = outFileClause.getHeaderType();
         }
-        headerType = outFileClause.getHeaderType();
+    }
+
+    public OutFileClause getOutFileClause() {
+        return outFileClause;
+    }
+
+    public TResultFileSinkOptions getSuccessFileOptions() {
+        return fileSinkOptions.deepCopy();
     }
 
     public String getBrokerName() {
@@ -85,9 +96,9 @@ public class ResultFileSink extends DataSink {
         fileSinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(ip, port)));
     }
 
-    public void resetByDataStreamSink(DataStreamSink dataStreamSink) {
-        exchNodeId = dataStreamSink.getExchNodeId();
-        outputPartition = dataStreamSink.getOutputPartition();
+    public void setDeleteExistingFiles(boolean deleteExistingFiles) {
+        Preconditions.checkNotNull(fileSinkOptions);
+        fileSinkOptions.setDeleteExistingFiles(deleteExistingFiles);
     }
 
     public void setOutputTupleId(TupleId tupleId) {

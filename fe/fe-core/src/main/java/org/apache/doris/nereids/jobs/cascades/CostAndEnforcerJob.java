@@ -20,18 +20,17 @@ package org.apache.doris.nereids.jobs.cascades;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.cost.Cost;
 import org.apache.doris.nereids.cost.CostCalculator;
+import org.apache.doris.nereids.cost.CostWeight;
 import org.apache.doris.nereids.jobs.Job;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.JobType;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
-import org.apache.doris.nereids.minidump.NereidsTracer;
 import org.apache.doris.nereids.properties.ChildOutputPropertyDeriver;
 import org.apache.doris.nereids.properties.ChildrenPropertiesRegulator;
 import org.apache.doris.nereids.properties.EnforceMissingPropertiesHelper;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.properties.RequestPropertyDeriver;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.Lists;
@@ -55,8 +54,6 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
 
     // cost of current plan tree
     private Cost curTotalCost;
-    // cost of current plan node
-    private Cost curNodeCost;
 
     // List of request property to children
     // Example: Physical Hash Join
@@ -79,10 +76,6 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
     public CostAndEnforcerJob(GroupExpression groupExpression, JobContext context) {
         super(JobType.OPTIMIZE_CHILDREN, context);
         this.groupExpression = groupExpression;
-    }
-
-    private ConnectContext getConnectContext() {
-        return context.getCascadesContext().getConnectContext();
     }
 
     private SessionVariable getSessionVariable() {
@@ -123,13 +116,8 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
             return;
         }
 
-        SessionVariable sessionVariable = getSessionVariable();
-
-        countJobExecutionTimesOfGroupExpressions(groupExpression);
         // Do init logic of root plan/groupExpr of `subplan`, only run once per task.
         if (curChildIndex == -1) {
-            curNodeCost = Cost.zero(sessionVariable);
-            curTotalCost = Cost.zero(sessionVariable);
             curChildIndex = 0;
             // List<request property to children>
             // [ child item: [leftProperties, rightProperties]]
@@ -149,14 +137,6 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
                     = requestChildrenPropertiesList.get(requestPropertiesIndex);
             List<PhysicalProperties> outputChildrenProperties
                     = outputChildrenPropertiesList.get(requestPropertiesIndex);
-            // Calculate cost
-            if (curChildIndex == 0 && prevChildIndex == -1) {
-                curNodeCost = CostCalculator.calculateCost(getConnectContext(), groupExpression,
-                        requestChildrenProperties);
-                groupExpression.setCost(curNodeCost);
-                curTotalCost = curNodeCost;
-            }
-
             // Handle all child plan node.
             for (; curChildIndex < groupExpression.arity(); curChildIndex++) {
                 PhysicalProperties requestChildProperty = requestChildrenProperties.get(curChildIndex);
@@ -181,9 +161,7 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
                     // Meaning that optimize recursively by derive job.
                     prevChildIndex = curChildIndex;
                     pushJob(clone());
-                    double newCostUpperBound = context.getCostUpperBound() - curTotalCost.getValue();
-                    JobContext jobContext = new JobContext(context.getCascadesContext(),
-                            requestChildProperty, newCostUpperBound);
+                    JobContext jobContext = new JobContext(context.getCascadesContext(), requestChildProperty);
                     pushJob(new OptimizeGroupJob(childGroup, jobContext));
                     return;
                 }
@@ -197,12 +175,6 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
                 // plan's requestChildProperty).getOutputProperties(current plan's requestChildProperty) == child
                 // plan's outputProperties`, the outputProperties must satisfy the origin requestChildProperty
                 outputChildrenProperties.set(curChildIndex, outputProperties);
-                curTotalCost = CostCalculator.addChildCost(
-                        getConnectContext(),
-                        groupExpression.getPlan(),
-                        curNodeCost,
-                        lowestCostExpr.getCostValueByProperties(requestChildProperty),
-                        curChildIndex);
 
                 // Not performing lower bound group pruning here is to avoid redundant optimization of children.
                 // For example:
@@ -222,12 +194,7 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
             // This mean that we successfully optimize all child groups.
             // if break when running the loop above, the condition must be false.
             if (curChildIndex == groupExpression.arity()) {
-                if (!calculateEnforce(requestChildrenProperties, outputChildrenProperties)) {
-                    return; // if error exists, return
-                }
-                if (curTotalCost.getValue() < context.getCostUpperBound()) {
-                    context.setCostUpperBound(curTotalCost.getValue());
-                }
+                calculateEnforce(requestChildrenProperties, outputChildrenProperties);
             }
             clear();
         }
@@ -239,52 +206,59 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
      * @return false if error occurs, the caller will return.
      */
     private boolean calculateEnforce(List<PhysicalProperties> requestChildrenProperties,
-            List<PhysicalProperties> outputChildrenProperties) {
+            List<PhysicalProperties> originOutputChildrenProperties) {
+
         // to ensure distributionSpec has been added sufficiently.
         // it's certain that lowestCostChildren is equals to arity().
         ChildrenPropertiesRegulator regulator = new ChildrenPropertiesRegulator(groupExpression,
-                lowestCostChildren, outputChildrenProperties, requestChildrenProperties, context);
-        boolean success = regulator.adjustChildrenProperties();
-        if (!success) {
+                lowestCostChildren, new ArrayList<>(originOutputChildrenProperties),
+                requestChildrenProperties, context);
+        List<List<PhysicalProperties>> childrenOutputSpace = regulator.adjustChildrenProperties();
+        if (childrenOutputSpace.isEmpty()) {
             // invalid enforce, return.
             return false;
         }
 
-        // Not need to do pruning here because it has been done when we get the
-        // best expr from the child group
-        ChildOutputPropertyDeriver childOutputPropertyDeriver
-                = new ChildOutputPropertyDeriver(outputChildrenProperties);
-        // the physical properties the group expression support for its parent.
-        PhysicalProperties outputProperty = childOutputPropertyDeriver.getOutputProperties(getConnectContext(),
-                groupExpression);
+        boolean hasSuccess = false;
+        CostWeight costWeight = context.getCascadesContext().getStatementContext().getCostWeight();
+        for (List<PhysicalProperties> outputChildrenProperties : childrenOutputSpace) {
+            // Not need to do pruning here because it has been done when we get the
+            // best expr from the child group
+            ChildOutputPropertyDeriver childOutputPropertyDeriver
+                    = new ChildOutputPropertyDeriver(outputChildrenProperties);
+            // the physical properties the group expression support for its parent.
+            // some cases maybe output some possibilities, for example, shuffle join
+            // maybe select left shuffle to right, or right shuffle to left, so their
+            // are 2 output properties possibilities
+            PhysicalProperties outputProperty
+                    = childOutputPropertyDeriver.getOutputProperties(getConnectContext(), groupExpression);
 
-        // update current group statistics and re-compute costs.
-        if (groupExpression.children().stream().anyMatch(group -> group.getStatistics() == null)
-                && groupExpression.getOwnerGroup().getStatistics() == null) {
-            // if we come here, mean that we have some error in stats calculator and should fix it.
-            LOG.warn("Nereids try to calculate cost without stats for group expression {}", groupExpression);
-            return false;
+            // update current group statistics and re-compute costs.
+            if (groupExpression.children().stream().anyMatch(group -> group.getStatistics() == null)
+                    && groupExpression.getOwnerGroup().getStatistics() == null) {
+                // if we come here, mean that we have some error in stats calculator and should fix it.
+                LOG.warn("Nereids try to calculate cost without stats for group expression {}", groupExpression);
+            }
+
+            // recompute cost after adjusting property
+            Cost nodeCost = CostCalculator.calculateCost(
+                    getConnectContext(), groupExpression, requestChildrenProperties, costWeight);
+            groupExpression.setCost(nodeCost);
+            curTotalCost = nodeCost;
+            for (int i = 0; i < outputChildrenProperties.size(); i++) {
+                PhysicalProperties childProperties = outputChildrenProperties.get(i);
+                curTotalCost = curTotalCost.add(
+                        groupExpression.child(i).getLowestCostPlan(childProperties).get().first, costWeight);
+            }
+
+            // record map { outputProperty -> outputProperty }, { ANY -> outputProperty },
+            recordPropertyAndCost(groupExpression, outputProperty, PhysicalProperties.ANY, outputChildrenProperties);
+            recordPropertyAndCost(groupExpression, outputProperty, outputProperty, outputChildrenProperties);
+            enforce(outputProperty, outputChildrenProperties);
+
+            hasSuccess = true;
         }
-
-        // recompute cost after adjusting property
-        curNodeCost = CostCalculator.calculateCost(getConnectContext(), groupExpression, requestChildrenProperties);
-        groupExpression.setCost(curNodeCost);
-        curTotalCost = curNodeCost;
-        for (int i = 0; i < outputChildrenProperties.size(); i++) {
-            PhysicalProperties childProperties = outputChildrenProperties.get(i);
-            curTotalCost = CostCalculator.addChildCost(
-                    getConnectContext(),
-                    groupExpression.getPlan(),
-                    curTotalCost,
-                    groupExpression.child(i).getLowestCostPlan(childProperties).get().first,
-                    i);
-        }
-
-        // record map { outputProperty -> outputProperty }, { ANY -> outputProperty },
-        recordPropertyAndCost(groupExpression, outputProperty, PhysicalProperties.ANY, outputChildrenProperties);
-        recordPropertyAndCost(groupExpression, outputProperty, outputProperty, outputChildrenProperties);
-        enforce(outputProperty, outputChildrenProperties);
-        return true;
+        return hasSuccess;
     }
 
     /**
@@ -318,8 +292,9 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
             }
         }
 
-        EnforceMissingPropertiesHelper enforceMissingPropertiesHelper
-                = new EnforceMissingPropertiesHelper(getConnectContext(), groupExpression, curTotalCost);
+        CostWeight costWeight = context.getCascadesContext().getStatementContext().getCostWeight();
+        EnforceMissingPropertiesHelper enforceMissingPropertiesHelper = new EnforceMissingPropertiesHelper(
+                getConnectContext(), groupExpression, curTotalCost, costWeight);
         PhysicalProperties addEnforcedProperty = enforceMissingPropertiesHelper
                 .enforceProperty(outputProperty, requiredProperties);
         curTotalCost = enforceMissingPropertiesHelper.getCurTotalCost();
@@ -348,16 +323,13 @@ public class CostAndEnforcerJob extends Job implements Cloneable {
             groupExpression.putOutputPropertiesMap(outputProperty, requestProperty);
         }
         this.groupExpression.getOwnerGroup().setBestPlan(groupExpression, curTotalCost, requestProperty);
-        NereidsTracer.logPropertyAndCostEvent(groupExpression.getOwnerGroup().getGroupId(),
-                groupExpression.children(), groupExpression.getPlan(), requestProperty, curTotalCost);
     }
 
     private void clear() {
         lowestCostChildren.clear();
         prevChildIndex = -1;
         curChildIndex = 0;
-        curTotalCost = Cost.zero(getSessionVariable());
-        curNodeCost = Cost.zero(getSessionVariable());
+        curTotalCost = Cost.zero();
     }
 
     /**

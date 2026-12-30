@@ -33,7 +33,7 @@ struct TTabletInfo {
     6: required Types.TSize data_size
     7: optional Types.TStorageMedium storage_medium
     8: optional list<Types.TTransactionId> transaction_ids
-    9: optional i64 version_count
+    9: optional i64 total_version_count
     10: optional i64 path_hash
     11: optional bool version_miss
     12: optional bool used
@@ -46,6 +46,31 @@ struct TTabletInfo {
     // 18: optional bool is_cooldown
     19: optional i64 cooldown_term
     20: optional Types.TUniqueId cooldown_meta_id
+    21: optional i64 visible_version_count
+    22: optional i64 local_index_size = 0      // .idx
+    23: optional i64 local_segment_size = 0    // .dat
+    24: optional i64 remote_index_size = 0     // .idx
+    25: optional i64 remote_segment_size = 0   // .dat
+    
+    // For cloud
+    1000: optional bool is_persistent
+}
+
+struct TActiveTabletStat {
+    1: required Types.TTabletId tablet_id
+    // Query scan count since the previous SUCCESSFULLY REPORTED baseline (delta, not cumulative)
+    2: optional i64 scan_count_delta
+    // Memtable flush count since that baseline (delta) -- the load-side signal
+    3: optional i64 load_count_delta
+    // Last query scan time, ms since epoch
+    4: optional i64 last_query_time_ms
+    // Last load (memtable write) time, ms since epoch
+    5: optional i64 last_load_time_ms
+    // Wall-clock span this delta covers, in ms. NOT always the report interval: a dropped
+    // report round commits no baseline, so the next delta spans several intervals, and
+    // backends report on independent phases.
+    // Consumers MUST rank by delta/delta_window_ms, never by raw delta.
+    6: optional i64 delta_window_ms
 }
 
 struct TFinishTaskRequest {
@@ -67,6 +92,10 @@ struct TFinishTaskRequest {
     16: optional i64 copy_time_ms
     17: optional map<Types.TTabletId, Types.TVersion> succ_tablets
     18: optional map<i64, i64> table_id_to_delta_num_rows
+    19: optional map<i64, map<i64, i64>> table_id_to_tablet_id_to_delta_num_rows
+    // for Cloud mow table only, used by FE to check if the response is for the latest request
+    20: optional list<AgentService.TCalcDeleteBitmapPartitionInfo> resp_partitions;
+    21: optional i64 row_ttl_config_version
 }
 
 struct TTablet {
@@ -106,6 +135,21 @@ struct TReportRequest {
     10: optional list<AgentService.TStorageResource> resource // only id and version
     11: i32 num_cores
     12: i32 pipeline_executor_size
+    13: optional map<Types.TPartitionId, Types.TVersion> partitions_version
+    // tablet num in be, in cloud num_tablets may not eq tablet_list.size()
+    14: optional i64 num_tablets
+    15: optional list<AgentService.TIndexPolicy> index_policy
+    // Running query/loading tasks
+    16: optional i64 running_tasks
+    // Bytes of query spill the BE currently holds in object storage (cloud mode,
+    // spill_storage_type=s3), sent with the disk report and kept by the master FE for SHOW DATA.
+    17: optional i64 remote_spill_bytes
+    // Top-N tablets by query scan count on this BE since the previous report.
+    // Entries set only tablet_id / scan_count_delta / last_query_time_ms / delta_window_ms.
+    18: optional list<TActiveTabletStat> top_query_tablets
+    // Top-N tablets by load (memtable flush) count since the previous report.
+    // Entries set only tablet_id / load_count_delta / last_load_time_ms / delta_window_ms.
+    19: optional list<TActiveTabletStat> top_load_tablets
 }
 
 struct TMasterResult {
@@ -115,16 +159,16 @@ struct TMasterResult {
 
 // Deprecated
 enum TResourceType {
-    TRESOURCE_CPU_SHARE
-    TRESOURCE_IO_SHARE
-    TRESOURCE_SSD_READ_IOPS
-    TRESOURCE_SSD_WRITE_IOPS
-    TRESOURCE_SSD_READ_MBPS
-    TRESOURCE_SSD_WRITE_MBPS
-    TRESOURCE_HDD_READ_IOPS
-    TRESOURCE_HDD_WRITE_IOPS
-    TRESOURCE_HDD_READ_MBPS
-    TRESOURCE_HDD_WRITE_MBPS
+    TRESOURCE_CPU_SHARE = 0,
+    TRESOURCE_IO_SHARE = 1,
+    TRESOURCE_SSD_READ_IOPS = 2,
+    TRESOURCE_SSD_WRITE_IOPS = 3,
+    TRESOURCE_SSD_READ_MBPS = 4,
+    TRESOURCE_SSD_WRITE_MBPS = 5,
+    TRESOURCE_HDD_READ_IOPS = 6,
+    TRESOURCE_HDD_WRITE_IOPS = 7,
+    TRESOURCE_HDD_READ_MBPS = 8,
+    TRESOURCE_HDD_WRITE_MBPS = 9
 }
 
 // Deprecated

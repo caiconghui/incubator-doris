@@ -19,21 +19,30 @@ package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.FloatType;
 
-import java.text.NumberFormat;
+import java.math.BigDecimal;
 
 /**
  * float type literal
  */
-public class FloatLiteral extends Literal {
+public class FloatLiteral extends FractionalLiteral {
 
     private final float value;
 
     public FloatLiteral(float value) {
         super(FloatType.INSTANCE);
         this.value = value;
+    }
+
+    @Override
+    public BigDecimal getBigDecimalValue() {
+        return new BigDecimal(String.valueOf(value));
     }
 
     @Override
@@ -48,13 +57,27 @@ public class FloatLiteral extends Literal {
 
     @Override
     public LiteralExpr toLegacyLiteral() {
-        return new org.apache.doris.analysis.FloatLiteral((double) value, Type.FLOAT);
+        return new org.apache.doris.analysis.FloatLiteral(getDouble(), Type.FLOAT);
     }
 
     @Override
-    public String getStringValue() {
-        NumberFormat nf = NumberFormat.getInstance();
-        nf.setGroupingUsed(false);
-        return nf.format(value);
+    protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
+        if (this.dataType.equals(targetType)) {
+            return this;
+        }
+        if (targetType.isDoubleType()) {
+            if (Float.isNaN(value)) {
+                // widening on BE keeps the sign of a NaN, which signbit() can observe
+                return new DoubleLiteral(Math.copySign(Double.NaN, Float.floatToRawIntBits(value) < 0 ? -1.0 : 1.0));
+            }
+            return new DoubleLiteral(Double.parseDouble(String.valueOf(value)));
+        } else if (targetType.isDecimalV2Type() || targetType.isDecimalV3Type()) {
+            if (Float.isInfinite(value) || Float.isNaN(value)) {
+                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+            }
+            BigDecimal bigDecimal = new BigDecimal(Float.toString(value));
+            return getDecimalLiteral(bigDecimal, targetType);
+        }
+        return super.uncheckedCastTo(targetType);
     }
 }

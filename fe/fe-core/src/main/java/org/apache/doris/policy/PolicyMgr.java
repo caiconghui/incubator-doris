@@ -17,24 +17,19 @@
 
 package org.apache.doris.policy;
 
-import org.apache.doris.analysis.AlterPolicyStmt;
-import org.apache.doris.analysis.CompoundPredicate;
-import org.apache.doris.analysis.CreatePolicyStmt;
-import org.apache.doris.analysis.DropPolicyStmt;
-import org.apache.doris.analysis.ShowPolicyStmt;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.Table;
-import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTaskExecutor;
@@ -45,7 +40,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
-import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -54,11 +48,14 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
@@ -71,10 +68,10 @@ public class PolicyMgr implements Writable {
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
 
     @SerializedName(value = "typeToPolicyMap")
-    private Map<PolicyTypeEnum, List<Policy>> typeToPolicyMap = Maps.newConcurrentMap();
+    private ConcurrentMap<PolicyTypeEnum, List<Policy>> typeToPolicyMap = Maps.newConcurrentMap();
 
-    // dbId -> tableId -> List<RowPolicy>
-    private Map<Long, Map<Long, List<RowPolicy>>> tablePolicies = Maps.newConcurrentMap();
+    // ctlName -> dbName -> tableName -> List<RowPolicy>
+    private Map<String, Map<String, Map<String, List<RowPolicy>>>> tablePolicies = Maps.newConcurrentMap();
 
     private void writeLock() {
         lock.writeLock().lock();
@@ -113,11 +110,7 @@ public class PolicyMgr implements Writable {
         LOG.info("Create default storage success.");
     }
 
-    /**
-     * Create policy through stmt.
-     **/
-    public void createPolicy(CreatePolicyStmt stmt) throws UserException {
-        Policy policy = Policy.fromCreateStmt(stmt);
+    public void createPolicy(Policy policy, boolean isIfNotExists) throws UserException {
         writeLock();
         try {
             boolean storagePolicyExists = false;
@@ -130,7 +123,7 @@ public class PolicyMgr implements Writable {
                         .stream().anyMatch(p -> p.getPolicyName().equals(policy.getPolicyName()));
             }
             if (storagePolicyExists || existPolicy(policy)) {
-                if (stmt.isIfNotExists()) {
+                if (isIfNotExists) {
                     return;
                 }
                 throw new DdlException("the policy " + policy.getPolicyName() + " already create");
@@ -143,19 +136,46 @@ public class PolicyMgr implements Writable {
     }
 
     /**
-     * Drop policy through stmt.
+     * Create policy through http api.
      **/
-    public void dropPolicy(DropPolicyStmt stmt) throws DdlException, AnalysisException {
-        DropPolicyLog dropPolicyLog = DropPolicyLog.fromDropStmt(stmt);
+    public void addPolicy(Policy policy) throws UserException {
+        writeLock();
+        try {
+            boolean storagePolicyExists = false;
+            if (PolicyTypeEnum.STORAGE == policy.getType()) {
+                // The name of the storage policy remains globally unique until it is renamed by user.
+                // So we could just compare the policy name to check if there are redundant ones.
+                // Otherwise two storage policy share one same name but with different resource name
+                // will not be filtered. See github #25025 for more details.
+                storagePolicyExists = getPoliciesByType(PolicyTypeEnum.STORAGE)
+                        .stream().anyMatch(p -> p.getPolicyName().equals(policy.getPolicyName()));
+            }
+            if (storagePolicyExists || existPolicy(policy)) {
+                throw new DdlException("the policy " + policy.getPolicyName() + " already create");
+            }
+            unprotectedAdd(policy);
+            Env.getCurrentEnv().getEditLog().logCreatePolicy(policy);
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    public void dropPolicy(DropPolicyLog dropPolicyLog, boolean ifExists) throws DdlException, AnalysisException {
         if (dropPolicyLog.getType() == PolicyTypeEnum.STORAGE) {
             List<Database> databases = Env.getCurrentEnv().getInternalCatalog().getDbs();
             for (Database db : databases) {
                 List<Table> tables = db.getTables();
                 for (Table table : tables) {
                     if (table instanceof OlapTable) {
-                        if (((OlapTable) table).getStoragePolicy().equals(dropPolicyLog.getPolicyName())) {
-                            throw new DdlException("the policy " + dropPolicyLog.getPolicyName() + " is used by table: "
-                                    + table.getName());
+                        OlapTable olapTable = (OlapTable) table;
+                        String tableName = table.getDisplayName();
+                        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+                        for (Long partitionId : olapTable.getPartitionIds()) {
+                            String policyName = partitionInfo.getDataProperty(partitionId).getStoragePolicy();
+                            if (policyName.equals(dropPolicyLog.getPolicyName())) {
+                                throw new DdlException("the policy " + policyName + " is used by table: "
+                                    + tableName);
+                            }
                         }
                     }
                 }
@@ -164,7 +184,7 @@ public class PolicyMgr implements Writable {
         writeLock();
         try {
             if (!existPolicy(dropPolicyLog)) {
-                if (stmt.isIfExists()) {
+                if (ifExists) {
                     return;
                 }
                 throw new DdlException("the policy " + dropPolicyLog.getPolicyName() + " not exist");
@@ -246,6 +266,25 @@ public class PolicyMgr implements Writable {
     }
 
     public void replayCreate(Policy policy) {
+        // for compatible
+        if (policy instanceof RowPolicy) {
+            RowPolicy rowPolicy = (RowPolicy) policy;
+            if (StringUtils.isEmpty(rowPolicy.getCtlName())) {
+                Optional<Database> db = Env.getCurrentEnv().getInternalCatalog().getDb(rowPolicy.getDbId());
+                if (!db.isPresent()) {
+                    LOG.warn("db may be dropped,ignore CreatePolicyLog. dbId:" + rowPolicy.getDbId());
+                    return;
+                }
+                Optional<Table> table = db.get().getTable(rowPolicy.getTableId());
+                if (!table.isPresent()) {
+                    LOG.warn("table may be dropped,ignore CreatePolicyLog. tableId:" + rowPolicy.getTableId());
+                    return;
+                }
+                rowPolicy.setCtlName(InternalCatalog.INTERNAL_CATALOG_NAME);
+                rowPolicy.setDbName(db.get().getName());
+                rowPolicy.setTableName(table.get().getName());
+            }
+        }
         unprotectedAdd(policy);
         if (policy instanceof StoragePolicy) {
             ((StoragePolicy) policy).addResourceReference();
@@ -267,6 +306,22 @@ public class PolicyMgr implements Writable {
     }
 
     public void replayDrop(DropPolicyLog log) {
+        // for compatible
+        if (log.getType() == PolicyTypeEnum.ROW && StringUtils.isEmpty(log.getCtlName())) {
+            Optional<Database> db = Env.getCurrentEnv().getInternalCatalog().getDb(log.getDbId());
+            if (!db.isPresent()) {
+                LOG.warn("db may be dropped,ignore DropPolicyLog. dbId:" + log.getDbId());
+                return;
+            }
+            Optional<Table> table = db.get().getTable(log.getTableId());
+            if (!table.isPresent()) {
+                LOG.warn("table may be dropped,ignore DropPolicyLog. tableId:" + log.getTableId());
+                return;
+            }
+            log.setCtlName(InternalCatalog.INTERNAL_CATALOG_NAME);
+            log.setDbName(db.get().getName());
+            log.setTableName(table.get().getName());
+        }
         unprotectedDrop(log);
         LOG.info("replay drop policy log: {}", log);
     }
@@ -285,6 +340,9 @@ public class PolicyMgr implements Writable {
             if (policy.matchPolicy(log)) {
                 if (policy instanceof StoragePolicy) {
                     ((StoragePolicy) policy).removeResourceReference();
+                    StoragePolicy storagePolicy = (StoragePolicy) policy;
+                    LOG.info("the policy {} with id {} resource {} has been dropped",
+                            storagePolicy.getPolicyName(), storagePolicy.getId(), storagePolicy.getStorageResource());
                 }
                 if (policy instanceof RowPolicy) {
                     dropTablePolicies((RowPolicy) policy);
@@ -296,32 +354,23 @@ public class PolicyMgr implements Writable {
         typeToPolicyMap.put(log.getType(), policies);
     }
 
-    /**
-     * Match row policy and return it.
-     **/
-    public RowPolicy getMatchTablePolicy(long dbId, long tableId, UserIdentity user) {
-        List<RowPolicy> res = getUserPolicies(dbId, tableId, user);
-        if (CollectionUtils.isEmpty(res)) {
-            return null;
-        }
-        return mergeRowPolicies(res);
-    }
-
-    public List<RowPolicy> getUserPolicies(long dbId, long tableId, UserIdentity user) {
+    public List<RowPolicy> getUserPolicies(String ctlName, String dbName, String tableName, UserIdentity user) {
         List<RowPolicy> res = Lists.newArrayList();
         // Make a judgment in advance to reduce the number of times to obtain getRoles
-        if (!tablePolicies.containsKey(dbId) || !tablePolicies.get(dbId).containsKey(tableId)) {
+        if (!tablePolicies.containsKey(ctlName) || !tablePolicies.get(ctlName).containsKey(dbName)
+                || !tablePolicies.get(ctlName).get(dbName).containsKey(tableName)) {
             return res;
         }
         Set<String> roles = Env.getCurrentEnv().getAccessManager().getAuth().getRolesByUserWithLdap(user).stream()
-                .map(role -> ClusterNamespace.getNameFromFullName(role.getRoleName())).collect(Collectors.toSet());
+                .map(role -> role.getRoleName()).collect(Collectors.toSet());
         readLock();
         try {
             // double check in lock,avoid NPE
-            if (!tablePolicies.containsKey(dbId) || !tablePolicies.get(dbId).containsKey(tableId)) {
+            if (!tablePolicies.containsKey(ctlName) || !tablePolicies.get(ctlName).containsKey(dbName)
+                    || !tablePolicies.get(ctlName).get(dbName).containsKey(tableName)) {
                 return res;
             }
-            List<RowPolicy> policys = tablePolicies.get(dbId).get(tableId);
+            List<RowPolicy> policys = tablePolicies.get(ctlName).get(dbName).get(tableName);
             for (RowPolicy rowPolicy : policys) {
                 // on rowPolicy to user
                 if ((rowPolicy.getUser() != null && rowPolicy.getUser().getQualifiedUser()
@@ -336,69 +385,11 @@ public class PolicyMgr implements Writable {
         }
     }
 
-    private RowPolicy mergeRowPolicies(List<RowPolicy> policys) {
-        if (CollectionUtils.isEmpty(policys)) {
-            return null;
-        }
-        RowPolicy andPolicy = null;
-        RowPolicy orPolicy = null;
-        for (RowPolicy rowPolicy : policys) {
-            if (CompoundPredicate.Operator.AND.equals(rowPolicy.getFilterType().getOp())) {
-                if (andPolicy == null) {
-                    andPolicy = rowPolicy.clone();
-                } else {
-                    andPolicy.setWherePredicate(new CompoundPredicate(CompoundPredicate.Operator.AND,
-                            andPolicy.getWherePredicate(), rowPolicy.getWherePredicate()));
-                }
-            } else {
-                if (orPolicy == null) {
-                    orPolicy = rowPolicy;
-                } else {
-                    orPolicy.setWherePredicate(new CompoundPredicate(CompoundPredicate.Operator.OR,
-                            orPolicy.getWherePredicate(), rowPolicy.getWherePredicate()));
-                }
-            }
-        }
-        if (andPolicy == null) {
-            return orPolicy;
-        }
-        if (orPolicy == null) {
-            return andPolicy;
-        }
-        andPolicy.setWherePredicate(new CompoundPredicate(CompoundPredicate.Operator.AND, andPolicy.getWherePredicate(),
-                orPolicy.getWherePredicate()));
-        return andPolicy;
-    }
-
-    /**
-     * Show policy through stmt.
-     **/
-    public ShowResultSet showPolicy(ShowPolicyStmt showStmt) throws AnalysisException {
+    private ShowResultSet getShowPolicy(Policy finalCheckedPolicy, PolicyTypeEnum type) throws AnalysisException {
         List<List<String>> rows = Lists.newArrayList();
-        long currentDbId = ConnectContext.get().getCurrentDbId();
-        Policy checkedPolicy = null;
-        switch (showStmt.getType()) {
-            case STORAGE:
-                checkedPolicy = new StoragePolicy();
-                break;
-            case ROW:
-            default:
-                RowPolicy rowPolicy = new RowPolicy();
-                if (showStmt.getUser() != null) {
-                    rowPolicy.setUser(showStmt.getUser());
-                }
-                if (!StringUtils.isEmpty(showStmt.getRoleName())) {
-                    rowPolicy.setRoleName(showStmt.getRoleName());
-                }
-                if (currentDbId != -1) {
-                    rowPolicy.setDbId(currentDbId);
-                }
-                checkedPolicy = rowPolicy;
-        }
-        final Policy finalCheckedPolicy = checkedPolicy;
         readLock();
         try {
-            List<Policy> policies = getPoliciesByType(showStmt.getType()).stream()
+            List<Policy> policies = getPoliciesByType(type).stream()
                     .filter(p -> p.matchPolicy(finalCheckedPolicy)).collect(Collectors.toList());
             for (Policy policy : policies) {
                 if (policy.isInvalid()) {
@@ -412,7 +403,138 @@ public class PolicyMgr implements Writable {
 
                 rows.add(policy.getShowInfo());
             }
-            return new ShowResultSet(showStmt.getMetaData(), rows);
+            if (type == PolicyTypeEnum.STORAGE) {
+                return new ShowResultSet(StoragePolicy.STORAGE_META_DATA, rows);
+            }
+            return new ShowResultSet(RowPolicy.ROW_META_DATA, rows);
+        } finally {
+            readUnlock();
+        }
+    }
+
+
+
+    /**
+     * Show Row Policy.
+     **/
+    public ShowResultSet showRowPolicy(UserIdentity user, String role) throws AnalysisException {
+        RowPolicy rowPolicy = new RowPolicy();
+        if (user != null) {
+            rowPolicy.setUser(user);
+        }
+        if (!StringUtils.isEmpty(role)) {
+            rowPolicy.setRoleName(role);
+        }
+
+        final Policy finalCheckedPolicy = rowPolicy;
+        return getShowPolicy(finalCheckedPolicy, PolicyTypeEnum.ROW);
+    }
+
+    /**
+     * Show Storage Policy.
+     **/
+    public ShowResultSet showStoragePolicy() throws AnalysisException {
+        Policy finalCheckedPolicy = new StoragePolicy();
+        return getShowPolicy(finalCheckedPolicy, PolicyTypeEnum.STORAGE);
+    }
+
+    /**
+     * Return objects which is using the storage policy
+     **/
+    public List<List<String>> showStoragePolicyUsing(String targetPolicyName) throws AnalysisException {
+        List<List<String>> rows = Lists.newArrayList();
+
+        readLock();
+        try {
+            List<Database> databases = Env.getCurrentEnv().getInternalCatalog().getDbs();
+            // show for all storage policies
+            if (Strings.isNullOrEmpty(targetPolicyName)) {
+                for (Database db : databases) {
+                    List<Table> tables = db.getTables();
+                    for (Table table : tables) {
+                        if (!(table instanceof OlapTable)) {
+                            continue;
+                        }
+
+                        Map<String, List<String>> policyToPartitionsMap = new HashMap<>();
+                        OlapTable olapTable = (OlapTable) table;
+                        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+                        // classify a table's all partitions by storage policy
+                        for (Long partitionId : olapTable.getPartitionIds()) {
+                            String policyName = partitionInfo.getDataProperty(partitionId).getStoragePolicy();
+                            if (StringUtils.isEmpty(policyName)) {
+                                continue;
+                            }
+                            if (policyToPartitionsMap.containsKey(policyName)) {
+                                policyToPartitionsMap.get(policyName)
+                                        .add(olapTable.getPartition(partitionId).getName());
+                            } else {
+                                List<String> partitionList = new ArrayList<>();
+                                partitionList.add(olapTable.getPartition(partitionId).getName());
+                                policyToPartitionsMap.put(policyName, partitionList);
+                            }
+                        }
+
+                        //output, all partitions with same storage policy in a table will be shown in one line
+                        if (policyToPartitionsMap.size() == 1) {
+                            String[] policyArray = policyToPartitionsMap.keySet().toArray(new String[0]);
+                            List<String> partitionsList = new ArrayList<>(policyToPartitionsMap.values()).get(0);
+                            if (partitionsList.size() == olapTable.getPartitionNum()) {
+                                List<String> row = Arrays.asList(policyArray[0], db.getName(), olapTable.getName(),
+                                        "ALL");
+                                rows.add(row);
+                            } else {
+                                List<String> row = Arrays.asList(policyArray[0], db.getName(), olapTable.getName(),
+                                        String.join(",", partitionsList));
+                                rows.add(row);
+                            }
+                        } else {
+                            for (Map.Entry<String, List<String>> entry : policyToPartitionsMap.entrySet()) {
+                                List<String> row = Arrays.asList(entry.getKey(), db.getName(), olapTable.getName(),
+                                        String.join(",", entry.getValue()));
+                                rows.add(row);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // show for specific storage policy
+                for (Database db : databases) {
+                    List<Table> tables = db.getTables();
+                    for (Table table : tables) {
+                        if (!(table instanceof OlapTable)) {
+                            continue;
+                        }
+
+                        OlapTable olapTable = (OlapTable) table;
+                        int partitionMatchNum = 0;
+                        StringBuilder matchPartitionsSB = new StringBuilder();
+                        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+                        for (Long partitionId : olapTable.getPartitionIds()) {
+                            String policyName = partitionInfo.getDataProperty(partitionId).getStoragePolicy();
+                            if (policyName.equals(targetPolicyName)) {
+                                partitionMatchNum++;
+                                matchPartitionsSB.append(olapTable.getPartition(partitionId).getName()).append(",");
+                            }
+                        }
+
+                        if (partitionMatchNum == 0) {
+                            continue;
+                        }
+
+                        String matchPartitionsStr = "ALL";
+                        if (partitionMatchNum < olapTable.getPartitionNum()) {
+                            matchPartitionsStr = matchPartitionsSB.toString();
+                            matchPartitionsStr = matchPartitionsStr.substring(0, matchPartitionsStr.length() - 1);
+                        }
+
+                        List<String> row = Arrays.asList(targetPolicyName, db.getName(), olapTable.getName(),
+                                matchPartitionsStr);
+                        rows.add(row);
+                    }
+                }
+            }
+            return rows;
         } finally {
             readUnlock();
         }
@@ -422,28 +544,71 @@ public class PolicyMgr implements Writable {
         if (policy.getUser() != null) {
             policy.getUser().setIsAnalyzed();
         }
-        List<RowPolicy> policys = getOrCreateTblPolicies(policy.getDbId(), policy.getTableId());
+        List<RowPolicy> policys = getOrCreateTblPolicies(policy.getCtlName(), policy.getDbName(),
+                policy.getTableName());
         policys.add(policy);
     }
 
     private void dropTablePolicies(RowPolicy policy) {
-        List<RowPolicy> policys = getOrCreateTblPolicies(policy.getDbId(), policy.getTableId());
+        List<RowPolicy> policys = getOrCreateTblPolicies(policy.getCtlName(), policy.getDbName(),
+                policy.getTableName());
         policys.removeIf(p -> p.matchPolicy(policy));
     }
 
-    private List<RowPolicy> getOrCreateTblPolicies(long dbId, long tableId) {
-        Map<Long, List<RowPolicy>> dbPolicyMap = getOrCreateDbPolicyMap(dbId);
-        if (!dbPolicyMap.containsKey(tableId)) {
-            dbPolicyMap.put(tableId, Lists.newArrayList());
+    private List<RowPolicy> getOrCreateTblPolicies(String ctlName, String dbName, String tableName) {
+        Map<String, List<RowPolicy>> dbPolicyMap = getOrCreateDbPolicyMap(ctlName, dbName);
+        if (!dbPolicyMap.containsKey(tableName)) {
+            dbPolicyMap.put(tableName, Lists.newArrayList());
         }
-        return dbPolicyMap.get(tableId);
+        return dbPolicyMap.get(tableName);
     }
 
-    private Map<Long, List<RowPolicy>> getOrCreateDbPolicyMap(Long dbId) {
-        if (!tablePolicies.containsKey(dbId)) {
-            tablePolicies.put(dbId, Maps.newConcurrentMap());
+    private Map<String, List<RowPolicy>> getOrCreateDbPolicyMap(String ctlName, String dbName) {
+        Map<String, Map<String, List<RowPolicy>>> ctlPolicyMap = getOrCreateCtlPolicyMap(ctlName);
+        if (!ctlPolicyMap.containsKey(dbName)) {
+            ctlPolicyMap.put(dbName, Maps.newConcurrentMap());
         }
-        return tablePolicies.get(dbId);
+        return ctlPolicyMap.get(dbName);
+    }
+
+    private Map<String, Map<String, List<RowPolicy>>> getOrCreateCtlPolicyMap(String ctlName) {
+        if (!tablePolicies.containsKey(ctlName)) {
+            tablePolicies.put(ctlName, Maps.newConcurrentMap());
+        }
+        return tablePolicies.get(ctlName);
+    }
+
+    private void compatible() {
+        readLock();
+        try {
+            if (!typeToPolicyMap.containsKey(PolicyTypeEnum.ROW)) {
+                return;
+            }
+            List<Policy> allPolicies = typeToPolicyMap.get(PolicyTypeEnum.ROW);
+            List<Policy> compatiblePolicies = Lists.newArrayList();
+            for (Policy policy : allPolicies) {
+                RowPolicy rowPolicy = (RowPolicy) policy;
+                if (StringUtils.isEmpty(rowPolicy.getCtlName())) {
+                    Optional<Database> db = Env.getCurrentEnv().getInternalCatalog().getDb(rowPolicy.getDbId());
+                    if (!db.isPresent()) {
+                        LOG.warn("db may be dropped,ignore DropPolicyLog. dbId:" + rowPolicy.getDbId());
+                        continue;
+                    }
+                    Optional<Table> table = db.get().getTable(rowPolicy.getTableId());
+                    if (!table.isPresent()) {
+                        LOG.warn("table may be dropped,ignore DropPolicyLog. tableId:" + rowPolicy.getTableId());
+                        continue;
+                    }
+                    rowPolicy.setCtlName(InternalCatalog.INTERNAL_CATALOG_NAME);
+                    rowPolicy.setDbName(db.get().getName());
+                    rowPolicy.setTableName(table.get().getName());
+                }
+                compatiblePolicies.add(rowPolicy);
+            }
+            typeToPolicyMap.put(PolicyTypeEnum.ROW, compatiblePolicies);
+        } finally {
+            readUnlock();
+        }
     }
 
     /**
@@ -476,6 +641,8 @@ public class PolicyMgr implements Writable {
     public static PolicyMgr read(DataInput in) throws IOException {
         String json = Text.readString(in);
         PolicyMgr policyMgr = GsonUtils.GSON.fromJson(json, PolicyMgr.class);
+        // for compatible
+        policyMgr.compatible();
         // update merge policy cache and userPolicySet
         policyMgr.updateTablePolicies();
         return policyMgr;
@@ -494,13 +661,11 @@ public class PolicyMgr implements Writable {
         }
     }
 
-    /**
-     * Alter policy by stmt.
+    /*
+     * Alter policy by policyName and properties.
      **/
-    public void alterPolicy(AlterPolicyStmt stmt) throws DdlException, AnalysisException {
-        String storagePolicyName = stmt.getPolicyName();
-        Map<String, String> properties = stmt.getProperties();
-
+    public void alterPolicy(String storagePolicyName, Map<String, String> properties)
+                throws DdlException, AnalysisException {
         if (findPolicy(storagePolicyName, PolicyTypeEnum.ROW).isPresent()) {
             throw new DdlException("Current not support alter row policy");
         }
@@ -513,7 +678,7 @@ public class PolicyMgr implements Writable {
         // log alter
         Env.getCurrentEnv().getEditLog().logAlterStoragePolicy(storagePolicy);
         AgentBatchTask batchTask = new AgentBatchTask();
-        for (long backendId : Env.getCurrentSystemInfo().getIdToBackend().keySet()) {
+        for (long backendId : Env.getCurrentSystemInfo().getAllBackendsByAllCluster().keySet()) {
             PushStoragePolicyTask pushStoragePolicyTask = new PushStoragePolicyTask(backendId,
                     Collections.singletonList(storagePolicy), Collections.emptyList(), Collections.emptyList());
             batchTask.addTask(pushStoragePolicyTask);

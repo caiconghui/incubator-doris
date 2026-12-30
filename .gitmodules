@@ -4,12 +4,6 @@
 [submodule ".github/actions/get-workflow-origin"]
 	path = .github/actions/get-workflow-origin
 	url = https://github.com/potiuk/get-workflow-origin.git
-[submodule ".github/actions/clang-format-lint-action"]
-	path = .github/actions/clang-format-lint-action
-	url = https://github.com/DoozyX/clang-format-lint-action.git
-[submodule ".github/actions/setup-maven"]
-	path = .github/actions/setup-maven
-	url = https://github.com/stCarolas/setup-maven.git
 [submodule ".github/actions/paths-filter"]
 	path = .github/actions/paths-filter
 	url = https://github.com/dorny/paths-filter
@@ -19,17 +13,29 @@
 [submodule ".github/actions/ccache-action"]
 	path = .github/actions/ccache-action
 	url = https://github.com/hendrikmuhs/ccache-action
-[submodule ".github/actions/action-sh-checker"]
-	path = .github/actions/action-sh-checker
-	url = https://github.com/luizm/action-sh-checker
-[submodule ".github/actions/clang-tidy-review"]
-	path = .github/actions/clang-tidy-review
-	url = https://github.com/ZedThree/clang-tidy-review.git
-[submodule "be/src/apache-orc"]
-	path = be/src/apache-orc
-	url = https://github.com/apache/doris-thirdparty.git
-	branch = orc
-[submodule "be/src/clucene"]
-	path = be/src/clucene
+[submodule "contrib/clucene"]
+	path = contrib/clucene
 	url = https://github.com/apache/doris-thirdparty.git
 	branch = clucene
+[submodule "contrib/apache-orc"]
+	path = contrib/apache-orc
+	url = https://github.com/apache/doris-thirdparty.git
+	branch = orc
+[submodule "doris-faiss"]
+	path = contrib/faiss
+	url = https://github.com/apache/doris-thirdparty.git
+	branch = faiss
+[submodule "doris-openblas"]
+	path = contrib/openblas
+	url = https://github.com/apache/doris-thirdparty.git
+	branch = openblas
+[submodule "contrib/datasketches-cpp"]
+	path = contrib/datasketches-cpp
+	url = https://github.com/apache/datasketches-cpp.git
+[submodule "contrib/h3"]
+	path = contrib/h3
+	url = https://github.com/uber/h3.git
+[submodule "doris-skills"]
+	path = doris-skills
+	url = https://github.com/apache/doris-skills
+	branch = main

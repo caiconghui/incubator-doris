@@ -18,11 +18,9 @@
 #pragma once
 
 #include <mutex>
-#include <thread>
 
 #include "util/blocking_priority_queue.hpp"
 #include "util/blocking_queue.hpp"
-#include "util/lock.h"
 #include "util/thread.h"
 #include "util/thread_group.h"
 
@@ -64,6 +62,9 @@ public:
             _threads.create_thread(
                     std::bind<void>(std::mem_fn(&WorkThreadPool::work_thread), this, i));
         }
+        LOG(INFO) << fmt::format("{} '{}' initialized: num_threads={}, queue_size={}",
+                                 (Priority ? "PriorityThreadPool" : "WorkThreadPool"), _name,
+                                 num_threads, queue_size);
     }
 
     // Destructor ensures that all threads are terminated before this object is freed
@@ -127,31 +128,33 @@ public:
     }
 
     std::string get_info() const {
-        return fmt::format(
-                "PriorityThreadPool(name={}, queue_size={}/{}, active_thread={}/{}, "
-                "total_get_wait_time={}, total_put_wait_time={})",
-                _name, get_queue_size(), _work_queue.get_capacity(), _active_threads,
-                _threads.size(), _work_queue.total_get_wait_time(),
-                _work_queue.total_put_wait_time());
+        return (Priority ? "PriorityThreadPool" : "FifoThreadPool") +
+               fmt::format(
+                       "(name={}, queue_size={}/{}, active_thread={}/{}, "
+                       "total_get_wait_time={}, total_put_wait_time={}, is_shutdown={})",
+                       _name, get_queue_size(), _work_queue.get_capacity(), _active_threads,
+                       _threads.size(), _work_queue.total_get_wait_time(),
+                       _work_queue.total_put_wait_time(), is_shutdown());
     }
 
 protected:
-    virtual bool is_shutdown() { return _shutdown; }
+    virtual bool is_shutdown() const { return _shutdown; }
 
     // Collection of worker threads that process work from the queue.
     ThreadGroup _threads;
 
     // Guards _empty_cv
-    doris::Mutex _lock;
+    std::mutex _lock;
 
     // Signalled when the queue becomes empty
-    doris::ConditionVariable _empty_cv;
+    std::condition_variable _empty_cv;
 
 private:
     // Driver method for each thread in the pool. Continues to read work from the queue
     // until the pool is shutdown.
     void work_thread(int thread_id) {
         Thread::set_self_name(_name);
+        LOG(INFO) << "WorkThreadPool started: " << get_info();
         while (!is_shutdown()) {
             Task task;
             if (_work_queue.blocking_get(&task)) {
@@ -163,6 +166,7 @@ private:
                 _empty_cv.notify_all();
             }
         }
+        LOG(INFO) << "WorkThreadPool shutdown: " << get_info();
     }
 
     WorkQueue _work_queue;

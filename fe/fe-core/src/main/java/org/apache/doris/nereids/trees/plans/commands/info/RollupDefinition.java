@@ -17,13 +17,15 @@
 
 package org.apache.doris.nereids.trees.plans.commands.info;
 
-import org.apache.doris.analysis.AddRollupClause;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * rollup definition
@@ -41,11 +43,20 @@ public class RollupDefinition {
         this.properties = Maps.newHashMap(properties);
     }
 
-    public void validate() {
+    /**
+     * check rollup validity
+     */
+    public void validate() throws AnalysisException {
+        Set<String> colSet = Sets.newHashSet();
+        for (String col : cols) {
+            if (!colSet.add(col)) {
+                throw new AnalysisException("rollup has duplicate column name " + col);
+            }
+        }
     }
 
-    public AddRollupClause translateToCatalogStyle() {
-        return new AddRollupClause(name, cols, dupKeys, name, properties);
+    public AddRollupOp translateToAddRollupOp() {
+        return new AddRollupOp(name, cols, dupKeys, name, properties);
     }
 
     public String getName() {
@@ -54,5 +65,26 @@ public class RollupDefinition {
 
     public List<String> getCols() {
         return cols;
+    }
+
+    /**
+     * to sql
+     */
+    public String toSql() {
+        StringBuilder stringBuilder = new StringBuilder();
+        stringBuilder.append("ADD ROLLUP `").append(name).append("` (");
+        int idx = 0;
+        for (String column : cols) {
+            if (idx != 0) {
+                stringBuilder.append(", ");
+            }
+            stringBuilder.append("`").append(column).append("`");
+            idx++;
+        }
+        stringBuilder.append(")");
+        if (name != null) {
+            stringBuilder.append(" FROM `").append(name).append("`");
+        }
+        return stringBuilder.toString();
     }
 }

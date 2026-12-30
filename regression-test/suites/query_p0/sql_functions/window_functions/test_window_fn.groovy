@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 suite("test_window_fn") {
+    // "arrow_flight_sql", groovy use flight sql connection to execute query `SUM(MAX(c1) OVER (PARTITION BY))` report error:
+    // `AGGREGATE clause must not contain analytic expressions`, but no problem in Java execute it with `jdbc::arrow-flight-sql`.
     def tbName1 = "empsalary"
     def tbName2 = "tenk1"
     sql """ DROP TABLE IF EXISTS ${tbName1} """
@@ -117,54 +119,59 @@ suite("test_window_fn") {
 
     // first_value
     qt_sql """
-        select first_value(salary) over(order by salary range between UNBOUNDED preceding  and UNBOUNDED following), lead(salary, 1, 0) over(order by salary) as l, salary from ${tbName1} order by l, salary;
+        select first_value(salary) over(order by salary range between UNBOUNDED preceding  and UNBOUNDED following), lead(salary, 1, 0) over(order by salary) as l, salary from ${tbName1} order by 1, l, salary;
     """
     qt_sql """
-        select first_value(salary) over(order by enroll_date range between unbounded preceding and UNBOUNDED following), last_value(salary) over(order by enroll_date range between unbounded preceding and UNBOUNDED following), salary, enroll_date from ${tbName1} order by salary, enroll_date;
+        select
+            first_value(salary) over(order by enroll_date range between unbounded preceding and UNBOUNDED following)
+            , last_value(salary) over(order by enroll_date range between unbounded preceding and UNBOUNDED following)
+            , salary, enroll_date
+        from ${tbName1}
+        order by 1, 2, salary, enroll_date;
     """
     qt_sql """
-        SELECT first_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+        SELECT first_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by 1, four, ten;
     """
     qt_sql """
         SELECT first_value(unique1) over (order by four range between current row and unbounded following),  
-        last_value(unique1) over (order by four range between current row and unbounded following), unique1, four 
-        FROM ${tbName2} WHERE unique1 < 10 order by unique1, four;
+        last_value(unique1) over (order by four, unique1 desc range between current row and unbounded following), unique1, four
+        FROM ${tbName2} WHERE unique1 < 10 order by 1, 2, unique1, four;
     """
 
     // last_value
     qt_sql """
-        select last_value(salary) over(order by salary range between UNBOUNDED preceding and UNBOUNDED following), lag(salary, 1, 0) over(order by salary) as l, salary from ${tbName1} order by l, salary;
+        select last_value(salary) over(order by salary range between UNBOUNDED preceding and UNBOUNDED following), lag(salary, 1, 0) over(order by salary) as l, salary from ${tbName1} order by 1, l, salary;
     """
     qt_sql """
-        SELECT last_value(ten) OVER (ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10;
+        SELECT last_value(ten) OVER (ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by 1, 2, 3;
     """
     qt_sql """
         SELECT last_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM
-        (SELECT * FROM ${tbName2} WHERE unique2 < 10 ORDER BY four, ten)s ORDER BY four, ten;
+        (SELECT * FROM ${tbName2} WHERE unique2 < 10 ORDER BY four, ten)s ORDER BY 1, 2, four, ten;
     """
     qt_sql """
         SELECT four, ten, sum(ten) over (partition by four order by ten), last_value(ten) over (partition by four order by ten) 
-        FROM (select distinct ten, four from ${tbName2}) ss order by four, ten;
+        FROM (select distinct ten, four from ${tbName2}) ss order by four, ten, 3, 4;
     """
     qt_sql """
         SELECT four, ten, sum(ten) over (partition by four order by ten range between unbounded preceding and current row), 
         last_value(ten) over (partition by four order by ten range between unbounded preceding and current row) 
-        FROM (select distinct ten, four from ${tbName2}) ss order by four, ten;
+        FROM (select distinct ten, four from ${tbName2}) ss order by four, ten, 3, 4;
     """
     qt_sql """
         SELECT four, ten, sum(ten) over (partition by four order by ten range between unbounded preceding and unbounded following), 
         last_value(ten) over (partition by four order by ten range between unbounded preceding and unbounded following) 
-        FROM (select distinct ten, four from ${tbName2}) ss order by four, ten;
+        FROM (select distinct ten, four from ${tbName2}) ss order by four, ten, 3, 4;
     """
     qt_sql """
         SELECT four, ten/4 as two, sum(ten/4) over (partition by four order by ten/4 range between unbounded preceding and current row), 
         last_value(ten/4) over (partition by four order by ten/4 range between unbounded preceding and current row) 
-        FROM (select distinct ten, four from ${tbName2}) ss order by four, two;
+        FROM (select distinct ten, four from ${tbName2}) ss order by 1, 2, four, two;
     """
     qt_sql """
         SELECT four, ten/4 as two, sum(ten/4) over (partition by four order by ten/4 rows between unbounded preceding and current row), 
         last_value(ten/4) over (partition by four order by ten/4 rows between unbounded preceding and current row) 
-        FROM (select distinct ten, four from ${tbName2}) ss order by four, two;
+        FROM (select distinct ten, four from ${tbName2}) ss order by four, two, 3, 4;
     """
 
 
@@ -172,7 +179,7 @@ suite("test_window_fn") {
     qt_sql """
         SELECT empno, depname, salary, bonus, depadj, MIN(bonus) OVER (ORDER BY empno), MAX(depadj) OVER () 
         FROM( SELECT *, CASE WHEN enroll_date < '2008-01-01' THEN 2008 - extract(YEAR FROM enroll_date) END * 500 AS bonus,         
-        CASE WHEN AVG(salary) OVER (PARTITION BY depname) < salary THEN 200 END AS depadj FROM ${tbName1})s order by empno;
+        CASE WHEN AVG(salary) OVER (PARTITION BY depname) < salary THEN 200 END AS depadj FROM ${tbName1})s order by empno, depname, salary, bonus, depadj;
     """
     qt_sql """
         select max(enroll_date) over (order by enroll_date range between UNBOUNDED preceding and UNBOUNDED following), salary, enroll_date from ${tbName1} order by salary, enroll_date;
@@ -186,7 +193,7 @@ suite("test_window_fn") {
 
     // rank
     qt_sql  """ 
-        SELECT depname, empno, salary, rank() OVER (PARTITION BY depname ORDER BY salary) FROM ${tbName1} order by depname
+        SELECT depname, empno, salary, rank() OVER (PARTITION BY depname ORDER BY salary) FROM ${tbName1} order by depname,salary,empno;
     """
     qt_sql """
         SELECT depname, empno, salary, rank() OVER (PARTITION BY depname ORDER BY salary, empno) 
@@ -201,7 +208,7 @@ suite("test_window_fn") {
         FROM ${tbName1} order by s, r;
     """
     qt_sql """
-        SELECT * FROM ( select *, row_number() OVER (ORDER BY salary) as a from ${tbName1} ) as t where t.a < 10;
+        SELECT * FROM ( select *, row_number() OVER (ORDER BY empno) as a from ${tbName1} ) as t where t.a < 10 order by empno;
     """
     qt_sql """
         SELECT row_number() OVER (ORDER BY unique2) FROM ${tbName2} WHERE unique2 < 10;
@@ -213,41 +220,47 @@ suite("test_window_fn") {
         SELECT dense_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
     """
     qt_sql """
+        SELECT percent_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+    """
+    qt_sql """
+        SELECT cume_dist() OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+    """
+    qt_sql """
         select ten,   sum(unique1) + sum(unique2) as res,   rank() over (order by sum(unique1) + sum(unique2)) as rank from ${tbName2} group by ten order by ten;
     """
 
 
     // sum_avg_count
-    qt_sql """
+    qt_sql_sum_avg_count_1 """
         SELECT depname, empno, salary, sum(salary) OVER (PARTITION BY depname) FROM ${tbName1} order by depname,empno,salary;
     """
-    qt_sql """
+    qt_sql_sum_avg_count_2 """
         SELECT sum(salary) OVER (ORDER BY salary) as s, count(1) OVER (ORDER BY salary) as c FROM ${tbName1} order by s, c;
     """
-    qt_sql """
+    qt_sql_sum_avg_count_3 """
         select sum(salary) over (order by enroll_date range between UNBOUNDED preceding and UNBOUNDED following), salary, enroll_date from ${tbName1} order by salary, enroll_date;
     """
-    qt_sql """
+    qt_sql_sum_avg_count_4 """
         select sum(salary) over (order by enroll_date desc range between UNBOUNDED preceding and UNBOUNDED following), salary, enroll_date from ${tbName1} order by salary, enroll_date;
     """
-    qt_sql """
+    qt_sql_sum_avg_count_5 """
         select sum(salary) over (order by enroll_date desc range between UNBOUNDED preceding and current row) as s, salary, enroll_date from ${tbName1} order by s, salary;
     """
-    qt_sql """
+    qt_sql_sum_avg_count_6 """
         select sum(salary) over (order by enroll_date, salary range between UNBOUNDED preceding and UNBOUNDED  following), salary, enroll_date from ${tbName1} order by salary, enroll_date;
     """
-    qt_sql """
+    qt_sql_sum_avg_count_7 """
         select sum(salary) over (order by depname range between UNBOUNDED  preceding and UNBOUNDED following ), salary, enroll_date from ${tbName1} order by salary, enroll_date;
     """
-    qt_sql """
+    qt_sql_sum_sum """
         SELECT four, ten, SUM(SUM(four)) OVER (PARTITION BY four), AVG(ten) FROM ${tbName2}
         GROUP BY four, ten ORDER BY four, ten;
     """
-    qt_sql """
+    qt_sql_count """
         SELECT COUNT(1) OVER () FROM ${tbName2} WHERE unique2 < 10;
     """
-    qt_sql """
-        SELECT sum(four) OVER (PARTITION BY ten ORDER BY unique2) AS sum_1, ten, four FROM ${tbName2} WHERE unique2 < 10 order by ten, four;
+    qt_sql_sum """
+        SELECT sum(four) OVER (PARTITION BY ten ORDER BY unique2) AS sum_1, ten, four FROM ${tbName2} WHERE unique2 < 10 order by ten, four, sum_1;
     """
     qt_sql """
         SELECT ten, two, sum(hundred) AS gsum, sum(sum(hundred)) OVER (PARTITION BY two ORDER BY ten) AS wsum FROM ${tbName2} GROUP BY ten, two order by gsum, wsum;
@@ -263,7 +276,7 @@ suite("test_window_fn") {
     """
     qt_sql """
         SELECT sum(unique1) over (order by four range between current row and unbounded following) as s, unique1, four 
-        FROM ${tbName2} WHERE unique1 < 10 order by s;
+        FROM ${tbName2} WHERE unique1 < 10 order by s, unique1;
     """
     qt_sql """
         SELECT count() OVER () FROM ${tbName2} limit 5;
@@ -271,26 +284,26 @@ suite("test_window_fn") {
 
 
     // ntile
-    qt_sql """
+    qt_sql_ntile_1 """
         SELECT ntile(3) OVER (ORDER BY ten, four), ten, four FROM ${tbName2} WHERE unique2 < 10;
     """
 
 
     // lag
-    qt_sql """
-        SELECT lag(ten, 1, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+    qt_sql_lag_1 """
+        SELECT lag(ten, 1, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten, 1;
     """
 
 
     // lead
-    qt_sql """
-        SELECT lead(ten, 1, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+    qt_sql_lead_1 """
+        SELECT lead(ten, 1, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten, 1;
     """
-    qt_sql """
-        SELECT lead(ten * 2, 1, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+    qt_sql_lead_2 """
+        SELECT lead(ten * 2, 1, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten, 1;
     """
-    qt_sql """
-        SELECT lead(ten * 2, 1, -1) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten;
+    qt_sql_lead_3 """
+        SELECT lead(ten * 2, 1, -1) OVER (PARTITION BY four ORDER BY ten), ten, four FROM ${tbName2} WHERE unique2 < 10 order by four, ten, 1;
     """
 
 
@@ -303,15 +316,15 @@ suite("test_window_fn") {
     """
 
     // cte
-    qt_sql """
+    qt_sql_cte_1 """
         with cte as (select empno as x from ${tbName1}) 
         SELECT x, (sum(x) over  (ORDER BY x range between UNBOUNDED preceding and UNBOUNDED following)) FROM cte;
     """
-    qt_sql """
+    qt_sql_cte_2 """
         with cte as (select empno as x from ${tbName1}) 
         SELECT x, (sum(x) over  (ORDER BY x range between UNBOUNDED preceding and CURRENT ROW)) FROM cte;
     """
-    qt_sql """
+    qt_sql_cte_3 """
         WITH cte  AS (
         select 1 as x union all select 1 as x union all select 1 as x union all
         SELECT empno as x FROM ${tbName1})
@@ -383,11 +396,280 @@ suite("test_window_fn") {
         "storage_format" = "V2"
         );
         """
-    test {
-        sql """SELECT SUM(MAX(c1) OVER (PARTITION BY c2, c3)) FROM  test_window_in_agg;"""
-        exception "errCode = 2, detailMessage = AGGREGATE clause must not contain analytic expressions"
+    sql """SELECT SUM(MAX(c1) OVER (PARTITION BY c2, c3)) FROM  test_window_in_agg;"""
+
+    sql "DROP TABLE IF EXISTS test2;"
+
+    sql """ DROP TABLE IF EXISTS test2; """
+
+    sql """ CREATE TABLE IF NOT EXISTS test2 (
+                    `pk` int NULL, 
+                    `col_datetime_3__undef_signed_not_null` datetime(3) not null
+                    )
+    DUPLICATE KEY(pk) 
+    DISTRIBUTED BY HASH(pk) BUCKETS 3 
+    PROPERTIES ( 
+        "replication_num" = "1"
+    ); 
+    """
+
+    sql """ INSERT into test2 (pk, col_datetime_3__undef_signed_not_null) values 
+                                                    ('0', '2005-01-11 03:43:25.000'),
+                                                    ('1', '2000-05-27 10:52:55.000'),
+                                                    ('2', '2003-07-22 04:04:57.000'),
+                                                    ('3', '2024-07-01 00:00:00.000'),
+                                                    ('4', '9999-12-31 00:00:00.000'),
+                                                    ('5', '2022-03-13 01:30:00'),
+                                                    ('6', '2022-03-13 04:45:00'),
+                                                    ('7', '2022-03-13 07:15:00'),
+                                                    ('8', '2022-03-13 10:05:00'),
+                                                    ('9', '2022-03-13 12:50:00'); 
+
+    """
+
+    qt_sql_window_null """
+        select col_datetime_3__undef_signed_not_null,pk, max(col_datetime_3__undef_signed_not_null) over (order by pk rows between 4 preceding and 2 preceding) as res from test2 order by pk;
+    """
+
+
+    sql "DROP TABLE IF EXISTS test_baseall_null"
+    sql """
+         CREATE TABLE IF NOT EXISTS `test_baseall_null` (
+             `k0` boolean null comment "",
+             `k1` tinyint(4) null comment "",
+             `k2` smallint(6) null comment "",
+             `k3` int(11) null comment "",
+             `k4` bigint(20) null comment "",
+             `k5` decimal(12, 6) null comment "",
+             `k6` char(5) null comment "",
+             `k10` date null comment "",
+             `k11` datetime null comment "",
+             `k7` varchar(20) null comment "",
+             `k8` double max null comment "",
+             `k9` float sum null comment "",
+             `k12` string replace null comment "",
+             `k13` largeint(40) replace null comment ""
+         ) engine=olap
+         DISTRIBUTED BY HASH(`k1`) BUCKETS 5 properties("replication_num" = "1")
+         """
+
+    streamLoad {
+         table "test_baseall_null"
+         db 'regression_test_query_p0_sql_functions_window_functions'
+         set 'column_separator', ','
+         file "../../baseall.txt"
     }
-    sql "DROP TABLE IF EXISTS test_window_in_agg;"
+    sql "sync"
+
+    sql "DROP TABLE IF EXISTS test_baseall_not"
+    sql """
+         CREATE TABLE IF NOT EXISTS `test_baseall_not` (
+             `k0` boolean not null comment "",
+             `k1` tinyint(4) not null comment "",
+             `k2` smallint(6) not null comment "",
+             `k3` int(11) not null comment "",
+             `k4` bigint(20) not null comment "",
+             `k5` decimal(12, 6) not null comment "",
+             `k6` char(5) not null comment "",
+             `k10` date not null comment "",
+             `k11` datetime not null comment "",
+             `k7` varchar(20) not null comment "",
+             `k8` double max not null comment "",
+             `k9` float sum not null comment "",
+             `k12` string replace not null comment "",
+             `k13` largeint(40) replace not null comment ""
+         ) engine=olap
+         DISTRIBUTED BY HASH(`k1`) BUCKETS 5 properties("replication_num" = "1")
+    """
+
+    qt_sql_table_count """
+        select count(1) from test_baseall_null;
+    """
+
+    sql """
+        insert into test_baseall_not select * from test_baseall_null where k1 is not null; 
+    """
+
+    qt_sql_table_count2 """
+        select count(1) from test_baseall_not;
+    """
+
+    qt_sql_test_1 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows between unbounded preceding and 2 following) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_test_2 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range between unbounded preceding and unbounded following) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_test_3 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows between 2 following and 3 following) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_test_4 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows between 4 preceding and 2 preceding) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_test_5 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows between unbounded preceding and 2 following) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_6 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range between unbounded preceding and unbounded following) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_7 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows between 2 following and 3 following) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_8 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows between 4 preceding and 2 preceding) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_1 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows 2 preceding) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_2 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows current row) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_3 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_4 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows unbounded preceding) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_5 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range unbounded preceding) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_6 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_7 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_8 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_9 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_10 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 PRECEDING AND 3 FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_11 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 3 PRECEDING AND 2 PRECEDING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_12 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 FOLLOWING AND 3 FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_13 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND 3 FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_14 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_15 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_16 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_17 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 1 PRECEDING AND CURRENT ROW) from test_baseall_not order by k6,k1;
+    """
+
+    qt_sql_18 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN CURRENT ROW AND 1 FOLLOWING) from test_baseall_not order by k6,k1;
+    """
+
+
+    qt_sql_test_1 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows 2 preceding) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_2 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows current row) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_3 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_4 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows unbounded preceding) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_5 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range unbounded preceding) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_6 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_7 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_8 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_9 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 range BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_10 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 PRECEDING AND 3 FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_11 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 3 PRECEDING AND 2 PRECEDING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_12 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 FOLLOWING AND 3 FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_13 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND 3 FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_14 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_15 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_16 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_17 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN 1 PRECEDING AND CURRENT ROW) from test_baseall_null order by k6,k1;
+    """
+
+    qt_sql_test_18 """
+        select k6,k1,sum(k1) over(partition by k6 order by k1 rows BETWEEN CURRENT ROW AND 1 FOLLOWING) from test_baseall_null order by k6,k1;
+    """
 }
 
 

@@ -18,8 +18,12 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
-import org.apache.doris.statistics.StatisticalType;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TScanRangeLocations;
 
@@ -32,12 +36,8 @@ import java.util.List;
 public class CTEScanNode extends ScanNode {
     private static final PlanNodeId UNINITIAL_PLANNODEID = new PlanNodeId(-1);
 
-    public CTEScanNode(TupleDescriptor desc) {
-        super(UNINITIAL_PLANNODEID, desc, "CTEScanNode", StatisticalType.CTE_SCAN_NODE);
-    }
-
-    public CTEScanNode(PlanNodeId id, TupleDescriptor desc) {
-        super(id, desc, "CTEScanNode", StatisticalType.CTE_SCAN_NODE);
+    public CTEScanNode(ScanContext scanContext) {
+        super(UNINITIAL_PLANNODEID, new TupleDescriptor(new TupleId(-1)), "CTEScanNode", scanContext);
     }
 
     public void setPlanNodeId(PlanNodeId id) {
@@ -58,5 +58,11 @@ public class CTEScanNode extends ScanNode {
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
         // NO real action to be taken, just a wrapper
         return null;
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        return Pair.of(this, LocalExchangeType.NOOP);
     }
 }

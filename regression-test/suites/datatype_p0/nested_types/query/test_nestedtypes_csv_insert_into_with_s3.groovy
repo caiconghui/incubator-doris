@@ -22,9 +22,8 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_nestedtypes_csv_insert_into_with_s3", "p0") {
     sql 'use regression_test_datatype_p0_nested_types'
-    sql 'set enable_nereids_planner=false'
     sql 'set max_allowed_packet=4194304'
-    sql """ADMIN SET FRONTEND CONFIG ('disable_nested_complex_type' = 'false')"""
+    sql 'set topn_opt_limit_threshold=10000'
 
     String ak = getS3AK()
     String sk = getS3SK()
@@ -199,11 +198,13 @@ suite("test_nestedtypes_csv_insert_into_with_s3", "p0") {
     // step1. select * from s3 with 0-100 items
     // step2. insert into doris table
     // step2. query and check
+    sql "set enable_insert_strict=false;"
     for (int i = 0; i < 3; ++i) {
         qt_sql_arr_csv_as_json_s3 """
          select * from s3("uri" = "${csv_as_json[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
                 "format" = "csv") order by c1 limit 1;
             """
 
@@ -211,6 +212,7 @@ suite("test_nestedtypes_csv_insert_into_with_s3", "p0") {
         insert into ${table_names[i]} select * from s3("uri" = "${csv_as_json[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
                 "format" = "csv");
              """
 

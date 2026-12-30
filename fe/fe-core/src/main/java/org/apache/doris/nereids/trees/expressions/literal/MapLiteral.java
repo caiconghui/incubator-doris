@@ -18,49 +18,85 @@
 package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.analysis.LiteralExpr;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
 /** MapLiteral */
 public class MapLiteral extends Literal {
 
-    private final List<Literal> keys;
-    private final List<Literal> values;
+    private final Map<Literal, Literal> map;
 
     public MapLiteral() {
         super(MapType.SYSTEM_DEFAULT);
-        this.keys = ImmutableList.of();
-        this.values = ImmutableList.of();
+        this.map = ImmutableMap.of();
     }
 
-    public MapLiteral(List<Literal> keys, List<Literal> values) {
-        super(computeDataType(keys, values));
-        this.keys = ImmutableList.copyOf(Objects.requireNonNull(keys, "keys should not be null"));
-        this.values = ImmutableList.copyOf(Objects.requireNonNull(values, "values should not be null"));
-        Preconditions.checkArgument(keys.size() == values.size(),
-                "key size %s is not equal to value size %s", keys.size(), values.size());
+    public MapLiteral(Map<Literal, Literal> map) {
+        this(map, computeDataType(map));
+    }
+
+    /**
+     * create MAP Literal with keys, values and datatype
+     */
+    public MapLiteral(Map<Literal, Literal> map, DataType dataType) {
+        super(dataType);
+        this.map = ImmutableMap.copyOf(Objects.requireNonNull(map, "Map should not be null"));
+        Preconditions.checkArgument(dataType instanceof MapType,
+                "dataType should be MapType, but we meet %s", dataType);
     }
 
     @Override
-    public List<List<Literal>> getValue() {
-        return ImmutableList.of(keys, values);
+    public Map<Literal, Literal> getValue() {
+        return map;
+    }
+
+    @Override
+    protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
+        return uncheckedCastTo(targetType, SessionVariable.enableStrictCast());
+    }
+
+    @Override
+    protected Expression uncheckedCastTo(DataType targetType, boolean strictCast) throws AnalysisException {
+        if (this.dataType.equals(targetType)) {
+            return this;
+        } else if (targetType instanceof MapType) {
+            // we should pass dataType to constructor because arguments maybe empty
+            return new MapLiteral(
+                    map.entrySet().stream()
+                            .collect(ImmutableMap.toImmutableMap(
+                                    entry -> (Literal) entry.getKey().checkedCastWithStrictChecking(
+                                            ((MapType) targetType).getKeyType(), strictCast),
+                                    entry -> (Literal) entry.getValue()
+                                            .checkedCastWithStrictChecking(
+                                                    ((MapType) targetType).getValueType(), strictCast)
+                            )),
+                    targetType
+            );
+        } else {
+            return super.uncheckedCastTo(targetType);
+        }
     }
 
     @Override
     public LiteralExpr toLegacyLiteral() {
-        List<LiteralExpr> keyExprs = keys.stream()
+        List<LiteralExpr> keyExprs = map.keySet().stream()
                 .map(Literal::toLegacyLiteral)
                 .collect(Collectors.toList());
-        List<LiteralExpr> valueExprs = values.stream()
+        List<LiteralExpr> valueExprs = map.values().stream()
                 .map(Literal::toLegacyLiteral)
                 .collect(Collectors.toList());
         return new org.apache.doris.analysis.MapLiteral(getDataType().toCatalogDataType(), keyExprs, valueExprs);
@@ -70,25 +106,19 @@ public class MapLiteral extends Literal {
     public String toString() {
         StringBuilder sb = new StringBuilder();
         sb.append("map(");
-        if (!keys.isEmpty()) {
-            sb.append(keys.get(0).toString()).append(", ").append(values.get(0).toString());
-        }
-        for (int i = 1; i < keys.size(); i++) {
-            sb.append(", ").append(keys.get(i).toString()).append(",").append(values.get(i).toString());
+        for (Entry<Literal, Literal> entry : map.entrySet()) {
+            sb.append(entry.getKey().toString()).append(", ").append(entry.getValue().toString());
         }
         sb.append(")");
         return sb.toString();
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         StringBuilder sb = new StringBuilder();
         sb.append("map(");
-        if (!keys.isEmpty()) {
-            sb.append(keys.get(0).toSql()).append(", ").append(values.get(0).toSql());
-        }
-        for (int i = 1; i < keys.size(); i++) {
-            sb.append(", ").append(keys.get(i).toSql()).append(",").append(values.get(i).toSql());
+        for (Entry<Literal, Literal> entry : map.entrySet()) {
+            sb.append(entry.getKey().toString()).append(", ").append(entry.getValue().toString());
         }
         sb.append(")");
         return sb.toString();
@@ -99,14 +129,13 @@ public class MapLiteral extends Literal {
         return visitor.visitMapLiteral(this, context);
     }
 
-    private static DataType computeDataType(List<Literal> keys, List<Literal> values) {
+    private static DataType computeDataType(Map<Literal, Literal> map) {
         DataType keyType = NullType.INSTANCE;
         DataType valueType = NullType.INSTANCE;
-        if (!keys.isEmpty()) {
-            keyType = keys.get(0).dataType;
-        }
-        if (!values.isEmpty()) {
-            valueType = values.get(0).dataType;
+        if (!map.isEmpty()) {
+            Map.Entry<Literal, Literal> firstEntry = map.entrySet().iterator().next();
+            keyType = firstEntry.getKey().dataType;
+            valueType = firstEntry.getValue().dataType;
         }
         return MapType.of(keyType, valueType);
     }

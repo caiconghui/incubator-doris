@@ -35,7 +35,8 @@ suite("load_four_step") {
         |"AWS_ACCESS_KEY" = "${getS3AK()}",
         |"AWS_SECRET_KEY" = "${getS3SK()}",
         |"AWS_ENDPOINT" = "${getS3Endpoint()}",
-        |"AWS_REGION" = "${getS3Region()}")
+        |"AWS_REGION" = "${getS3Region()}",
+        |"provider" = "${getS3Provider()}")
         |PROPERTIES(
         |"exec_mem_limit" = "8589934592",
         |"load_parallelism" = "3")""".stripMargin()
@@ -69,7 +70,7 @@ suite("load_four_step") {
                 }
                 sleep(5000)
             }
-            rowCount = sql "select count(*) from ${tableName}"
+            def rowCount = sql "select count(*) from ${tableName}"
             assertEquals(rows[1], rowCount[0][0])
         }
 

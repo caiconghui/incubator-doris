@@ -19,6 +19,7 @@ package org.apache.doris.clone;
 
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
@@ -27,17 +28,22 @@ import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.Tablet.TabletHealth;
 import org.apache.doris.catalog.Tablet.TabletStatus;
+import org.apache.doris.changelog.ChangelogRepairReason;
 import org.apache.doris.clone.SchedException.Status;
 import org.apache.doris.clone.SchedException.SubCode;
 import org.apache.doris.clone.TabletScheduler.PathSlot;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.persist.ReplicaPersistInfo;
+import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.resource.spi.BackendSelectionProvider;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentTaskQueue;
@@ -53,42 +59,23 @@ import org.apache.doris.thrift.TTaskType;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /*
  * TabletSchedCtx contains all information which is created during tablet scheduler processing.
  */
 public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     private static final Logger LOG = LogManager.getLogger(TabletSchedCtx.class);
-
-    /*
-     * SCHED_FAILED_COUNTER_THRESHOLD:
-     *    threshold of times a tablet failed to be scheduled
-     *
-     * MIN_ADJUST_PRIORITY_INTERVAL_MS:
-     *    min interval time of adjusting a tablet's priority
-     *
-     * MAX_NOT_BEING_SCHEDULED_INTERVAL_MS:
-     *    max gap time of a tablet NOT being scheduled.
-     *
-     * These 3 params is for adjusting priority.
-     * If a tablet being scheduled failed for more than SCHED_FAILED_COUNTER_THRESHOLD times, its priority
-     * will be downgraded. And the interval between adjustment is larger than MIN_ADJUST_PRIORITY_INTERVAL_MS,
-     * to avoid being downgraded too soon.
-     * And if a tablet is not being scheduled longer than MAX_NOT_BEING_SCHEDULED_INTERVAL_MS, its priority
-     * will be upgraded, to avoid starvation.
-     *
-     */
-    private static final int SCHED_FAILED_COUNTER_THRESHOLD = 5;
-    private static final long MIN_ADJUST_PRIORITY_INTERVAL_MS = 5 * 60 * 1000L; // 5 min
-    private static final long MAX_NOT_BEING_SCHEDULED_INTERVAL_MS = 30 * 60 * 1000L; // 30 min
 
     /*
      * A clone task timeout is between Config.min_clone_task_timeout_sec and Config.max_clone_task_timeout_sec,
@@ -106,7 +93,8 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
     public static final int FINISHED_COUNTER_THRESHOLD = 4;
 
-    private static VersionCountComparator VERSION_COUNTER_COMPARATOR = new VersionCountComparator();
+    private static CloneSrcComparator CLONE_SRC_COMPARATOR
+            = new CloneSrcComparator();
 
     public enum Type {
         BALANCE, REPAIR
@@ -134,8 +122,6 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     private Type type;
     private BalanceType balanceType;
 
-    private Priority priority;
-
     // we change the dynamic priority based on how many times it fails to be scheduled
     private int failedSchedCounter = 0;
     // clone task failed counter
@@ -161,7 +147,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     private long taskTimeoutMs = 0;
 
     private State state;
-    private TabletStatus tabletStatus;
+    private TabletHealth tabletHealth;
 
     private long decommissionTime = -1;
 
@@ -203,6 +189,10 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
     private Set<Long> colocateBackendsSet = null;
     private int tabletOrderIdx = -1;
+    private long changelogBaseTabletId = -1L;
+    private ChangelogRepairReason changelogRepairReason = ChangelogRepairReason.NONE;
+    private Map<Long, Long> changelogRequiredDestPathHashByBackend = Maps.newHashMap();
+    private Map<Long, Long> changelogObservedPathHashByBackend = Maps.newHashMap();
 
     private SystemInfoService infoService;
 
@@ -211,7 +201,12 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     // tag is only set for BALANCE task, used to identify which workload group this Balance job is in
     private Tag tag;
 
+    private BackendSelectionProvider.RepairSourceSelectionResult repairSourceSelectionResult =
+            BackendSelectionProvider.RepairSourceSelectionResult.DISABLED;
+
     private SubCode schedFailedCode;
+
+    private boolean isUniqKeyMergeOnWrite = false;
 
     public TabletSchedCtx(Type type, long dbId, long tblId, long partId,
             long idxId, long tabletId, ReplicaAllocation replicaAlloc, long createTime) {
@@ -227,6 +222,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         this.replicaAlloc = replicaAlloc;
         this.balanceType = BalanceType.BE_BALANCE;
         this.schedFailedCode = SubCode.NONE;
+        this.tabletHealth = new TabletHealth();
     }
 
     public ReplicaAllocation getReplicaAlloc() {
@@ -262,11 +258,19 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     }
 
     public Priority getPriority() {
-        return priority;
+        return tabletHealth.priority;
     }
 
     public void setPriority(Priority priority) {
-        this.priority = priority;
+        this.tabletHealth.priority = priority;
+    }
+
+    public void setTabletHealth(TabletHealth tabletHealth) {
+        this.tabletHealth = tabletHealth;
+    }
+
+    public void setIsUniqKeyMergeOnWrite(boolean isUniqKeyMergeOnWrite) {
+        this.isUniqKeyMergeOnWrite = isUniqKeyMergeOnWrite;
     }
 
     public int getFinishedCounter() {
@@ -324,6 +328,10 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         this.lastVisitedTime = lastVisitedTime;
     }
 
+    public long getLastVisitedTime() {
+        return lastVisitedTime;
+    }
+
     public void setFinishedTime(long finishedTime) {
         this.finishedTime = finishedTime;
     }
@@ -341,11 +349,11 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     }
 
     public void setTabletStatus(TabletStatus tabletStatus) {
-        this.tabletStatus = tabletStatus;
+        this.tabletHealth.status = tabletStatus;
     }
 
     public TabletStatus getTabletStatus() {
-        return tabletStatus;
+        return tabletHealth.status;
     }
 
     public long getDbId() {
@@ -388,6 +396,10 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         return createTime;
     }
 
+    public long getVisibleVersion() {
+        return visibleVersion;
+    }
+
     public long getCommittedVersion() {
         return visibleVersion;
     }
@@ -424,8 +436,16 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         this.errMsg = errMsg;
     }
 
-    public CloneTask getCloneTask() {
-        return cloneTask;
+    public String getErrMsg() {
+        return errMsg;
+    }
+
+    public SubCode getSchedFailedCode() {
+        return schedFailedCode;
+    }
+
+    public void setSchedFailedCode(SubCode code) {
+        schedFailedCode = code;
     }
 
     public long getCopySize() {
@@ -436,9 +456,13 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         return copyTimeMs;
     }
 
+    public BackendSelectionProvider.RepairSourceSelectionResult getRepairSourceSelectionResult() {
+        return repairSourceSelectionResult;
+    }
+
     public long getSrcBackendId() {
         if (srcReplica != null) {
-            return srcReplica.getBackendId();
+            return srcReplica.getBackendIdWithoutException();
         } else {
             return -1;
         }
@@ -459,7 +483,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
     public long getTempSrcBackendId() {
         if (tempSrcReplica != null) {
-            return tempSrcReplica.getBackendId();
+            return tempSrcReplica.getBackendIdWithoutException();
         }
         return -1;
     }
@@ -503,26 +527,68 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         if (backend == null) {
             // containsBE() is currently only used for choosing dest backend to do clone task.
             // return true so that it won't choose this backend.
-            LOG.debug("desc backend {} does not exist, skip. tablet: {}", beId, tabletId);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("desc backend {} does not exist, skip. tablet: {}", beId, tabletId);
+            }
             return true;
         }
         String host = backend.getHost();
         for (Replica replica : tablet.getReplicas()) {
-            Backend be = infoService.getBackend(replica.getBackendId());
+            long replicaBeId = replica.getBackendIdWithoutException();
+            Backend be = infoService.getBackend(replicaBeId);
             if (be == null) {
                 // BE has been dropped, skip it
-                LOG.debug("replica's backend {} does not exist, skip. tablet: {}", replica.getBackendId(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} does not exist, skip. tablet: {}",
+                            replicaBeId, tabletId);
+                }
                 continue;
             }
             if (!Config.allow_replica_on_same_host && !FeConstants.runningUnitTest && host.equals(be.getHost())) {
-                LOG.debug("replica's backend {} is on same host {}, skip. tablet: {}",
-                        replica.getBackendId(), host, tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} is on same host {}, skip. tablet: {}",
+                            replicaBeId, host, tabletId);
+                }
                 return true;
             }
 
-            if (replica.getBackendId() == beId) {
-                LOG.debug("replica's backend {} is same as dest backend {}, skip. tablet: {}",
-                        replica.getBackendId(), beId, tabletId);
+            if (replicaBeId == beId) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} is same as dest backend {}, skip. tablet: {}",
+                            replicaBeId, beId, tabletId);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /*
+     * Changelog repair must use the backend selected by its base tablet. A replica on an
+     * unrelated backend at the same host is only a temporary conflict: allow cloning to the
+     * required backend first, then remove the unrelated replica after the clone is complete.
+     */
+    public boolean filterChangelogRequiredDestBE(long beId) {
+        if (!changelogRequiredDestPathHashByBackend.containsKey(beId)) {
+            return true;
+        }
+        Backend backend = infoService.getBackend(beId);
+        if (backend == null) {
+            return true;
+        }
+        String host = backend.getHost();
+        for (Replica replica : tablet.getReplicas()) {
+            long replicaBeId = replica.getBackendIdWithoutException();
+            if (replicaBeId == beId) {
+                return true;
+            }
+            Backend replicaBackend = infoService.getBackend(replicaBeId);
+            if (replicaBackend == null) {
+                continue;
+            }
+            if (!Config.allow_replica_on_same_host && !FeConstants.runningUnitTest
+                    && host.equals(replicaBackend.getHost())
+                    && changelogRequiredDestPathHashByBackend.containsKey(replicaBeId)) {
                 return true;
             }
         }
@@ -537,6 +603,50 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         return colocateBackendsSet;
     }
 
+    public void setChangelogBaseTabletId(long baseTabletId) {
+        this.changelogBaseTabletId = baseTabletId;
+    }
+
+    public long getChangelogBaseTabletId() {
+        return changelogBaseTabletId;
+    }
+
+    public boolean isChangelogRepair() {
+        return changelogBaseTabletId > 0;
+    }
+
+    public void setChangelogRepairReason(ChangelogRepairReason repairReason) {
+        this.changelogRepairReason = repairReason;
+    }
+
+    public ChangelogRepairReason getChangelogRepairReason() {
+        return changelogRepairReason;
+    }
+
+    public void setChangelogRequiredDestPathHashByBackend(Map<Long, Long> requiredDestPathHashByBackend) {
+        this.changelogRequiredDestPathHashByBackend = Maps.newHashMap(requiredDestPathHashByBackend);
+    }
+
+    public boolean hasChangelogRequiredDestPathHash() {
+        return !changelogRequiredDestPathHashByBackend.isEmpty();
+    }
+
+    public long getChangelogRequiredDestPathHash(long backendId) {
+        return changelogRequiredDestPathHashByBackend.getOrDefault(backendId, -1L);
+    }
+
+    public Map<Long, Long> getChangelogRequiredDestPathHashByBackend() {
+        return changelogRequiredDestPathHashByBackend;
+    }
+
+    public void setChangelogObservedPathHashByBackend(Map<Long, Long> observedPathHashByBackend) {
+        this.changelogObservedPathHashByBackend = Maps.newHashMap(observedPathHashByBackend);
+    }
+
+    public Map<Long, Long> getChangelogObservedPathHashByBackend() {
+        return changelogObservedPathHashByBackend;
+    }
+
     public void setTabletOrderIdx(int idx) {
         this.tabletOrderIdx = idx;
     }
@@ -549,15 +659,15 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         Replica chosenReplica = null;
         long maxVersionCount = Integer.MIN_VALUE;
         for (Replica replica : tablet.getReplicas()) {
-            if (replica.getVersionCount() > maxVersionCount) {
-                maxVersionCount = replica.getVersionCount();
+            if (replica.getVisibleVersionCount() > maxVersionCount) {
+                maxVersionCount = replica.getVisibleVersionCount();
                 chosenReplica = replica;
             }
         }
         boolean recovered = false;
         for (Replica replica : tablet.getReplicas()) {
             if (replica.isAlive() && replica.tooSlow() && (!replica.equals(chosenReplica)
-                    || replica.getVersionCount() < Config.min_version_count_indicate_replica_compaction_too_slow)) {
+                    || !replica.tooBigVersionCount())) {
                 if (chosenReplica != null) {
                     chosenReplica.setState(ReplicaState.NORMAL);
                     recovered = true;
@@ -577,35 +687,46 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
          */
         List<Replica> candidates = Lists.newArrayList();
         for (Replica replica : tablet.getReplicas()) {
-            if (exceptBeId != -1 && replica.getBackendId() == exceptBeId) {
-                LOG.debug("replica's backend {} is same as except backend {}, skip. tablet: {}",
-                        replica.getBackendId(), exceptBeId, tabletId);
+            long replicaBeId = replica.getBackendIdWithoutException();
+            if (exceptBeId != -1 && replicaBeId == exceptBeId) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} is same as except backend {}, skip. tablet: {}",
+                            replicaBeId, exceptBeId, tabletId);
+                }
                 continue;
             }
 
             if (replica.isBad() || replica.tooSlow()) {
-                LOG.debug("replica {} is bad({}) or too slow({}), skip. tablet: {}",
-                        replica.getId(), replica.isBad(), replica.tooSlow(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica {} is bad({}) or too slow({}), skip. tablet: {}",
+                            replica.getId(), replica.isBad(), replica.tooSlow(), tabletId);
+                }
                 continue;
             }
 
-            Backend be = infoService.getBackend(replica.getBackendId());
+            Backend be = infoService.getBackend(replicaBeId);
             if (be == null || !be.isAlive()) {
                 // backend which is in decommission can still be the source backend
-                LOG.debug("replica's backend {} does not exist or is not alive, skip. tablet: {}",
-                        replica.getBackendId(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} does not exist or is not alive, skip. tablet: {}",
+                            replicaBeId, tabletId);
+                }
                 continue;
             }
 
             if (replica.getLastFailedVersion() > 0) {
-                LOG.debug("replica {} has failed version {}, skip. tablet: {}",
-                        replica.getId(), replica.getLastFailedVersion(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica {} has failed version {}, skip. tablet: {}",
+                            replica.getId(), replica.getLastFailedVersion(), tabletId);
+                }
                 continue;
             }
 
             if (!replica.checkVersionCatchUp(visibleVersion, false)) {
-                LOG.debug("replica {} version {} has not catch up to visible version {}, skip. tablet: {}",
-                        replica.getId(), replica.getVersion(), visibleVersion, tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica {} version {} has not catch up to visible version {}, skip. tablet: {}",
+                            replica.getId(), replica.getVersion(), visibleVersion, tabletId);
+                }
                 continue;
             }
 
@@ -613,31 +734,64 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         }
 
         if (candidates.isEmpty()) {
-            throw new SchedException(Status.UNRECOVERABLE, "unable to find source replica");
+            throw new SchedException(Status.UNRECOVERABLE, "unable to find copy source replica");
         }
 
+        // make candidates more random
+        Collections.shuffle(candidates);
+
         // choose a replica which slot is available from candidates.
-        // sort replica by version count asc, so that we prefer to choose replicas with fewer versions
-        Collections.sort(candidates, VERSION_COUNTER_COMPARATOR);
-        for (Replica srcReplica : candidates) {
-            PathSlot slot = backendsWorkingSlots.get(srcReplica.getBackendId());
+        // sort replica by version count asc and isUserDrop, so that we prefer to choose replicas with fewer versions
+        Collections.sort(candidates, CLONE_SRC_COMPARATOR);
+
+        boolean selectionEnabled = isRepairSourceSelectionEnabled(destBackendId);
+        List<Replica> orderedCandidates = selectionEnabled
+                ? orderRepairSourceCandidates(candidates, destBackendId)
+                : candidates;
+        for (Replica srcReplica : orderedCandidates) {
+            long replicaBeId = srcReplica.getBackendIdWithoutException();
+            PathSlot slot = backendsWorkingSlots.get(replicaBeId);
             if (slot == null) {
-                LOG.debug("replica's backend {} does not have working slot, skip. tablet: {}",
-                        srcReplica.getBackendId(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} does not have working slot, skip. tablet: {}",
+                            replicaBeId, tabletId);
+                }
                 continue;
             }
 
             long srcPathHash = slot.takeSlot(srcReplica.getPathHash());
             if (srcPathHash == -1) {
-                LOG.debug("replica's backend {} does not have available slot, skip. tablet: {}",
-                        srcReplica.getBackendId(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica's backend {} does not have available slot, skip. tablet: {}",
+                            replicaBeId, tabletId);
+                }
                 continue;
             }
             setSrc(srcReplica);
+            repairSourceSelectionResult = selectionEnabled
+                    ? BackendSelectionManager.classifyRepairSource(replicaBeId, destBackendId,
+                            tablet.getReplicas(), candidates)
+                    : BackendSelectionProvider.RepairSourceSelectionResult.DISABLED;
             return;
         }
         throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
-                "unable to find source slot");
+                "waiting for source replica's slot");
+    }
+
+    static List<Replica> orderRepairSourceCandidates(List<Replica> candidates, long destBackendId)
+            throws SchedException {
+        try {
+            return new ArrayList<>(BackendSelectionManager.orderRepairSourceCandidates(
+                    candidates, destBackendId));
+        } catch (UserException e) {
+            throw new SchedException(Status.UNRECOVERABLE, e.getMessage());
+        }
+    }
+
+    static boolean isRepairSourceSelectionEnabled(long destBackendId) {
+        return Config.enable_repair_source_backend_selection
+                && BackendSelectionManager.isRepairSourceSelectionEnabled()
+                && destBackendId != -1;
     }
 
     /*
@@ -648,7 +802,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     public void chooseSrcReplicaForVersionIncomplete(Map<Long, PathSlot> backendsWorkingSlots)
             throws SchedException {
         chooseSrcReplica(backendsWorkingSlots, destBackendId);
-        Preconditions.checkState(srcReplica.getBackendId() != destBackendId,
+        Preconditions.checkState(srcReplica.getBackendIdWithoutException() != destBackendId,
                 "wrong be id: " + destBackendId);
     }
 
@@ -669,15 +823,26 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         List<Replica> furtherRepairs = Lists.newArrayList();
         for (Replica replica : tablet.getReplicas()) {
             if (replica.isBad()) {
-                LOG.debug("replica {} is bad, skip. tablet: {}",
-                        replica.getId(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica {} is bad, skip. tablet: {}",
+                            replica.getId(), tabletId);
+                }
                 continue;
             }
 
-            Backend be = infoService.getBackend(replica.getBackendId());
-            if (be == null || !be.isScheduleAvailable()) {
-                LOG.debug("replica's backend {} does not exist or is not scheduler available, skip. tablet: {}",
-                        replica.getBackendId(), tabletId);
+            if (!replica.isScheduleAvailable()) {
+                long replicaBeId = replica.getBackendIdWithoutException();
+                if (Env.getCurrentSystemInfo().checkBackendScheduleAvailable(replicaBeId)) {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("replica's backend {} does not exist or is not scheduler available, skip. tablet: {}",
+                                replicaBeId, tabletId);
+                    }
+                } else {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("user drop replica {}, skip. tablet: {}",
+                                replica, tabletId);
+                    }
+                }
                 continue;
             }
 
@@ -690,17 +855,20 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
             if (replica.getLastFailedVersion() <= 0
                     && replica.getVersion() >= visibleVersion) {
 
-                if (tabletStatus == TabletStatus.NEED_FURTHER_REPAIR && replica.needFurtherRepair()) {
+                if (tabletHealth.status == TabletStatus.NEED_FURTHER_REPAIR && replica.needFurtherRepair()) {
                     furtherRepairs.add(replica);
                 }
 
                 // skip healthy replica
-                LOG.debug("replica {} version {} is healthy, visible version {}, replica state {}, skip. tablet: {}",
-                        replica.getId(), replica.getVersion(), visibleVersion, replica.getState(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica {} version {} is healthy, visible version {}, "
+                                    + "replica state {}, skip. tablet: {}",
+                            replica.getId(), replica.getVersion(), visibleVersion, replica.getState(), tabletId);
+                }
                 continue;
             }
 
-            if (colocateBackendsSet != null && colocateBackendsSet.contains(replica.getBackendId())) {
+            if (colocateBackendsSet != null && colocateBackendsSet.contains(replica.getBackendIdWithoutException())) {
                 colocateCand.add(replica);
             } else {
                 notColocateCand.add(replica);
@@ -718,12 +886,12 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
         if (candidates.isEmpty()) {
             if (furtherRepairs.isEmpty()) {
-                throw new SchedException(Status.UNRECOVERABLE, "unable to choose dest replica");
+                throw new SchedException(Status.UNRECOVERABLE, "unable to choose copy dest replica");
             }
 
             boolean allCatchup = true;
             for (Replica replica : furtherRepairs) {
-                if (checkFurthurRepairFinish(replica, visibleVersion)) {
+                if (checkFurtherRepairFinish(replica, visibleVersion)) {
                     replica.setNeedFurtherRepair(false);
                     replica.setFurtherRepairWatermarkTxnTd(-1);
                 } else {
@@ -737,11 +905,11 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
         Replica chosenReplica = null;
         for (Replica replica : candidates) {
-            PathSlot slot = backendsWorkingSlots.get(replica.getBackendId());
+            PathSlot slot = backendsWorkingSlots.get(replica.getBackendIdWithoutException());
             if (slot == null || !slot.hasAvailableSlot(replica.getPathHash())) {
                 if (!replica.needFurtherRepair()) {
                     throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
-                            "replica " + replica + " has not slot");
+                            "dest replica " + replica + " has no slot");
                 }
 
                 continue;
@@ -749,8 +917,10 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
             if (replica.needFurtherRepair()) {
                 chosenReplica = replica;
-                LOG.debug("replica {} need further repair, choose it. tablet: {}",
-                        replica.getId(), tabletId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("replica {} need further repair, choose it. tablet: {}",
+                            replica.getId(), tabletId);
+                }
                 break;
             }
 
@@ -767,7 +937,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
         // check if the dest replica has available slot
         // it should not happen cause it just check hasAvailableSlot yet.
-        PathSlot slot = backendsWorkingSlots.get(chosenReplica.getBackendId());
+        PathSlot slot = backendsWorkingSlots.get(chosenReplica.getBackendIdWithoutException());
         if (slot == null) {
             throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
                     "backend of dest replica is missing");
@@ -777,6 +947,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
             throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
                     "unable to take slot of dest path");
         }
+        long chosenReplicaBeId = chosenReplica.getBackendIdWithoutException();
 
         if (chosenReplica.getState() == ReplicaState.DECOMMISSION) {
             // Since this replica is selected as the repair object of VERSION_INCOMPLETE,
@@ -799,12 +970,12 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
             setDecommissionTime(-1);
             LOG.info("choose replica {} on backend {} of tablet {} as dest replica for version incomplete,"
                     + " and change state from DECOMMISSION to NORMAL",
-                    chosenReplica.getId(), chosenReplica.getBackendId(), tabletId);
+                    chosenReplica.getId(), chosenReplicaBeId, tabletId);
         }
-        setDest(chosenReplica.getBackendId(), chosenReplica.getPathHash());
+        setDest(chosenReplicaBeId, chosenReplica.getPathHash());
     }
 
-    private boolean checkFurthurRepairFinish(Replica replica, long version) {
+    private boolean checkFurtherRepairFinish(Replica replica, long version) {
         if (replica.getVersion() < version || replica.getLastFailedVersion() > 0) {
             return false;
         }
@@ -841,7 +1012,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     public void releaseResource(TabletScheduler tabletScheduler, boolean reserveTablet) {
         if (srcReplica != null) {
             Preconditions.checkState(srcPathHash != -1);
-            PathSlot slot = tabletScheduler.getBackendsWorkingSlots().get(srcReplica.getBackendId());
+            PathSlot slot = tabletScheduler.getBackendsWorkingSlots().get(srcReplica.getBackendIdWithoutException());
             if (slot != null) {
                 if (type == Type.REPAIR) {
                     slot.freeSlot(srcPathHash);
@@ -868,12 +1039,14 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         }
         if (cloneTask != null) {
             AgentTaskQueue.removeTask(cloneTask.getBackendId(), TTaskType.CLONE, cloneTask.getSignature());
+            cloneTask = null;
 
             // clear all CLONE replicas
             Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
             if (db != null) {
                 Table table = db.getTableNullable(tblId);
-                if (table != null && table.writeLockIfExist()) {
+                // try get table write lock, if failed TabletScheduler will try next time
+                if (table != null && table.tryWriteLockIfExist(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                     try {
                         List<Replica> cloneReplicas = Lists.newArrayList();
                         tablet.getReplicas().stream().filter(r -> r.getState() == ReplicaState.CLONE).forEach(r -> {
@@ -915,7 +1088,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     }
 
     public void deleteReplica(Replica replica) {
-        tablet.deleteReplicaByBackendId(replica.getBackendId());
+        tablet.deleteReplicaByBackendId(replica.getBackendIdWithoutException());
     }
 
     public StorageMediaMigrationTask createStorageMediaMigrationTask() throws SchedException {
@@ -923,7 +1096,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
                 getSchemaHash(), getStorageMedium());
         if (destPath == null || destPath.isEmpty()) {
             throw new SchedException(Status.UNRECOVERABLE,
-                "backend " + srcReplica.getBackendId() + ", dest path is empty");
+                "backend " + srcReplica.getBackendIdWithoutException() + ", dest path is empty");
         }
         storageMediaMigrationTask.setDataDir(destPath);
         this.taskTimeoutMs = getApproximateTimeoutMs();
@@ -933,10 +1106,11 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
     // database lock should be held.
     public CloneTask createCloneReplicaAndTask() throws SchedException {
-        Backend srcBe = infoService.getBackend(srcReplica.getBackendId());
+        long beId = srcReplica.getBackendIdWithoutException();
+        Backend srcBe = infoService.getBackend(beId);
         if (srcBe == null) {
             throw new SchedException(Status.SCHEDULE_FAILED,
-                "src backend " + srcReplica.getBackendId() + " does not exist");
+                "src backend " + beId + " does not exist");
         }
 
         Backend destBe = infoService.getBackend(destBackendId);
@@ -962,11 +1136,11 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         // REPLICA_MISSING/REPLICA_RELOCATING,
         // we create a new replica with state CLONE
         Replica replica = null;
-        if (tabletStatus == TabletStatus.REPLICA_MISSING
-                || tabletStatus == TabletStatus.REPLICA_RELOCATING || type == Type.BALANCE
-                || tabletStatus == TabletStatus.COLOCATE_MISMATCH
-                || tabletStatus == TabletStatus.REPLICA_MISSING_FOR_TAG) {
-            replica = new Replica(
+        if (tabletHealth.status == TabletStatus.REPLICA_MISSING
+                || tabletHealth.status == TabletStatus.REPLICA_RELOCATING || type == Type.BALANCE
+                || tabletHealth.status == TabletStatus.COLOCATE_MISMATCH
+                || tabletHealth.status == TabletStatus.REPLICA_MISSING_FOR_TAG) {
+            replica = new LocalReplica(
                     Env.getCurrentEnv().getNextId(), destBackendId,
                     -1 /* version */, schemaHash,
                     -1 /* data size */, -1, -1 /* row count */,
@@ -1000,7 +1174,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         destOldVersion = replica.getVersion();
         cloneTask.setPathHash(srcPathHash, destPathHash);
         LOG.info("create clone task to repair replica, tabletId={}, replica={}, visible version {}, tablet status {}",
-                tabletId, replica, visibleVersion, tabletStatus);
+                tabletId, replica, visibleVersion, tabletHealth.status);
 
         this.state = State.RUNNING;
         return cloneTask;
@@ -1008,7 +1182,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
     // for storage migration or cloning a new replica
     public long getDestEstimatedCopingSize() {
-        if ((cloneTask != null && tabletStatus != TabletStatus.VERSION_INCOMPLETE)
+        if ((cloneTask != null && tabletHealth.status != TabletStatus.VERSION_INCOMPLETE)
                 || storageMediaMigrationTask != null) {
             return Math.max(getTabletSize(), 10L);
         } else {
@@ -1063,20 +1237,23 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
         // 1. check the tablet status first
         Database db = Env.getCurrentInternalCatalog().getDbOrException(dbId,
-                s -> new SchedException(Status.UNRECOVERABLE, "db " + dbId + " does not exist"));
+                s -> new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "db " + dbId + " does not exist"));
         OlapTable olapTable = (OlapTable) db.getTableOrException(tblId,
-                s -> new SchedException(Status.UNRECOVERABLE, "tbl " + tabletId + " does not exist"));
+                s -> new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "tbl " + tabletId + " does not exist"));
         olapTable.writeLockOrException(new SchedException(Status.UNRECOVERABLE, "table "
                 + olapTable.getName() + " does not exist"));
         try {
             Partition partition = olapTable.getPartition(partitionId);
             if (partition == null) {
-                throw new SchedException(Status.UNRECOVERABLE, "partition does not exist");
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "partition does not exist");
             }
 
             MaterializedIndex index = partition.getIndex(indexId);
             if (index == null) {
-                throw new SchedException(Status.UNRECOVERABLE, "index does not exist");
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "index does not exist");
             }
 
             if (schemaHash != olapTable.getSchemaHashByIndexId(indexId)) {
@@ -1092,10 +1269,8 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
 
             List<Long> aliveBeIds = infoService.getAllBackendIds(true);
             ReplicaAllocation replicaAlloc = olapTable.getPartitionInfo().getReplicaAllocation(partitionId);
-            Pair<TabletStatus, TabletSchedCtx.Priority> pair = tablet.getHealthStatusWithPriority(
-                    infoService, visibleVersion, replicaAlloc,
-                    aliveBeIds);
-            if (pair.first == TabletStatus.HEALTHY) {
+            TabletStatus status = tablet.getHealth(infoService, visibleVersion, replicaAlloc, aliveBeIds).status;
+            if (status == TabletStatus.HEALTHY) {
                 throw new SchedException(Status.FINISHED, "tablet is healthy");
             }
 
@@ -1116,12 +1291,11 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
             // check if replica exist
             Replica replica = tablet.getReplicaByBackendId(destBackendId);
             if (replica == null) {
-                throw new SchedException(Status.UNRECOVERABLE,
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
                         "replica does not exist. backend id: " + destBackendId);
             }
 
-            replica.updateVersionInfo(reportedTablet.getVersion(), reportedTablet.getDataSize(),
-                    reportedTablet.getDataSize(), reportedTablet.getRowCount());
+            replica.updateWithReport(reportedTablet);
             if (replica.getLastFailedVersion() > partition.getCommittedVersion()
                     && reportedTablet.getVersion() >= partition.getCommittedVersion()
                     //&& !(reportedTablet.isSetVersionMiss() && reportedTablet.isVersionMiss()
@@ -1137,7 +1311,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
                 replica.setNeedFurtherRepair(true);
                 try {
                     long furtherRepairWatermarkTxnTd = Env.getCurrentGlobalTransactionMgr()
-                            .getTransactionIDGenerator().getNextTransactionId();
+                            .getNextTransactionId();
                     replica.setFurtherRepairWatermarkTxnTd(furtherRepairWatermarkTxnTd);
                     LOG.info("new replica {} of tablet {} set further repair watermark id {}",
                             replica, tabletId, furtherRepairWatermarkTxnTd);
@@ -1152,7 +1326,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
             // change from prepare to committed or visible, this replica will be fall behind and be removed
             // in REDUNDANT detection.
             //
-            boolean isCatchup = checkFurthurRepairFinish(replica, partition.getVisibleVersion());
+            boolean isCatchup = checkFurtherRepairFinish(replica, partition.getVisibleVersion());
             replica.incrFurtherRepairCount();
             if (isCatchup || replica.getLeftFurtherRepairCount() <= 0) {
                 replica.setNeedFurtherRepair(false);
@@ -1210,11 +1384,14 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         result.add(String.valueOf(tabletId));
         result.add(type.name());
         result.add(storageMedium == null ? FeConstants.null_string : storageMedium.name());
-        result.add(tabletStatus == null ? FeConstants.null_string : tabletStatus.name());
+        result.add(tabletHealth.status == null ? FeConstants.null_string : tabletHealth.status.name());
         result.add(state.name());
         result.add(schedFailedCode.name());
-        result.add(priority.name());
-        result.add(srcReplica == null ? "-1" : String.valueOf(srcReplica.getBackendId()));
+        result.add(tabletHealth.priority == null ? FeConstants.null_string : tabletHealth.priority.name());
+        // show the real priority value, higher this value, higher sched priority. Add 10 hour to make it
+        // to be a positive value.
+        result.add(String.valueOf((System.currentTimeMillis() - getCompareValue()) / 1000 + 10 * 3600L));
+        result.add(srcReplica == null ? "-1" : String.valueOf(srcReplica.getBackendIdWithoutException()));
         result.add(String.valueOf(srcPathHash));
         result.add(String.valueOf(destBackendId));
         result.add(String.valueOf(destPathHash));
@@ -1231,7 +1408,31 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         result.add(String.valueOf(visibleVersion));
         result.add(String.valueOf(committedVersion));
         result.add(Strings.nullToEmpty(errMsg));
+        result.add(changelogRepairReason.name());
+        result.add(String.valueOf(changelogBaseTabletId));
+        result.add(formatBackendPathMap(changelogRequiredDestPathHashByBackend));
+        result.add(formatBackendPathMap(changelogObservedPathHashByBackend));
         return result;
+    }
+
+    private static String formatBackendPathMap(Map<Long, Long> pathHashByBackend) {
+        List<Long> backendIds = Lists.newArrayList(pathHashByBackend.keySet());
+        Collections.sort(backendIds);
+        StringBuilder result = new StringBuilder();
+        for (long backendId : backendIds) {
+            if (result.length() > 0) {
+                result.append(",");
+            }
+            result.append(backendId).append(":").append(pathHashByBackend.get(backendId));
+        }
+        return result.toString();
+    }
+
+    public String getChangelogRepairInfo() {
+        return "reason: " + changelogRepairReason.name()
+                + ", base tablet id: " + changelogBaseTabletId
+                + ", expected locations: " + formatBackendPathMap(changelogRequiredDestPathHashByBackend)
+                + ", observed locations: " + formatBackendPathMap(changelogObservedPathHashByBackend);
     }
 
     /*
@@ -1243,26 +1444,44 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         return Long.compare(getCompareValue(), o.getCompareValue());
     }
 
+    // smaller compare value, higher priority
     private long getCompareValue() {
         long value = createTime;
         if (lastVisitedTime > 0) {
             value = lastVisitedTime;
         }
 
-        value += (Priority.VERY_HIGH.ordinal() - priority.ordinal() + 1) * 60  * 1000L;
+        value += (Priority.VERY_HIGH.ordinal() - tabletHealth.priority.ordinal() + 1) * 60  * 1000L;
         value += 5000L * (failedSchedCounter / 10);
 
         if (schedFailedCode == SubCode.WAITING_DECOMMISSION) {
             value += 5 * 1000L;
         }
 
+        long baseTime = Config.tablet_schedule_high_priority_second * 1000L;
         // repair tasks always prior than balance
         if (type == Type.BALANCE) {
-            value += 5 * 3600 * 1000L;  // 5 hour
+            value += 10 * baseTime;
+        } else {
+            int replicaNum = replicaAlloc.getTotalReplicaNum();
+            if (tabletHealth.aliveAndVersionCompleteNum < replicaNum && !tabletHealth.noPathForNewReplica) {
+                if (tabletHealth.aliveAndVersionCompleteNum < (replicaNum / 2 + 1)) {
+                    value -= 3 * baseTime;
+                    if (tabletHealth.hasRecentLoadFailed) {
+                        value -= 4 * baseTime;
+                    }
+                }
+                if (tabletHealth.hasAliveAndVersionIncomplete) {
+                    value -= 1 * baseTime;
+                    if (isUniqKeyMergeOnWrite) {
+                        value -= 2 * baseTime;
+                    }
+                }
+            }
         }
 
-        if (tabletStatus == TabletStatus.NEED_FURTHER_REPAIR) {
-            value -= 3600 * 1000L;  // 1 hour
+        if (tabletHealth.status == TabletStatus.NEED_FURTHER_REPAIR) {
+            value -= 1 * baseTime;
         }
 
         return value;
@@ -1272,8 +1491,8 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
     public String toString() {
         StringBuilder sb = new StringBuilder();
         sb.append("tablet id: ").append(tabletId);
-        if (tabletStatus != null) {
-            sb.append(", status: ").append(tabletStatus.name());
+        if (tabletHealth.status != null) {
+            sb.append(", status: ").append(tabletHealth.status.name());
         }
         if (state != null) {
             sb.append(", state: ").append(state.name());
@@ -1284,12 +1503,10 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         if (type == Type.BALANCE && balanceType != null) {
             sb.append(", balance: ").append(balanceType.name());
         }
-        if (priority != null) {
-            sb.append(", priority: ").append(priority.name());
-        }
+        sb.append(", priority: ").append(tabletHealth.priority.name());
         sb.append(", tablet size: ").append(tabletSize);
         if (srcReplica != null) {
-            sb.append(", from backend: ").append(srcReplica.getBackendId());
+            sb.append(", from backend: ").append(srcReplica.getBackendIdWithoutException());
             sb.append(", src path hash: ").append(srcPathHash);
         }
         if (destPathHash != -1) {
@@ -1304,19 +1521,21 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
         return sb.toString();
     }
 
-    // Comparator to sort the replica with version count, asc
-    public static class VersionCountComparator implements Comparator<Replica> {
+    // Comparator to sort the replica with version count and isUserDrop, if isUserDrop true, put it to end.
+    // In same isUserDrop, version count asc
+    // such as [(100, true), (50, false), (-1, false), (200, false), (-1, true)
+    // after sort [(50, false), (200, false), (-1, false), (100, ture), (-1, true)]
+    public static class CloneSrcComparator implements Comparator<Replica> {
         @Override
         public int compare(Replica r1, Replica r2) {
-            long verCount1 = r1.getVersionCount() == -1 ? Long.MAX_VALUE : r1.getVersionCount();
-            long verCount2 = r2.getVersionCount() == -1 ? Long.MAX_VALUE : r2.getVersionCount();
-            if (verCount1 < verCount2) {
-                return -1;
-            } else if (verCount1 > verCount2) {
-                return 1;
-            } else {
-                return 0;
+            boolean isUserDrop1 = r1.isUserDrop();
+            boolean isUserDrop2 = r2.isUserDrop();
+            long verCount1 = r1.getVisibleVersionCount() == -1 ? Long.MAX_VALUE : r1.getVisibleVersionCount();
+            long verCount2 = r2.getVisibleVersionCount() == -1 ? Long.MAX_VALUE : r2.getVisibleVersionCount();
+            if (isUserDrop1 == isUserDrop2) {
+                return Long.compare(verCount1, verCount2);
             }
+            return Boolean.compare(isUserDrop1, isUserDrop2);
         }
     }
 
@@ -1336,8 +1555,10 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
                     replica.setState(ReplicaState.NORMAL);
                     replica.setPreWatermarkTxnId(-1);
                     replica.setPostWatermarkTxnId(-1);
-                    LOG.debug("reset replica {} on backend {} of tablet {} state from DECOMMISSION to NORMAL",
-                            replica.getId(), replica.getBackendId(), tabletId);
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("reset replica {} on backend {} of tablet {} state from DECOMMISSION to NORMAL",
+                                replica.getId(), replica.getBackendIdWithoutException(), tabletId);
+                    }
                 }
             }
         }

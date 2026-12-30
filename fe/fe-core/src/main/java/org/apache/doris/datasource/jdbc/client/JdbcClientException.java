@@ -17,12 +17,70 @@
 
 package org.apache.doris.datasource.jdbc.client;
 
-public class JdbcClientException extends RuntimeException {
+import org.apache.doris.connector.spi.DiagnosticException;
+import org.apache.doris.jni.toolkit.jdbc.JdbcExceptionUtils;
+
+public class JdbcClientException extends RuntimeException implements DiagnosticException {
+    private final String[] sensitiveValues;
+
     public JdbcClientException(String format, Throwable cause, Object... msg) {
-        super(String.format(format, msg), cause);
+        super(JdbcExceptionUtils.appendSqlDiagnostics(formatMessage(format, msg), cause), cause);
+        sensitiveValues = new String[0];
     }
 
     public JdbcClientException(String format, Object... msg) {
-        super(String.format(format, msg));
+        super(JdbcExceptionUtils.redact(formatMessage(format, msg)));
+        sensitiveValues = new String[0];
+    }
+
+    JdbcClientException(Throwable cause, String diagnosticMessage, String... sensitiveValues) {
+        super(diagnosticMessage, cause);
+        this.sensitiveValues = sensitiveValues.clone();
+    }
+
+    public static JdbcClientException diagnostic(Throwable cause, String context, String... sensitiveValues) {
+        return new JdbcClientException(cause, JdbcExceptionUtils.format(context, cause, sensitiveValues),
+                sensitiveValues);
+    }
+
+    @Override
+    public String getDiagnosticMessage() {
+        return getMessage();
+    }
+
+    @Override
+    public String getDiagnosticStackTrace(Throwable error) {
+        return JdbcExceptionUtils.stackTrace(error, sensitiveValues);
+    }
+
+    static String formatMessage(String format, Object... msg) {
+        if (msg == null || msg.length == 0) {
+            return format;
+        } else {
+            return String.format(format, escapePercentInArgs(msg));
+        }
+    }
+
+    private static Object[] escapePercentInArgs(Object... args) {
+        if (args == null) {
+            return null;
+        }
+        Object[] escapedArgs = new Object[args.length];
+        for (int i = 0; i < args.length; i++) {
+            if (args[i] instanceof String) {
+                escapedArgs[i] = ((String) args[i]).replace("%", "%%");
+            } else {
+                escapedArgs[i] = args[i];
+            }
+        }
+        return escapedArgs;
+    }
+
+    public static String getAllExceptionMessages(Throwable throwable) {
+        return JdbcExceptionUtils.format("", throwable);
+    }
+
+    public static String getAllExceptionMessages(Throwable throwable, String... sensitiveValues) {
+        return JdbcExceptionUtils.format("", throwable, sensitiveValues);
     }
 }

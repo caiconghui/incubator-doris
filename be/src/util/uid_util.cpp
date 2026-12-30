@@ -17,18 +17,63 @@
 
 #include "util/uid_util.h"
 
+#include <fmt/compile.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 
 #include <cstdlib>
 
+#include "common/cast_set.h"
 #include "util/hash_util.hpp"
 
 namespace doris {
+UniqueId::UniqueId(const TUniqueId& tuid) : hi(tuid.hi), lo(tuid.lo) {}
+UniqueId::UniqueId(const PUniqueId& puid) : hi(puid.hi()), lo(puid.lo()) {}
+
+UniqueId& UniqueId::operator=(const PUniqueId puid) {
+    hi = puid.hi();
+    lo = puid.lo();
+    return *this;
+}
+
+UniqueId& UniqueId::operator=(const TUniqueId tuid) {
+    hi = tuid.hi;
+    lo = tuid.lo;
+    return *this;
+}
+
+bool UniqueId::operator==(const PUniqueId& rhs) const {
+    return hi == rhs.hi() && lo == rhs.lo();
+}
+bool UniqueId::operator!=(const PUniqueId& rhs) const {
+    return hi != rhs.hi() || lo != rhs.lo();
+}
+
+TUniqueId UniqueId::to_thrift() const {
+    TUniqueId tid;
+    tid.__set_hi(hi);
+    tid.__set_lo(lo);
+    return tid;
+}
+
+PUniqueId UniqueId::to_proto() const {
+    PUniqueId pid;
+    pid.set_hi(hi);
+    pid.set_lo(lo);
+    return pid;
+}
+
+TUniqueId generate_uuid() {
+    auto uuid = boost::uuids::basic_random_generator<boost::mt19937>()();
+    TUniqueId uid;
+    memcpy(&uid.hi, uuid.data, sizeof(int64_t));
+    memcpy(&uid.lo, uuid.data + sizeof(int64_t), sizeof(int64_t));
+    return uid;
+}
 
 size_t UniqueId::hash(size_t seed) const {
-    return doris::HashUtil::hash(this, sizeof(*this), seed);
+    return doris::HashUtil::hash(this, sizeof(*this), cast_set<uint32_t>(seed));
 }
 
 std::size_t hash_value(const doris::TUniqueId& id) {
@@ -43,39 +88,44 @@ std::ostream& operator<<(std::ostream& os, const UniqueId& uid) {
     return os;
 }
 
+std::string print_id(const UniqueId& id) {
+    return id.to_string();
+}
+
 std::string print_id(const TUniqueId& id) {
-    std::stringstream out;
-    out << std::hex << id.hi << "-" << id.lo;
-    return out.str();
+    return fmt::format(FMT_COMPILE("{:x}-{:x}"), static_cast<uint64_t>(id.hi),
+                       static_cast<uint64_t>(id.lo));
 }
 
 std::string print_id(const PUniqueId& id) {
-    std::stringstream out;
-    out << std::hex << id.hi() << "-" << id.lo();
-    return out.str();
+    return fmt::format(FMT_COMPILE("{:x}-{:x}"), static_cast<uint64_t>(id.hi()),
+                       static_cast<uint64_t>(id.lo()));
 }
 
-bool parse_id(const std::string& s, TUniqueId* id) {
-    DCHECK(id != nullptr);
-
-    const char* hi_part = s.c_str();
-    char* colon = const_cast<char*>(strchr(hi_part, '-'));
-
-    if (colon == nullptr) {
+bool TUniqueId::operator<(const TUniqueId& rhs) const {
+    if (hi < rhs.hi) {
+        return true;
+    }
+    if (hi > rhs.hi) {
         return false;
     }
-
-    const char* lo_part = colon + 1;
-    *colon = '\0';
-
-    char* error_hi = nullptr;
-    char* error_lo = nullptr;
-    id->hi = strtoul(hi_part, &error_hi, 16);
-    id->lo = strtoul(lo_part, &error_lo, 16);
-
-    bool valid = *error_hi == '\0' && *error_lo == '\0';
-    *colon = ':';
-    return valid;
+    return lo < rhs.lo;
 }
 
 } // namespace doris
+
+size_t std::hash<doris::TUniqueId>::operator()(const doris::TUniqueId& id) const {
+    uint32_t seed = 0;
+    seed = doris::HashUtil::hash(&id.lo, sizeof(id.lo), seed);
+    seed = doris::HashUtil::hash(&id.hi, sizeof(id.hi), seed);
+    return seed;
+}
+
+size_t std::hash<std::pair<doris::TUniqueId, int64_t>>::operator()(
+        const std::pair<doris::TUniqueId, int64_t>& pair) const {
+    uint32_t seed = 0;
+    seed = doris::HashUtil::hash(&pair.first.lo, sizeof(pair.first.lo), seed);
+    seed = doris::HashUtil::hash(&pair.first.hi, sizeof(pair.first.hi), seed);
+    seed = doris::HashUtil::hash(&pair.second, sizeof(pair.second), seed);
+    return seed;
+}

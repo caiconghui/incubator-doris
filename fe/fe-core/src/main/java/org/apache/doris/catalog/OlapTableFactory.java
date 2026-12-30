@@ -17,19 +17,24 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.analysis.CreateTableStmt;
-import org.apache.doris.analysis.DdlStmt;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.mtmv.MTMVPartitionInfo;
+import org.apache.doris.mtmv.MTMVRefreshInfo;
+import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 
 import com.google.common.base.Preconditions;
 
 import java.util.List;
+import java.util.Map;
 
 public class OlapTableFactory {
 
     public static class BuildParams {
         public long tableId;
         public String tableName;
+        public boolean isTemporary;
         public List<Column> schema;
         public KeysType keysType;
         public PartitionInfo partitionInfo;
@@ -38,35 +43,63 @@ public class OlapTableFactory {
 
     public static class OlapTableParams extends BuildParams {
         public TableIndexes indexes;
+
+        public OlapTableParams(boolean isTemporary) {
+            this.isTemporary = isTemporary;
+        }
+    }
+
+    public static class MTMVParams extends BuildParams {
+        public MTMVRefreshInfo refreshInfo;
+        public String querySql;
+        public boolean enableIvm;
+        public Map<String, String> mvProperties;
+        public MTMVPartitionInfo mvPartitionInfo;
+        public MTMVRelation relation;
+        public Map<String, String> sessionVariables;
     }
 
     private BuildParams params;
 
-    public static TableType getTableType(DdlStmt stmt) {
-        if (stmt instanceof CreateTableStmt) {
+
+    public static TableType getTableType(CreateTableInfo createTableInfo) {
+        if (createTableInfo instanceof CreateMTMVInfo) {
+            return TableType.MATERIALIZED_VIEW;
+        } else if (createTableInfo instanceof CreateTableInfo) {
             return TableType.OLAP;
         } else {
-            throw new IllegalArgumentException("Invalid DDL statement: " + stmt.toSql());
+            throw new IllegalArgumentException("Invalid DDL statement: " + createTableInfo.toSql());
         }
     }
 
-    public OlapTableFactory init(TableType type) {
-        params = new OlapTableParams();
+    public OlapTableFactory init(TableType type, boolean isTemporary) {
+        if (type == TableType.OLAP) {
+            params = new OlapTableParams(isTemporary);
+        } else {
+            params = new MTMVParams();
+        }
         return this;
     }
 
     public Table build() {
         Preconditions.checkNotNull(params, "The factory isn't initialized.");
-        OlapTableParams olapTableParams = (OlapTableParams) params;
-        return new OlapTable(
-                olapTableParams.tableId,
-                olapTableParams.tableName,
-                olapTableParams.schema,
-                olapTableParams.keysType,
-                olapTableParams.partitionInfo,
-                olapTableParams.distributionInfo,
-                olapTableParams.indexes
-        );
+
+        if (params instanceof OlapTableParams) {
+            OlapTableParams olapTableParams = (OlapTableParams) params;
+            return new OlapTable(
+                    olapTableParams.tableId,
+                    olapTableParams.tableName,
+                    olapTableParams.isTemporary,
+                    olapTableParams.schema,
+                    olapTableParams.keysType,
+                    olapTableParams.partitionInfo,
+                    olapTableParams.distributionInfo,
+                    olapTableParams.indexes
+            );
+        } else {
+            MTMVParams mtmvParams = (MTMVParams) params;
+            return new MTMV(mtmvParams);
+        }
     }
 
     public OlapTableFactory withTableId(long tableId) {
@@ -107,8 +140,75 @@ public class OlapTableFactory {
         return this;
     }
 
-    public OlapTableFactory withExtraParams(DdlStmt stmt) {
-        CreateTableStmt createOlapTableStmt = (CreateTableStmt) stmt;
-        return withIndexes(new TableIndexes(createOlapTableStmt.getIndexes()));
+    public OlapTableFactory withQuerySql(String querySql) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.querySql = querySql;
+        return this;
+    }
+
+    public OlapTableFactory withMvProperties(Map<String, String> mvProperties) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.mvProperties = mvProperties;
+        return this;
+    }
+
+    public OlapTableFactory withEnableIvm(boolean enableIvm) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.enableIvm = enableIvm;
+        return this;
+    }
+
+    private OlapTableFactory withRefreshInfo(MTMVRefreshInfo refreshInfo) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.refreshInfo = refreshInfo;
+        return this;
+    }
+
+    private OlapTableFactory withMvPartitionInfo(MTMVPartitionInfo mvPartitionInfo) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.mvPartitionInfo = mvPartitionInfo;
+        return this;
+    }
+
+    private OlapTableFactory withMvRelation(MTMVRelation relation) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.relation = relation;
+        return this;
+    }
+
+    private OlapTableFactory withSessionVariables(Map<String, String> sessionVariables) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.sessionVariables = sessionVariables;
+        return this;
+    }
+
+    public OlapTableFactory withExtraParams(CreateTableInfo createTableInfo) {
+        boolean isMaterializedView = createTableInfo instanceof CreateMTMVInfo;
+        if (!isMaterializedView) {
+            return withIndexes(new TableIndexes(createTableInfo.getIndexes()));
+        } else {
+            CreateMTMVInfo createMTMVInfo = (CreateMTMVInfo) createTableInfo;
+            return withRefreshInfo(createMTMVInfo.getRefreshInfo())
+                .withEnableIvm(createMTMVInfo.isEnableIvm())
+                .withQuerySql(createMTMVInfo.getQuerySql())
+                .withMvProperties(createMTMVInfo.getMvProperties())
+                .withMvPartitionInfo(createMTMVInfo.getMvPartitionInfo())
+                .withSessionVariables(createMTMVInfo.getSessionVariables())
+                .withMvRelation(createMTMVInfo.getRelation());
+        }
     }
 }

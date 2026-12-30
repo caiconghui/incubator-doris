@@ -28,7 +28,7 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
- * Physical properties used in cascades.
+ * Physical properties used in cascades. If upstream mismatches downstream, a PhysicalDistribute will be generated.
  */
 public class PhysicalProperties {
 
@@ -45,6 +45,18 @@ public class PhysicalProperties {
     public static PhysicalProperties STORAGE_GATHER = new PhysicalProperties(DistributionSpecStorageGather.INSTANCE);
 
     public static PhysicalProperties MUST_SHUFFLE = new PhysicalProperties(DistributionSpecMustShuffle.INSTANCE);
+
+    public static PhysicalProperties TABLET_ID_SHUFFLE
+            = new PhysicalProperties(DistributionSpecOlapTableSinkHashPartitioned.INSTANCE);
+
+    public static PhysicalProperties SINK_RANDOM_PARTITIONED
+            = new PhysicalProperties(DistributionSpecHiveTableSinkUnPartitioned.INSTANCE);
+
+    public static PhysicalProperties EXTERNAL_TABLE_SINK_UNPARTITIONED
+            = new PhysicalProperties(DistributionSpecExternalTableSinkUnPartitioned.INSTANCE);
+
+    // gather then broadcast to all BE with exact one instance
+    public static PhysicalProperties ALL_SINGLETON = new PhysicalProperties(DistributionSpecAllSingleton.INSTANCE);
 
     private final OrderSpec orderSpec;
 
@@ -82,15 +94,27 @@ public class PhysicalProperties {
                 .map(SlotReference.class::cast)
                 .map(SlotReference::getExprId)
                 .collect(Collectors.toList());
-        return createHash(partitionedSlots, shuffleType);
+        return partitionedSlots.isEmpty() ? PhysicalProperties.GATHER : createHash(partitionedSlots, shuffleType);
     }
 
     public static PhysicalProperties createHash(List<ExprId> orderedShuffledColumns, ShuffleType shuffleType) {
-        return new PhysicalProperties(new DistributionSpecHash(orderedShuffledColumns, shuffleType));
+        return orderedShuffledColumns.isEmpty()
+                ? PhysicalProperties.GATHER
+                : new PhysicalProperties(new DistributionSpecHash(orderedShuffledColumns, shuffleType));
     }
 
     public static PhysicalProperties createHash(DistributionSpecHash distributionSpecHash) {
         return new PhysicalProperties(distributionSpecHash);
+    }
+
+    /** createAnyFromHash */
+    public static PhysicalProperties createAnyFromHash(DistributionSpecHash... childSpecs) {
+        for (DistributionSpecHash childSpec : childSpecs) {
+            if (childSpec.getShuffleType() == ShuffleType.NATURAL) {
+                return PhysicalProperties.STORAGE_ANY;
+            }
+        }
+        return PhysicalProperties.ANY;
     }
 
     public PhysicalProperties withOrderSpec(OrderSpec orderSpec) {

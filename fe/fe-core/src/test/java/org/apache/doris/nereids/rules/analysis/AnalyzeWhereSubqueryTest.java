@@ -23,12 +23,9 @@ import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.rules.Rule;
-import org.apache.doris.nereids.rules.RuleSet;
-import org.apache.doris.nereids.rules.implementation.AggregateStrategies;
 import org.apache.doris.nereids.rules.rewrite.ExistsApplyToJoin;
 import org.apache.doris.nereids.rules.rewrite.InApplyToJoin;
-import org.apache.doris.nereids.rules.rewrite.MergeProjects;
+import org.apache.doris.nereids.rules.rewrite.MergeProjectable;
 import org.apache.doris.nereids.rules.rewrite.PullUpCorrelatedFilterUnderApplyAggregateProject;
 import org.apache.doris.nereids.rules.rewrite.PullUpProjectUnderApply;
 import org.apache.doris.nereids.rules.rewrite.ScalarApplyToJoin;
@@ -38,11 +35,14 @@ import org.apache.doris.nereids.rules.rewrite.UnCorrelatedApplyProjectFilter;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapContains;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.types.BigIntType;
@@ -54,9 +54,6 @@ import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
-import mockit.Mock;
-import mockit.MockUp;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -93,7 +90,8 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabase("test");
-        connectContext.setDatabase("default_cluster:test");
+        connectContext.setDatabase("test");
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
 
         createTables(
                 "create table test.t6\n"
@@ -125,23 +123,17 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
 
     @Test
     public void testTranslateCase() throws Exception {
-        new MockUp<RuleSet>() {
-            @Mock
-            public List<Rule> getExplorationRules() {
-                return Lists.newArrayList(new AggregateStrategies().buildRules());
-            }
-        };
-
         for (String sql : testSql) {
             try {
                 StatementScopeIdGenerator.clear();
                 StatementContext statementContext = MemoTestUtils.createStatementContext(connectContext, sql);
-                PhysicalPlan plan = new NereidsPlanner(statementContext).plan(
+                NereidsPlanner planner = new NereidsPlanner(statementContext);
+                PhysicalPlan plan = planner.planWithLock(
                         parser.parseSingle(sql),
                         PhysicalProperties.ANY
                 );
                 // Just to check whether translate will throw exception
-                new PhysicalPlanTranslator(new PlanTranslatorContext()).translatePlan(plan);
+                new PhysicalPlanTranslator(new PlanTranslatorContext(planner.getCascadesContext())).translatePlan(plan);
             } catch (Throwable t) {
                 throw new IllegalStateException("Test sql failed: " + t.getMessage() + ", sql:\n" + sql, t);
             }
@@ -165,14 +157,14 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                                             new SlotReference(new ExprId(4), "k3",
                                                                     BigIntType.INSTANCE, true,
                                                                     ImmutableList.of(
-                                                                            "default_cluster:test",
+                                                                            "test",
                                                                             "t7")))).withAlwaysNullable(
                                                                                     true),
-                                                    "sum(k3)"))))
+                                                    "sum(t7.k3)"))))
                                 )
                         ).when(FieldChecker.check("correlationSlot", ImmutableList.of(
                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t6"))
+                                        ImmutableList.of("test", "t6"))
                         )))
                 );
     }
@@ -183,7 +175,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
         PlanChecker.from(connectContext)
                 .analyze(sql2)
                 .applyBottomUp(new LogicalSubQueryAliasToLogicalProject())
-                .applyTopDown(new MergeProjects())
+                .applyTopDown(new MergeProjectable())
                 .applyBottomUp(new PullUpProjectUnderApply())
                 .applyBottomUp(new PullUpCorrelatedFilterUnderApplyAggregateProject())
                 .applyBottomUp(new UnCorrelatedApplyAggregateFilter())
@@ -193,24 +185,24 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                 logicalAggregate().when(FieldChecker.check("outputExpressions", ImmutableList.of(
                                                 new Alias(new ExprId(7), (new Sum(
                                                         new SlotReference(new ExprId(4), "k3", BigIntType.INSTANCE, true,
-                                                                ImmutableList.of("default_cluster:test", "t7")))).withAlwaysNullable(true),
-                                                        "sum(k3)"),
+                                                                ImmutableList.of("test", "t7")))),
+                                                        "sum(t7.k3)"),
                                                 new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t7"))
+                                                        ImmutableList.of("test", "t7"))
                                         )))
                                         .when(FieldChecker.check("groupByExpressions", ImmutableList.of(
                                                 new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t7"))
+                                                        ImmutableList.of("test", "t7"))
                                         )))
                         ).when(FieldChecker.check("correlationSlot", ImmutableList.of(
                                         new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t6"))
+                                                ImmutableList.of("test", "t6"))
                                 )))
                                 .when(FieldChecker.check("correlationFilter", Optional.of(
                                         new EqualTo(new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                ImmutableList.of("test", "t7")),
                                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t6"))
+                                                        ImmutableList.of("test", "t6"))
                                         ))))
                 );
     }
@@ -221,7 +213,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
         PlanChecker.from(connectContext)
                 .analyze(sql2)
                 .applyBottomUp(new LogicalSubQueryAliasToLogicalProject())
-                .applyTopDown(new MergeProjects())
+                .applyTopDown(new MergeProjectable())
                 .applyBottomUp(new PullUpProjectUnderApply())
                 .applyBottomUp(new PullUpCorrelatedFilterUnderApplyAggregateProject())
                 .applyBottomUp(new UnCorrelatedApplyAggregateFilter())
@@ -234,9 +226,9 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                 .when(FieldChecker.check("otherJoinConjuncts",
                                         ImmutableList.of(new EqualTo(
                                                 new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t7")),
+                                                        ImmutableList.of("test", "t7")),
                                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t6"))))))
+                                                        ImmutableList.of("test", "t6"))))))
                 );
     }
 
@@ -250,11 +242,11 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                 any(),
                                 logicalProject().when(FieldChecker.check("projects", ImmutableList.of(
                                         new SlotReference(new ExprId(4), "k3", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7"))))
+                                                ImmutableList.of("test", "t7"))))
                                 )
                         ).when(FieldChecker.check("correlationSlot", ImmutableList.of(
                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t6")))))
+                                        ImmutableList.of("test", "t6")))))
                 );
     }
 
@@ -268,18 +260,39 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                 any(),
                                 logicalProject().when(FieldChecker.check("projects", ImmutableList.of(
                                         new SlotReference(new ExprId(4), "k3", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                ImmutableList.of("test", "t7")),
                                         new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7")))))
+                                                ImmutableList.of("test", "t7")))))
                         ).when(FieldChecker.check("correlationFilter", Optional.of(
                                 new EqualTo(new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t7")),
+                                        ImmutableList.of("test", "t7")),
                                         new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t6"))))))
+                                                ImmutableList.of("test", "t6"))))))
                                 .when(FieldChecker.check("correlationSlot", ImmutableList.of(
                                         new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t6")))))
+                                                ImmutableList.of("test", "t6")))))
                 );
+    }
+
+    @Test
+    public void testBitmapInMaterializesVolatileProbe() {
+        // The signed-domain guard and bitmap lookup must read one value. Duplicating RAND
+        // can make the guard accept one value while the lookup tests a different value.
+        // No table rows are needed: inspect the rewrite before later optimizer rules run.
+        for (String operator : ImmutableList.of("in", "not in")) {
+            PlanChecker.from(connectContext)
+                    .analyze("select k1 from t6 where cast(rand() * 2 as bigint) - 1 "
+                            + operator + " (select to_bitmap(1))")
+                    .applyBottomUp(new InApplyToJoin())
+                    .matches(logicalJoin(
+                            logicalProject().when(project -> project.getProjects().stream()
+                                    .filter(expression -> expression.containsVolatileExpression()).count() == 1),
+                            logicalAggregate())
+                            .when(join -> !join.getOtherJoinConjuncts().get(0).containsVolatileExpression())
+                            .when(join -> join.getOtherJoinConjuncts().get(0).containsType(GreaterThanEqual.class))
+                            .when(join -> join.getOtherJoinConjuncts().get(0).containsType(BitmapContains.class))
+                            .when(join -> join.getOtherJoinConjuncts().get(0).containsType(If.class)));
+        }
     }
 
     @Test
@@ -292,13 +305,13 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                         logicalJoin().when(FieldChecker.check("joinType", JoinType.LEFT_SEMI_JOIN))
                                 .when(FieldChecker.check("otherJoinConjuncts", ImmutableList.of(
                                         new EqualTo(new SlotReference(new ExprId(0), "k1", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t6")),
+                                                ImmutableList.of("test", "t6")),
                                                 new SlotReference(new ExprId(4), "k3", BigIntType.INSTANCE, false,
-                                                        ImmutableList.of("default_cluster:test", "t7"))),
+                                                        ImmutableList.of("test", "t7"))),
                                         new EqualTo(new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                ImmutableList.of("test", "t7")),
                                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t6")))
+                                                        ImmutableList.of("test", "t6")))
                                 )))
                 );
     }
@@ -313,11 +326,11 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                 any(),
                                 logicalProject().when(FieldChecker.check("projects", ImmutableList.of(
                                         new SlotReference(new ExprId(4), "k3", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7"))))
+                                                ImmutableList.of("test", "t7"))))
                                 )
                         ).when(FieldChecker.check("correlationSlot", ImmutableList.of(
                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t6")))))
+                                        ImmutableList.of("test", "t6")))))
                 );
     }
 
@@ -331,12 +344,12 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                 logicalApply().when(FieldChecker.check("correlationFilter", Optional.empty()))
                                         .when(FieldChecker.check("correlationSlot", ImmutableList.of(
                                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t6")))))
+                                                        ImmutableList.of("test", "t6")))))
                         ).when(FieldChecker.check("projects", ImmutableList.of(
                                 new SlotReference(new ExprId(0), "k1", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t6")),
+                                        ImmutableList.of("test", "t6")),
                                 new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t6")))))
+                                        ImmutableList.of("test", "t6")))))
                 );
     }
 
@@ -349,9 +362,9 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                 .matches(
                         logicalApply().when(FieldChecker.check("correlationFilter", Optional.of(
                                 new EqualTo(new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                        ImmutableList.of("default_cluster:test", "t6")),
+                                        ImmutableList.of("test", "t6")),
                                         new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7"))))))
+                                                ImmutableList.of("test", "t7"))))))
                 );
     }
 
@@ -366,9 +379,9 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                         logicalJoin().when(FieldChecker.check("joinType", JoinType.LEFT_SEMI_JOIN))
                                 .when(FieldChecker.check("otherJoinConjuncts", ImmutableList.of(
                                         new EqualTo(new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t6")),
+                                                ImmutableList.of("test", "t6")),
                                                 new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t7")))
+                                                        ImmutableList.of("test", "t7")))
                                 )))
                 );
     }
@@ -378,6 +391,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
         // select * from t6 where t6.k1 < (select max(aa) from (select v1 as aa from t7 where t6.k2=t7.v2) t2 )
         PlanChecker.from(connectContext)
                 .analyze(sql10)
+                .applyTopDown(new MergeProjectable())
                 .matchesFromRoot(
                     logicalResultSink(
                         logicalProject(
@@ -394,7 +408,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                                         ).when(p -> p.getProjects().equals(ImmutableList.of(
                                                             new Alias(new ExprId(7), new SlotReference(new ExprId(5), "v1", BigIntType.INSTANCE,
                                                                     true,
-                                                                    ImmutableList.of("default_cluster:test", "t7")), "aa")
+                                                                    ImmutableList.of("test", "t7")), "aa")
                                                         )))
                                                     )
                                                     .when(a -> a.getAlias().equals("t2"))
@@ -414,7 +428,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                     )
                                     .when(apply -> apply.getCorrelationSlot().equals(ImmutableList.of(
                                             new SlotReference(new ExprId(1), "k2", BigIntType.INSTANCE, true,
-                                                    ImmutableList.of("default_cluster:test", "t6")))))
+                                                    ImmutableList.of("test", "t6")))))
                                 )
                             )
                         )
@@ -427,7 +441,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
         PlanChecker.from(connectContext)
                 .analyze(sql10)
                 .applyBottomUp(new LogicalSubQueryAliasToLogicalProject())
-                .applyTopDown(new MergeProjects())
+                .applyTopDown(new MergeProjectable())
                 .applyBottomUp(new PullUpProjectUnderApply())
                 .applyBottomUp(new PullUpCorrelatedFilterUnderApplyAggregateProject())
                 .matchesNotCheck(
@@ -437,17 +451,17 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                         logicalFilter(
                                                 logicalProject().when(FieldChecker.check("projects", ImmutableList.of(
                                                         new Alias(new ExprId(7), new SlotReference(new ExprId(5), "v1", BigIntType.INSTANCE, true,
-                                                                ImmutableList.of("default_cluster:test", "t7")), "aa"),
+                                                                ImmutableList.of("test", "t7")), "aa"),
                                                         new SlotReference(new ExprId(2), "k1", BigIntType.INSTANCE, false,
-                                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                                ImmutableList.of("test", "t7")),
                                                         new SlotReference(new ExprId(3), "k2", new VarcharType(128), true,
-                                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                                ImmutableList.of("test", "t7")),
                                                         new SlotReference(new ExprId(4), "k3", BigIntType.INSTANCE, true,
-                                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                                ImmutableList.of("test", "t7")),
                                                         new SlotReference(new ExprId(5), "v1", BigIntType.INSTANCE, true,
-                                                                ImmutableList.of("default_cluster:test", "t7")),
+                                                                ImmutableList.of("test", "t7")),
                                                         new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                                ImmutableList.of("default_cluster:test", "t7"))
+                                                                ImmutableList.of("test", "t7"))
                                                 )))
                                         )
                                 )
@@ -460,7 +474,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
         PlanChecker.from(connectContext)
                 .analyze(sql10)
                 .applyBottomUp(new LogicalSubQueryAliasToLogicalProject())
-                .applyTopDown(new MergeProjects())
+                .applyTopDown(new MergeProjectable())
                 .applyBottomUp(new PullUpProjectUnderApply())
                 .applyBottomUp(new PullUpCorrelatedFilterUnderApplyAggregateProject())
                 .applyBottomUp(new UnCorrelatedApplyAggregateFilter())
@@ -471,12 +485,12 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                         logicalProject()
                                 ).when(FieldChecker.check("outputExpressions", ImmutableList.of(
                                         new Alias(new ExprId(8), (new Max(new SlotReference(new ExprId(7), "aa", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("t2")))).withAlwaysNullable(true), "max(aa)"),
+                                                ImmutableList.of("t2")))), "max(aa)"),
                                         new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                ImmutableList.of("default_cluster:test", "t7")))))
+                                                ImmutableList.of("test", "t7")))))
                                         .when(FieldChecker.check("groupByExpressions", ImmutableList.of(
                                                 new SlotReference(new ExprId(6), "v2", BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test", "t7"))
+                                                        ImmutableList.of("test", "t7"))
                                         )))
                         )
                 );
@@ -491,7 +505,7 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                         .of(new LessThan(
                                                 new SlotReference(new ExprId(0), "k1",
                                                         BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test",
+                                                        ImmutableList.of("test",
                                                                 "t6")),
                                                 new SlotReference(
                                                         new ExprId(8), "max(aa)",
@@ -501,10 +515,10 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                                         .equals(ImmutableList.of(new EqualTo(
                                                 new SlotReference(new ExprId(1), "k2",
                                                         BigIntType.INSTANCE, true,
-                                                        ImmutableList.of("default_cluster:test",
+                                                        ImmutableList.of("test",
                                                                 "t6")),
                                                 new SlotReference(new ExprId(6), "v2",
                                                         BigIntType.INSTANCE, true, ImmutableList.of(
-                                                                "default_cluster:test", "t7")))))));
+                                                                "test", "t7")))))));
     }
 }

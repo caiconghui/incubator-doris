@@ -17,175 +17,88 @@
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.LateralViewRef;
-import org.apache.doris.analysis.SelectStmt;
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
-import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.UserException;
-import org.apache.doris.statistics.StatisticalType;
-import org.apache.doris.statistics.StatsRecursiveDerive;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TTableFunctionNode;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.Map;
 
 public class TableFunctionNode extends PlanNode {
-    private List<LateralViewRef> lateralViewRefs;
     private ArrayList<Expr> fnCallExprList;
     private List<TupleId> lateralViewTupleIds;
 
-    // The output slot ids of TableFunctionNode
-    // Only the slot whose id is in this list will be output by TableFunctionNode
-    private List<SlotId> outputSlotIds = Lists.newArrayList();
+    // The tuples in tupleIds describe the complete row before projection. Once a project is attached,
+    // outputSlotIds lists the slots in that row read by predicates or projections.
+    // COUNT(*) can leave this list empty even though the row still has a generator column.
+    private List<SlotId> outputSlotIds;
+    // Source slot IDs in the child's output, ordered by destination in the compact tuple.
+    // Null keeps the full child layout. An empty list removes the child tuple entirely.
+    private List<Integer> childSlotIds;
+    private List<Expr> expandConjuncts;
 
     public TableFunctionNode(PlanNodeId id, PlanNode inputNode, TupleId lateralViewTupleId,
-            ArrayList<Expr> fnCallExprList, List<SlotId> outputSlotIds) {
-        super(id, "TABLE FUNCTION NODE", StatisticalType.TABLE_FUNCTION_NODE);
-        if (inputNode.outputTupleDesc != null) {
-            tupleIds.add(inputNode.outputTupleDesc.getId());
-        } else {
-            List<TupleId> childOutputTupleIds = inputNode.getOutputTupleIds();
-            if (childOutputTupleIds != null && !childOutputTupleIds.isEmpty()) {
-                tupleIds.addAll(childOutputTupleIds);
-            } else {
-                tupleIds.addAll(inputNode.getTupleIds());
-            }
-        }
+            ArrayList<Expr> fnCallExprList, List<SlotId> outputSlotIds, List<Expr> expandConjuncts) {
+        super(id, "TABLE FUNCTION NODE");
+        tupleIds.addAll(inputNode.getOutputTupleIds());
         tupleIds.add(lateralViewTupleId);
         this.lateralViewTupleIds = Lists.newArrayList(lateralViewTupleId);
         this.fnCallExprList = fnCallExprList;
         this.outputSlotIds = outputSlotIds;
         this.children.add(inputNode);
+        this.expandConjuncts = expandConjuncts;
     }
 
-    protected TableFunctionNode(PlanNodeId id, PlanNode inputNode, List<LateralViewRef> lateralViewRefs) {
-        super(id, "TABLE FUNCTION NODE", StatisticalType.TABLE_FUNCTION_NODE);
-        tupleIds.addAll(inputNode.getOutputTupleIds());
-        tblRefIds.addAll(inputNode.getTupleIds());
-        tblRefIds.addAll(inputNode.getTblRefIds());
-        lateralViewTupleIds = lateralViewRefs.stream().map(e -> e.getDesc().getId())
-                .collect(Collectors.toList());
+    public void setChildProjection(List<Integer> childSlotIds, TupleDescriptor childOutput,
+            Map<SlotId, SlotRef> replacements) {
+        this.childSlotIds = childSlotIds;
+        tupleIds.clear();
+        if (childOutput != null) {
+            tupleIds.add(childOutput.getId());
+            // WHERE predicates attached to this node and the lateral join's ON condition read expanded rows.
+            // Rewrite their existing SlotRefs here. fnCallExprList reads the original child
+            // and must keep its references even when the same column also occurs in a predicate.
+            if (!replacements.isEmpty()) {
+                conjuncts.replaceAll(expr -> rebindPredicateSlots(expr, replacements));
+                expandConjuncts.replaceAll(expr -> rebindPredicateSlots(expr, replacements));
+            }
+        }
         tupleIds.addAll(lateralViewTupleIds);
-        tblRefIds.addAll(lateralViewTupleIds);
-        children.add(inputNode);
-        this.lateralViewRefs = lateralViewRefs;
+    }
+
+    // Replace references in the predicate trees owned by this node. Never mutate a SlotRef
+    // shared with the child or function arguments. In x > k, only k needs a new binding.
+    private static Expr rebindPredicateSlots(Expr expr, Map<SlotId, SlotRef> replacements) {
+        if (expr instanceof SlotRef) {
+            SlotRef slot = (SlotRef) expr;
+            return replacements.getOrDefault(slot.getSlotId(), slot);
+        }
+        expr.getChildren().replaceAll(child -> rebindPredicateSlots(child, replacements));
+        return expr;
     }
 
     public void setOutputSlotIds(List<SlotId> outputSlotIds) {
         this.outputSlotIds = outputSlotIds;
     }
 
-    /**
-     * This function is mainly used to calculate @outputSlotIds.
-     * After the PlanNode executes the @fnCallExpr,
-     * it needs to perform projection operation.
-     * This function is used to calculate which columns should be projected.
-     * The slot belongs to outputSlotIds should be retained after the projection is completed.
-     * Slots in selectItems and unassigned predicates should be projected.
-     * <p>
-     * Case1: The slot belongs to selectItems. The outputSlotIds should include it.
-     * For example:
-     * Query: select k1, v1 from table lateral view explode_split(v1, ",") t1 as c1;
-     * The outputSlots: [k1, v1, c1]
-     * <p>
-     * Case2: The slot belongs to where clause and the predicate has not been assigned.
-     * Query: select k1 from table a lateral view explode_split(v1, ",") t1 as c1, table b where a.v1=b.v1;
-     * The outputSlots: [a.k1, a.v1, t1.c1]
-     * <p>
-     * Case3: The slot neither is part of the unassigned predicate, nor appears in the selectItems.
-     * Query: select k1 from table a lateral view explode_split(v1, ",") t1 as c1;
-     * The outputSlots: [k1, c1]
-     */
-    // TODO(ml): Unified to projectplanner
-    public void projectSlots(Analyzer analyzer, SelectStmt selectStmt) throws AnalysisException {
-        // TODO(ml): Support project calculations that include aggregation and sorting in select stmt
-        if ((selectStmt.hasAggInfo() || selectStmt.getSortInfo() != null || selectStmt.hasAnalyticInfo())
-                && selectStmt.hasInlineView()) {
-            // The query must be rewritten like TableFunctionPlanTest.aggColumnInOuterQuery()
-            throw new AnalysisException("Please treat the query containing the lateral view as a inline view"
-                    + "and extract your aggregation/sort/window functions to the outer query."
-                    + "For example select sum(a) from (select a from table lateral view xxx) tmp1");
-        }
-        Set<SlotRef> outputSlotRef = Sets.newHashSet();
-        // case1
-        List<Expr> baseTblResultExprs = Expr.substituteList(selectStmt.getResultExprs(),
-                outputSmap, analyzer, false);
-        for (Expr resultExpr : baseTblResultExprs) {
-            // find all slotRef bound by tupleIds in resultExpr
-            resultExpr.getSlotRefsBoundByTupleIds(tupleIds, outputSlotRef);
-
-            // For vec engine while lateral view involves subquery
-            Expr dst = outputSmap.get(resultExpr);
-            if (dst != null) {
-                dst.getSlotRefsBoundByTupleIds(tupleIds, outputSlotRef);
-            }
-        }
-        // case2
-        List<Expr> remainConjuncts = analyzer.getRemainConjuncts(tupleIds);
-        for (Expr expr : remainConjuncts) {
-            expr.getSlotRefsBoundByTupleIds(tupleIds, outputSlotRef);
-
-            // For vec engine while lateral view involves subquery
-            Expr dst = outputSmap.get(expr);
-            if (dst != null) {
-                dst.getSlotRefsBoundByTupleIds(tupleIds, outputSlotRef);
-            }
-        }
-        // set output slot ids
-        for (SlotRef slotRef : outputSlotRef) {
-            outputSlotIds.add(slotRef.getSlotId());
-        }
-    }
-
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        super.init(analyzer);
-        fnCallExprList = new ArrayList<>(lateralViewRefs.stream().map(e -> e.getFnExpr()).collect(Collectors.toList()));
-        Set<SlotRef> outputSlotRef = Sets.newHashSet();
-        for (Expr expr : conjuncts) {
-            expr.getSlotRefsBoundByTupleIds(tupleIds, outputSlotRef);
-            Expr dst = outputSmap.get(expr);
-            if (dst != null) {
-                dst.getSlotRefsBoundByTupleIds(tupleIds, outputSlotRef);
-            }
-        }
-        for (SlotRef slotRef : outputSlotRef) {
-            outputSlotIds.add(slotRef.getSlotId());
-        }
-        /*
-        When the expression of the lateral view involves the column of the subquery,
-        the column needs to be rewritten as the real column in the subquery through childrenSmap.
-        Example:
-          select e1 from (select a from t1) tmp1 lateral view explode_split(a, ",") tmp2 as e1
-          Slot 'a' is originally linked to tuple 'tmp1'. <tmp1.a>
-          But tmp1 is just a virtual and unreal inline view tuple.
-          So we need to push down 'a' and hang it on the real tuple 't1'. <t1.a>
-         */
-        outputSmap = getCombinedChildSmap();
-        fnCallExprList = Expr.substituteList(fnCallExprList, outputSmap, analyzer, false);
-        // end
-
-        computeStats(analyzer);
-    }
-
-    @Override
-    protected void computeStats(Analyzer analyzer) throws UserException {
-        super.computeStats(analyzer);
-
-        StatsRecursiveDerive.getStatsRecursiveDerive().statsRecursiveDerive(this);
-        cardinality = (long) statsDeriveResult.getRowCount();
+    public List<Expr> getExpandConjuncts() {
+        return expandConjuncts;
     }
 
     @Override
@@ -193,7 +106,7 @@ public class TableFunctionNode extends PlanNode {
         StringBuilder output = new StringBuilder();
         output.append(prefix).append("table function: ");
         for (Expr fnExpr : fnCallExprList) {
-            output.append(fnExpr.toSql()).append(" ");
+            output.append(fnExpr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append(" ");
         }
         output.append("\n");
 
@@ -214,6 +127,11 @@ public class TableFunctionNode extends PlanNode {
         }
         output.append("\n");
 
+        if (!expandConjuncts.isEmpty()) {
+            output.append(prefix).append("expand conjuncts: ").append(
+                    getExplainString(expandConjuncts)).append("\n");
+        }
+
         if (!conjuncts.isEmpty()) {
             output.append(prefix).append("PREDICATES: ").append(
                     getExplainString(conjuncts)).append("\n");
@@ -226,9 +144,35 @@ public class TableFunctionNode extends PlanNode {
     protected void toThrift(TPlanNode msg) {
         msg.node_type = TPlanNodeType.TABLE_FUNCTION_NODE;
         msg.table_function_node = new TTableFunctionNode();
-        msg.table_function_node.setFnCallExprList(Expr.treesToThrift(fnCallExprList));
+        msg.table_function_node.setFnCallExprList(ExprToThriftVisitor.treesToThrift(fnCallExprList));
+        msg.table_function_node.setExpandConjuncts(ExprToThriftVisitor.treesToThrift(expandConjuncts));
+        // Serialize an empty list explicitly. Omitting it would make the BE expect the
+        // full child layout used by plans sent by an older FE during a rolling upgrade.
+        if (childSlotIds != null) {
+            msg.table_function_node.setChildSlotIds(childSlotIds);
+        }
         for (SlotId slotId : outputSlotIds) {
             msg.table_function_node.addToOutputSlotIds(slotId.asInt());
         }
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        // Mirrors BE TableFunctionOperatorX::required_data_distribution() which always
+        // returns PASSTHROUGH, regardless of child's serial status.
+        //
+        // Conceptual model: TableFunction requires PASSTHROUGH input but outputs
+        // "unknown distribution" (NOOP). This means downstream operators (e.g. Sort)
+        // must independently evaluate their own requirements against NOOP, naturally
+        // triggering exchange insertion when they require PASSTHROUGH.
+        //
+        // In BE, need_to_local_exchange() Step 4 treats non-hash exchanges (PASSTHROUGH)
+        // as always needing insertion, so "PASSTHROUGH doesn't satisfy PASSTHROUGH" —
+        // which is equivalent to our FE model of require=PASSTHROUGH, output=NOOP.
+        Pair<PlanNode, LocalExchangeType> enforceResult = enforceRequire(
+                translatorContext, children.get(0), 0, LocalExchangeTypeRequire.requirePassthrough());
+        children = Lists.newArrayList(enforceResult.first);
+        return Pair.of(this, LocalExchangeType.NOOP);
     }
 }

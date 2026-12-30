@@ -17,8 +17,6 @@
 
 package org.apache.doris.clone;
 
-import org.apache.doris.analysis.AdminCancelRebalanceDiskStmt;
-import org.apache.doris.analysis.AdminRebalanceDiskStmt;
 import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.ColocateTableIndex.GroupId;
@@ -34,8 +32,11 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.Tablet.TabletHealth;
 import org.apache.doris.catalog.Tablet.TabletStatus;
 import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.changelog.ChangelogRepairReason;
+import org.apache.doris.changelog.ChangelogTabletLocality;
 import org.apache.doris.clone.BackendLoadStatistic.BePathLoadStatPair;
 import org.apache.doris.clone.BackendLoadStatistic.BePathLoadStatPairComparator;
 import org.apache.doris.clone.SchedException.Status;
@@ -45,11 +46,13 @@ import org.apache.doris.clone.TabletSchedCtx.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.persist.ReplicaPersistInfo;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.resource.spi.BackendSelectionProvider.RepairSourceSelectionResult;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentBatchTask;
@@ -62,16 +65,18 @@ import org.apache.doris.task.StorageMediaMigrationTask;
 import org.apache.doris.thrift.TFinishTaskRequest;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
-import org.apache.doris.transaction.DatabaseTransactionMgr;
 import org.apache.doris.transaction.TransactionState;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.EvictingQueue;
+import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.MinMaxPriorityQueue;
 import com.google.common.collect.Sets;
+import com.google.common.collect.Table;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -79,9 +84,10 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * TabletScheduler saved the tablets produced by TabletChecker and try to schedule them.
@@ -101,9 +107,6 @@ import java.util.Set;
 public class TabletScheduler extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(TabletScheduler.class);
 
-    // handle at most BATCH_NUM tablets in one loop
-    private static final int MIN_BATCH_NUM = 50;
-
     // the minimum interval of updating cluster statistics and priority of tablet info
     private static final long STAT_UPDATE_INTERVAL_MS = 20 * 1000; // 20s
 
@@ -118,7 +121,7 @@ public class TabletScheduler extends MasterDaemon {
      *
      * pendingTablets, allTabletTypes, runningTablets and schedHistory are protected by 'synchronized'
      */
-    private PriorityQueue<TabletSchedCtx> pendingTablets = new PriorityQueue<>();
+    private MinMaxPriorityQueue<TabletSchedCtx> pendingTablets = MinMaxPriorityQueue.create();
     private Map<Long, TabletSchedCtx.Type> allTabletTypes = Maps.newHashMap();
     // contains all tabletCtxs which state are RUNNING
     private Map<Long, TabletSchedCtx> runningTablets = Maps.newHashMap();
@@ -147,6 +150,7 @@ public class TabletScheduler extends MasterDaemon {
         ADDED, // success to add
         ALREADY_IN, // already added, skip
         LIMIT_EXCEED, // number of pending tablets exceed the limit
+        REPLACE_ADDED,  // succ to add, and evict a lowest task
         DISABLED // scheduler has been disabled.
     }
 
@@ -165,12 +169,26 @@ public class TabletScheduler extends MasterDaemon {
         }
         // if rebalancer can not get new task, then use diskRebalancer to get task
         this.diskRebalancer = new DiskRebalancer(infoService, invertedIndex, backendsWorkingSlots);
+        this.rebalancer.setSchedulerStat(stat);
+        this.diskRebalancer.setSchedulerStat(stat);
+    }
+
+    // for fe ut
+    public synchronized void clear() {
+        pendingTablets.clear();
+        allTabletTypes.clear();
+        runningTablets.clear();
+        schedHistory.clear();
+
+        lastStatUpdateTime = 0;
+        lastSlotAdjustTime = 0;
     }
 
     public TabletSchedulerStat getStat() {
         return stat;
     }
 
+    // just return be or partition rebalancer
     public Rebalancer getRebalancer() {
         return rebalancer;
     }
@@ -179,7 +197,13 @@ public class TabletScheduler extends MasterDaemon {
      * update working slots at the beginning of each round
      */
     private boolean updateWorkingSlots() {
-        ImmutableMap<Long, Backend> backends = infoService.getAllBackendsMap();
+        ImmutableMap<Long, Backend> backends;
+        try {
+            backends = infoService.getAllBackendsByAllCluster();
+        } catch (AnalysisException e) {
+            LOG.warn("failed to get backends with current cluster", e);
+            return false;
+        }
         for (Backend backend : backends.values()) {
             if (!backend.hasPathHash() && backend.isAlive()) {
                 // when upgrading, backend may not get path info yet. so return false and wait for next round.
@@ -254,12 +278,22 @@ public class TabletScheduler extends MasterDaemon {
             return AddResult.ALREADY_IN;
         }
 
+        AddResult addResult = AddResult.ADDED;
         // if this is not a force add,
         // and number of scheduling tablets exceed the limit,
         // refuse to add.
-        if (!force && (pendingTablets.size() > Config.max_scheduling_tablets
-                || runningTablets.size() > Config.max_scheduling_tablets)) {
-            return AddResult.LIMIT_EXCEED;
+        if (!force && (pendingTablets.size() >= Config.max_scheduling_tablets
+                || runningTablets.size() >= Config.max_scheduling_tablets)) {
+            // For a sched tablet, if its compare value is bigger, it will be more close to queue's tail position,
+            // and its priority is lower.
+            TabletSchedCtx lowestPriorityTablet = pendingTablets.peekLast();
+            if (lowestPriorityTablet == null || lowestPriorityTablet.compareTo(tablet) <= 0) {
+                return AddResult.LIMIT_EXCEED;
+            }
+            addResult = AddResult.REPLACE_ADDED;
+            pendingTablets.pollLast();
+            finalizeTabletCtx(lowestPriorityTablet, TabletSchedCtx.State.CANCELLED, Status.UNRECOVERABLE,
+                    "evict lower priority sched tablet because pending queue is full");
         }
 
         if (!contains || tablet.getType() == TabletSchedCtx.Type.REPAIR) {
@@ -268,33 +302,41 @@ public class TabletScheduler extends MasterDaemon {
 
         pendingTablets.offer(tablet);
         if (!contains) {
-            LOG.info("Add tablet to pending queue, {}", tablet);
+            if (tablet.isChangelogRepair()) {
+                LOG.info("Add changelog tablet to pending queue, {}, {}",
+                        tablet, tablet.getChangelogRepairInfo());
+            } else {
+                LOG.info("Add tablet to pending queue, {}", tablet);
+            }
         }
 
-        return AddResult.ADDED;
+        return addResult;
     }
+
+
 
     public synchronized boolean containsTablet(long tabletId) {
         return allTabletTypes.containsKey(tabletId);
     }
 
-    public synchronized void rebalanceDisk(AdminRebalanceDiskStmt stmt) {
-        diskRebalancer.addPrioBackends(stmt.getBackends(), stmt.getTimeoutS());
+    public synchronized void rebalanceDisk(List<Backend> backends, long timeoutS) {
+        diskRebalancer.addPrioBackends(backends, timeoutS);
     }
 
-    public synchronized void cancelRebalanceDisk(AdminCancelRebalanceDiskStmt stmt) {
-        diskRebalancer.removePrioBackends(stmt.getBackends());
+    public synchronized void cancelRebalanceDisk(List<Backend> backends) {
+        diskRebalancer.removePrioBackends(backends);
     }
 
     /**
      * Iterate current tablets, change their priority to VERY_HIGH if necessary.
      */
     public synchronized void changeTabletsPriorityToVeryHigh(long dbId, long tblId, List<Long> partitionIds) {
-        PriorityQueue<TabletSchedCtx> newPendingTablets = new PriorityQueue<>();
+        MinMaxPriorityQueue<TabletSchedCtx> newPendingTablets = MinMaxPriorityQueue.create();
         for (TabletSchedCtx tabletCtx : pendingTablets) {
             if (tabletCtx.getDbId() == dbId && tabletCtx.getTblId() == tblId
                     && partitionIds.contains(tabletCtx.getPartitionId())) {
                 tabletCtx.setPriority(Priority.VERY_HIGH);
+                tabletCtx.setLastVisitedTime(1L);
             }
             newPendingTablets.add(tabletCtx);
         }
@@ -319,7 +361,8 @@ public class TabletScheduler extends MasterDaemon {
      *
      */
     @Override
-    protected void runAfterCatalogReady() {
+    public void runAfterCatalogReady() {
+        long start = System.currentTimeMillis();
         if (!updateWorkingSlots()) {
             return;
         }
@@ -330,6 +373,9 @@ public class TabletScheduler extends MasterDaemon {
         schedulePendingTablets();
 
         stat.counterTabletScheduleRound.incrementAndGet();
+        // Add a log message to indicate that this thread is operating normally.
+        LOG.info("finished to tablet scheduler. cost: {} ms",
+                System.currentTimeMillis() - start);
     }
 
 
@@ -337,6 +383,10 @@ public class TabletScheduler extends MasterDaemon {
         updateLoadStatistic();
         rebalancer.updateLoadStatistic(statisticMap);
         diskRebalancer.updateLoadStatistic(statisticMap);
+
+        Set<Long> alterTableIds = Env.getCurrentEnv().getAlterInstance().getUnfinishedAlterTableIds();
+        rebalancer.updateAlterTableIds(alterTableIds);
+        diskRebalancer.updateAlterTableIds(alterTableIds);
 
         lastStatUpdateTime = System.currentTimeMillis();
     }
@@ -351,10 +401,12 @@ public class TabletScheduler extends MasterDaemon {
         Map<Tag, LoadStatisticForTag> newStatisticMap = Maps.newHashMap();
         Set<Tag> tags = infoService.getTags();
         for (Tag tag : tags) {
-            LoadStatisticForTag loadStatistic = new LoadStatisticForTag(tag, infoService, invertedIndex);
+            LoadStatisticForTag loadStatistic = new LoadStatisticForTag(tag, infoService, invertedIndex, rebalancer);
             loadStatistic.init();
             newStatisticMap.put(tag, loadStatistic);
-            LOG.debug("update load statistic for tag {}:\n{}", tag, loadStatistic.getBrief());
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("update load statistic for tag {}:\n{}", tag, loadStatistic.getBrief());
+            }
         }
         Map<Long, Long> pathsCopingSize = getPathsCopingSize();
         for (LoadStatisticForTag loadStatistic : newStatisticMap.values()) {
@@ -382,23 +434,20 @@ public class TabletScheduler extends MasterDaemon {
     private void schedulePendingTablets() {
         long start = System.currentTimeMillis();
         List<TabletSchedCtx> currentBatch = getNextTabletCtxBatch();
-        LOG.debug("get {} tablets to schedule", currentBatch.size());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("get {} tablets to schedule", currentBatch.size());
+        }
 
         AgentBatchTask batchTask = new AgentBatchTask();
         for (TabletSchedCtx tabletCtx : currentBatch) {
             try {
-                if (Config.disable_tablet_scheduler) {
-                    // do not schedule more tablet is tablet scheduler is disabled.
-                    throw new SchedException(Status.FINISHED, "tablet scheduler is disabled");
-                }
-                if (Config.disable_balance && tabletCtx.getType() == Type.BALANCE) {
-                    finalizeTabletCtx(tabletCtx, TabletSchedCtx.State.CANCELLED, Status.UNRECOVERABLE,
-                            "config disable balance");
-                    continue;
-                }
                 scheduleTablet(tabletCtx, batchTask);
             } catch (SchedException e) {
                 tabletCtx.setErrMsg(e.getMessage());
+                if (tabletCtx.isChangelogRepair() && e.getStatus() == Status.SCHEDULE_FAILED) {
+                    LOG.warn("failed to schedule changelog repair: {}, {}, sub code: {}",
+                            tabletCtx, tabletCtx.getChangelogRepairInfo(), e.getSubCode());
+                }
                 if (e.getStatus() == Status.SCHEDULE_FAILED) {
                     boolean isExceedLimit = tabletCtx.onSchedFailedAndCheckExceedLimit(e.getSubCode());
                     if (isExceedLimit) {
@@ -419,13 +468,21 @@ public class TabletScheduler extends MasterDaemon {
                     Preconditions.checkState(e.getStatus() == Status.UNRECOVERABLE, e.getStatus());
                     // discard
                     stat.counterTabletScheduledDiscard.incrementAndGet();
+                    tabletCtx.setSchedFailedCode(e.getSubCode());
                     finalizeTabletCtx(tabletCtx, TabletSchedCtx.State.CANCELLED, e.getStatus(), e.getMessage());
                 }
                 continue;
             } catch (Exception e) {
-                LOG.warn("got unexpected exception, discard this schedule. tablet: {}",
-                        tabletCtx.getTabletId(), e);
+                if (tabletCtx.isChangelogRepair()) {
+                    LOG.warn("got unexpected exception during changelog repair. tablet: {}, {}",
+                            tabletCtx, tabletCtx.getChangelogRepairInfo(), e);
+                } else {
+                    LOG.warn("got unexpected exception, discard this schedule. tablet: {}",
+                            tabletCtx.getTabletId(), e);
+                }
                 stat.counterTabletScheduledFailed.incrementAndGet();
+                tabletCtx.setSchedFailedCode(SubCode.NONE);
+                tabletCtx.setErrMsg(e.getMessage());
                 finalizeTabletCtx(tabletCtx, TabletSchedCtx.State.UNEXPECTED, Status.UNRECOVERABLE, e.getMessage());
                 continue;
             }
@@ -433,6 +490,10 @@ public class TabletScheduler extends MasterDaemon {
             Preconditions.checkState(tabletCtx.getState() == TabletSchedCtx.State.RUNNING, tabletCtx.getState());
             stat.counterTabletScheduledSucceeded.incrementAndGet();
             addToRunningTablets(tabletCtx);
+            if (tabletCtx.isChangelogRepair()) {
+                LOG.info("execute changelog repair: {}, {}",
+                        tabletCtx, tabletCtx.getChangelogRepairInfo());
+            }
         }
 
         // must send task after adding tablet info to runningTablets.
@@ -467,18 +528,28 @@ public class TabletScheduler extends MasterDaemon {
      * Try to schedule a single tablet.
      */
     private void scheduleTablet(TabletSchedCtx tabletCtx, AgentBatchTask batchTask) throws SchedException {
+        if (Config.disable_tablet_scheduler) {
+            // do not schedule more tablet is tablet scheduler is disabled.
+            throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "tablet scheduler is disabled");
+        }
+        if (Config.disable_balance && tabletCtx.getType() == Type.BALANCE) {
+            throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "balance is disabled");
+        }
+
         long currentTime = System.currentTimeMillis();
         tabletCtx.setLastSchedTime(currentTime);
         tabletCtx.setLastVisitedTime(currentTime);
         stat.counterTabletScheduled.incrementAndGet();
 
-        Pair<TabletStatus, TabletSchedCtx.Priority> statusPair;
+        TabletHealth tabletHealth;
         Database db = Env.getCurrentInternalCatalog().getDbOrException(tabletCtx.getDbId(),
-                s -> new SchedException(Status.UNRECOVERABLE, "db " + tabletCtx.getDbId() + " does not exist"));
+                s -> new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "db " + tabletCtx.getDbId() + " does not exist"));
         OlapTable tbl = (OlapTable) db.getTableOrException(tabletCtx.getTblId(),
-                s -> new SchedException(Status.UNRECOVERABLE, "tbl " + tabletCtx.getTblId() + " does not exist"));
-        tbl.writeLockOrException(new SchedException(Status.UNRECOVERABLE, "table "
-                + tbl.getName() + " does not exist"));
+                s -> new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "tbl " + tabletCtx.getTblId() + " does not exist"));
+        tbl.writeLockOrException(new SchedException(Status.UNRECOVERABLE,
+                    "table " + tbl.getName() + " does not exist"));
         try {
             long tabletId = tabletCtx.getTabletId();
 
@@ -488,21 +559,29 @@ public class TabletScheduler extends MasterDaemon {
 
             Partition partition = tbl.getPartition(tabletCtx.getPartitionId());
             if (partition == null) {
-                throw new SchedException(Status.UNRECOVERABLE, "partition does not exist");
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "partition does not exist");
             }
 
             MaterializedIndex idx = partition.getIndex(tabletCtx.getIndexId());
             if (idx == null) {
-                throw new SchedException(Status.UNRECOVERABLE, "index does not exist");
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "index does not exist");
             }
 
             ReplicaAllocation replicaAlloc = null;
             Tablet tablet = idx.getTablet(tabletId);
             Preconditions.checkNotNull(tablet);
-            if (isColocateTable) {
+            if (idx.isChangelog()) {
+                replicaAlloc = tbl.getPartitionInfo().getReplicaAllocation(partition.getId());
+                ChangelogTabletLocality.ChangelogHealthResult changelogHealthResult =
+                        ChangelogTabletLocality.getChangelogHealth(
+                                partition, tablet, replicaAlloc, partition.getVisibleVersion());
+                tabletHealth = changelogHealthResult.getTabletHealth();
+                changelogHealthResult.applyTo(tabletCtx);
+            } else if (isColocateTable) {
                 GroupId groupId = colocateTableIndex.getGroup(tbl.getId());
                 if (groupId == null) {
-                    throw new SchedException(Status.UNRECOVERABLE, "colocate group does not exist");
+                    throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                            "colocate group does not exist");
                 }
                 ColocateGroupSchema groupSchema = colocateTableIndex.getGroupSchema(groupId);
                 if (groupSchema == null) {
@@ -518,15 +597,13 @@ public class TabletScheduler extends MasterDaemon {
                 Preconditions.checkState(tabletOrderIdx != -1);
 
                 Set<Long> backendsSet = colocateTableIndex.getTabletBackendsByGroup(groupId, tabletOrderIdx);
-                TabletStatus st = tablet.getColocateHealthStatus(
-                        partition.getVisibleVersion(), replicaAlloc, backendsSet);
-                statusPair = Pair.of(st, Priority.HIGH);
+                tabletHealth = tablet.getColocateHealth(partition.getVisibleVersion(), replicaAlloc, backendsSet);
+                tabletHealth.priority = Priority.HIGH;
                 tabletCtx.setColocateGroupBackendIds(backendsSet);
             } else {
                 replicaAlloc = tbl.getPartitionInfo().getReplicaAllocation(partition.getId());
                 List<Long> aliveBeIds = infoService.getAllBackendIds(true);
-                statusPair = tablet.getHealthStatusWithPriority(
-                        infoService, partition.getVisibleVersion(), replicaAlloc, aliveBeIds);
+                tabletHealth = tablet.getHealth(infoService, partition.getVisibleVersion(), replicaAlloc, aliveBeIds);
             }
 
             if (tabletCtx.getType() != allTabletTypes.get(tabletId)) {
@@ -542,28 +619,33 @@ public class TabletScheduler extends MasterDaemon {
                 }
             }
 
-            if (tabletCtx.getType() == TabletSchedCtx.Type.BALANCE && tableState != OlapTableState.NORMAL) {
-                // If table is under ALTER process, do not allow to do balance.
-                throw new SchedException(Status.UNRECOVERABLE, "table's state is not NORMAL");
-            }
-
             if (tabletCtx.getType() == TabletSchedCtx.Type.BALANCE) {
+                if (!ChangelogTabletLocality.canMoveTabletIndependently(partition, idx)) {
+                    throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                            "paired base and changelog tablets can not be balanced independently");
+                }
+                if (tableState != OlapTableState.NORMAL) {
+                    // If table is under ALTER process, do not allow to do balance.
+                    throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                            "table's state is not NORMAL");
+                }
+
                 try {
-                    DatabaseTransactionMgr dbTransactionMgr
-                            = Env.getCurrentGlobalTransactionMgr().getDatabaseTransactionMgr(db.getId());
-                    for (TransactionState transactionState : dbTransactionMgr.getPreCommittedTxnList()) {
+                    for (TransactionState transactionState :
+                            Env.getCurrentGlobalTransactionMgr().getPreCommittedTxnList(db.getId())) {
                         if (transactionState.getTableIdList().contains(tbl.getId())) {
                             // If table releate to transaction with precommitted status, do not allow to do balance.
-                            throw new SchedException(Status.UNRECOVERABLE,
+                            throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
                                     "There exists PRECOMMITTED transaction related to table");
                         }
                     }
                 } catch (AnalysisException e) {
                     // CHECKSTYLE IGNORE THIS LINE
+                    LOG.warn("Exception:", e);
                 }
             }
 
-            if (statusPair.first != TabletStatus.VERSION_INCOMPLETE
+            if (tabletHealth.status != TabletStatus.VERSION_INCOMPLETE
                     && (partition.getState() != PartitionState.NORMAL || tableState != OlapTableState.NORMAL)
                     && tableState != OlapTableState.WAITING_STABLE) {
                 // If table is under ALTER process(before FINISHING), do not allow to add or delete replica.
@@ -571,18 +653,20 @@ public class TabletScheduler extends MasterDaemon {
                 // The WAITING_STABLE state is an exception. This state indicates that the table is
                 // executing an alter job, but the alter job is in a PENDING state and is waiting for
                 // the table to become stable. In this case, we allow the tablet repair to proceed.
-                throw new SchedException(Status.UNRECOVERABLE,
-                        "table is in alter process, but tablet status is " + statusPair.first.name());
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "table is in alter process, but tablet status is " + tabletHealth.status.name());
             }
 
-            tabletCtx.setTabletStatus(statusPair.first);
-            if (statusPair.first == TabletStatus.HEALTHY && tabletCtx.getType() == TabletSchedCtx.Type.REPAIR) {
-                throw new SchedException(Status.UNRECOVERABLE, "tablet is healthy");
-            } else if (statusPair.first != TabletStatus.HEALTHY
+            tabletCtx.setTabletHealth(tabletHealth);
+            tabletCtx.setIsUniqKeyMergeOnWrite(tbl.isUniqKeyMergeOnWrite());
+            if (tabletHealth.status == TabletStatus.HEALTHY && tabletCtx.getType() == TabletSchedCtx.Type.REPAIR) {
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "tablet is healthy");
+            } else if (tabletHealth.status != TabletStatus.HEALTHY
                     && tabletCtx.getType() == TabletSchedCtx.Type.BALANCE) {
                 // we select an unhealthy tablet to do balance, which is not right.
                 // so here we stop this task.
-                throw new SchedException(Status.UNRECOVERABLE, "tablet is unhealthy when doing balance");
+                throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                        "tablet is unhealthy when doing balance");
             }
 
             // for disk balance more accurately, we only schedule tablet when has lastly stat info about disk
@@ -598,9 +682,22 @@ public class TabletScheduler extends MasterDaemon {
             tabletCtx.setSchemaHash(tbl.getSchemaHashByIndexId(idx.getId()));
             tabletCtx.setStorageMedium(tbl.getPartitionInfo().getDataProperty(partition.getId()).getStorageMedium());
 
-            handleTabletByTypeAndStatus(statusPair.first, tabletCtx, batchTask);
+            handleTabletByTypeAndStatus(tabletHealth.status, tabletCtx, batchTask, partition, idx);
         } finally {
             tbl.writeUnlock();
+        }
+    }
+
+    private Map<Long, Long> computeBasePreferredDestPathHashByBackend(
+            TabletSchedCtx tabletCtx, Partition partition, MaterializedIndex idx) throws SchedException {
+        if (idx.isChangelog() || idx.getId() != partition.getBaseIndex().getId()) {
+            return Collections.emptyMap();
+        }
+        try {
+            return ChangelogTabletLocality.getPreferredBaseRepairPathByBackend(
+                    partition, tabletCtx.getTablet(), tabletCtx.getVisibleVersion());
+        } catch (IllegalStateException e) {
+            throw new SchedException(Status.UNRECOVERABLE, e.getMessage());
         }
     }
 
@@ -615,6 +712,16 @@ public class TabletScheduler extends MasterDaemon {
         }
     }
 
+    public void updateDestPathHash(TabletSchedCtx tabletCtx) {
+        // find dest replica
+        Optional<Replica> destReplica = tabletCtx.getReplicas()
+                .stream().filter(replica -> replica.getBackendIdWithoutException()
+                    == tabletCtx.getDestBackendId()).findAny();
+        if (destReplica.isPresent() && tabletCtx.getDestPathHash() != -1) {
+            destReplica.get().setPathHash(tabletCtx.getDestPathHash());
+        }
+    }
+
     public void updateDiskBalanceLastSuccTime(long beId, long pathHash) {
         PathSlot pathSlot = backendsWorkingSlots.get(beId);
         if (pathSlot == null) {
@@ -623,20 +730,20 @@ public class TabletScheduler extends MasterDaemon {
         pathSlot.updateDiskBalanceLastSuccTime(pathHash);
     }
 
-    private void handleTabletByTypeAndStatus(TabletStatus status, TabletSchedCtx tabletCtx, AgentBatchTask batchTask)
-            throws SchedException {
+    private void handleTabletByTypeAndStatus(TabletStatus status, TabletSchedCtx tabletCtx,
+            AgentBatchTask batchTask, Partition partition, MaterializedIndex idx) throws SchedException {
         if (tabletCtx.getType() == Type.REPAIR) {
             switch (status) {
                 case REPLICA_MISSING:
-                    handleReplicaMissing(tabletCtx, batchTask);
+                    handleReplicaMissing(tabletCtx, batchTask, partition, idx);
                     break;
                 case VERSION_INCOMPLETE:
                 case NEED_FURTHER_REPAIR:
                     // same as version incomplete, it prefers to the dest replica which need further repair
-                    handleReplicaVersionIncomplete(tabletCtx, batchTask);
+                    handleReplicaVersionIncomplete(tabletCtx, batchTask, partition, idx);
                     break;
                 case REPLICA_RELOCATING:
-                    handleReplicaRelocating(tabletCtx, batchTask);
+                    handleReplicaRelocating(tabletCtx, batchTask, partition, idx);
                     break;
                 case REDUNDANT:
                     handleRedundantReplica(tabletCtx, false);
@@ -645,19 +752,19 @@ public class TabletScheduler extends MasterDaemon {
                     handleRedundantReplica(tabletCtx, true);
                     break;
                 case REPLICA_MISSING_FOR_TAG:
-                    handleReplicaMissingForTag(tabletCtx, batchTask);
+                    handleReplicaMissingForTag(tabletCtx, batchTask, partition, idx);
                     break;
                 case COLOCATE_MISMATCH:
                     handleColocateMismatch(tabletCtx, batchTask);
                     break;
                 case COLOCATE_REDUNDANT:
-                    handleColocateRedundant(tabletCtx);
+                    handleColocateRedundant(tabletCtx, batchTask);
                     break;
                 case REPLICA_COMPACTION_TOO_SLOW:
                     handleReplicaTooSlow(tabletCtx);
                     break;
                 case UNRECOVERABLE:
-                    throw new SchedException(Status.UNRECOVERABLE, "tablet is unrecoverable");
+                    throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE, "tablet is unrecoverable");
                 default:
                     break;
             }
@@ -683,7 +790,8 @@ public class TabletScheduler extends MasterDaemon {
      *
      * 3. send clone task to destination backend
      */
-    private void handleReplicaMissing(TabletSchedCtx tabletCtx, AgentBatchTask batchTask) throws SchedException {
+    private void handleReplicaMissing(TabletSchedCtx tabletCtx, AgentBatchTask batchTask,
+            Partition partition, MaterializedIndex idx) throws SchedException {
         stat.counterReplicaMissingErr.incrementAndGet();
         // check compaction too slow file is recovered
         if (tabletCtx.compactionRecovered()) {
@@ -692,16 +800,72 @@ public class TabletScheduler extends MasterDaemon {
 
         // find proper tag
         Tag tag = chooseProperTag(tabletCtx, true);
-        // find an available dest backend and path
-        RootPathLoadStatistic destPath = chooseAvailableDestPath(tabletCtx, tag, false /* not for colocate */);
+        // Compute the soft pair preference only at the point of use. If it is unavailable, ordinary
+        // destination selection remains the fallback and no retry-local state survives in TabletSchedCtx.
+        Map<Long, Long> preferredDestPathHashByBackend =
+                computeBasePreferredDestPathHashByBackend(tabletCtx, partition, idx);
+        RootPathLoadStatistic destPath = chooseBasePreferredDestPath(
+                tabletCtx, tag, preferredDestPathHashByBackend);
+        if (destPath == null) {
+            destPath = chooseAvailableDestPath(tabletCtx, tag, false /* not for colocate */);
+        }
         Preconditions.checkNotNull(destPath);
         tabletCtx.setDest(destPath.getBeId(), destPath.getPathHash());
+        tabletCtx.setStorageMedium(destPath.getStorageMedium());
         // choose a source replica for cloning from
         tabletCtx.chooseSrcReplica(backendsWorkingSlots, -1);
 
         // create clone task
         batchTask.addTask(tabletCtx.createCloneReplicaAndTask());
         incrDestPathCopingSize(tabletCtx);
+    }
+
+    private RootPathLoadStatistic chooseBasePreferredDestPath(TabletSchedCtx tabletCtx, Tag tag,
+            Map<Long, Long> preferredDestPathHashByBackend) throws SchedException {
+        if (preferredDestPathHashByBackend.isEmpty()) {
+            return null;
+        }
+        for (Map.Entry<Long, Long> entry : preferredDestPathHashByBackend.entrySet()) {
+            long backendId = entry.getKey();
+            long pathHash = entry.getValue();
+            if (pathHash == -1L) {
+                continue;
+            }
+            if (tabletCtx.filterDestBE(backendId)) {
+                continue;
+            }
+            BackendLoadStatistic beStatistic = getBackendLoadStatistic(backendId);
+            if (beStatistic == null || !beStatistic.isAvailable() || !beStatistic.getTag().equals(tag)) {
+                continue;
+            }
+            RootPathLoadStatistic pathStatistic = beStatistic.getPathStatisticByPathHash(pathHash);
+            if (pathStatistic == null) {
+                continue;
+            }
+            BalanceStatus status = pathStatistic.isFit(tabletCtx.getTabletSize(), false);
+            if (!status.ok()) {
+                status = pathStatistic.isFit(tabletCtx.getTabletSize(), true);
+            }
+            if (!status.ok()) {
+                continue;
+            }
+            PathSlot slot = backendsWorkingSlots.get(backendId);
+            if (slot == null || slot.takeSlot(pathHash) == -1) {
+                continue;
+            }
+            return pathStatistic;
+        }
+        return null;
+    }
+
+    private BackendLoadStatistic getBackendLoadStatistic(long backendId) {
+        for (LoadStatisticForTag loadStatisticForTag : statisticMap.values()) {
+            BackendLoadStatistic backendLoadStatistic = loadStatisticForTag.getBackendLoadStatistic(backendId);
+            if (backendLoadStatistic != null) {
+                return backendLoadStatistic;
+            }
+        }
+        return null;
     }
 
     // In dealing with the case of missing replicas, we need to select a tag with missing replicas
@@ -714,8 +878,15 @@ public class TabletScheduler extends MasterDaemon {
         Map<Tag, Short> allocMap = tabletCtx.getReplicaAlloc().getAllocMap();
         Map<Tag, Short> currentAllocMap = Maps.newHashMap();
         for (Replica replica : replicas) {
-            Backend be = infoService.getBackend(replica.getBackendId());
-            if (be != null && be.isScheduleAvailable() && replica.isAlive() && !replica.tooSlow()
+            long beId;
+            try {
+                beId = replica.getBackendId();
+            } catch (UserException e) {
+                LOG.warn("replica is not found", e);
+                beId = -1;
+            }
+            Backend be = infoService.getBackend(beId);
+            if (replica.isScheduleAvailable() && replica.isAlive() && !replica.tooSlow()
                     && be.isMixNode()) {
                 Short num = currentAllocMap.getOrDefault(be.getLocationTag(), (short) 0);
                 currentAllocMap.put(be.getLocationTag(), (short) (num + 1));
@@ -743,8 +914,8 @@ public class TabletScheduler extends MasterDaemon {
      * 2. find a healthy replica as source replica
      * 3. send clone task
      */
-    private void handleReplicaVersionIncomplete(TabletSchedCtx tabletCtx, AgentBatchTask batchTask)
-            throws SchedException {
+    private void handleReplicaVersionIncomplete(TabletSchedCtx tabletCtx, AgentBatchTask batchTask,
+            Partition partition, MaterializedIndex idx) throws SchedException {
         stat.counterReplicaVersionMissingErr.incrementAndGet();
         try {
             tabletCtx.chooseDestReplicaForVersionIncomplete(backendsWorkingSlots);
@@ -756,13 +927,17 @@ public class TabletScheduler extends MasterDaemon {
                 // and this task is a VERSION_INCOMPLETE task.
                 // This will lead to failure to select a suitable dest replica.
                 // At this time, we try to convert this task to a REPLICA_MISSING task, and schedule it again.
-                LOG.debug("failed to find version incomplete replica for VERSION_INCOMPLETE task. tablet id: {}, "
-                        + "try to find a new backend", tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("failed to find version incomplete replica for VERSION_INCOMPLETE task. tablet id: {}, "
+                            + "try to find a new backend", tabletCtx.getTabletId());
+                }
                 tabletCtx.releaseResource(this, true);
                 tabletCtx.setTabletStatus(TabletStatus.REPLICA_MISSING);
-                handleReplicaMissing(tabletCtx, batchTask);
-                LOG.debug("succeed to find new backend for VERSION_INCOMPLETE task. tablet id: {}",
-                        tabletCtx.getTabletId());
+                handleReplicaMissing(tabletCtx, batchTask, partition, idx);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("succeed to find new backend for VERSION_INCOMPLETE task. tablet id: {}",
+                            tabletCtx.getTabletId());
+                }
                 return;
             } else {
                 throw e;
@@ -790,11 +965,11 @@ public class TabletScheduler extends MasterDaemon {
      * If we don't choose D as dest BE to do the new relocating, it will choose new backend E to
      * store the new replicas. So back and forth, the number of replicas will increase forever.
      */
-    private void handleReplicaRelocating(TabletSchedCtx tabletCtx, AgentBatchTask batchTask)
-            throws SchedException {
+    private void handleReplicaRelocating(TabletSchedCtx tabletCtx, AgentBatchTask batchTask,
+            Partition partition, MaterializedIndex idx) throws SchedException {
         stat.counterReplicaUnavailableErr.incrementAndGet();
         tabletCtx.setTabletStatus(TabletStatus.VERSION_INCOMPLETE);
-        handleReplicaVersionIncomplete(tabletCtx, batchTask);
+        handleReplicaVersionIncomplete(tabletCtx, batchTask, partition, idx);
     }
 
     /**
@@ -813,7 +988,9 @@ public class TabletScheduler extends MasterDaemon {
     private void handleRedundantReplica(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
         stat.counterReplicaRedundantErr.incrementAndGet();
 
-        if (deleteBackendDropped(tabletCtx, force)
+        if (deleteChangelogMissingBaseReplica(tabletCtx, force)
+                || deleteBaseReplicaWithoutCompleteChangelogPair(tabletCtx, force)
+                || deleteBackendDropped(tabletCtx, force)
                 || deleteBadReplica(tabletCtx, force)
                 || deleteBackendUnavailable(tabletCtx, force)
                 || deleteTooSlowReplica(tabletCtx, force)
@@ -823,6 +1000,8 @@ public class TabletScheduler extends MasterDaemon {
                 || deleteReplicaOnSameHost(tabletCtx, force)
                 || deleteReplicaNotInValidTag(tabletCtx, force)
                 || deleteReplicaChosenByRebalancer(tabletCtx, force)
+                || deleteReplicaOnUrgentHighDisk(tabletCtx, force)
+                || deleteFromScaleInDropReplicas(tabletCtx, force)
                 || deleteReplicaOnHighLoadBackend(tabletCtx, force)) {
             // if we delete at least one redundant replica, we still throw a SchedException with status FINISHED
             // to remove this tablet from the pendingTablets(consider it as finished)
@@ -831,9 +1010,39 @@ public class TabletScheduler extends MasterDaemon {
         throw new SchedException(Status.UNRECOVERABLE, "unable to delete any redundant replicas");
     }
 
+    private boolean deleteChangelogMissingBaseReplica(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
+        if (getChangelogTabletForBase(tabletCtx) == null) {
+            return false;
+        }
+        for (Replica replica : tabletCtx.getReplicas()) {
+            if (replica.isChangelogMissing()) {
+                deleteReplicaInternal(tabletCtx, replica, "base replica is marked changelog missing", force);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean deleteBaseReplicaWithoutCompleteChangelogPair(TabletSchedCtx tabletCtx, boolean force)
+            throws SchedException {
+        Tablet changelogTablet = getChangelogTabletForBase(tabletCtx);
+        if (changelogTablet == null) {
+            return false;
+        }
+        for (Replica replica : tabletCtx.getReplicas()) {
+            Replica changelogReplica = changelogTablet.getReplicaByBackendId(replica.getBackendIdWithoutException());
+            if (!ChangelogTabletLocality.isCompletePair(
+                    replica, changelogReplica, tabletCtx.getVisibleVersion(), true)) {
+                deleteReplicaInternal(tabletCtx, replica, "base replica has no complete changelog pair", force);
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean deleteBackendDropped(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
         for (Replica replica : tabletCtx.getReplicas()) {
-            long beId = replica.getBackendId();
+            long beId = replica.getBackendIdWithoutException();
             if (infoService.getBackend(beId) == null) {
                 deleteReplicaInternal(tabletCtx, replica, "backend dropped", force);
                 return true;
@@ -864,13 +1073,14 @@ public class TabletScheduler extends MasterDaemon {
 
     private boolean deleteBackendUnavailable(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
         for (Replica replica : tabletCtx.getReplicas()) {
-            Backend be = infoService.getBackend(replica.getBackendId());
+            Backend be = infoService.getBackend(replica.getBackendIdWithoutException());
             if (be == null) {
                 // this case should be handled in deleteBackendDropped()
                 continue;
             }
-            if (!be.isScheduleAvailable()) {
-                deleteReplicaInternal(tabletCtx, replica, "backend unavailable", force);
+            if (!replica.isScheduleAvailable()) {
+                String reason = be.isScheduleAvailable() ? "backend unavailable" : "user drop replica";
+                deleteReplicaInternal(tabletCtx, replica, reason, force);
                 return true;
             }
         }
@@ -912,7 +1122,7 @@ public class TabletScheduler extends MasterDaemon {
         // host -> (replicas on same host)
         Map<String, List<Replica>> hostToReplicas = Maps.newHashMap();
         for (Replica replica : tabletCtx.getReplicas()) {
-            Backend be = infoService.getBackend(replica.getBackendId());
+            Backend be = infoService.getBackend(replica.getBackendIdWithoutException());
             if (be == null) {
                 // this case should be handled in deleteBackendDropped()
                 return false;
@@ -947,7 +1157,7 @@ public class TabletScheduler extends MasterDaemon {
         List<Replica> replicas = tablet.getReplicas();
         Map<Tag, Short> allocMap = tabletCtx.getReplicaAlloc().getAllocMap();
         for (Replica replica : replicas) {
-            Backend be = infoService.getBackend(replica.getBackendId());
+            Backend be = infoService.getBackend(replica.getBackendIdWithoutException());
             if (be.isMixNode() && !allocMap.containsKey(be.getLocationTag())) {
                 deleteReplicaInternal(tabletCtx, replica, "not in valid tag", force);
                 return true;
@@ -965,9 +1175,40 @@ public class TabletScheduler extends MasterDaemon {
         if (chosenReplica == null) {
             return false;
         }
+
         deleteReplicaInternal(tabletCtx, chosenReplica, "src replica of rebalance", force);
+        rebalancer.invalidateToDeleteReplicaId(tabletCtx);
 
         return true;
+    }
+
+    private boolean deleteReplicaOnUrgentHighDisk(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
+        Tag tag = chooseProperTag(tabletCtx, false);
+        LoadStatisticForTag statistic = statisticMap.get(tag);
+        if (statistic == null) {
+            return false;
+        }
+
+        Replica chosenReplica = null;
+        double maxUsages = -1;
+        for (Replica replica : tabletCtx.getReplicas()) {
+            BackendLoadStatistic beStatistic = statistic
+                    .getBackendLoadStatistic(replica.getBackendIdWithoutException());
+            if (beStatistic == null) {
+                continue;
+            }
+            RootPathLoadStatistic path = beStatistic.getPathStatisticByPathHash(replica.getPathHash());
+            if (path != null && path.isGlobalHighUsage() && path.getUsedPercent() > maxUsages) {
+                maxUsages = path.getUsedPercent();
+                chosenReplica = replica;
+            }
+        }
+
+        if (chosenReplica != null) {
+            deleteReplicaInternal(tabletCtx, chosenReplica, "high usage disk", force);
+            return true;
+        }
+        return false;
     }
 
     private boolean deleteReplicaOnHighLoadBackend(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
@@ -980,13 +1221,26 @@ public class TabletScheduler extends MasterDaemon {
         return deleteFromHighLoadBackend(tabletCtx, tabletCtx.getReplicas(), force, statistic);
     }
 
+    private boolean deleteFromScaleInDropReplicas(TabletSchedCtx tabletCtx, boolean force) throws SchedException {
+        // Check if there are any scale drop replicas
+        for (Replica replica : tabletCtx.getReplicas()) {
+            if (replica.isScaleInDrop()) {
+                deleteReplicaInternal(tabletCtx, replica, "scale drop replica", force);
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean deleteFromHighLoadBackend(TabletSchedCtx tabletCtx, List<Replica> replicas,
             boolean force, LoadStatisticForTag statistic) throws SchedException {
         Replica chosenReplica = null;
         double maxScore = 0;
         long debugHighBeId = DebugPointUtil.getDebugParamOrDefault("FE.HIGH_LOAD_BE_ID", -1L);
         for (Replica replica : replicas) {
-            BackendLoadStatistic beStatistic = statistic.getBackendLoadStatistic(replica.getBackendId());
+            long beId = replica.getBackendIdWithoutException();
+            BackendLoadStatistic beStatistic = statistic
+                    .getBackendLoadStatistic(beId);
             if (beStatistic == null) {
                 continue;
             }
@@ -1010,14 +1264,14 @@ public class TabletScheduler extends MasterDaemon {
                 chosenReplica = replica;
             }
 
-            if (debugHighBeId > 0 && replica.getBackendId() == debugHighBeId) {
+            if (debugHighBeId > 0 && beId == debugHighBeId) {
                 chosenReplica = replica;
                 break;
             }
         }
 
         if (chosenReplica != null) {
-            deleteReplicaInternal(tabletCtx, chosenReplica, "high load", force);
+            deleteReplicaInternal(tabletCtx, chosenReplica, "high load backend", force);
             return true;
         }
         return false;
@@ -1027,10 +1281,21 @@ public class TabletScheduler extends MasterDaemon {
      * Just delete replica which does not locate in colocate backends set.
      * return true if delete one replica, otherwise, return false.
      */
-    private boolean handleColocateRedundant(TabletSchedCtx tabletCtx) throws SchedException {
+    private boolean handleColocateRedundant(TabletSchedCtx tabletCtx, AgentBatchTask batchTask)
+            throws SchedException {
         Preconditions.checkNotNull(tabletCtx.getColocateBackendsSet());
+        if (tabletCtx.isChangelogRepair()) {
+            Preconditions.checkState(tabletCtx.getChangelogRepairReason() == ChangelogRepairReason.REDUNDANT,
+                    tabletCtx);
+            Preconditions.checkState(tabletCtx.hasChangelogRequiredDestPathHash(), tabletCtx);
+            stat.counterReplicaChangelogRedundant.incrementAndGet();
+            handleChangelogColocateRedundant(tabletCtx, batchTask);
+            return true;
+        }
+        stat.counterReplicaColocateRedundant.incrementAndGet();
         for (Replica replica : tabletCtx.getReplicas()) {
-            if (tabletCtx.getColocateBackendsSet().contains(replica.getBackendId()) && !replica.isBad()) {
+            if (tabletCtx.getColocateBackendsSet().contains(replica.getBackendIdWithoutException())
+                    && !replica.isBad()) {
                 continue;
             }
 
@@ -1039,6 +1304,171 @@ public class TabletScheduler extends MasterDaemon {
             throw new SchedException(Status.FINISHED, "colocate redundant replica is deleted");
         }
         throw new SchedException(Status.UNRECOVERABLE, "unable to delete any colocate redundant replicas");
+    }
+
+    private void handleChangelogColocateRedundant(TabletSchedCtx tabletCtx, AgentBatchTask batchTask)
+            throws SchedException {
+        for (Replica replica : tabletCtx.getReplicas()) {
+            if (!tabletCtx.getColocateBackendsSet().contains(replica.getBackendIdWithoutException())) {
+                deleteReplicaInternal(tabletCtx, replica, "changelog backend redundant", false);
+                throw new SchedException(Status.FINISHED, "changelog backend redundant replica is deleted");
+            }
+        }
+
+        for (Replica replica : tabletCtx.getReplicas()) {
+            if (replica.isBad()) {
+                deleteReplicaInternal(tabletCtx, replica, "changelog bad replica", false);
+                throw new SchedException(Status.FINISHED, "changelog bad replica is deleted");
+            }
+        }
+
+        for (Replica replica : tabletCtx.getReplicas()) {
+            if (isChangelogWrongPathReplica(tabletCtx, replica)) {
+                migrateChangelogReplicaToRequiredPath(tabletCtx, replica, batchTask);
+                return;
+            }
+        }
+
+        String lastPairFailure = null;
+        for (Replica replica : tabletCtx.getReplicas()) {
+            if (!hasOtherCatchupReplica(tabletCtx, replica)) {
+                continue;
+            }
+            try {
+                markBaseReplicaChangelogMissingIfNeeded(tabletCtx, replica);
+            } catch (SchedException e) {
+                if (e.getStatus() == Status.SCHEDULE_FAILED) {
+                    lastPairFailure = e.getMessage();
+                    continue;
+                }
+                throw e;
+            }
+            deleteReplicaInternal(tabletCtx, replica, "changelog complete pair redundant", false);
+            throw new SchedException(Status.FINISHED, "changelog complete pair redundant replica is deleted");
+        }
+        String reason = lastPairFailure == null
+                ? "no redundant changelog replica has another catch-up replica"
+                : lastPairFailure;
+        throw new SchedException(Status.SCHEDULE_FAILED, "wait for a redundant changelog pair: " + reason);
+    }
+
+    private boolean isChangelogWrongPathReplica(TabletSchedCtx tabletCtx, Replica replica) {
+        long requiredPathHash = tabletCtx.getChangelogRequiredDestPathHash(replica.getBackendIdWithoutException());
+        return requiredPathHash != -1L && replica.getPathHash() != -1L && replica.getPathHash() != requiredPathHash;
+    }
+
+    private void migrateChangelogReplicaToRequiredPath(TabletSchedCtx tabletCtx, Replica replica,
+            AgentBatchTask batchTask) throws SchedException {
+        long backendId = replica.getBackendIdWithoutException();
+        RootPathLoadStatistic requiredPath = getChangelogRequiredPathStatistic(tabletCtx, backendId);
+        PathSlot slot = backendsWorkingSlots.get(backendId);
+        if (slot == null) {
+            throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
+                    "changelog backend has no path slot: " + backendId);
+        }
+
+        long srcPathHash = slot.takeSlot(replica.getPathHash());
+        if (srcPathHash == -1L) {
+            throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
+                    "changelog source path has no available slot: " + replica.getPathHash());
+        }
+        tabletCtx.setSrc(replica);
+
+        long destPathHash = slot.takeSlot(requiredPath.getPathHash());
+        if (destPathHash == -1L) {
+            throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
+                    "changelog required path has no available slot: " + requiredPath.getPathHash());
+        }
+        tabletCtx.setDest(backendId, destPathHash, requiredPath.getPath());
+        tabletCtx.setStorageMedium(requiredPath.getStorageMedium());
+        tabletCtx.setBalanceType(TabletSchedCtx.BalanceType.DISK_BALANCE);
+        batchTask.addTask(tabletCtx.createStorageMediaMigrationTask());
+        incrDestPathCopingSize(tabletCtx);
+    }
+
+    private RootPathLoadStatistic getChangelogRequiredPathStatistic(TabletSchedCtx tabletCtx, long backendId)
+            throws SchedException {
+        long requiredPathHash = tabletCtx.getChangelogRequiredDestPathHash(backendId);
+        if (requiredPathHash == -1L) {
+            throw new SchedException(Status.UNRECOVERABLE,
+                    "changelog required path is not set on backend " + backendId);
+        }
+        BackendLoadStatistic backendLoadStatistic = getBackendLoadStatistic(backendId);
+        if (backendLoadStatistic == null || !backendLoadStatistic.isAvailable()) {
+            throw new SchedException(Status.UNRECOVERABLE,
+                    "changelog required backend is unavailable: " + backendId);
+        }
+        RootPathLoadStatistic requiredPath = backendLoadStatistic.getPathStatisticByPathHash(requiredPathHash);
+        if (requiredPath == null) {
+            throw new SchedException(Status.UNRECOVERABLE,
+                    "changelog required path " + requiredPathHash + " does not exist on backend " + backendId);
+        }
+
+        BalanceStatus fitStatus = getChangelogRequiredPathFitStatus(tabletCtx, requiredPath);
+        if (!fitStatus.ok()) {
+            throw new SchedException(Status.UNRECOVERABLE,
+                    "changelog required path can not fit tablet: " + fitStatus.getErrMsgs());
+        }
+        return requiredPath;
+    }
+
+    private BalanceStatus getChangelogRequiredPathFitStatus(TabletSchedCtx tabletCtx,
+            RootPathLoadStatistic requiredPath) {
+        boolean differentMedium = requiredPath.getStorageMedium() != tabletCtx.getStorageMedium();
+        BalanceStatus fitStatus = requiredPath.isFit(tabletCtx.getTabletSize(), differentMedium);
+        if (!fitStatus.ok() && !differentMedium) {
+            fitStatus = requiredPath.isFit(tabletCtx.getTabletSize(), true);
+        }
+        return fitStatus;
+    }
+
+    private void markBaseReplicaChangelogMissingIfNeeded(TabletSchedCtx tabletCtx, Replica changelogReplica)
+            throws SchedException {
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(tabletCtx.getDbId());
+        if (db == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "database does not exist");
+        }
+        OlapTable tbl = (OlapTable) db.getTableNullable(tabletCtx.getTblId());
+        if (tbl == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "table does not exist");
+        }
+        Partition partition = tbl.getPartition(tabletCtx.getPartitionId());
+        if (partition == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "partition does not exist");
+        }
+        MaterializedIndex changelogIndex = partition.getIndex(tabletCtx.getIndexId());
+        if (changelogIndex == null || !changelogIndex.isChangelog()) {
+            throw new SchedException(Status.UNRECOVERABLE, "changelog index does not exist");
+        }
+        Tablet changelogTablet = tabletCtx.getTablet();
+        ChangelogTabletLocality.ChangelogTabletPair tabletPair;
+        try {
+            tabletPair = ChangelogTabletLocality.resolvePairForChangelogTablet(partition, changelogTablet);
+        } catch (IllegalStateException e) {
+            throw new SchedException(Status.UNRECOVERABLE, e.getMessage());
+        }
+        Tablet baseTablet = tabletPair.getBaseTablet();
+        Replica baseReplica = baseTablet.getReplicaByBackendId(changelogReplica.getBackendIdWithoutException());
+        if (baseReplica == null) {
+            throw new SchedException(Status.SCHEDULE_FAILED,
+                    "wait base replica before deleting changelog replica " + changelogReplica.getId());
+        }
+        if (!ChangelogTabletLocality.isCompletePair(baseReplica, changelogReplica,
+                tabletCtx.getVisibleVersion(), true)) {
+            throw new SchedException(Status.SCHEDULE_FAILED,
+                    "wait visible-version-complete tablet pair before deleting changelog replica "
+                            + changelogReplica.getId());
+        }
+        baseReplica.setChangelogMissing(true);
+        if (!baseReplica.isChangelogMissing()) {
+            throw new SchedException(Status.SCHEDULE_FAILED,
+                    "failed to mark base replica changelog missing before deleting changelog replica "
+                            + changelogReplica.getId());
+        }
+        LOG.info("mark base replica {} on backend {} of tablet {} as changelog missing before deleting changelog "
+                        + "replica {} of tablet {}",
+                baseReplica.getId(), baseReplica.getBackendIdWithoutException(), baseTablet.getId(),
+                changelogReplica.getId(), changelogTablet.getId());
     }
 
     /**
@@ -1053,36 +1483,81 @@ public class TabletScheduler extends MasterDaemon {
             if (replica.isAlive() && !replica.tooSlow()) {
                 normalReplicaCount++;
             }
-            if (replica.getVersionCount() > maxVersionCount) {
-                maxVersionCount = replica.getVersionCount();
+            if (replica.getVisibleVersionCount() > maxVersionCount) {
+                maxVersionCount = replica.getVisibleVersionCount();
                 chosenReplica = replica;
             }
         }
         if (chosenReplica != null && chosenReplica.isAlive() && !chosenReplica.tooSlow()
-                && chosenReplica.getVersionCount() > Config.min_version_count_indicate_replica_compaction_too_slow
+                && chosenReplica.tooBigVersionCount()
                 && normalReplicaCount - 1 >= tabletCtx.getReplicas().size() / 2 + 1) {
             chosenReplica.setState(ReplicaState.COMPACTION_TOO_SLOW);
             LOG.info("set replica id :{} tablet id: {}, backend id: {} to COMPACTION_TOO_SLOW",
-                    chosenReplica.getId(), tabletCtx.getTablet().getId(), chosenReplica.getBackendId());
+                    chosenReplica.getId(), tabletCtx.getTablet().getId(), chosenReplica.getBackendIdWithoutException());
             throw new SchedException(Status.FINISHED, "set replica to COMPACTION_TOO_SLOW");
         }
         throw new SchedException(Status.FINISHED, "No replica set to COMPACTION_TOO_SLOW");
     }
 
+    private void ensureBaseReplicaDeleteKeepsChangelogPairs(TabletSchedCtx tabletCtx, Replica baseReplica)
+            throws SchedException {
+        Tablet changelogTablet = getChangelogTabletForBase(tabletCtx);
+        if (changelogTablet == null) {
+            return;
+        }
+        int completePairCount = ChangelogTabletLocality.getCompletePairCount(
+                tabletCtx.getTablet(), changelogTablet, tabletCtx.getVisibleVersion(), true);
+        Replica changelogReplica = changelogTablet.getReplicaByBackendId(baseReplica.getBackendIdWithoutException());
+        int completePairCountAfterDelete = ChangelogTabletLocality.isCompletePair(
+                baseReplica, changelogReplica, tabletCtx.getVisibleVersion(), true)
+                        ? completePairCount - 1 : completePairCount;
+        if (completePairCountAfterDelete < tabletCtx.getReplicaAlloc().getTotalReplicaNum()) {
+            if (baseReplica.isChangelogMissing()) {
+                baseReplica.consumeChangelogMissingRetry();
+            }
+            throw new SchedException(Status.SCHEDULE_FAILED,
+                    "wait changelog replica to complete before deleting base replica " + baseReplica.getId());
+        }
+    }
+
+    private Tablet getChangelogTabletForBase(TabletSchedCtx tabletCtx) throws SchedException {
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(tabletCtx.getDbId());
+        if (db == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "database does not exist");
+        }
+        OlapTable tbl = (OlapTable) db.getTableNullable(tabletCtx.getTblId());
+        if (tbl == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "table does not exist");
+        }
+        Partition partition = tbl.getPartition(tabletCtx.getPartitionId());
+        if (partition == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "partition does not exist");
+        }
+        MaterializedIndex index = partition.getIndex(tabletCtx.getIndexId());
+        if (index == null) {
+            throw new SchedException(Status.UNRECOVERABLE, "index does not exist");
+        }
+        if (index.isChangelog() || index.getId() != partition.getBaseIndex().getId()) {
+            return null;
+        }
+        try {
+            return ChangelogTabletLocality.getChangelogTablet(partition, tabletCtx.getTablet());
+        } catch (IllegalStateException e) {
+            throw new SchedException(Status.UNRECOVERABLE, e.getMessage());
+        }
+    }
+
     private void deleteReplicaInternal(TabletSchedCtx tabletCtx,
             Replica replica, String reason, boolean force) throws SchedException {
-
-        List<Replica> replicas = tabletCtx.getTablet().getReplicas();
-        boolean otherCatchup = replicas.stream().anyMatch(
-                r -> r.getId() != replica.getId()
-                && (r.getVersion() > replica.getVersion()
-                        || (r.getVersion() == replica.getVersion() && r.getLastFailedVersion() < 0)));
-        if (!otherCatchup) {
+        if (!hasOtherCatchupReplica(tabletCtx, replica)) {
             LOG.info("can not delete only one replica, tabletId = {} replicaId = {}", tabletCtx.getTabletId(),
                      replica.getId());
-            throw new SchedException(Status.UNRECOVERABLE, "the only one latest replia can not be dropped, tabletId = "
-                                        + tabletCtx.getTabletId() + ", replicaId = " + replica.getId());
+            throw new SchedException(Status.UNRECOVERABLE, SubCode.DIAGNOSE_IGNORE,
+                    "the only one latest replia can not be dropped, tabletId = "
+                    + tabletCtx.getTabletId() + ", replicaId = " + replica.getId());
         }
+
+        ensureBaseReplicaDeleteKeepsChangelogPairs(tabletCtx, replica);
 
         /*
          * Before deleting a replica, we should make sure that
@@ -1095,6 +1570,7 @@ public class TabletScheduler extends MasterDaemon {
          *      If all are finished, which means this replica is
          *      safe to be deleted.
          */
+        long beId = replica.getBackendIdWithoutException();
         if (!force && !Config.enable_force_drop_redundant_replica
                 && !FeConstants.runningUnitTest
                 && (replica.getState().canLoad() || replica.getState() == ReplicaState.DECOMMISSION)) {
@@ -1104,43 +1580,40 @@ public class TabletScheduler extends MasterDaemon {
                 // Remain it as VERY_HIGH may block other task.
                 tabletCtx.setPriority(Priority.NORMAL);
                 LOG.info("set replica {} on backend {} of tablet {} state to DECOMMISSION due to reason {}",
-                        replica.getId(), replica.getBackendId(), tabletCtx.getTabletId(), reason);
+                        replica.getId(), beId, tabletCtx.getTabletId(), reason);
             }
+            try {
+                long preWatermarkTxnId = replica.getPreWatermarkTxnId();
+                if (preWatermarkTxnId == -1) {
+                    preWatermarkTxnId = Env.getCurrentGlobalTransactionMgr()
+                            .getTransactionIDGenerator().getNextTransactionId();
+                    replica.setPreWatermarkTxnId(preWatermarkTxnId);
+                    LOG.info("set decommission replica {} on backend {} of tablet {} pre watermark txn id {}",
+                            replica.getId(), beId, tabletCtx.getTabletId(), preWatermarkTxnId);
+                }
 
-            long preWatermarkTxnId = replica.getPreWatermarkTxnId();
-            if (preWatermarkTxnId == -1) {
-                preWatermarkTxnId = Env.getCurrentGlobalTransactionMgr()
-                        .getTransactionIDGenerator().getNextTransactionId();
-                replica.setPreWatermarkTxnId(preWatermarkTxnId);
-                LOG.info("set decommission replica {} on backend {} of tablet {} pre watermark txn id {}",
-                        replica.getId(), replica.getBackendId(), tabletCtx.getTabletId(), preWatermarkTxnId);
-            }
-
-            long postWatermarkTxnId = replica.getPostWatermarkTxnId();
-            if (postWatermarkTxnId == -1) {
-                try {
+                long postWatermarkTxnId = replica.getPostWatermarkTxnId();
+                if (postWatermarkTxnId == -1) {
                     if (!Env.getCurrentGlobalTransactionMgr().isPreviousTransactionsFinished(preWatermarkTxnId,
                             tabletCtx.getDbId(), tabletCtx.getTblId(), tabletCtx.getPartitionId())) {
                         throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_DECOMMISSION,
                                 "wait txn before pre watermark txn " + preWatermarkTxnId + " to be finished");
                     }
-                } catch (AnalysisException e) {
-                    throw new SchedException(Status.UNRECOVERABLE, e.getMessage());
-                }
-                postWatermarkTxnId = Env.getCurrentGlobalTransactionMgr()
-                        .getTransactionIDGenerator().getNextTransactionId();
-                replica.setPostWatermarkTxnId(postWatermarkTxnId);
-                LOG.info("set decommission replica {} on backend {} of tablet {} post watermark txn id {}",
-                        replica.getId(), replica.getBackendId(), tabletCtx.getTabletId(), postWatermarkTxnId);
-            }
+                    postWatermarkTxnId = Env.getCurrentGlobalTransactionMgr().getNextTransactionId();
 
-            try {
+                    replica.setPostWatermarkTxnId(postWatermarkTxnId);
+                    LOG.info("set decommission replica {} on backend {} of tablet {} post watermark txn id {}",
+                            replica.getId(), beId, tabletCtx.getTabletId(), postWatermarkTxnId);
+                }
+
                 if (!Env.getCurrentGlobalTransactionMgr().isPreviousTransactionsFinished(postWatermarkTxnId,
                         tabletCtx.getDbId(), tabletCtx.getTblId(), tabletCtx.getPartitionId())) {
                     throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_DECOMMISSION,
                             "wait txn before post watermark txn  " + postWatermarkTxnId + " to be finished");
                 }
-            } catch (AnalysisException e) {
+            } catch (SchedException e) {
+                throw e;
+            } catch (Exception e) {
                 throw new SchedException(Status.UNRECOVERABLE, e.getMessage());
             }
         }
@@ -1155,7 +1628,7 @@ public class TabletScheduler extends MasterDaemon {
             // NOTICE: only delete the replica from meta may not work. sometimes we can depend on tablet report
             // deleting these replicas, but in FORCE_REDUNDANT case, replica may be added to meta again in report
             // process.
-            sendDeleteReplicaTask(replica.getBackendId(), tabletCtx.getTabletId(), replica.getId(),
+            sendDeleteReplicaTask(beId, tabletCtx.getTabletId(), replica.getId(),
                     tabletCtx.getSchemaHash());
         }
 
@@ -1165,12 +1638,20 @@ public class TabletScheduler extends MasterDaemon {
                 tabletCtx.getPartitionId(),
                 tabletCtx.getIndexId(),
                 tabletCtx.getTabletId(),
-                replica.getBackendId());
+                beId);
 
         Env.getCurrentEnv().getEditLog().logDeleteReplica(info);
 
         LOG.info("delete replica. tablet id: {}, backend id: {}. reason: {}, force: {}",
-                tabletCtx.getTabletId(), replica.getBackendId(), reason, force);
+                tabletCtx.getTabletId(), beId, reason, force);
+    }
+
+    private boolean hasOtherCatchupReplica(TabletSchedCtx tabletCtx, Replica replica) {
+        return tabletCtx.getTablet().getReplicas().stream().anyMatch(
+                other -> other != replica
+                        && (other.getVersion() > replica.getVersion()
+                                || (other.getVersion() == replica.getVersion()
+                                        && other.getLastFailedVersion() < 0)));
     }
 
     private void sendDeleteReplicaTask(long backendId, long tabletId, long replicaId, int schemaHash) {
@@ -1186,10 +1667,10 @@ public class TabletScheduler extends MasterDaemon {
      * Treat it as replica missing, and in handleReplicaMissing(),
      * it will find a property backend to create new replica.
      */
-    private void handleReplicaMissingForTag(TabletSchedCtx tabletCtx, AgentBatchTask batchTask)
-            throws SchedException {
+    private void handleReplicaMissingForTag(TabletSchedCtx tabletCtx, AgentBatchTask batchTask,
+            Partition partition, MaterializedIndex idx) throws SchedException {
         stat.counterReplicaMissingForTagErr.incrementAndGet();
-        handleReplicaMissing(tabletCtx, batchTask);
+        handleReplicaMissing(tabletCtx, batchTask, partition, idx);
     }
 
     /**
@@ -1206,11 +1687,35 @@ public class TabletScheduler extends MasterDaemon {
     private void handleColocateMismatch(TabletSchedCtx tabletCtx, AgentBatchTask batchTask) throws SchedException {
         Preconditions.checkNotNull(tabletCtx.getColocateBackendsSet());
 
-        stat.counterReplicaColocateMismatch.incrementAndGet();
+        if (tabletCtx.isChangelogRepair()) {
+            Preconditions.checkState(
+                    tabletCtx.getChangelogRepairReason() == ChangelogRepairReason.BACKEND_MISMATCH
+                            || tabletCtx.getChangelogRepairReason() == ChangelogRepairReason.PATH_MISMATCH,
+                    tabletCtx);
+            stat.counterReplicaChangelogMismatch.incrementAndGet();
+        } else {
+            stat.counterReplicaColocateMismatch.incrementAndGet();
+        }
+        // A changelog tablet may be missing a required backend and have a wrong-path replica at the same time.
+        // Clone the missing backend first; migrate in place only after backend locality is complete.
+        if (tabletCtx.isChangelogRepair()) {
+            Preconditions.checkState(tabletCtx.hasChangelogRequiredDestPathHash(), tabletCtx);
+        }
+        if (tabletCtx.isChangelogRepair()
+                && tabletCtx.getTablet().getBackendIds().containsAll(tabletCtx.getColocateBackendsSet())) {
+            for (Replica replica : tabletCtx.getReplicas()) {
+                if (isChangelogWrongPathReplica(tabletCtx, replica)) {
+                    migrateChangelogReplicaToRequiredPath(tabletCtx, replica, batchTask);
+                    return;
+                }
+            }
+        }
+
         // find an available dest backend and path
         RootPathLoadStatistic destPath = chooseAvailableDestPath(tabletCtx, null, true /* for colocate */);
         Preconditions.checkNotNull(destPath);
         tabletCtx.setDest(destPath.getBeId(), destPath.getPathHash());
+        tabletCtx.setStorageMedium(destPath.getStorageMedium());
 
         // choose a source replica for cloning from
         tabletCtx.chooseSrcReplica(backendsWorkingSlots, -1);
@@ -1230,46 +1735,69 @@ public class TabletScheduler extends MasterDaemon {
             return;
         }
 
-        // No need to prefetch too many balance task to pending queue.
-        // Because for every sched, it will re select the balance task.
-        int needAddBalanceNum = Math.min(Config.schedule_batch_size - getPendingNum(),
-                    Config.max_balancing_tablets - getBalanceTabletsNumber());
-        if (needAddBalanceNum <= 0) {
-            return;
+        // TODO: too ugly, remove balance_be_then_disk later.
+        if (Config.balance_be_then_disk) {
+            boolean hasBeBalance = selectTabletsForBeBalance();
+            selectTabletsForDiskBalance(hasBeBalance);
+        } else {
+            selectTabletsForDiskBalance(false);
+            selectTabletsForBeBalance();
+        }
+    }
+
+    private boolean selectTabletsForBeBalance() {
+        int limit = getBalanceSchedQuotoLeft();
+        if (limit <= 0) {
+            return false;
         }
 
+        int addNum = 0;
         List<TabletSchedCtx> alternativeTablets = rebalancer.selectAlternativeTablets();
         Collections.shuffle(alternativeTablets);
         for (TabletSchedCtx tabletCtx : alternativeTablets) {
-            if (needAddBalanceNum > 0 && addTablet(tabletCtx, false) == AddResult.ADDED) {
-                needAddBalanceNum--;
+            if (addNum >= limit) {
+                break;
+            }
+            if (addTablet(tabletCtx, false) == AddResult.ADDED) {
+                addNum++;
             } else {
                 rebalancer.onTabletFailed(tabletCtx);
             }
         }
-        if (needAddBalanceNum <= 0) {
-            return;
-        }
+        return addNum > 0;
+    }
+
+    private void selectTabletsForDiskBalance(boolean hasBeBalance) {
         if (Config.disable_disk_balance) {
             LOG.info("disk balance is disabled. skip selecting tablets for disk balance");
             return;
         }
-        List<TabletSchedCtx> diskBalanceTablets = Lists.newArrayList();
-        // if default rebalancer can not get new task or user given prio BEs, then use disk rebalancer to get task
-        if (diskRebalancer.hasPrioBackends() || alternativeTablets.isEmpty()) {
-            diskBalanceTablets = diskRebalancer.selectAlternativeTablets();
+
+        int limit = getBalanceSchedQuotoLeft();
+        if (limit <= 0) {
+            return;
         }
-        for (TabletSchedCtx tabletCtx : diskBalanceTablets) {
+
+        int addNum = 0;
+        for (TabletSchedCtx tabletCtx : diskRebalancer.selectAlternativeTablets()) {
+            if (addNum >= limit) {
+                break;
+            }
             // add if task from prio backend or cluster is balanced
-            if (alternativeTablets.isEmpty() || tabletCtx.getPriority() == TabletSchedCtx.Priority.NORMAL) {
+            if (!hasBeBalance || Config.be_rebalancer_idle_seconds <= 0
+                    || tabletCtx.getPriority() == TabletSchedCtx.Priority.NORMAL) {
                 if (addTablet(tabletCtx, false) == AddResult.ADDED) {
-                    needAddBalanceNum--;
-                    if (needAddBalanceNum <= 0) {
-                        break;
-                    }
+                    addNum++;
                 }
             }
         }
+    }
+
+    private int getBalanceSchedQuotoLeft() {
+        // No need to prefetch too many balance task to pending queue.
+        // Because for every sched, it will re select the balance task.
+        return Math.min(Config.schedule_batch_size - getPendingNum(),
+                Config.max_balancing_tablets - getBalanceTabletsNumber());
     }
 
     /**
@@ -1295,6 +1823,24 @@ public class TabletScheduler extends MasterDaemon {
     // choose a path on a backend which is fit for the tablet
     // if forColocate is false, the tag must be set.
     private RootPathLoadStatistic chooseAvailableDestPath(TabletSchedCtx tabletCtx, Tag tag, boolean forColocate)
+            throws SchedException {
+        boolean noPathForNewReplica = false;
+        try {
+            return doChooseAvailableDestPath(tabletCtx, tag, forColocate);
+        } catch (SchedException e) {
+            if (e.getStatus() == Status.UNRECOVERABLE) {
+                noPathForNewReplica = true;
+            }
+            throw e;
+        } finally {
+            Tablet tablet = tabletCtx.getTablet();
+            if (tablet != null) {
+                tablet.setLastTimeNoPathForNewReplica(noPathForNewReplica ? System.currentTimeMillis() : -1L);
+            }
+        }
+    }
+
+    private RootPathLoadStatistic doChooseAvailableDestPath(TabletSchedCtx tabletCtx, Tag tag, boolean forColocate)
             throws SchedException {
         List<BackendLoadStatistic> beStatistics;
         if (tag != null) {
@@ -1329,15 +1875,22 @@ public class TabletScheduler extends MasterDaemon {
         List<BePathLoadStatPair> allFitPathsDiffMedium = Lists.newArrayList();
         for (BackendLoadStatistic bes : beStatistics) {
             if (!bes.isAvailable()) {
-                LOG.debug("backend {} is not available, skip. tablet: {}", bes.getBeId(), tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {} is not available, skip. tablet: {}", bes.getBeId(), tabletCtx.getTabletId());
+                }
                 continue;
             }
 
             // exclude BE which already has replica of this tablet or another BE at same host has this replica
-            if (tabletCtx.filterDestBE(bes.getBeId())) {
-                LOG.debug("backend {} already has replica of this tablet or another BE "
-                                + "at same host has this replica, skip. tablet: {}",
-                        bes.getBeId(), tabletCtx.getTabletId());
+            boolean filterDestBackend = tabletCtx.hasChangelogRequiredDestPathHash()
+                    ? tabletCtx.filterChangelogRequiredDestBE(bes.getBeId())
+                    : tabletCtx.filterDestBE(bes.getBeId());
+            if (filterDestBackend) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {} already has replica of this tablet or another BE "
+                                    + "at same host has this replica, skip. tablet: {}",
+                            bes.getBeId(), tabletCtx.getTabletId());
+                }
                 continue;
             }
 
@@ -1345,13 +1898,40 @@ public class TabletScheduler extends MasterDaemon {
             // Else, check the tag.
             if (forColocate) {
                 if (!tabletCtx.getColocateBackendsSet().contains(bes.getBeId())) {
-                    LOG.debug("backend {} is not in colocate backend set, skip. tablet: {}",
-                            bes.getBeId(), tabletCtx.getTabletId());
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("backend {} is not in colocate backend set, skip. tablet: {}",
+                                bes.getBeId(), tabletCtx.getTabletId());
+                    }
                     continue;
                 }
             } else if (!bes.getTag().equals(tag)) {
-                LOG.debug("backend {}'s tag {} is not equal to tablet's tag {}, skip. tablet: {}",
-                        bes.getBeId(), bes.getTag(), tag, tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {}'s tag {} is not equal to tablet's tag {}, skip. tablet: {}",
+                            bes.getBeId(), bes.getTag(), tag, tabletCtx.getTabletId());
+                }
+                continue;
+            }
+
+            if (tabletCtx.hasChangelogRequiredDestPathHash()) {
+                // Changelog locality is a hard constraint for this repair attempt, even across storage
+                // media. Report-driven migration moves the base tablet toward the partition medium first;
+                // a later locality repair then moves the changelog companion to this exact base path.
+                long requiredPathHash = tabletCtx.getChangelogRequiredDestPathHash(bes.getBeId());
+                RootPathLoadStatistic requiredPath = bes.getPathStatisticByPathHash(requiredPathHash);
+                if (requiredPath == null) {
+                    continue;
+                }
+                boolean differentMedium = requiredPath.getStorageMedium() != tabletCtx.getStorageMedium();
+                BalanceStatus requiredPathFit = getChangelogRequiredPathFitStatus(tabletCtx, requiredPath);
+                if (!requiredPathFit.ok()) {
+                    continue;
+                }
+                BePathLoadStatPair requiredPathPair = new BePathLoadStatPair(bes, requiredPath);
+                if (differentMedium) {
+                    allFitPathsDiffMedium.add(requiredPathPair);
+                } else {
+                    allFitPathsSameMedium.add(requiredPathPair);
+                }
                 continue;
             }
 
@@ -1361,14 +1941,18 @@ public class TabletScheduler extends MasterDaemon {
             if (st.ok()) {
                 resultPaths.stream().forEach(path -> allFitPathsSameMedium.add(new BePathLoadStatPair(bes, path)));
             } else {
-                LOG.debug("backend {} unable to find path for tablet: {}. {}", bes.getBeId(), tabletCtx, st);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {} unable to find path for tablet: {}. {}", bes.getBeId(), tabletCtx, st);
+                }
                 resultPaths.clear();
                 st = bes.isFit(tabletCtx.getTabletSize(), tabletCtx.getStorageMedium(), resultPaths, true);
                 if (st.ok()) {
                     resultPaths.stream().forEach(path -> allFitPathsDiffMedium.add(new BePathLoadStatPair(bes, path)));
                 } else {
-                    LOG.debug("backend {} unable to find path for supplementing tablet: {}. {}",
-                            bes.getBeId(), tabletCtx, st);
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("backend {} unable to find path for supplementing tablet: {}. {}",
+                                bes.getBeId(), tabletCtx, st);
+                    }
                 }
             }
         }
@@ -1376,10 +1960,21 @@ public class TabletScheduler extends MasterDaemon {
         // all fit paths has already been sorted by load score in 'allFitPaths' in ascend order.
         // just get first available path.
         // we try to find a path with specified media type, if not find, arbitrarily use one.
-        List<BePathLoadStatPair> allFitPaths =
-                !allFitPathsSameMedium.isEmpty() ? allFitPathsSameMedium : allFitPathsDiffMedium;
+        List<BePathLoadStatPair> allFitPaths;
+        if (tabletCtx.hasChangelogRequiredDestPathHash()) {
+            allFitPaths = Lists.newArrayList(allFitPathsSameMedium);
+            allFitPaths.addAll(allFitPathsDiffMedium);
+        } else {
+            allFitPaths = !allFitPathsSameMedium.isEmpty() ? allFitPathsSameMedium : allFitPathsDiffMedium;
+        }
         if (allFitPaths.isEmpty()) {
-            throw new SchedException(Status.UNRECOVERABLE, "unable to find dest path for new replica");
+            List<String> backendsInfo = Env.getCurrentSystemInfo().getAllClusterBackendsNoException().values().stream()
+                    .filter(be -> be.getLocationTag().equals(tag))
+                    .map(Backend::getDetailsForCreateReplica)
+                    .collect(Collectors.toList());
+            throw new SchedException(Status.UNRECOVERABLE, String.format("unable to find dest path for new replica"
+                    + " for replica allocation { %s } with tag %s storage medium %s, backends on this tag is: %s",
+                    tabletCtx.getReplicaAlloc(), tag, tabletCtx.getStorageMedium(), backendsInfo));
         }
 
         BePathLoadStatPairComparator comparator = new BePathLoadStatPairComparator(allFitPaths);
@@ -1388,27 +1983,33 @@ public class TabletScheduler extends MasterDaemon {
         for (BePathLoadStatPair bePathLoadStat : allFitPaths) {
             RootPathLoadStatistic rootPathLoadStatistic = bePathLoadStat.getPathLoadStatistic();
             if (rootPathLoadStatistic.getStorageMedium() != tabletCtx.getStorageMedium()) {
-                LOG.debug("backend {}'s path {}'s storage medium {} "
-                        + "is not equal to tablet's storage medium {}, skip. tablet: {}",
-                        rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
-                        rootPathLoadStatistic.getStorageMedium(), tabletCtx.getStorageMedium(),
-                        tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {}'s path {}'s storage medium {} "
+                            + "is not equal to tablet's storage medium {}, skip. tablet: {}",
+                            rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
+                            rootPathLoadStatistic.getStorageMedium(), tabletCtx.getStorageMedium(),
+                            tabletCtx.getTabletId());
+                }
                 continue;
             }
 
             PathSlot slot = backendsWorkingSlots.get(rootPathLoadStatistic.getBeId());
             if (slot == null) {
-                LOG.debug("backend {}'s path {}'s slot is null, skip. tablet: {}",
-                        rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
-                        tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {}'s path {}'s slot is null, skip. tablet: {}",
+                            rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
+                            tabletCtx.getTabletId());
+                }
                 continue;
             }
 
             long pathHash = slot.takeSlot(rootPathLoadStatistic.getPathHash());
             if (pathHash == -1) {
-                LOG.debug("backend {}'s path {}'s slot is full, skip. tablet: {}",
-                        rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
-                        tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {}'s path {}'s slot is full, skip. tablet: {}",
+                            rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
+                            tabletCtx.getTabletId());
+                }
                 continue;
             }
             return rootPathLoadStatistic;
@@ -1421,18 +2022,22 @@ public class TabletScheduler extends MasterDaemon {
             RootPathLoadStatistic rootPathLoadStatistic = bePathLoadStat.getPathLoadStatistic();
             PathSlot slot = backendsWorkingSlots.get(rootPathLoadStatistic.getBeId());
             if (slot == null) {
-                LOG.debug("backend {}'s path {}'s slot is null, skip. tablet: {}",
-                        rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
-                        tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {}'s path {}'s slot is null, skip. tablet: {}",
+                            rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
+                            tabletCtx.getTabletId());
+                }
                 continue;
             }
 
             hasBePath = true;
             long pathHash = slot.takeSlot(rootPathLoadStatistic.getPathHash());
             if (pathHash == -1) {
-                LOG.debug("backend {}'s path {}'s slot is full, skip. tablet: {}",
-                        rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
-                        tabletCtx.getTabletId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("backend {}'s path {}'s slot is full, skip. tablet: {}",
+                            rootPathLoadStatistic.getBeId(), rootPathLoadStatistic.getPathHash(),
+                            tabletCtx.getTabletId());
+                }
                 continue;
             }
             return rootPathLoadStatistic;
@@ -1440,19 +2045,17 @@ public class TabletScheduler extends MasterDaemon {
 
         if (hasBePath) {
             throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
-                    "unable to find dest path which can be fit in");
+                    "scheduler waiting for dest backend slot");
         } else {
             throw new SchedException(Status.UNRECOVERABLE,
                     "unable to find dest path which can be fit in");
         }
     }
 
-
     private void addBackToPendingTablets(TabletSchedCtx tabletCtx) {
         Preconditions.checkState(tabletCtx.getState() == TabletSchedCtx.State.PENDING);
         addTablet(tabletCtx, true /* force */);
     }
-
 
     private void finalizeTabletCtx(TabletSchedCtx tabletCtx, TabletSchedCtx.State state, Status status, String reason) {
         if (state == TabletSchedCtx.State.CANCELLED || state == TabletSchedCtx.State.UNEXPECTED) {
@@ -1469,7 +2072,7 @@ public class TabletScheduler extends MasterDaemon {
         releaseTabletCtx(tabletCtx, state, status == Status.UNRECOVERABLE);
 
         // if check immediately, then no need to wait TabletChecker's 20s
-        if (state == TabletSchedCtx.State.FINISHED) {
+        if (state == TabletSchedCtx.State.FINISHED && !Config.disable_tablet_scheduler) {
             tryAddAfterFinished(tabletCtx);
         }
     }
@@ -1490,8 +2093,6 @@ public class TabletScheduler extends MasterDaemon {
         if (tbl == null) {
             return;
         }
-        Pair<TabletStatus, TabletSchedCtx.Priority> statusPair;
-        ReplicaAllocation replicaAlloc = null;
         tbl.readLock();
         try {
             Partition partition = tbl.getPartition(tabletCtx.getPartitionId());
@@ -1509,67 +2110,89 @@ public class TabletScheduler extends MasterDaemon {
                 return;
             }
 
-            boolean isColocateTable = colocateTableIndex.isColocateTable(tbl.getId());
-            if (isColocateTable) {
-                GroupId groupId = colocateTableIndex.getGroup(tbl.getId());
-                if (groupId == null) {
-                    return;
-                }
-                ColocateGroupSchema groupSchema = colocateTableIndex.getGroupSchema(groupId);
-                if (groupSchema == null) {
-                    return;
-                }
+            tryAddRepairTablet(tablet, tabletCtx.getDbId(), tbl, partition, idx, finishedCounter);
+        } finally {
+            tbl.readUnlock();
+        }
+    }
 
-                replicaAlloc = groupSchema.getReplicaAlloc();
-                int tabletOrderIdx = tabletCtx.getTabletOrderIdx();
-                if (tabletOrderIdx == -1) {
-                    tabletOrderIdx = idx.getTabletOrderIdx(tablet.getId());
-                }
-                Preconditions.checkState(tabletOrderIdx != -1);
+    public void tryAddRepairTablet(Tablet tablet, long dbId, OlapTable table, Partition partition,
+            MaterializedIndex idx, int finishedCounter) {
+        if (Config.disable_tablet_scheduler) {
+            return;
+        }
 
-                Set<Long> backendsSet = colocateTableIndex.getTabletBackendsByGroup(groupId, tabletOrderIdx);
-                TabletStatus st = tablet.getColocateHealthStatus(
-                        partition.getVisibleVersion(), replicaAlloc, backendsSet);
-                statusPair = Pair.of(st, Priority.HIGH);
-                tabletCtx.setColocateGroupBackendIds(backendsSet);
-            } else {
-                replicaAlloc = tbl.getPartitionInfo().getReplicaAllocation(partition.getId());
-                List<Long> aliveBeIds = infoService.getAllBackendIds(true);
-                statusPair = tablet.getHealthStatusWithPriority(
-                        infoService, partition.getVisibleVersion(), replicaAlloc, aliveBeIds);
-
-                if (statusPair.second.ordinal() < tabletCtx.getPriority().ordinal()) {
-                    statusPair.second = tabletCtx.getPriority();
-                }
+        TabletHealth tabletHealth;
+        ReplicaAllocation replicaAlloc;
+        Set<Long> colocateBackendIds = null;
+        ChangelogTabletLocality.ChangelogHealthResult changelogHealthResult = null;
+        boolean isColocateTable = colocateTableIndex.isColocateTable(table.getId());
+        if (idx.isChangelog()) {
+            replicaAlloc = table.getPartitionInfo().getReplicaAllocation(partition.getId());
+            changelogHealthResult = ChangelogTabletLocality.getChangelogHealth(
+                    partition, tablet, replicaAlloc, partition.getVisibleVersion());
+            tabletHealth = changelogHealthResult.getTabletHealth();
+            colocateBackendIds = changelogHealthResult.getRequiredBackends();
+        } else if (isColocateTable) {
+            GroupId groupId = colocateTableIndex.getGroup(table.getId());
+            if (groupId == null) {
+                return;
+            }
+            ColocateGroupSchema groupSchema = colocateTableIndex.getGroupSchema(groupId);
+            if (groupSchema == null) {
+                return;
             }
 
-            if (statusPair.first == TabletStatus.NEED_FURTHER_REPAIR) {
+            replicaAlloc = groupSchema.getReplicaAlloc();
+            int tabletOrderIdx = idx.getTabletOrderIdx(tablet.getId());
+            if (tabletOrderIdx == -1) {
+                LOG.warn("Unknow colocate tablet order idx: group {}, table {}, partition {}, index {}, tablet {}",
+                        groupId, table.getId(), partition.getId(), idx.getId(), tablet.getId());
+                return;
+            }
+
+            colocateBackendIds = colocateTableIndex.getTabletBackendsByGroup(groupId, tabletOrderIdx);
+            tabletHealth = tablet.getColocateHealth(partition.getVisibleVersion(), replicaAlloc, colocateBackendIds);
+            tabletHealth.priority = Priority.HIGH;
+        } else {
+            replicaAlloc = table.getPartitionInfo().getReplicaAllocation(partition.getId());
+            List<Long> aliveBeIds = infoService.getAllBackendIds(true);
+            tabletHealth = tablet.getHealth(infoService, partition.getVisibleVersion(), replicaAlloc, aliveBeIds);
+        }
+
+        if (tabletHealth.status == TabletStatus.HEALTHY || tabletHealth.status == TabletStatus.UNRECOVERABLE) {
+            return;
+        }
+
+        // first time found this tablet is unhealthy
+        if (finishedCounter == 0) {
+            if (!tablet.readyToBeRepaired(Env.getCurrentSystemInfo(), tabletHealth.priority)) {
+                return;
+            }
+        } else {
+            if (tabletHealth.status == TabletStatus.NEED_FURTHER_REPAIR) {
                 // replica is just waiting for finishing txns before furtherRepairWatermarkTxnTd,
-                // no need to add it immediately
-                Replica replica = tablet.getReplicaByBackendId(tabletCtx.getDestBackendId());
+                // no need to re add it immediately, can wait a little
+                Replica replica = tablet.getReplicaById(tabletHealth.needFurtherRepairReplicaId);
                 if (replica != null && replica.getVersion() >= partition.getVisibleVersion()
                         && replica.getLastFailedVersion() < 0) {
                     return;
                 }
             }
-        } finally {
-            tbl.readUnlock();
         }
 
-        if (statusPair.first == TabletStatus.HEALTHY) {
-            return;
+        TabletSchedCtx tabletCtx = new TabletSchedCtx(TabletSchedCtx.Type.REPAIR, dbId, table.getId(),
+                partition.getId(), idx.getId(), tablet.getId(), replicaAlloc, System.currentTimeMillis());
+
+        tabletCtx.setTabletHealth(tabletHealth);
+        tabletCtx.setFinishedCounter(finishedCounter);
+        tabletCtx.setColocateGroupBackendIds(colocateBackendIds);
+        if (changelogHealthResult != null) {
+            changelogHealthResult.applyTo(tabletCtx);
         }
+        tabletCtx.setIsUniqKeyMergeOnWrite(table.isUniqKeyMergeOnWrite());
 
-        TabletSchedCtx newTabletCtx = new TabletSchedCtx(
-                TabletSchedCtx.Type.REPAIR, tabletCtx.getDbId(), tabletCtx.getTblId(),
-                tabletCtx.getPartitionId(), tabletCtx.getIndexId(), tabletCtx.getTabletId(),
-                replicaAlloc, System.currentTimeMillis());
-
-        newTabletCtx.setTabletStatus(statusPair.first);
-        newTabletCtx.setPriority(statusPair.second);
-        newTabletCtx.setFinishedCounter(finishedCounter);
-
-        addTablet(newTabletCtx, false);
+        addTablet(tabletCtx, false);
     }
 
     private void releaseTabletCtx(TabletSchedCtx tabletCtx, TabletSchedCtx.State state, boolean resetReplicaState) {
@@ -1585,7 +2208,12 @@ public class TabletScheduler extends MasterDaemon {
         runningTablets.remove(tabletCtx.getTabletId());
         allTabletTypes.remove(tabletCtx.getTabletId());
         schedHistory.add(tabletCtx);
-        LOG.info("remove the tablet {}. because: {}", tabletCtx, reason);
+        if (tabletCtx.isChangelogRepair()) {
+            LOG.info("remove the changelog tablet {}, {}. because: {}",
+                    tabletCtx, tabletCtx.getChangelogRepairInfo(), reason);
+        } else {
+            LOG.info("remove the tablet {}. because: {}", tabletCtx, reason);
+        }
     }
 
     // get next batch of tablets from queue.
@@ -1598,7 +2226,7 @@ public class TabletScheduler extends MasterDaemon {
             slotNum = 1;
         }
         while (list.size() < Config.schedule_batch_size && slotNum > 0) {
-            TabletSchedCtx tablet = pendingTablets.poll();
+            TabletSchedCtx tablet = pendingTablets.pollFirst();
             if (tablet == null) {
                 // no more tablets
                 break;
@@ -1606,7 +2234,9 @@ public class TabletScheduler extends MasterDaemon {
             list.add(tablet);
             TabletStatus status = tablet.getTabletStatus();
             // for a clone, it will take 2 slots: src slot and dst slot.
-            if (!(status == TabletStatus.REDUNDANT
+            boolean changelogMayNeedPathMigration = status == TabletStatus.COLOCATE_REDUNDANT
+                    && tablet.hasChangelogRequiredDestPathHash();
+            if (changelogMayNeedPathMigration || !(status == TabletStatus.REDUNDANT
                     || status == TabletStatus.FORCE_REDUNDANT
                     || status == TabletStatus.COLOCATE_REDUNDANT
                     || status == TabletStatus.REPLICA_COMPACTION_TOO_SLOW)) {
@@ -1642,10 +2272,12 @@ public class TabletScheduler extends MasterDaemon {
             // if we have a success task, then stat must be refreshed before schedule a new task
             updateDiskBalanceLastSuccTime(tabletCtx.getSrcBackendId(), tabletCtx.getSrcPathHash());
             updateDiskBalanceLastSuccTime(tabletCtx.getDestBackendId(), tabletCtx.getDestPathHash());
+            updateDestPathHash(tabletCtx);
             finalizeTabletCtx(tabletCtx, TabletSchedCtx.State.FINISHED, Status.FINISHED, "finished");
         } else {
-            finalizeTabletCtx(tabletCtx, TabletSchedCtx.State.CANCELLED, Status.UNRECOVERABLE,
-                    request.getTaskStatus().getErrorMsgs().get(0));
+            String errMsg = request.getTaskStatus().getErrorMsgs().get(0);
+            tabletCtx.setErrMsg(errMsg);
+            finalizeTabletCtx(tabletCtx, TabletSchedCtx.State.CANCELLED, Status.UNRECOVERABLE, errMsg);
         }
 
         return true;
@@ -1673,13 +2305,17 @@ public class TabletScheduler extends MasterDaemon {
             tabletCtx.finishCloneTask(cloneTask, request);
         } catch (SchedException e) {
             tabletCtx.setErrMsg(e.getMessage());
+            if (tabletCtx.isChangelogRepair() && e.getStatus() == Status.RUNNING_FAILED) {
+                LOG.warn("changelog repair task failed: {}, {}",
+                        tabletCtx, tabletCtx.getChangelogRepairInfo());
+            }
             if (e.getStatus() == Status.RUNNING_FAILED) {
                 tabletCtx.increaseFailedRunningCounter();
                 if (!tabletCtx.isExceedFailedRunningLimit()) {
                     stat.counterCloneTaskFailed.incrementAndGet();
+                    tabletCtx.setState(TabletSchedCtx.State.PENDING);
                     tabletCtx.releaseResource(this);
                     tabletCtx.resetFailedSchedCounter();
-                    tabletCtx.setState(TabletSchedCtx.State.PENDING);
                     addBackToPendingTablets(tabletCtx);
                     return false;
                 } else {
@@ -1720,6 +2356,8 @@ public class TabletScheduler extends MasterDaemon {
      * This should only be called when the tablet is down with state FINISHED.
      */
     private void gatherStatistics(TabletSchedCtx tabletCtx) {
+        gatherCloneAzBytes(tabletCtx);
+
         if (tabletCtx.getCopySize() > 0 && tabletCtx.getCopyTimeMs() > 0) {
             if (tabletCtx.getSrcBackendId() != -1 && tabletCtx.getSrcPathHash() != -1) {
                 PathSlot pathSlot = backendsWorkingSlots.get(tabletCtx.getSrcBackendId());
@@ -1748,6 +2386,39 @@ public class TabletScheduler extends MasterDaemon {
         lastSlotAdjustTime = System.currentTimeMillis();
     }
 
+    private void gatherCloneAzBytes(TabletSchedCtx tabletCtx) {
+        long bytes = tabletCtx.getCopySize();
+        if (bytes <= 0) {
+            return;
+        }
+        Backend src = infoService.getBackend(tabletCtx.getSrcBackendId());
+        Backend dest = infoService.getBackend(tabletCtx.getDestBackendId());
+        if (src == null || dest == null) {
+            return;
+        }
+        if (src.getLocationTag().equals(dest.getLocationTag())) {
+            if (MetricRepo.COUNTER_CLONE_BYTES_LOCAL_AZ != null) {
+                MetricRepo.COUNTER_CLONE_BYTES_LOCAL_AZ.increase(bytes);
+            }
+            return;
+        }
+
+        if (MetricRepo.COUNTER_CLONE_BYTES_CROSS_AZ != null) {
+            MetricRepo.COUNTER_CLONE_BYTES_CROSS_AZ.increase(bytes);
+        }
+        RepairSourceSelectionResult result = tabletCtx.getRepairSourceSelectionResult();
+        if (result == RepairSourceSelectionResult.FALLBACK_SLOT_FULL) {
+            if (MetricRepo.COUNTER_CLONE_CROSS_AZ_SLOT_FULL != null) {
+                MetricRepo.COUNTER_CLONE_CROSS_AZ_SLOT_FULL.increase(bytes);
+            }
+        } else if (result == RepairSourceSelectionResult.FALLBACK_NO_PREFERRED
+                || result == RepairSourceSelectionResult.FALLBACK_PREFERRED_UNAVAILABLE) {
+            if (MetricRepo.COUNTER_CLONE_CROSS_AZ_NO_LOCAL != null) {
+                MetricRepo.COUNTER_CLONE_CROSS_AZ_NO_LOCAL.increase(bytes);
+            }
+        }
+    }
+
     /**
      * handle tablets which are running.
      * We should finished the task if
@@ -1762,35 +2433,69 @@ public class TabletScheduler extends MasterDaemon {
      * If task is timeout, remove the tablet.
      */
     public void handleRunningTablets() {
+        Set<Long> aliveBeIds = Sets.newHashSet(Env.getCurrentSystemInfo().getAllBackendIds(true));
         // 1. remove the tablet ctx if timeout
-        List<TabletSchedCtx> timeoutTablets = Lists.newArrayList();
+        List<TabletSchedCtx> cancelTablets = Lists.newArrayList();
         synchronized (this) {
-            runningTablets.values().stream().filter(TabletSchedCtx::isTimeout).forEach(timeoutTablets::add);
+            for (TabletSchedCtx tabletCtx : runningTablets.values()) {
+                long srcBeId = tabletCtx.getSrcBackendId();
+                long destBeId = tabletCtx.getDestBackendId();
+                if (Config.disable_tablet_scheduler) {
+                    tabletCtx.setErrMsg("tablet scheduler is disabled");
+                    cancelTablets.add(tabletCtx);
+                } else if (Config.disable_balance && tabletCtx.getType() == Type.BALANCE) {
+                    tabletCtx.setErrMsg("balance is disabled");
+                    cancelTablets.add(tabletCtx);
+                } else if (tabletCtx.isTimeout()) {
+                    tabletCtx.setErrMsg("timeout");
+                    cancelTablets.add(tabletCtx);
+                    stat.counterCloneTaskTimeout.incrementAndGet();
+                } else if (destBeId > 0 && !aliveBeIds.contains(destBeId)) {
+                    tabletCtx.setErrMsg("dest be " + destBeId + " is dead");
+                    cancelTablets.add(tabletCtx);
+                } else if (srcBeId > 0 && !aliveBeIds.contains(srcBeId)) {
+                    tabletCtx.setErrMsg("src be " + srcBeId + " is dead");
+                    cancelTablets.add(tabletCtx);
+                }
+            }
         }
 
         // 2. release ctx
-        timeoutTablets.forEach(t -> {
+        cancelTablets.forEach(t -> {
             // Set "resetReplicaState" to true because
-            // the timeout task should also be considered as UNRECOVERABLE,
+            // task should also be considered as UNRECOVERABLE,
             // so need to reset replica state.
-            finalizeTabletCtx(t, TabletSchedCtx.State.CANCELLED, Status.UNRECOVERABLE, "timeout");
-            stat.counterCloneTaskTimeout.incrementAndGet();
+            finalizeTabletCtx(t, TabletSchedCtx.State.CANCELLED, Status.UNRECOVERABLE, t.getErrMsg());
         });
     }
 
+    // only use for fe ut
+    public MinMaxPriorityQueue<TabletSchedCtx> getPendingTabletQueue() {
+        return pendingTablets;
+    }
+
     public List<List<String>> getPendingTabletsInfo(int limit) {
-        List<TabletSchedCtx> tabletCtxs = getCopiedTablets(pendingTablets, limit);
-        return collectTabletCtx(tabletCtxs);
+        return collectTabletCtx(getPendingTablets(limit));
+    }
+
+    public List<TabletSchedCtx> getPendingTablets(int limit) {
+        return getCopiedTablets(pendingTablets, limit);
     }
 
     public List<List<String>> getRunningTabletsInfo(int limit) {
-        List<TabletSchedCtx> tabletCtxs = getCopiedTablets(runningTablets.values(), limit);
-        return collectTabletCtx(tabletCtxs);
+        return collectTabletCtx(getRunningTablets(limit));
+    }
+
+    public List<TabletSchedCtx> getRunningTablets(int limit) {
+        return getCopiedTablets(runningTablets.values(), limit);
     }
 
     public List<List<String>> getHistoryTabletsInfo(int limit) {
-        List<TabletSchedCtx> tabletCtxs = getCopiedTablets(schedHistory, limit);
-        return collectTabletCtx(tabletCtxs);
+        return collectTabletCtx(getHistoryTablets(limit));
+    }
+
+    public List<TabletSchedCtx> getHistoryTablets(int limit) {
+        return getCopiedTablets(schedHistory, limit);
     }
 
     private List<List<String>> collectTabletCtx(List<TabletSchedCtx> tabletCtxs) {
@@ -1872,6 +2577,8 @@ public class TabletScheduler extends MasterDaemon {
         // path hash -> slot num
         private Map<Long, Slot> pathSlots = Maps.newConcurrentMap();
         private long beId;
+        // only use in takeAnAvailBalanceSlotFrom, make pick RR
+        private Table<Tag, TStorageMedium, Long> lastPickPathHashs = HashBasedTable.create();
 
         public PathSlot(Map<Long, TStorageMedium> paths, long beId) {
             this.beId = beId;
@@ -1943,16 +2650,20 @@ public class TabletScheduler extends MasterDaemon {
                     LOG.debug("path hash is not set.", new Exception());
                 }
                 throw new SchedException(Status.SCHEDULE_FAILED, SubCode.WAITING_SLOT,
-                        "path hash is not set");
+                        "backend " + beId + " path hash is not set");
             }
 
             Slot slot = pathSlots.get(pathHash);
             if (slot == null) {
-                LOG.debug("path {} is not exist", pathHash);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("path {} is not exist", pathHash);
+                }
                 return -1;
             }
             if (slot.used >= slot.getTotal()) {
-                LOG.debug("path {} has no available slot", pathHash);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("path {} has no available slot", pathHash);
+                }
                 return -1;
             }
             slot.used++;
@@ -1983,19 +2694,6 @@ public class TabletScheduler extends MasterDaemon {
                 num += slot.getAvailableBalance();
             }
             return num;
-        }
-
-        /**
-         * get path whose balance slot num is larger than 0
-         */
-        public synchronized Set<Long> getAvailPathsForBalance() {
-            Set<Long> pathHashs = Sets.newHashSet();
-            for (Map.Entry<Long, Slot> entry : pathSlots.entrySet()) {
-                if (entry.getValue().getAvailableBalance() > 0) {
-                    pathHashs.add(entry.getKey());
-                }
-            }
-            return pathHashs;
         }
 
         public synchronized List<List<String>> getSlotInfo(long beId) {
@@ -2030,15 +2728,39 @@ public class TabletScheduler extends MasterDaemon {
             return -1;
         }
 
-        public synchronized long takeAnAvailBalanceSlotFrom(Set<Long> pathHashs) {
-            for (Long pathHash : pathHashs) {
-                Slot slot = pathSlots.get(pathHash);
-                if (slot == null) {
-                    continue;
+        public long takeAnAvailBalanceSlotFrom(List<Long> pathHashs, Tag tag, TStorageMedium medium) {
+            if (pathHashs.isEmpty()) {
+                return -1;
+            }
+
+            if (tag == null) {
+                tag = Tag.DEFAULT_BACKEND_TAG;
+            }
+
+            Collections.sort(pathHashs);
+            synchronized (this) {
+                Long lastPathHash = lastPickPathHashs.get(tag, medium);
+                if (lastPathHash == null) {
+                    lastPathHash = -1L;
                 }
-                if (slot.balanceUsed < slot.getBalanceTotal()) {
-                    slot.balanceUsed++;
-                    return pathHash;
+                int preferSlotIndex = pathHashs.indexOf(lastPathHash) + 1;
+                if (preferSlotIndex < 0 || preferSlotIndex >= pathHashs.size()) {
+                    preferSlotIndex = 0;
+                }
+
+                for (int i = preferSlotIndex; i < pathHashs.size(); i++) {
+                    long pathHash = pathHashs.get(i);
+                    if (takeBalanceSlot(pathHash) != -1) {
+                        lastPickPathHashs.put(tag, medium, pathHash);
+                        return pathHash;
+                    }
+                }
+                for (int i = 0; i < preferSlotIndex; i++) {
+                    long pathHash = pathHashs.get(i);
+                    if (takeBalanceSlot(pathHash) != -1) {
+                        lastPickPathHashs.put(tag, medium, pathHash);
+                        return pathHash;
+                    }
                 }
             }
             return -1;

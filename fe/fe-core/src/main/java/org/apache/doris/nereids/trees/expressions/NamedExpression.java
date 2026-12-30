@@ -17,10 +17,12 @@
 
 package org.apache.doris.nereids.trees.expressions;
 
+import org.apache.doris.common.NameFormatUtils;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.util.Utils;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Expression in Nereids that having name.
@@ -47,6 +49,10 @@ public abstract class NamedExpression extends Expression {
         throw new UnboundException("qualifier");
     }
 
+    public String getJoinQualifier() {
+        return String.join(".", getQualifier());
+    }
+
     /**
      * Get qualified name of NamedExpression.
      *
@@ -58,7 +64,10 @@ public abstract class NamedExpression extends Expression {
     }
 
     @Override
-    protected String getExpressionName() {
-        return Utils.normalizeName(getName(), DEFAULT_EXPRESSION_NAME);
+    public String getExpressionName() {
+        if (!this.exprName.isPresent()) {
+            this.exprName = Optional.of(NameFormatUtils.normalizeName(getName(), DEFAULT_EXPRESSION_NAME));
+        }
+        return this.exprName.get();
     }
 }

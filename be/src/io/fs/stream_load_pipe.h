@@ -18,25 +18,24 @@
 #pragma once
 
 #include <gen_cpp/internal_service.pb.h>
-#include <stddef.h>
-#include <stdint.h>
 
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "io/fs/file_reader.h"
-#include "io/fs/file_system.h"
 #include "io/fs/path.h"
-#include "runtime/message_body_sink.h"
+#include "load/message_body_sink.h"
 #include "util/byte_buffer.h"
 #include "util/slice.h"
 
-namespace doris {
-namespace io {
+namespace doris::io {
 struct IOContext;
 
 static inline constexpr size_t kMaxPipeBufferedBytes = 4 * 1024 * 1024;
@@ -54,9 +53,20 @@ public:
     Status append(const char* data, size_t size) override;
     Status append(const ByteBufferPtr& buf) override;
 
+    virtual Status append_with_line_delimiter(const char* data, size_t size) {
+        RETURN_IF_ERROR(append(data, size));
+        return append("\n", 1);
+    }
+
+    virtual Status append_json(const char* data, size_t size) {
+        return append_and_flush(data, size);
+    }
+
     const Path& path() const override { return _path; }
 
     size_t size() const override { return 0; }
+
+    int64_t mtime() const override { return 0; }
 
     // called when consumer finished
     Status close() override {
@@ -74,14 +84,22 @@ public:
     // called when producer/consumer failed
     virtual void cancel(const std::string& reason) override;
 
-    Status read_one_message(std::unique_ptr<uint8_t[]>* data, size_t* length);
-
-    FileSystemSPtr fs() const override { return nullptr; }
+    Status read_one_message(DorisUniqueBufferPtr<uint8_t>* data, size_t* length);
 
     size_t get_queue_size() { return _buf_queue.size(); }
 
     // used for pipeline load, which use TUniqueId(lo: query_id.lo + fragment_id, hi: query_id.hi) as pipe_id
     static TUniqueId calculate_pipe_id(const UniqueId& query_id, int32_t fragment_id);
+
+    size_t max_capacity() const { return _max_buffered_bytes; }
+
+    size_t current_capacity();
+
+    bool is_chunked_transfer() const { return _is_chunked_transfer; }
+
+    void set_is_chunked_transfer(bool is_chunked_transfer) {
+        _is_chunked_transfer = is_chunked_transfer;
+    }
 
 protected:
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
@@ -89,7 +107,7 @@ protected:
 
 private:
     // read the next buffer from _buf_queue
-    Status _read_next_buffer(std::unique_ptr<uint8_t[]>* data, size_t* length);
+    Status _read_next_buffer(DorisUniqueBufferPtr<uint8_t>* data, size_t* length);
 
     Status _append(const ByteBufferPtr& buf, size_t proto_byte_size = 0);
 
@@ -117,6 +135,9 @@ private:
 
     // no use, only for compatibility with the `Path` interface
     Path _path = "";
+
+    // When importing JSON data and using chunked transfer encoding,
+    // the data needs to be completely read before it can be parsed.
+    bool _is_chunked_transfer = false;
 };
-} // namespace io
-} // namespace doris
+} // namespace doris::io

@@ -20,33 +20,37 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.types.coercion.ComplexDataType;
 
-import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
  * Struct type in Nereids.
  */
 @Developing
-public class StructType extends DataType {
+public class StructType extends DataType implements ComplexDataType, NamedFieldType {
 
     public static final StructType SYSTEM_DEFAULT = new StructType();
 
     public static final int WIDTH = 24;
 
     private final List<StructField> fields;
-    private final Supplier<Map<String, StructField>> nameToFields;
+    private final Map<String, StructField> nameToFields;
 
     private StructType() {
-        nameToFields = Suppliers.memoize(ImmutableMap::of);
+        nameToFields = new HashMap<>();
         fields = ImmutableList.of();
     }
 
@@ -55,24 +59,81 @@ public class StructType extends DataType {
      */
     public StructType(List<StructField> fields) {
         this.fields = ImmutableList.copyOf(Objects.requireNonNull(fields, "fields should not be null"));
-        this.nameToFields = Suppliers.memoize(() -> this.fields.stream().collect(ImmutableMap.toImmutableMap(
-                StructField::getName, f -> f, (f1, f2) -> {
-                    throw new AnalysisException("The name of the struct field cannot be repeated."
-                            + " same name fields are " + f1 + " and " + f2);
-                })));
+        // field name should be lowercase and check the same or not
+        // ATTN: should use LinkedHashMap to keep order
+        this.nameToFields = new LinkedHashMap<>();
+        for (StructField field : this.fields) {
+            String fieldName = field.getName().toLowerCase(Locale.ROOT);
+            StructField existingField = this.nameToFields.put(fieldName, field);
+            if (existingField != null) {
+                throw new AnalysisException("Duplicate field name found: " + fieldName);
+            }
+        }
     }
 
+    @Override
     public List<StructField> getFields() {
         return fields;
     }
 
     public Map<String, StructField> getNameToFields() {
-        return nameToFields.get();
+        return nameToFields;
+    }
+
+    /** Resolve a one-based integer selector at its SQL precision. */
+    public StructField getFieldByOrdinal(BigDecimal ordinal) {
+        // For example, 4294967297 becomes 1 if converted to int before this comparison.
+        if (ordinal.signum() <= 0 || ordinal.compareTo(BigDecimal.valueOf(fields.size())) > 0) {
+            return null;
+        }
+        return fields.get(ordinal.intValueExact() - 1);
+    }
+
+    /** Get a field by its case-insensitive runtime name. */
+    @Override
+    public StructField getField(String name) {
+        StructField field = nameToFields.get(name.toLowerCase(Locale.ROOT));
+        if (field != null && (!field.isLegacyLocaleDependentName() || field.getName().equals(name))) {
+            return field;
+        }
+        StructField legacyMatch = null;
+        for (int i = fields.size() - 1; i >= 0; i--) {
+            StructField legacyField = fields.get(i);
+            // Limit broad case folding to old replayed fields so new ROOT-distinct names remain distinct.
+            if (legacyField.isLegacyLocaleDependentName() && legacyField.getName().equalsIgnoreCase(name)) {
+                if (legacyMatch != null) {
+                    // The old locale was not persisted, so choosing either folded sibling could return wrong data.
+                    return null;
+                }
+                legacyMatch = legacyField;
+            }
+        }
+        return legacyMatch != null ? legacyMatch : field;
     }
 
     @Override
     public DataType conversion() {
         return new StructType(fields.stream().map(StructField::conversion).collect(Collectors.toList()));
+    }
+
+    @Override
+    public boolean isInjectiveCastTo(DataType target) {
+        if (target instanceof StructType) {
+            StructType structType = (StructType) target;
+            if (this.fields.size() != structType.fields.size()) {
+                return false;
+            }
+            for (int i = 0; i < fields.size(); i++) {
+                if (!this.fields.get(i).getDataType().isInjectiveCastTo(structType.fields.get(i).getDataType())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // DataTypeStructSerDe::to_string concatenates field text with structural delimiters but
+        // does not escape delimiter-like field content. The resulting STRING is not a unique
+        // representation of the source STRUCT and must not be treated as an injective cast.
+        return false;
     }
 
     @Override
@@ -108,6 +169,30 @@ public class StructType extends DataType {
     }
 
     @Override
+    public boolean equalsForRecursiveCte(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        if (!super.equals(o)) {
+            return false;
+        }
+        StructType other = (StructType) o;
+        if (fields.size() != other.fields.size()) {
+            return false;
+        }
+        for (int i = 0; i < fields.size(); ++i) {
+            if ((fields.get(i).isNullable() != other.fields.get(i).isNullable())
+                    || !fields.get(i).getDataType().equalsForRecursiveCte(other.fields.get(i).getDataType())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
     public int hashCode() {
         return Objects.hash(super.hashCode(), fields);
     }
@@ -119,11 +204,21 @@ public class StructType extends DataType {
 
     @Override
     public String toSql() {
-        return "STRUCT<" + fields.stream().map(StructField::toSql).collect(Collectors.joining(", ")) + ">";
+        return "STRUCT<" + fields.stream().map(StructField::toSql).collect(Collectors.joining(",")) + ">";
     }
 
     @Override
     public String toString() {
-        return "STRUCT<" + fields.stream().map(StructField::toString).collect(Collectors.joining(", ")) + ">";
+        return "STRUCT<" + fields.stream().map(StructField::toString).collect(Collectors.joining(",")) + ">";
+    }
+
+    @Override
+    public boolean allowsKeyUse(KeyUse keyUse) {
+        return fields.stream().allMatch(field -> field.getDataType().allowsKeyUse(keyUse));
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.empty();
     }
 }

@@ -18,12 +18,19 @@
 package org.apache.doris.nereids.types.coercion;
 
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.types.DataType;
 
 import java.util.Locale;
+import java.util.Optional;
 
 /**
  * FollowToAnyDataType is used to auto compute the return type by the AnyDataType in signature.
+ * FollowToAnyDataType(x) will coerce to the concrete type which the argument with AnyDataType(x) coerced to.
+ * for example:
+ *  function signature is (AnyDataType(0), AnyDataType(0)) -> FollowToAnyDataType(0). and the arguments are
+ *  (int, bigint). then the return type is bigint.
+ * FollowToAnyDataType could be argument or return type. see more in AnyDataType.java
  */
 public class FollowToAnyDataType extends DataType {
 
@@ -65,5 +72,10 @@ public class FollowToAnyDataType extends DataType {
     @Override
     public int width() {
         return -1;
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.empty();
     }
 }

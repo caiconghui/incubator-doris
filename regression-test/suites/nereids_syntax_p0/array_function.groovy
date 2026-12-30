@@ -25,12 +25,13 @@ suite("array_function") {
     qt_4 "SELECT ARRAY_MAP(x->x+1, ARRAY(-82.31, -72.18, 35.59, -67.13))"
     qt_5 "SELECT ARRAY_MAP((x,y)->x+y, ARRAY(-37.03, 81.89, 56.38, -36.76), ARRAY(1.56, -14.58, 42.22, -56.13))"    
      test {
+         // array nested null show lower
          sql "select array(), array(null), array(1), array('abc'), array(null, 1), array(1, null)"
-         result([["[]", "[NULL]", "[1]", "[\"abc\"]", "[NULL, 1]", "[1, NULL]"]])
+         result([["[]", "[null]", "[1]", "[\"abc\"]", "[null, 1]", "[1, null]"]])
      }
 
      test {
-         sql "select array(), array('a'), array(number, 'a') from numbers('number'='3')"
+         sql "select array(), array('a'), array(cast(number as string), 'a') from numbers('number'='3')"
          result([
              ["[]", "[\"a\"]", "[\"0\", \"a\"]"],
              ["[]", "[\"a\"]", "[\"1\", \"a\"]"],
@@ -38,12 +39,23 @@ suite("array_function") {
          ])
      }
 
+    multi_sql """
+    drop table if exists lambda_test_table;
+    CREATE TABLE `lambda_test_table` (   
+        `id` varchar(255) NOT NULL COMMENT '环境标识', 
+        `redirect_links` variant NULL COMMENT '所有跳转链接，JSON格式存储'
+    ) ENGINE=OLAP
+    DUPLICATE KEY(`id`)
+    COMMENT "OLAP"
+    DISTRIBUTED BY HASH(`id`) BUCKETS 10
+    PROPERTIES (
+    "replication_allocation" = "tag.location.default: 1",
+    "in_memory" = "false",
+    "storage_format" = "V2"
+    );
+    """
     test {
-        sql """
-            SELECT [[[2]], [['aa'],[2,1.0]]]
-        """
-        result([
-                ["""[[["2"]], [["aa"], ["2.0", "1.0"]]]"""]
-        ])
+        sql """SELECT  redirect_links -> CONCAT('x', JSON_LENGTH(redirect_links) - 1, 'x') AS last_element from lambda_test_table"""
+        exception "mismatched input '->'"
     }
 }

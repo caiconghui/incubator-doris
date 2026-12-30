@@ -49,18 +49,29 @@ public class StAswkt extends ScalarFunction
         super("st_aswkt", arg);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private StAswkt(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     /**
      * withChildren.
      */
     @Override
     public StAswkt withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new StAswkt(children.get(0));
+        return new StAswkt(getFunctionParams(children));
     }
 
     @Override
     public List<FunctionSignature> getSignatures() {
         return SIGNATURES;
+    }
+
+    @Override
+    public FunctionSignature searchSignature(List<FunctionSignature> signatures) {
+        FunctionSignature signature = SpatialFunctionSignature.unary(child(0), VarcharType.SYSTEM_DEFAULT);
+        return signature != null ? signature : ExplicitlyCastableSignature.super.searchSignature(signatures);
     }
 
     @Override

@@ -17,6 +17,8 @@
 
 package org.apache.doris.statistics;
 
+import org.apache.doris.statistics.repository.ResultRow;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -40,9 +42,10 @@ public class StatsMockUtil {
                 add("0");
                 add("10");
                 // 11
-                add("MTE=");
+                add("11");
                 add("12");
                 add(String.valueOf(System.currentTimeMillis()));
+                add(null); // hot values
             }};
         return new ResultRow(vals);
     }

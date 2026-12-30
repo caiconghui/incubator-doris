@@ -19,9 +19,14 @@
 
 #include <bthread/bthread.h>
 
+#include <condition_variable>
+#include <mutex>
+
 #include "io/fs/file_system.h"
-#include "olap/olap_define.h"
-#include "work_thread_pool.hpp"
+#include "runtime/thread_context.h"
+#include "storage/olap_define.h"
+#include "util/cpu_info.h"
+#include "util/work_thread_pool.hpp"
 
 namespace doris {
 
@@ -35,9 +40,11 @@ struct AsyncIOCtx {
 class AsyncIO {
 public:
     AsyncIO() {
-        _io_thread_pool = new PriorityThreadPool(config::doris_scanner_thread_pool_thread_num,
-                                                 config::doris_scanner_thread_pool_queue_size,
-                                                 "async_io_thread_pool");
+        _io_thread_pool = new PriorityThreadPool(
+                config::doris_scanner_thread_pool_thread_num > 0
+                        ? config::doris_scanner_thread_pool_thread_num
+                        : std::max(48, CpuInfo::num_cores() * 2),
+                config::doris_scanner_thread_pool_queue_size, "async_io_thread_pool");
         _remote_thread_pool = new PriorityThreadPool(
                 config::doris_remote_scanner_thread_pool_thread_num,
                 config::doris_remote_scanner_thread_pool_queue_size, "async_remote_thread_pool");
@@ -61,8 +68,8 @@ public:
     // the bthread will continue to execute.
     static void run_task(std::function<void()> fn, io::FileSystemType file_type) {
         DCHECK(bthread_self() != 0);
-        doris::Mutex mutex;
-        doris::ConditionVariable cv;
+        std::mutex mutex;
+        std::condition_variable cv;
         std::unique_lock l(mutex);
 
         AsyncIOCtx* ctx = static_cast<AsyncIOCtx*>(bthread_getspecific(btls_io_ctx_key));
@@ -76,6 +83,12 @@ public:
         PriorityThreadPool::Task task;
         task.priority = nice;
         task.work_function = [&] {
+            // The AsyncIO worker is a plain infra pthread that is not bound to any task,
+            // so it has no ThreadContext. fn() (e.g. a FILESYSTEM_M dispatched upload/read)
+            // may touch thread_context() (memory tracking, LIMIT_*_SCAN_IO, ...), which would
+            // FatalError without a context. Initialize an (unattached) ThreadContext here,
+            // same pattern as StorageEngine background threads.
+            SCOPED_INIT_THREAD_CONTEXT();
             fn();
             std::unique_lock l(mutex);
             cv.notify_one();

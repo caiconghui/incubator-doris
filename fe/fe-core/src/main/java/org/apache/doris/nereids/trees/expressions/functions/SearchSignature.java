@@ -22,10 +22,14 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.format.DateTimeChecker;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DateTimeType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.Lists;
@@ -45,6 +49,8 @@ public class SearchSignature {
     private final ComputeSignature computeSignature;
     private final List<FunctionSignature> signatures;
     private final List<Expression> arguments;
+    private final boolean hasTimeStampNsArgument;
+    private final boolean requiresTimeStampNsSignature;
 
     // param1: signature type
     // param2: real argument type
@@ -57,6 +63,22 @@ public class SearchSignature {
         this.computeSignature = computeSignature;
         this.signatures = signatures;
         this.arguments = arguments;
+        boolean hasNs = false;
+        boolean hasOtherDateLike = false;
+        for (Expression argument : arguments) {
+            DataType type = argument.getDataType();
+            if (type.isTimeStampNsType()) {
+                hasNs = true;
+            } else if (type.isDateLikeType()) {
+                hasOtherDateLike = true;
+            }
+            if (hasNs && hasOtherDateLike) {
+                break;
+            }
+        }
+        this.hasTimeStampNsArgument = hasNs;
+        this.requiresTimeStampNsSignature = hasNs && hasOtherDateLike
+                && signatures.stream().anyMatch(SearchSignature::hasHomogeneousDateLikeArguments);
     }
 
     public static SearchSignature from(ComputeSignature computeSignature,
@@ -77,10 +99,17 @@ public class SearchSignature {
         // search every round
         for (BiFunction<DataType, DataType, Boolean> typePredicate : typePredicatePerRound) {
             int candidateNonStrictMatched = Integer.MAX_VALUE;
+            int candidateNonStrictMatchedWithoutStringLiteralCoercion = Integer.MAX_VALUE;
             int candidateDateToDateV2Count = Integer.MIN_VALUE;
+            int candidateTimeZoneCoersionScore = Integer.MIN_VALUE;
             FunctionSignature candidate = null;
             for (FunctionSignature signature : signatures) {
-                if (doMatchArity(signature, arguments) && doMatchTypes(signature, arguments, typePredicate)) {
+                if (doMatchArity(signature, arguments)) {
+                    Pair<Boolean, Pair<Integer, Integer>> matchTypesResult =
+                                                        doMatchTypes(signature, arguments, typePredicate);
+                    if (!matchTypesResult.first) {
+                        continue;
+                    }
                     // first we need to check decimal v3 precision promotion
                     if (computeSignature instanceof ComputePrecision) {
                         if (!((ComputePrecision) computeSignature).checkPrecision(signature)) {
@@ -92,17 +121,41 @@ public class SearchSignature {
                             continue;
                         }
                     }
-                    // has most identical matched signature has the highest priority
+                    // compare identical matched, the more identical matched has higher priority
+                    // first, compare identical matched + string like literal coercion
+                    // if equals, compare identical matched itself
+                    // if equals, compare identical matched + date to datev2
                     Pair<Integer, Integer> currentNonStrictMatched = nonStrictMatchedCount(signature, arguments);
-                    if (currentNonStrictMatched.first < candidateNonStrictMatched) {
-                        candidateNonStrictMatched = currentNonStrictMatched.first;
+                    int currentNonStrictMatchedCount = currentNonStrictMatched.first;
+                    int currentNonStrictMatchedWithoutStringLiteralCoercion
+                            = currentNonStrictMatchedCount - matchTypesResult.second.first;
+                    int currentTimeZoneCoersionScore = matchTypesResult.second.second;
+                    if (currentNonStrictMatchedWithoutStringLiteralCoercion
+                            < candidateNonStrictMatchedWithoutStringLiteralCoercion) {
+                        candidateNonStrictMatchedWithoutStringLiteralCoercion
+                                = currentNonStrictMatchedWithoutStringLiteralCoercion;
+                        candidateNonStrictMatched = currentNonStrictMatchedCount;
                         candidateDateToDateV2Count = currentNonStrictMatched.second;
+                        candidateTimeZoneCoersionScore = currentTimeZoneCoersionScore;
                         candidate = signature;
-                    } else if (currentNonStrictMatched.first == candidateNonStrictMatched) {
-                        // if we need to do same count cast, then we choose the signature need to do more v1 to v2 cast
-                        if (candidateDateToDateV2Count < currentNonStrictMatched.second) {
+                    } else if (currentNonStrictMatchedWithoutStringLiteralCoercion
+                            == candidateNonStrictMatchedWithoutStringLiteralCoercion) {
+                        if (currentTimeZoneCoersionScore > candidateTimeZoneCoersionScore) {
+                            candidateTimeZoneCoersionScore = currentTimeZoneCoersionScore;
+                            candidateNonStrictMatched = currentNonStrictMatchedCount;
                             candidateDateToDateV2Count = currentNonStrictMatched.second;
                             candidate = signature;
+                        } else if (currentNonStrictMatchedCount < candidateNonStrictMatched) {
+                            candidateNonStrictMatched = currentNonStrictMatchedCount;
+                            candidateDateToDateV2Count = currentNonStrictMatched.second;
+                            candidate = signature;
+                        } else if (currentNonStrictMatchedCount == candidateNonStrictMatched) {
+                            // if we need to do same count cast,
+                            // then we choose the signature need to do more v1 to v2 cast
+                            if (candidateDateToDateV2Count < currentNonStrictMatched.second) {
+                                candidateDateToDateV2Count = currentNonStrictMatched.second;
+                                candidate = signature;
+                            }
                         }
                     }
                 }
@@ -150,12 +203,14 @@ public class SearchSignature {
                 finalType = DecimalV3Type.forType(arguments.get(i).getDataType());
             } else {
                 Expression arg = arguments.get(i);
-                if (arg.isLiteral() && arg.getDataType().isIntegralType()) {
+                if (arg.isNullLiteral()) {
+                    // do nothing
+                } else if (arg.isLiteral() && arg.getDataType().isIntegralType()) {
                     // create decimalV3 with minimum scale enough to hold the integral literal
                     finalType = DecimalV3Type.createDecimalV3Type(new BigDecimal(((Literal) arg).getStringValue()));
                 } else {
                     finalType = DecimalV3Type.widerDecimalV3Type((DecimalV3Type) finalType,
-                            DecimalV3Type.forType(arg.getDataType()), true);
+                            DecimalV3Type.forType(arg.getDataType()), false);
                 }
             }
             if (!finalType.isDecimalV3Type()) {
@@ -191,30 +246,90 @@ public class SearchSignature {
                 nonStrictMatched++;
                 if (sigArgType instanceof DateV2Type && realType instanceof DateType) {
                     dateToDateV2Count++;
+                } else if (sigArgType instanceof DateTimeV2Type && (realType instanceof DateTimeType
+                        || realType instanceof DateV2Type || realType instanceof DateType)) {
+                    dateToDateV2Count++;
                 }
             }
         }
         return Pair.of(nonStrictMatched, dateToDateV2Count);
     }
 
-    private boolean doMatchTypes(FunctionSignature sig, List<Expression> arguments,
+    /**
+     * Matches function signature with given arguments using the specified type predicate.
+     *
+     * @return Pair containing:
+     *         - Boolean: whether the signature can successfully match the arguments
+     *         - Pair - Integer, Integer:
+     *           - First integer: count of string literal coercions performed during matching
+     *           - Second integer: priority score for temporal literal coercion
+     */
+    private Pair<Boolean, Pair<Integer, Integer>> doMatchTypes(FunctionSignature sig, List<Expression> arguments,
             BiFunction<DataType, DataType, Boolean> typePredicate) {
+        int stringLiteralCoersionCount = 0;
+        int timeZoneCoersionScore = 0;
         int arity = arguments.size();
         for (int i = 0; i < arity; i++) {
             DataType sigArgType = sig.getArgType(i);
-            DataType realType = arguments.get(i).getDataType();
+            Expression argument = arguments.get(i);
+            DataType realType = argument.getDataType();
+            if (!matchesTemporalArgument(argument, sigArgType)) {
+                return Pair.of(false, Pair.of(stringLiteralCoersionCount, timeZoneCoersionScore));
+            }
             // we need to try to do string literal coercion when search signature.
             // for example, FUNC_A has two signature FUNC_A(datetime) and FUNC_A(string)
             // if SQL block is `FUNC_A('2020-02-02 00:00:00')`, we should return signature FUNC_A(datetime).
-            if (arguments.get(i).isLiteral() && realType.isStringLikeType()) {
-                realType = TypeCoercionUtils.characterLiteralTypeCoercion(((Literal) arguments.get(i)).getStringValue(),
-                        sigArgType).orElse(arguments.get(i)).getDataType();
+            Optional<Literal> literalAfterUnwrapNullable = ExpressionUtils.getLiteralAfterUnwrapNullable(argument);
+            if (!argument.isNullLiteral() && literalAfterUnwrapNullable.isPresent() && realType.isStringLikeType()) {
+                String literalValue = literalAfterUnwrapNullable.get().getStringValue();
+                realType = TypeCoercionUtils.characterLiteralTypeCoercion(literalValue, sigArgType)
+                        .orElse(argument).getDataType();
+                if (!realType.isStringLikeType()) {
+                    stringLiteralCoersionCount++;
+                }
+
+                if (sigArgType.isTimeStampTzType()) {
+                    timeZoneCoersionScore += DateTimeChecker.hasTimeZone(literalValue) ? 1 : -1;
+                }
             }
             if (!typePredicate.apply(sigArgType, realType)) {
-                return false;
+                return Pair.of(false, Pair.of(stringLiteralCoersionCount, timeZoneCoersionScore));
             }
         }
-        return true;
+        return Pair.of(true, Pair.of(stringLiteralCoersionCount, timeZoneCoersionScore));
+    }
+
+    /** Constraints shared by all matching rounds; they depend on the whole argument/signature set. */
+    private boolean matchesTemporalArgument(Expression argument, DataType signatureType) {
+        DataType realType = argument.getDataType();
+        if (requiresTimeStampNsSignature && realType.isDateLikeType() && !signatureType.isTimeStampNsType()) {
+            // Mixed temporal calls preserve nanoseconds and range checks; neither a lower-precision
+            // temporal overload nor a string overload may bypass that requirement.
+            return false;
+        }
+        if (signatureType.isTimeStampNsType()) {
+            // NS overloads preserve typed NS input without changing historical bindings for other inputs.
+            return hasTimeStampNsArgument;
+        }
+        // Check the literal value without replacing its NS type in the matching rounds below.
+        // Unlike character literal parsing, this must not turn a lossy temporal conversion into
+        // an identical match or change the preference for a native NS overload.
+        return !realType.isTimeStampNsType() || !signatureType.isDateLikeType()
+                || TypeCoercionUtils.getExactTimeStampNsLiteralCastType(argument, signatureType).isPresent();
+    }
+
+    private static boolean hasHomogeneousDateLikeArguments(FunctionSignature signature) {
+        Optional<DataType> temporalType = signature.argumentsTypes.stream()
+                .filter(DataType::isDateLikeType).findFirst();
+        if (!temporalType.isPresent()) {
+            return signature.getVarArgType().filter(DataType::isDateLikeType).isPresent();
+        }
+        // Temporal overloads share one argument type. STRUCT fields and MAP keys/values
+        // can instead have independent types, e.g. struct(DATEV2, TIMESTAMP_NS).
+        return signature.argumentsTypes.stream().filter(DataType::isDateLikeType)
+                .allMatch(temporalType.get()::equals)
+                && signature.getVarArgType().filter(DataType::isDateLikeType)
+                        .map(temporalType.get()::equals).orElse(true);
     }
 
     public static void throwCanNotFoundFunctionException(String name, List<Expression> arguments) {

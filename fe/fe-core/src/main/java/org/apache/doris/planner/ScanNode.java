@@ -20,34 +20,43 @@
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.NullLiteral;
+import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.PredicateUtils;
 import org.apache.doris.analysis.SlotDescriptor;
-import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.PartitionInfo;
-import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.NotImplementedException;
+import org.apache.doris.catalog.TableIf;
+import org.apache.doris.cloud.catalog.CloudPartition;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.scan.FederationBackendPolicy;
+import org.apache.doris.datasource.split.SplitAssignment;
+import org.apache.doris.datasource.split.SplitGenerator;
+import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
-import org.apache.doris.planner.external.FederationBackendPolicy;
-import org.apache.doris.spi.Split;
-import org.apache.doris.statistics.StatisticalType;
-import org.apache.doris.statistics.query.StatsDelta;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -59,81 +68,103 @@ import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 import com.google.common.collect.Sets;
 import com.google.common.collect.TreeRangeSet;
+import org.apache.commons.collections4.map.CaseInsensitiveMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Representation of the common elements of all scan nodes.
  */
-public abstract class ScanNode extends PlanNode {
+public abstract class ScanNode extends PlanNode implements SplitGenerator {
     private static final Logger LOG = LogManager.getLogger(ScanNode.class);
-    protected final TupleDescriptor desc;
+    protected static final int NUM_SPLITS_PER_PARTITION = 10;
+    protected static final int NUM_SPLITTERS_ON_FLIGHT = Config.max_external_cache_loader_thread_pool_size;
+    protected TupleDescriptor desc;
     // for distribution prunner
-    protected Map<String, PartitionColumnFilter> columnFilters = Maps.newHashMap();
+    protected Map<String, PartitionColumnFilter> columnFilters = new CaseInsensitiveMap();
     // Use this if partition_prune_algorithm_version is 2.
     protected Map<String, ColumnRange> columnNameToRange = Maps.newHashMap();
     protected String sortColumn = null;
-    protected Analyzer analyzer;
     protected List<TScanRangeLocations> scanRangeLocations = Lists.newArrayList();
+    protected List<SplitSource> splitSources = Lists.newArrayList();
     protected PartitionInfo partitionsInfo = null;
+    protected SplitAssignment splitAssignment = null;
 
-    public ScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName, StatisticalType statisticalType) {
-        super(id, desc.getId().asList(), planNodeName, statisticalType);
+    protected long selectedPartitionNum = 0;
+    protected int selectedSplitNum = 0;
+    private boolean hasPartitionPredicate = false;
+
+    // support multi topn filter
+    protected final List<SortNode> topnFilterSortNodes = Lists.newArrayList();
+
+    protected TableSnapshot tableSnapshot;
+    protected List<Column> columns;
+
+    // Save the id of backends which this scan node will be executed on.
+    // Iteration order is part of the semantics for point-query and selection-sensitive consumers.
+    // Now only OlapScanNode and FileQueryScanNode implement this.
+    protected Set<Long> scanBackendIds = new LinkedHashSet<>();
+    // Immutable scan context used for evolving scan-related metadata.
+    protected final ScanContext scanContext;
+
+    public ScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName, ScanContext scanContext) {
+        super(id, desc.getId().asList(), planNodeName);
         this.desc = desc;
+        this.scanContext = Objects.requireNonNull(scanContext, "scanContext can not be null");
     }
 
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        super.init(analyzer);
-        this.analyzer = analyzer;
-        // materialize conjuncts in where
-        analyzer.materializeSlots(conjuncts);
-    }
-
-    /**
-     * Helper function to parse a "host:port" address string into TNetworkAddress
-     * This is called with ipaddress:port when doing scan range assigment.
-     */
-    protected static TNetworkAddress addressToTNetworkAddress(String address) {
-        TNetworkAddress result = new TNetworkAddress();
-        String[] hostPort = address.split(":");
-        result.hostname = hostPort[0];
-        result.port = Integer.parseInt(hostPort[1]);
-        return result;
+    protected List<Column> getColumns() {
+        if (columns == null && desc.getTable() != null) {
+            columns = desc.getTable().getBaseSchema();
+        }
+        return columns;
     }
 
     public TupleDescriptor getTupleDesc() {
         return desc;
     }
 
-    public void setSortColumn(String column) {
-        sortColumn = column;
-    }
-
-    protected List<Split> getSplits() throws UserException {
-        throw new NotImplementedException("Scan node sub class need to implement getSplits interface.");
+    /** Stop generating split input after a successful LIMIT, retaining fetch endpoints until close. */
+    public void stopSplitGeneration() {
     }
 
     /**
-     * cast expr to SlotDescriptor type
+     * Whether the BE still depends on something this scan node holds on the FE while it is
+     * scanning, so that the coordinator - closing it releases what the node holds, through
+     * {@link #stop()} - has to stay alive until the BE has finished scanning, even after the FE is
+     * done dispatching the query. Here: a batch {@link SplitSource} the BE fetches its splits from
+     * lazily (external-table batch mode, see {@link SplitGenerator#isBatchMode()}); the BE's next
+     * split fetch fails once the source is released. A subclass holding another such resource
+     * adds its own reason, e.g. the Flight SQL session a remote Doris scan keeps open on the other
+     * frontend for the query the BE reads (RemoteDorisScanNode).
      */
-    protected Expr castToSlot(SlotDescriptor slotDesc, Expr expr) throws UserException {
-        PrimitiveType dstType = slotDesc.getType().getPrimitiveType();
-        PrimitiveType srcType = expr.getType().getPrimitiveType();
-        if (PrimitiveType.typeWithPrecision.contains(dstType) && PrimitiveType.typeWithPrecision.contains(srcType)
-                && !slotDesc.getType().equals(expr.getType())) {
-            return expr.castTo(slotDesc.getType());
-        } else if (dstType != srcType) {
-            return expr.castTo(slotDesc.getType());
-        } else {
-            return expr;
-        }
+    public boolean coordinatorMustOutliveDispatch() {
+        return splitAssignment != null;
+    }
+
+    /**
+     * Whether this node's scan ranges cannot be read again by the same plan, so that a query whose
+     * attempt failed must not be retried by dispatching that plan once more
+     * (StmtExecutor.handleQueryWithRetry re-dispatches the plan of a failed attempt whose coordinator
+     * was cancelled, and cancel() stops the scan nodes). Either {@link #stop()} released what the
+     * ranges point at -- a remote Doris scan's ranges are the endpoints of the query its Flight SQL
+     * session ran on the other frontend, gone with the session -- or reading them consumed it -- a
+     * connector range that can be read only once (ConnectorScanRange#isSingleUse), such as an ADBC
+     * partition, the failed attempt may have drained. A batch split source has the same property but
+     * is left as it is here.
+     */
+    public boolean cannotBeRedispatched() {
+        return false;
     }
 
     protected abstract void createScanRangeLocations() throws UserException;
@@ -147,15 +178,6 @@ public abstract class ScanNode extends PlanNode {
      *                           maximum.
      */
     public abstract List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength);
-
-    /**
-     * Update required_slots in scan node contexts. This is called after Nereids planner do the projection.
-     * In the projection process, some slots may be removed. So call this to update the slots info.
-     * Currently, it is only used by ExternalFileScanNode, add the interface here to keep the Nereids code clean.
-     */
-    public void updateRequiredSlots(PlanTranslatorContext context,
-            Set<SlotId> requiredByProjectSlotIdSet) throws UserException {
-    }
 
     private void computeColumnFilter(Column column, SlotDescriptor slotDesc, PartitionInfo partitionsInfo) {
         // Set `columnFilters` all the time because `DistributionPruner` also use this.
@@ -205,8 +227,39 @@ public abstract class ScanNode extends PlanNode {
         // for load scan node, table is null
         // partitionsInfo maybe null for other scan node, eg: ExternalScanNode...
         if (desc.getTable() != null) {
-            computeColumnsFilter(desc.getTable().getBaseSchema(), partitionsInfo);
+            computeColumnsFilter(getColumns(), partitionsInfo);
         }
+    }
+
+    public TableIf getTableIf() {
+        return desc.getTable();
+    }
+
+    public boolean isPartitionedTable() {
+        return getTableIf() != null && getTableIf().isPartitionedTable();
+    }
+
+    public boolean hasPartitionPredicate() {
+        return hasPartitionPredicate;
+    }
+
+    public void setHasPartitionPredicate(boolean hasPartitionPredicate) {
+        this.hasPartitionPredicate = hasPartitionPredicate;
+    }
+
+    static boolean containsPartitionPredicate(List<Column> partitionColumns, TupleDescriptor tupleDescriptor,
+            List<Expr> conjuncts, PartitionInfo partitionInfo) {
+        for (Column partitionColumn : partitionColumns) {
+            SlotDescriptor slotDescriptor = tupleDescriptor.getColumnSlot(partitionColumn.getName());
+            if (slotDescriptor == null) {
+                continue;
+            }
+            if (createPartitionFilter(slotDescriptor, conjuncts, partitionInfo) != null
+                    || createColumnRange(slotDescriptor, conjuncts, partitionInfo).hasFilter()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static ColumnRange createColumnRange(SlotDescriptor desc,
@@ -277,10 +330,7 @@ public abstract class ScanNode extends PlanNode {
         List<Range<ColumnBound>> result = Lists.newArrayList();
         if (expr instanceof BinaryPredicate) {
             BinaryPredicate binPred = (BinaryPredicate) expr;
-            ArrayList<Expr> partitionExprs = (partitionsInfo != null && partitionsInfo.enableAutomaticPartition())
-                    ? partitionsInfo.getPartitionExprs()
-                    : null;
-            Expr slotBinding = binPred.getSlotBinding(desc.getId(), partitionExprs);
+            Expr slotBinding = binPred.getSlotBinding(desc.getId());
             if (slotBinding == null || !slotBinding.isConstant() || !(slotBinding instanceof LiteralExpr)) {
                 return ColumnRanges.createFailure();
             }
@@ -356,7 +406,7 @@ public abstract class ScanNode extends PlanNode {
         }
     }
 
-    private PartitionColumnFilter createPartitionFilter(SlotDescriptor desc, List<Expr> conjuncts,
+    protected static PartitionColumnFilter createPartitionFilter(SlotDescriptor desc, List<Expr> conjuncts,
             PartitionInfo partitionsInfo) {
         PartitionColumnFilter partitionColumnFilter = null;
         for (Expr expr : conjuncts) {
@@ -370,10 +420,7 @@ public abstract class ScanNode extends PlanNode {
                     continue;
                 }
 
-                ArrayList<Expr> partitionExprs = (partitionsInfo != null && partitionsInfo.enableAutomaticPartition())
-                        ? partitionsInfo.getPartitionExprs()
-                        : null;
-                Expr slotBinding = binPredicate.getSlotBinding(desc.getId(), partitionExprs);
+                Expr slotBinding = binPredicate.getSlotBinding(desc.getId());
 
                 if (slotBinding == null || !slotBinding.isConstant() || !(slotBinding instanceof LiteralExpr)) {
                     continue;
@@ -382,7 +429,8 @@ public abstract class ScanNode extends PlanNode {
                 if (null == partitionColumnFilter) {
                     partitionColumnFilter = new PartitionColumnFilter();
                 }
-                LiteralExpr literal = (LiteralExpr) slotBinding;
+                LiteralExpr literal = slotBinding instanceof PlaceHolderExpr
+                        ? ((PlaceHolderExpr) slotBinding).getLiteral() : (LiteralExpr) slotBinding;
                 BinaryPredicate.Operator op = binPredicate.getOp();
                 if (!binPredicate.slotIsLeft()) {
                     op = op.commutative();
@@ -439,7 +487,9 @@ public abstract class ScanNode extends PlanNode {
             }
 
         }
-        LOG.debug("partitionColumnFilter: {}", partitionColumnFilter);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("partitionColumnFilter: {}", partitionColumnFilter);
+        }
         return partitionColumnFilter;
     }
 
@@ -541,68 +591,14 @@ public abstract class ScanNode extends PlanNode {
 
     @Override
     public String toString() {
-        return MoreObjects.toStringHelper(this).add("tid", desc.getId().asInt()).add("tblName",
-                desc.getTable().getName()).add("keyRanges", "").addValue(
-                super.debugString()).toString();
-    }
-
-    // Some of scan node(eg, DataGenScanNode) does not need to check column priv
-    // (because the it has no corresponding catalog/db/table info)
-    // Subclass may override this method.
-    public boolean needToCheckColumnPriv() {
-        return true;
-    }
-
-    public void setOutputSmap(ExprSubstitutionMap smap, Analyzer analyzer) {
-        outputSmap = smap;
-        if (smap.getRhs().stream().anyMatch(expr -> !(expr instanceof SlotRef))) {
-            if (outputTupleDesc == null) {
-                outputTupleDesc = analyzer.getDescTbl().createTupleDescriptor("OlapScanNode");
-            }
-            if (projectList == null) {
-                projectList = Lists.newArrayList();
-            }
-            // setOutputSmap may be called multiple times
-            // this happens if the olap table is in the most inner sub-query block in the cascades sub-queries
-            // create a tmpSmap for the later setOutputSmap call
-            ExprSubstitutionMap tmpSmap = new ExprSubstitutionMap(
-                    Lists.newArrayList(outputTupleDesc.getSlots().stream()
-                            .filter(slot -> slot.isMaterialized())
-                            .map(slot -> new SlotRef(slot))
-                            .collect(Collectors.toList())),
-                    Lists.newArrayList(projectList));
-            Set<SlotId> allOutputSlotIds = outputTupleDesc.getSlots().stream().map(slot -> slot.getId())
-                    .collect(Collectors.toSet());
-            List<Expr> newRhs = Lists.newArrayList();
-            List<Expr> rhs = smap.getRhs();
-            for (int i = 0; i < smap.size(); ++i) {
-                Expr rhsExpr = rhs.get(i);
-                if (!(rhsExpr instanceof SlotRef) || !(allOutputSlotIds.contains(((SlotRef) rhsExpr).getSlotId()))) {
-                    rhsExpr = rhsExpr.substitute(tmpSmap);
-                    if (rhsExpr.isBound(desc.getId())) {
-                        SlotDescriptor slotDesc = analyzer.addSlotDescriptor(outputTupleDesc);
-                        slotDesc.initFromExpr(rhsExpr);
-                        if (rhsExpr instanceof SlotRef) {
-                            slotDesc.setSrcColumn(((SlotRef) rhsExpr).getColumn());
-                            slotDesc.setIsMaterialized(((SlotRef) rhsExpr).getDesc().isMaterialized());
-                        } else {
-                            slotDesc.setIsMaterialized(true);
-                        }
-                        if (slotDesc.isMaterialized()) {
-                            slotDesc.materializeSrcExpr();
-                            projectList.add(rhsExpr);
-                        }
-                        newRhs.add(new SlotRef(slotDesc));
-                        allOutputSlotIds.add(slotDesc.getId());
-                    } else {
-                        newRhs.add(rhs.get(i));
-                    }
-                } else {
-                    newRhs.add(rhsExpr);
-                }
-            }
-            outputSmap.updateRhsExprs(newRhs);
-        }
+        return MoreObjects.toStringHelper(this)
+                .add("id", getId().asInt())
+                .add("tid", desc.getId().asInt())
+                .add("tblName", desc.getTable().getName())
+                .add("keyRanges", "")
+                .add("preds", Expr.debugString(conjuncts))
+                .add("limit", Long.toString(limit))
+                .toString();
     }
 
     public List<TupleId> getOutputTupleIds() {
@@ -612,33 +608,6 @@ public abstract class ScanNode extends PlanNode {
         return tupleIds;
     }
 
-    public StatsDelta genStatsDelta() throws AnalysisException {
-        return null;
-    }
-
-    public StatsDelta genQueryStats() throws UserException {
-        StatsDelta delta = genStatsDelta();
-        if (delta == null) {
-            return null;
-        }
-        for (SlotDescriptor slot : desc.getMaterializedSlots()) {
-            if (slot.isScanSlot() && slot.getColumn() != null) {
-                delta.addQueryStats(slot.getColumn().getName());
-            }
-        }
-
-        for (Expr expr : conjuncts) {
-            List<SlotId> slotIds = Lists.newArrayList();
-            expr.getIds(null, slotIds);
-            for (SlotId slotId : slotIds) {
-                SlotDescriptor slot = desc.getSlot(slotId.asInt());
-                if (slot.getColumn() != null) {
-                    delta.addFilterStats(slot.getColumn().getName());
-                }
-            }
-        }
-        return delta;
-    }
 
     // Create a single scan range locations for the given backend policy.
     // Used for those scan nodes which do not require data location.
@@ -653,7 +622,209 @@ public abstract class ScanNode extends PlanNode {
         return scanRangeLocation;
     }
 
-    public boolean isKeySearch() {
+    public int numScanBackends() {
+        return scanBackendIds.size();
+    }
+
+    public Set<Long> getScanBackendIds() {
+        return scanBackendIds;
+    }
+
+    public int getScanRangeNum() {
+        return Integer.MAX_VALUE;
+    }
+
+    public boolean shouldUseOneInstance(ConnectContext ctx) {
+        int adaptivePipelineTaskSerialReadOnLimit = 10000;
+
+        if (ctx != null) {
+            if (ctx.getSessionVariable().enableAdaptivePipelineTaskSerialReadOnLimit) {
+                adaptivePipelineTaskSerialReadOnLimit = ctx.getSessionVariable().adaptivePipelineTaskSerialReadOnLimit;
+            } else {
+                return false;
+            }
+        } else {
+            // No connection context, typically for broker load.
+        }
+
+        if (hasLimit() && getLimit() <= adaptivePipelineTaskSerialReadOnLimit) {
+            if (conjuncts.isEmpty()) {
+                return true;
+            } else {
+                if (this instanceof OlapScanNode) {
+                    OlapScanNode olapScanNode = (OlapScanNode) this;
+                    if (olapScanNode.getOlapTable() != null
+                            && olapScanNode.getOlapTable().getKeysType() == KeysType.UNIQUE_KEYS) {
+                        // If the table is unique keys, we can check if the conjuncts only contains
+                        // delete sign
+                        if (conjuncts.size() == 1 && conjuncts.get(0) instanceof BinaryPredicate) {
+                            BinaryPredicate binaryPredicate = (BinaryPredicate) conjuncts.get(0);
+                            if (binaryPredicate.getOp() == BinaryPredicate.Operator.EQ
+                                    && binaryPredicate.getChild(0) instanceof SlotRef
+                                    && ((SlotRef) binaryPredicate.getChild(0)).getDesc().getColumn().getName()
+                                            .equals(Column.DELETE_SIGN)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return false;
+    }
+
+    // In cloud mode, meta read lock is not enough to keep a snapshot of the partition versions.
+    // After all scan node are collected, it is possible to gain a snapshot of the partition version.
+    public static void setVisibleVersionForOlapScanNodes(List<ScanNode> scanNodes) throws UserException {
+        if (Config.isNotCloudMode()) {
+            return;
+        }
+
+        List<CloudPartition> partitions = new ArrayList<>();
+        Set<Long> partitionSet = new HashSet<>();
+        boolean hasIncrementalRead = false;
+        for (ScanNode node : scanNodes) {
+            if (!(node instanceof OlapScanNode)) {
+                continue;
+            }
+
+            OlapScanNode scanNode = (OlapScanNode) node;
+            OlapTable table = scanNode.getOlapTable();
+            if (table instanceof OlapTableWrapper
+                    && ((OlapTableWrapper) table).hasFixedVisibleVersions()) {
+                continue;
+            }
+            if (scanNode.getScanParams() != null && scanNode.getScanParams().incrementalRead()) {
+                hasIncrementalRead = true;
+            }
+            for (Long id : scanNode.getSelectedPartitionIds()) {
+                if (!partitionSet.contains(id)) {
+                    partitionSet.add(id);
+                    partitions.add((CloudPartition) table.getPartition(id));
+                }
+            }
+        }
+
+        Map<Long, Long> visibleVersionMap = Maps.newHashMap();
+        if (!partitions.isEmpty()) {
+            List<Long> versions;
+            try {
+                // A time-based change read may have just waited for an old transaction to finish.
+                // Bypass the FE cache so the scan uses the version made visible by that transaction.
+                versions = hasIncrementalRead
+                        ? CloudPartition.getSnapshotVisibleVersionFromMs(partitions, true)
+                        : CloudPartition.getSnapshotVisibleVersion(partitions);
+            } catch (RpcException e) {
+                throw new UserException("get visible version for OlapScanNode failed", e);
+            }
+
+            assert versions.size() == partitions.size()
+                    : "the got num versions is not equals to acquired num versions";
+            if (versions.stream().anyMatch(x -> x <= 0)) {
+                int size = versions.size();
+                for (int i = 0; i < size; ++i) {
+                    if (versions.get(i) <= 0) {
+                        LOG.warn("partition {} getVisibleVersion error, the visibleVersion is {}",
+                                partitions.get(i).getId(), versions.get(i));
+                        throw new UserException("partition " + partitions.get(i).getId()
+                            + " getVisibleVersion error, the visibleVersion is " + versions.get(i));
+                    }
+                }
+            }
+
+            // ATTN: the table ids are ignored here because the both id are allocated from a same id generator.
+            visibleVersionMap = IntStream.range(0, versions.size())
+                    .boxed()
+                    .collect(Collectors.toMap(i -> partitions.get(i).getId(), versions::get));
+        }
+
+        for (ScanNode node : scanNodes) {
+            if (!(node instanceof OlapScanNode)) {
+                continue;
+            }
+
+            OlapScanNode scanNode = (OlapScanNode) node;
+            OlapTable table = scanNode.getOlapTable();
+            if (table instanceof OlapTableWrapper
+                    && ((OlapTableWrapper) table).hasFixedVisibleVersions()) {
+                scanNode.updateScanRangeVersions(
+                        ((OlapTableWrapper) table).getPartitionVisibleVersionMap());
+            } else {
+                scanNode.updateScanRangeVersions(visibleVersionMap);
+            }
+        }
+    }
+
+    protected void toThrift(TPlanNode msg) {
+        // topn filter
+        if (useTopnFilter()) {
+            List<Integer> topnFilterSourceNodeIds = getTopnFilterSortNodes()
+                    .stream()
+                    .map(sortNode -> sortNode.getId().asInt())
+                    .collect(Collectors.toList());
+            msg.setTopnFilterSourceNodeIds(topnFilterSourceNodeIds);
+        }
+    }
+
+    public void addTopnFilterSortNode(SortNode sortNode) {
+        topnFilterSortNodes.add(sortNode);
+    }
+
+    public List<SortNode> getTopnFilterSortNodes() {
+        return topnFilterSortNodes;
+    }
+
+    public boolean useTopnFilter() {
+        return !topnFilterSortNodes.isEmpty();
+    }
+
+    public long getSelectedPartitionNum() {
+        return selectedPartitionNum;
+    }
+
+    public long getSelectedSplitNum() {
+        return selectedSplitNum;
+    }
+
+    public ScanContext getScanContext() {
+        return scanContext;
+    }
+
+    @Override
+    public boolean isSerialNode() {
+        ConnectContext context = ConnectContext.get();
+        if (context == null) {
+            return numScanBackends() <= 0;
+        }
+        int parallelExecInstanceNum = context.getSessionVariable()
+                .getParallelExecInstanceNum(scanContext.getClusterName());
+        return numScanBackends() <= 0
+                || getScanRangeNum() < parallelExecInstanceNum * numScanBackends()
+                || context.getSessionVariable().isForceToLocalShuffle();
+    }
+
+    @Override
+    public boolean hasSerialScanChildren() {
+        return isSerialNode();
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(
+            PlanTranslatorContext translatorContext, PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        // Base ScanNode returns NOOP — only OlapScanNode overrides with BUCKET_HASH_SHUFFLE
+        // for non-pooling scans that have bucket distribution.
+        return Pair.of(this, LocalExchangeType.NOOP);
+    }
+
+    public void setDesc(TupleDescriptor desc) {
+        this.desc = desc;
+    }
+
+    public long getCatalogId() {
+        return Env.getCurrentInternalCatalog().getId();
+    }
+
+    protected boolean fileCacheAdmissionCheck() throws UserException {
+        return true;
     }
 }

@@ -18,16 +18,14 @@
 package org.apache.doris.persist;
 
 import org.apache.doris.catalog.DataProperty;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.ReplicaAllocation;
-import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
-import org.apache.doris.common.util.RangeUtils;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 
 import com.google.common.collect.Range;
 import com.google.gson.annotations.SerializedName;
@@ -58,6 +56,8 @@ public class PartitionPersistInfo implements Writable {
     private boolean isTempPartition = false;
     @SerializedName(value = "isMutable")
     private boolean isMutable = true;
+    @SerializedName(value = "invertedIndexFileStorageFormat")
+    private TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat;
 
     public PartitionPersistInfo() {
     }
@@ -65,6 +65,14 @@ public class PartitionPersistInfo implements Writable {
     public PartitionPersistInfo(long dbId, long tableId, Partition partition, Range<PartitionKey> range,
             PartitionItem listPartitionItem, DataProperty dataProperty, ReplicaAllocation replicaAlloc,
             boolean isInMemory, boolean isTempPartition, boolean isMutable) {
+        this(dbId, tableId, partition, range, listPartitionItem, dataProperty, replicaAlloc, isInMemory,
+                isTempPartition, isMutable, null);
+    }
+
+    public PartitionPersistInfo(long dbId, long tableId, Partition partition, Range<PartitionKey> range,
+            PartitionItem listPartitionItem, DataProperty dataProperty, ReplicaAllocation replicaAlloc,
+            boolean isInMemory, boolean isTempPartition, boolean isMutable,
+            TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat) {
         this.dbId = dbId;
         this.tableId = tableId;
         this.partition = partition;
@@ -77,6 +85,7 @@ public class PartitionPersistInfo implements Writable {
         this.isInMemory = isInMemory;
         this.isTempPartition = isTempPartition;
         this.isMutable = isMutable;
+        this.invertedIndexFileStorageFormat = invertedIndexFileStorageFormat;
     }
 
     public Long getDbId() {
@@ -119,39 +128,16 @@ public class PartitionPersistInfo implements Writable {
         return isTempPartition;
     }
 
-    public void write(DataOutput out) throws IOException {
-        out.writeLong(dbId);
-        out.writeLong(tableId);
-        partition.write(out);
-
-        RangeUtils.writeRange(out, range);
-        listPartitionItem.write(out);
-        dataProperty.write(out);
-        replicaAlloc.write(out);
-        out.writeBoolean(isInMemory);
-        out.writeBoolean(isTempPartition);
-        out.writeBoolean(isMutable);
+    public TInvertedIndexFileStorageFormat getInvertedIndexFileStorageFormat() {
+        return invertedIndexFileStorageFormat;
     }
 
-    public void readFields(DataInput in) throws IOException {
-        dbId = in.readLong();
-        tableId = in.readLong();
-        partition = Partition.read(in);
+    public void write(DataOutput out) throws IOException {
+        Text.writeString(out, GsonUtils.GSON.toJson(this));
+    }
 
-        range = RangeUtils.readRange(in);
-        listPartitionItem = ListPartitionItem.read(in);
-        dataProperty = DataProperty.read(in);
-        if (Env.getCurrentEnvJournalVersion() < FeMetaVersion.VERSION_105) {
-            this.replicaAlloc = new ReplicaAllocation(in.readShort());
-        } else {
-            this.replicaAlloc = ReplicaAllocation.read(in);
-        }
-
-        isInMemory = in.readBoolean();
-        isTempPartition = in.readBoolean();
-        if (Env.getCurrentEnvJournalVersion() >= FeMetaVersion.VERSION_115) {
-            isMutable = in.readBoolean();
-        }
+    public static PartitionPersistInfo read(DataInput in) throws IOException {
+        return GsonUtils.GSON.fromJson(Text.readString(in), PartitionPersistInfo.class);
     }
 
     public String toJson() {

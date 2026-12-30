@@ -23,6 +23,7 @@ import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 
 import com.google.common.collect.ImmutableList;
 
+import java.math.BigDecimal;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -30,6 +31,9 @@ import java.util.Optional;
  * window frame
  */
 public class WindowFrame extends Expression implements PropagateNullable, LeafExpression {
+
+    // Bound explicit ROWS and LEAD/LAG offsets to leave headroom for BE row-position and exclusive-end arithmetic.
+    public static final BigDecimal MAX_ROWS_OFFSET = BigDecimal.valueOf(Integer.MAX_VALUE);
 
     private final FrameUnitsType frameUnits;
 
@@ -90,16 +94,16 @@ public class WindowFrame extends Expression implements PropagateNullable, LeafEx
     }
 
     @Override
-    public int hashCode() {
+    public int computeHashCode() {
         return Objects.hash(frameUnits, leftBoundary, rightBoundary);
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         StringBuilder sb = new StringBuilder();
         sb.append(frameUnits + " ");
         if (rightBoundary != null) {
-            sb.append("BETWEEN " + leftBoundary + " AND " + rightBoundary);
+            sb.append("BETWEEN " + leftBoundary.toSql() + " AND " + rightBoundary.toSql());
         } else {
             sb.append(leftBoundary);
         }
@@ -116,6 +120,18 @@ public class WindowFrame extends Expression implements PropagateNullable, LeafEx
             sb.append(rightBoundary);
         }
         sb.append(")");
+        return sb.toString();
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(frameUnits + " ");
+        if (rightBoundary != null) {
+            sb.append("BETWEEN " + leftBoundary.toDigest() + " AND " + rightBoundary.toDigest());
+        } else {
+            sb.append(leftBoundary.toDigest());
+        }
         return sb.toString();
     }
 
@@ -212,6 +228,58 @@ public class WindowFrame extends Expression implements PropagateNullable, LeafEx
             boundOffset.ifPresent(value -> sb.append(value + " "));
             sb.append(frameBoundType);
 
+            return sb.toString();
+        }
+
+        /** to digest */
+        public String toDigest() {
+            StringBuilder sb = new StringBuilder();
+            boundOffset.ifPresent(value -> sb.append(value.toDigest()).append(" "));
+            switch (frameBoundType) {
+                case UNBOUNDED_PRECEDING:
+                    sb.append("UNBOUNDED PRECEDING");
+                    break;
+                case UNBOUNDED_FOLLOWING:
+                    sb.append("UNBOUNDED FOLLOWING");
+                    break;
+                case CURRENT_ROW:
+                    sb.append("CURRENT ROW");
+                    break;
+                case PRECEDING:
+                    sb.append("PRECEDING");
+                    break;
+                case FOLLOWING:
+                    sb.append("FOLLOWING");
+                    break;
+                default:
+                    break;
+            }
+            return sb.toString();
+        }
+
+        /** toSql*/
+        public String toSql() {
+            StringBuilder sb = new StringBuilder();
+            boundOffset.ifPresent(value -> sb.append(value + " "));
+            switch (frameBoundType) {
+                case UNBOUNDED_PRECEDING:
+                    sb.append("UNBOUNDED PRECEDING");
+                    break;
+                case UNBOUNDED_FOLLOWING:
+                    sb.append("UNBOUNDED FOLLOWING");
+                    break;
+                case CURRENT_ROW:
+                    sb.append("CURRENT ROW");
+                    break;
+                case PRECEDING:
+                    sb.append("PRECEDING");
+                    break;
+                case FOLLOWING:
+                    sb.append("FOLLOWING");
+                    break;
+                default:
+                    break;
+            }
             return sb.toString();
         }
 

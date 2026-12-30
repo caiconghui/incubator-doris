@@ -27,25 +27,6 @@ suite("test_segcompaction_agg_keys") {
 
 
     try {
-        String backend_id;
-        def backendId_to_backendIP = [:]
-        def backendId_to_backendHttpPort = [:]
-        getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
-        backend_id = backendId_to_backendIP.keySet()[0]
-        def (code, out, err) = show_be_config(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id))
-
-        logger.info("Show config: code=" + code + ", out=" + out + ", err=" + err)
-        assertEquals(code, 0)
-        def configList = parseJson(out.trim())
-        assert configList instanceof List
-
-        boolean disableAutoCompaction = true
-        for (Object ele in (List) configList) {
-            assert ele instanceof List<String>
-            if (((List<String>) ele)[0] == "disable_auto_compaction") {
-                disableAutoCompaction = Boolean.parseBoolean(((List<String>) ele)[2])
-            }
-        }
 
         sql """ DROP TABLE IF EXISTS ${tableName} """
         sql """
@@ -82,10 +63,8 @@ suite("test_segcompaction_agg_keys") {
                 "AWS_ACCESS_KEY" = "$ak",
                 "AWS_SECRET_KEY" = "$sk",
                 "AWS_ENDPOINT" = "$endpoint",
-                "AWS_REGION" = "$region"
-            )
-            properties(
-                "use_new_load_scan_node" = "true"
+                "AWS_REGION" = "$region",
+                "provider" = "${getS3Provider()}"
             )
             """
 
@@ -107,7 +86,17 @@ suite("test_segcompaction_agg_keys") {
             }
         }
 
-        qt_select_default """ SELECT * FROM ${tableName} WHERE col_0=47; """
+        // Cannot use qt_select_default here: S3 Load parallelizes across multiple BE workers,
+        // each creating separate segments with non-deterministic sequence numbers.
+        // REPLACE aggregation picks the value from the segment with the highest sequence,
+        // so the winner among the 12 source rows with col_0=47 is not guaranteed across runs.
+        def selectResult = sql """ SELECT * FROM ${tableName} WHERE col_0=47; """
+        assertEquals(1, selectResult.size(), "Expected exactly 1 row for col_0=47 after REPLACE aggregation")
+        def row = selectResult[0].collect { it?.toString() }
+        def possibleResult1 = ["47", "Lychee", "Lychee", "Plum", "Banana", "Lychee", "Lychee", "Cherry", "Pineapple", "Banana", "Watermelon", "Mango", "Apple", "Apple", "Peach", "Raspberry", "Grapes", "Raspberry", "Raspberry", "Kiwi", "Orange", "Apple", "Plum", "Blueberry", "Strawberry", "Orange", "Raspberry", "Strawberry", "Lemon", "Orange", "Blueberry", "Apple", "Peach", "Banana", "Kiwi", "Orange", "Banana", "Strawberry", "Lemon", "Mango", "Orange", "Peach", "Avocado", "Pineapple", "Kiwi", "Lemon", "Grapes", "Strawberry", "Grapes", "Lychee"]
+        def possibleResult2 = ["47", "Banana", "Watermelon", "Lychee", "Blueberry", "Raspberry", "Strawberry", "Grapes", "Watermelon", "Lemon", "Lemon", "Pineapple", "Watermelon", "Peach", "Kiwi", "Lychee", "Peach", "Pineapple", "Raspberry", "Grapes", "Lychee", "Raspberry", "Peach", "Kiwi", "Pineapple", "Apple", "Lemon", "Lychee", "Pineapple", "Blueberry", "Blueberry", "Avocado", "Cherry", "Kiwi", "Cherry", "Watermelon", "Plum", "Banana", "Peach", "Pineapple", "Apple", "Strawberry", "Avocado", "Kiwi", "Blueberry", "Mango", "Watermelon", "Orange", "Strawberry", "Banana"]
+        assertTrue(row == possibleResult1 || row == possibleResult2,
+            "Result for col_0=47 does not match either expected outcome.\nGot: ${row}")
 
         String[][] tablets = sql """ show tablets from ${tableName}; """
 

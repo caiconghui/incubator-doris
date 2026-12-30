@@ -18,41 +18,40 @@
 package org.apache.doris.mysql.privilege;
 
 import org.apache.doris.analysis.ResourcePattern;
+import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.TablePattern;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.analysis.WorkloadGroupPattern;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.PatternMatcherException;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
 import org.apache.doris.mysql.privilege.Auth.PrivLevel;
 import org.apache.doris.persist.gson.GsonPostProcessable;
-import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
-import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentMap;
+import java.util.function.UnaryOperator;
 
-public class Role implements Writable, GsonPostProcessable {
+public class Role implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(Role.class);
 
     // operator is responsible for operating cluster, such as add/drop node
@@ -78,13 +77,22 @@ public class Role implements Writable, GsonPostProcessable {
 
     @SerializedName(value = "roleName")
     private String roleName;
+
+    @SerializedName(value = "comment")
+    private String comment;
     // Will be persisted
     @SerializedName(value = "tblPatternToPrivs")
-    private Map<TablePattern, PrivBitSet> tblPatternToPrivs = Maps.newConcurrentMap();
+    private ConcurrentMap<TablePattern, PrivBitSet> tblPatternToPrivs = Maps.newConcurrentMap();
     @SerializedName(value = "resourcePatternToPrivs")
-    private Map<ResourcePattern, PrivBitSet> resourcePatternToPrivs = Maps.newConcurrentMap();
+    private ConcurrentMap<ResourcePattern, PrivBitSet> resourcePatternToPrivs = Maps.newConcurrentMap();
+    @SerializedName(value = "storageVaultPatternToPrivs")
+    private ConcurrentMap<ResourcePattern, PrivBitSet> storageVaultPatternToPrivs = Maps.newConcurrentMap();
+    @SerializedName(value = "clusterPatternToPrivs")
+    private ConcurrentMap<ResourcePattern, PrivBitSet> clusterPatternToPrivs = Maps.newConcurrentMap();
+    @SerializedName(value = "stagePatternToPrivs")
+    private ConcurrentMap<ResourcePattern, PrivBitSet> stagePatternToPrivs = Maps.newConcurrentMap();
     @SerializedName(value = "workloadGroupPatternToPrivs")
-    private Map<WorkloadGroupPattern, PrivBitSet> workloadGroupPatternToPrivs = Maps.newConcurrentMap();
+    private ConcurrentMap<WorkloadGroupPattern, PrivBitSet> workloadGroupPatternToPrivs = Maps.newConcurrentMap();
     @SerializedName(value = "colPrivMap")
     private Map<ColPrivilegeKey, Set<String>> colPrivMap = Maps.newHashMap();
 
@@ -94,6 +102,12 @@ public class Role implements Writable, GsonPostProcessable {
     private DbPrivTable dbPrivTable = new DbPrivTable();
     private TablePrivTable tablePrivTable = new TablePrivTable();
     private ResourcePrivTable resourcePrivTable = new ResourcePrivTable();
+    private ResourcePrivTable storageVaultPrivTable = new ResourcePrivTable();
+    // reuse ResourcePrivTable and ResourcePrivEntry for grant/revoke cloudClusterName
+    private ResourcePrivTable cloudClusterPrivTable = new ResourcePrivTable();
+
+    // reuse ResourcePrivTable and ResourcePrivEntry for grant/revoke cloudStageName
+    private ResourcePrivTable cloudStagePrivTable = new ResourcePrivTable();
     private WorkloadGroupPrivTable workloadGroupPrivTable = new WorkloadGroupPrivTable();
 
 
@@ -110,7 +124,12 @@ public class Role implements Writable, GsonPostProcessable {
     }
 
     public Role(String roleName) {
+        this(roleName, "");
+    }
+
+    public Role(String roleName, String comment) {
         this.roleName = roleName;
+        this.comment = comment;
     }
 
     public Role(String roleName, TablePattern tablePattern, PrivBitSet privs) throws DdlException {
@@ -129,7 +148,26 @@ public class Role implements Writable, GsonPostProcessable {
 
     public Role(String roleName, ResourcePattern resourcePattern, PrivBitSet privs) throws DdlException {
         this.roleName = roleName;
-        this.resourcePatternToPrivs.put(resourcePattern, privs);
+        // grant has trans privs
+        switch (resourcePattern.getResourceType()) {
+            case GENERAL:
+                this.resourcePatternToPrivs.put(resourcePattern, privs);
+                break;
+            case CLUSTER:
+                this.clusterPatternToPrivs.put(resourcePattern, privs);
+                break;
+            case STAGE:
+                privs = PrivBitSet.of(Privilege.STAGE_USAGE_PRIV);
+                this.stagePatternToPrivs.put(resourcePattern, privs);
+                break;
+            case STORAGE_VAULT:
+                this.storageVaultPatternToPrivs.put(resourcePattern, privs);
+                break;
+            default:
+                throw new DdlException("Unknown resource type: " + resourcePattern.getResourceType() + " name="
+                        + resourcePattern.getResourceName());
+        }
+
         grantPrivs(resourcePattern, privs.copy());
     }
 
@@ -175,6 +213,18 @@ public class Role implements Writable, GsonPostProcessable {
         return resourcePatternToPrivs;
     }
 
+    public Map<ResourcePattern, PrivBitSet> getStorageVaultPatternToPrivs() {
+        return storageVaultPatternToPrivs;
+    }
+
+    public Map<ResourcePattern, PrivBitSet> getClusterPatternToPrivs() {
+        return clusterPatternToPrivs;
+    }
+
+    public Map<ResourcePattern, PrivBitSet> getStagePatternToPrivs() {
+        return stagePatternToPrivs;
+    }
+
     public Map<WorkloadGroupPattern, PrivBitSet> getWorkloadGroupPatternToPrivs() {
         return workloadGroupPatternToPrivs;
     }
@@ -196,6 +246,33 @@ public class Role implements Writable, GsonPostProcessable {
                 existPrivs.or(entry.getValue());
             } else {
                 resourcePatternToPrivs.put(entry.getKey(), entry.getValue());
+            }
+            grantPrivs(entry.getKey(), entry.getValue().copy());
+        }
+        for (Map.Entry<ResourcePattern, PrivBitSet> entry : other.storageVaultPatternToPrivs.entrySet()) {
+            if (storageVaultPatternToPrivs.containsKey(entry.getKey())) {
+                PrivBitSet existPrivs = storageVaultPatternToPrivs.get(entry.getKey());
+                existPrivs.or(entry.getValue());
+            } else {
+                storageVaultPatternToPrivs.put(entry.getKey(), entry.getValue());
+            }
+            grantPrivs(entry.getKey(), entry.getValue().copy());
+        }
+        for (Map.Entry<ResourcePattern, PrivBitSet> entry : other.clusterPatternToPrivs.entrySet()) {
+            if (clusterPatternToPrivs.containsKey(entry.getKey())) {
+                PrivBitSet existPrivs = clusterPatternToPrivs.get(entry.getKey());
+                existPrivs.or(entry.getValue());
+            } else {
+                clusterPatternToPrivs.put(entry.getKey(), entry.getValue());
+            }
+            grantPrivs(entry.getKey(), entry.getValue().copy());
+        }
+        for (Map.Entry<ResourcePattern, PrivBitSet> entry : other.stagePatternToPrivs.entrySet()) {
+            if (stagePatternToPrivs.containsKey(entry.getKey())) {
+                PrivBitSet existPrivs = stagePatternToPrivs.get(entry.getKey());
+                existPrivs.or(entry.getValue());
+            } else {
+                stagePatternToPrivs.put(entry.getKey(), entry.getValue());
             }
             grantPrivs(entry.getKey(), entry.getValue().copy());
         }
@@ -227,22 +304,22 @@ public class Role implements Writable, GsonPostProcessable {
         mergeNotCheck(other);
     }
 
-    public boolean checkGlobalPriv(PrivPredicate wanted) {
-        PrivBitSet savedPrivs = PrivBitSet.of();
+    public boolean checkGlobalPriv(PrivPredicate wanted, PrivBitSet savedPrivs) {
         return checkGlobalInternal(wanted, savedPrivs);
     }
 
-    public boolean checkCtlPriv(String ctl, PrivPredicate wanted) {
-        PrivBitSet savedPrivs = PrivBitSet.of();
+    public boolean checkCtlPriv(String ctl, PrivPredicate wanted, PrivBitSet savedPrivs) {
         if (checkGlobalInternal(wanted, savedPrivs)
                 || checkCatalogInternal(ctl, wanted, savedPrivs)) {
             return true;
         }
         // if user has any privs of databases or tables in this catalog, and the wanted priv is SHOW, return true
-        if (ctl != null && wanted == PrivPredicate.SHOW && checkAnyPrivWithinCatalog(ctl)) {
+        if (wanted == PrivPredicate.SHOW && checkAnyPrivWithinCatalog(ctl)) {
             return true;
         }
-        LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        }
         return false;
     }
 
@@ -275,8 +352,7 @@ public class Role implements Writable, GsonPostProcessable {
         return false;
     }
 
-    public boolean checkDbPriv(String ctl, String db, PrivPredicate wanted) {
-        PrivBitSet savedPrivs = PrivBitSet.of();
+    public boolean checkDbPriv(String ctl, String db, PrivPredicate wanted, PrivBitSet savedPrivs) {
         if (checkGlobalInternal(wanted, savedPrivs)
                 || checkCatalogInternal(ctl, wanted, savedPrivs)
                 || checkDbInternal(ctl, db, wanted, savedPrivs)) {
@@ -284,11 +360,13 @@ public class Role implements Writable, GsonPostProcessable {
         }
 
         // if user has any privs of table in this db, and the wanted priv is SHOW, return true
-        if (ctl != null && db != null && wanted == PrivPredicate.SHOW && checkAnyPrivWithinDb(ctl, db)) {
+        if (wanted == PrivPredicate.SHOW && checkAnyPrivWithinDb(ctl, db)) {
             return true;
         }
 
-        LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        }
         return false;
     }
 
@@ -303,7 +381,6 @@ public class Role implements Writable, GsonPostProcessable {
     }
 
     private boolean checkAnyColPrivWithinCtl(String ctl) {
-        ctl = ClusterNamespace.getNameFromFullName(ctl);
         for (ColPrivilegeKey colPrivilegeKey : colPrivMap.keySet()) {
             if (colPrivilegeKey.getCtl().equals(ctl)) {
                 return true;
@@ -313,8 +390,6 @@ public class Role implements Writable, GsonPostProcessable {
     }
 
     private boolean checkAnyColPrivWithinDb(String ctl, String db) {
-        ctl = ClusterNamespace.getNameFromFullName(ctl);
-        db = ClusterNamespace.getNameFromFullName(db);
         for (ColPrivilegeKey colPrivilegeKey : colPrivMap.keySet()) {
             if (colPrivilegeKey.getCtl().equals(ctl) && colPrivilegeKey.getDb().equals(db)) {
                 return true;
@@ -324,9 +399,6 @@ public class Role implements Writable, GsonPostProcessable {
     }
 
     private boolean checkAnyColPrivWithinTbl(String ctl, String db, String tbl) {
-        ctl = ClusterNamespace.getNameFromFullName(ctl);
-        db = ClusterNamespace.getNameFromFullName(db);
-        tbl = ClusterNamespace.getNameFromFullName(tbl);
         for (ColPrivilegeKey colPrivilegeKey : colPrivMap.keySet()) {
             if (colPrivilegeKey.getCtl().equals(ctl) && colPrivilegeKey.getDb().equals(db) && colPrivilegeKey
                     .getTbl().equals(tbl)) {
@@ -345,18 +417,41 @@ public class Role implements Writable, GsonPostProcessable {
         return false;
     }
 
-    public boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted) {
-        PrivBitSet savedPrivs = PrivBitSet.of();
+    public boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs) {
+        return checkTblPriv(ctl, db, tbl, wanted, savedPrivs, null);
+    }
+
+    boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs,
+            UnaryOperator<String> tableNameKey) {
         if (checkGlobalInternal(wanted, savedPrivs)
                 || checkCatalogInternal(ctl, wanted, savedPrivs)
                 || checkDbInternal(ctl, db, wanted, savedPrivs)
-                || checkTblInternal(ctl, db, tbl, wanted, savedPrivs)) {
+                || checkTblInternal(ctl, db, tbl, wanted, savedPrivs, tableNameKey)) {
             return true;
         }
 
         // if user has any privs of col in this table, and the wanted priv is SHOW, return true
-        if (ctl != null && db != null && tbl != null && wanted == PrivPredicate.SHOW && checkAnyColPrivWithinTbl(ctl,
-                db, tbl)) {
+        if (wanted == PrivPredicate.SHOW && checkAnyColPrivWithinTbl(ctl, db, tbl)) {
+            return true;
+        }
+
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        }
+        return false;
+    }
+
+    public boolean checkCloudPriv(String cloudName,
+            PrivPredicate wanted, ResourceTypeEnum type, PrivBitSet savedPrivs) {
+        ResourcePrivTable cloudPrivTable = getCloudPrivTable(type);
+        if (cloudPrivTable == null) {
+            LOG.warn("cloud resource type err: {}", type);
+            return false;
+        }
+
+        if (checkGlobalInternal(wanted, savedPrivs)
+                || checkCloudInternal(cloudName, wanted, savedPrivs, cloudPrivTable, type)
+                || checkCloudVirtualComputeGroup(cloudName, wanted, savedPrivs, cloudPrivTable)) {
             return true;
         }
 
@@ -364,10 +459,14 @@ public class Role implements Writable, GsonPostProcessable {
         return false;
     }
 
-    public boolean checkColPriv(String ctl, String db, String tbl, String col, PrivPredicate wanted) {
+    public boolean checkColPriv(String ctl, String db, String tbl, String col, PrivPredicate wanted,
+            PrivBitSet savedPrivs) {
         Optional<Privilege> colPrivilege = wanted.getColPrivilege();
-        Preconditions.checkState(colPrivilege.isPresent(), "this privPredicate should not use checkColPriv:" + wanted);
-        return checkTblPriv(ctl, db, tbl, wanted) || onlyCheckColPriv(ctl, db, tbl, col, colPrivilege.get());
+        if (!colPrivilege.isPresent()) {
+            throw new IllegalStateException("this privPredicate should not use checkColPriv:" + wanted);
+        }
+        return checkTblPriv(ctl, db, tbl, wanted, savedPrivs) || onlyCheckColPriv(ctl, db, tbl, col,
+                colPrivilege.get());
     }
 
     private boolean onlyCheckColPriv(String ctl, String db, String tbl, String col,
@@ -379,19 +478,25 @@ public class Role implements Writable, GsonPostProcessable {
         return false;
     }
 
-    private boolean checkTblInternal(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs) {
-        tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs);
+    private boolean checkTblInternal(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs,
+            UnaryOperator<String> tableNameKey) {
+        if (tableNameKey == null) {
+            tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs);
+        } else {
+            tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs, tableNameKey);
+        }
         return Privilege.satisfy(savedPrivs, wanted);
     }
 
-    public boolean checkResourcePriv(String resourceName, PrivPredicate wanted) {
-        PrivBitSet savedPrivs = PrivBitSet.of();
+    public boolean checkResourcePriv(String resourceName, PrivPredicate wanted, PrivBitSet savedPrivs) {
         if (checkGlobalInternal(wanted, savedPrivs)
                 || checkResourceInternal(resourceName, wanted, savedPrivs)) {
             return true;
         }
 
-        LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        }
         return false;
     }
 
@@ -400,19 +505,54 @@ public class Role implements Writable, GsonPostProcessable {
         return Privilege.satisfy(savedPrivs, wanted);
     }
 
-    public boolean checkWorkloadGroupPriv(String workloadGroupName, PrivPredicate wanted) {
+    public boolean checkStorageVaultPriv(String storageVaultName, PrivPredicate wanted, PrivBitSet savedPrivs) {
+        if (checkGlobalInternal(wanted, savedPrivs)
+                || checkStorageVaultInternal(storageVaultName, wanted, savedPrivs)) {
+            return true;
+        }
+
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        }
+        return false;
+    }
+
+    private boolean checkStorageVaultInternal(String storageVaultName, PrivPredicate wanted, PrivBitSet savedPrivs) {
+        storageVaultPrivTable.getPrivs(storageVaultName, savedPrivs);
+        return Privilege.satisfy(savedPrivs, wanted);
+    }
+
+    private boolean checkCloudInternal(String cloudName, PrivPredicate wanted,
+            PrivBitSet savedPrivs, ResourcePrivTable table, ResourceTypeEnum type) {
+        table.getPrivs(cloudName, savedPrivs);
+        return Privilege.satisfy(savedPrivs, wanted);
+    }
+
+    private boolean checkCloudVirtualComputeGroup(String cloudName, PrivPredicate wanted,
+                                       PrivBitSet savedPrivs, ResourcePrivTable table) {
+        String virtualComputeGroupName = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
+                .ownedByVirtualComputeGroup(cloudName);
+        if (virtualComputeGroupName == null) {
+            return false;
+        }
+        table.getPrivs(virtualComputeGroupName, savedPrivs);
+        return Privilege.satisfy(savedPrivs, wanted);
+    }
+
+    public boolean checkWorkloadGroupPriv(String workloadGroupName, PrivPredicate wanted, PrivBitSet savedPrivs) {
         // For compatibility with older versions, it is not needed to check the privileges of the default group.
         if (WorkloadGroupMgr.DEFAULT_GROUP_NAME.equals(workloadGroupName)) {
             return true;
         }
-        PrivBitSet savedPrivs = PrivBitSet.of();
-        // Workload groups do not support global usage_priv, so only global admin_priv and usage_priv are checked.
-        if (checkGlobalInternal(PrivPredicate.ADMIN, savedPrivs)
+        // usage priv not in global, but grant_priv may in global
+        if (checkGlobalInternal(wanted, savedPrivs)
                 || checkWorkloadGroupInternal(workloadGroupName, wanted, savedPrivs)) {
             return true;
         }
 
-        LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("failed to get wanted privs: {}, granted: {}", wanted, savedPrivs);
+        }
         return false;
     }
 
@@ -470,42 +610,62 @@ public class Role implements Writable, GsonPostProcessable {
         return resourcePrivTable;
     }
 
+    public ResourcePrivTable getStorageVaultPrivTable() {
+        return storageVaultPrivTable;
+    }
+
+    public ResourcePrivTable getCloudClusterPrivTable() {
+        return cloudClusterPrivTable;
+    }
+
+    public ResourcePrivTable getCloudStagePrivTable() {
+        return cloudStagePrivTable;
+    }
+
     public WorkloadGroupPrivTable getWorkloadGroupPrivTable() {
         return workloadGroupPrivTable;
     }
 
-    public boolean checkCanEnterCluster(String clusterName) {
-        if (checkGlobalPriv(PrivPredicate.ALL)) {
-            return true;
-        }
-
-        if (dbPrivTable.hasClusterPriv(clusterName)) {
-            return true;
-        }
-
-        if (tablePrivTable.hasClusterPriv(clusterName)) {
-            return true;
-        }
-        return false;
+    public String getComment() {
+        return comment;
     }
 
+    public void setComment(String comment) {
+        this.comment = comment;
+    }
 
     private void grantPrivs(ResourcePattern resourcePattern, PrivBitSet privs) throws DdlException {
         if (privs.isEmpty()) {
             return;
         }
-        // grant privs to user
-        switch (resourcePattern.getPrivLevel()) {
-            case GLOBAL:
-                grantGlobalPrivs(privs);
-                break;
-            case RESOURCE:
-                grantResourcePrivs(resourcePattern.getResourceName(), privs);
-                break;
-            default:
-                Preconditions.checkNotNull(null, resourcePattern.getPrivLevel());
+
+        ResourcePrivEntry entry;
+        try {
+            entry = ResourcePrivEntry.create(resourcePattern.getResourceName(), privs);
+        } catch (AnalysisException | PatternMatcherException e) {
+            throw new DdlException(e.getMessage());
         }
 
+        switch (resourcePattern.getResourceType()) {
+            case GENERAL:
+                resourcePrivTable.addEntry(entry, false, false);
+                break;
+            case CLUSTER:
+                cloudClusterPrivTable.addEntry(entry, false, false);
+                LOG.info("cloud cluster priv table after add {}", cloudClusterPrivTable);
+                break;
+            case STAGE:
+                cloudStagePrivTable.addEntry(entry, false, false);
+                LOG.info("cloud stage priv table after add {}", cloudStagePrivTable);
+                break;
+            case STORAGE_VAULT:
+                storageVaultPrivTable.addEntry(entry, false, false);
+                LOG.info("cloud storage vault priv table after add {}", storageVaultPrivTable);
+                break;
+            default:
+                throw new DdlException("Unknown resource type: " + resourcePattern.getResourceType() + " name="
+                        + resourcePattern.getResourceName());
+        }
     }
 
     private void grantPrivs(WorkloadGroupPattern workloadGroupPattern, PrivBitSet privs) throws DdlException {
@@ -566,14 +726,15 @@ public class Role implements Writable, GsonPostProcessable {
         return entry;
     }
 
-    private void grantResourcePrivs(String resourceName, PrivBitSet privs) throws DdlException {
-        ResourcePrivEntry entry;
-        try {
-            entry = ResourcePrivEntry.create(resourceName, privs);
-        } catch (AnalysisException | PatternMatcherException e) {
-            throw new DdlException(e.getMessage());
+    private ResourcePrivTable getCloudPrivTable(ResourceTypeEnum type) {
+        if (type == ResourceTypeEnum.CLUSTER) {
+            return cloudClusterPrivTable;
+        } else if (type == ResourceTypeEnum.STAGE) {
+            return cloudStagePrivTable;
+        } else {
+            // cloud resource not GENERAL type
+            return null;
         }
-        resourcePrivTable.addEntry(entry, false, false);
     }
 
     private void grantCatalogPrivs(String ctl, PrivBitSet privs) throws DdlException {
@@ -620,15 +781,21 @@ public class Role implements Writable, GsonPostProcessable {
     public void revokePrivs(TablePattern tblPattern, PrivBitSet privs, Map<ColPrivilegeKey, Set<String>> colPrivileges,
             boolean errOnNonExist)
             throws DdlException {
-        PrivBitSet existingPriv = tblPatternToPrivs.get(tblPattern);
-        if (existingPriv == null) {
-            if (errOnNonExist) {
-                throw new DdlException(tblPattern + " does not exist in role " + roleName);
+        if (!privs.isEmpty() || MapUtils.isEmpty(colPrivileges)) {
+            PrivBitSet existingPriv = tblPatternToPrivs.get(tblPattern);
+            if (existingPriv == null) {
+                if (errOnNonExist) {
+                    throw new DdlException(tblPattern + " does not exist in role " + roleName);
+                }
+            } else {
+                // Validate and update the privilege table before changing the persisted grants.
+                revokePrivs(tblPattern, privs);
+                existingPriv.remove(privs);
+                if (existingPriv.isEmpty()) {
+                    tblPatternToPrivs.remove(tblPattern);
+                }
             }
-            return;
         }
-        existingPriv.remove(privs);
-        revokePrivs(tblPattern, privs);
         revokeCols(colPrivileges);
     }
 
@@ -641,6 +808,12 @@ public class Role implements Writable, GsonPostProcessable {
                 colPrivMap.get(entry.getKey()).removeAll(entry.getValue());
                 if (CollectionUtils.isEmpty(colPrivMap.get(entry.getKey()))) {
                     colPrivMap.remove(entry.getKey());
+                    TablePattern tblPattern = new TablePattern(entry.getKey().getCtl(), entry.getKey().getDb(),
+                            entry.getKey().getTbl());
+                    PrivBitSet existingPriv = tblPatternToPrivs.get(tblPattern);
+                    if (existingPriv != null && existingPriv.isEmpty()) {
+                        tblPatternToPrivs.remove(tblPattern);
+                    }
                 }
             }
         }
@@ -648,7 +821,25 @@ public class Role implements Writable, GsonPostProcessable {
 
     public void revokePrivs(ResourcePattern resourcePattern, PrivBitSet privs, boolean errOnNonExist)
             throws DdlException {
-        PrivBitSet existingPriv = resourcePatternToPrivs.get(resourcePattern);
+        PrivBitSet existingPriv;
+        switch (resourcePattern.getResourceType()) {
+            case GENERAL:
+                existingPriv = resourcePatternToPrivs.get(resourcePattern);
+                break;
+            case CLUSTER:
+                existingPriv = clusterPatternToPrivs.get(resourcePattern);
+                break;
+            case STAGE:
+                existingPriv = stagePatternToPrivs.get(resourcePattern);
+                break;
+            case STORAGE_VAULT:
+                existingPriv = storageVaultPatternToPrivs.get(resourcePattern);
+                break;
+            default:
+                throw new DdlException("Unknown resource type: " + resourcePattern.getResourceType() + " name="
+                        + resourcePattern.getResourceName());
+        }
+
         if (existingPriv == null) {
             if (errOnNonExist) {
                 throw new DdlException(resourcePattern + " does not exist in role " + roleName);
@@ -665,19 +856,38 @@ public class Role implements Writable, GsonPostProcessable {
                 revokeGlobalPrivs(privs);
                 break;
             case RESOURCE:
-                revokeResourcePrivs(resourcePattern.getResourceName(), privs);
+                revokeResourcePrivs(resourcePattern.getResourceName(), resourcePattern.getResourceType(), privs);
                 break;
         }
     }
 
-    private void revokeResourcePrivs(String resourceName, PrivBitSet privs) throws DdlException {
+    private void revokeResourcePrivs(String resourceName, ResourceTypeEnum type, PrivBitSet privs) throws DdlException {
         ResourcePrivEntry entry;
         try {
             entry = ResourcePrivEntry.create(resourceName, privs);
         } catch (AnalysisException | PatternMatcherException e) {
             throw new DdlException(e.getMessage());
         }
-        resourcePrivTable.revoke(entry, false, true);
+
+        switch (type) {
+            case GENERAL:
+                resourcePrivTable.revoke(entry, false, true);
+                break;
+            case CLUSTER:
+                cloudClusterPrivTable.revoke(entry, false, true);
+                LOG.info("cloud cluster revoke list {}", cloudClusterPrivTable);
+                break;
+            case STAGE:
+                cloudStagePrivTable.revoke(entry, false, true);
+                LOG.info("cloud stage revoke list {}", cloudStagePrivTable);
+                break;
+            case STORAGE_VAULT:
+                storageVaultPrivTable.revoke(entry, false, true);
+                break;
+            default:
+                throw new DdlException("Unknown resource type: " + type + " name=" + resourceName);
+        }
+
     }
 
     public void revokePrivs(WorkloadGroupPattern workloadGroupPattern, PrivBitSet privs, boolean errOnNonExist)
@@ -785,7 +995,9 @@ public class Role implements Writable, GsonPostProcessable {
             PrivBitSet privs = entry.getValue();
             if (privs.containsPrivs(Privilege.ADMIN_PRIV, Privilege.NODE_PRIV, Privilege.USAGE_PRIV)
                     && tblPattern.getPrivLevel() != PrivLevel.GLOBAL) {
-                LOG.debug("rectify privs {}: {} -> {}", roleName, tblPattern, privs);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("rectify privs {}: {} -> {}", roleName, tblPattern, privs);
+                }
                 PrivBitSet copiedPrivs = privs.copy();
                 copiedPrivs.and(PrivBitSet.of(Privilege.ADMIN_PRIV, Privilege.NODE_PRIV, Privilege.USAGE_PRIV));
                 modifiedGlobalPrivs.or(copiedPrivs);
@@ -793,8 +1005,10 @@ public class Role implements Writable, GsonPostProcessable {
                 privs.unset(Privilege.USAGE_PRIV.getIdx());
                 privs.unset(Privilege.NODE_PRIV.getIdx());
                 privs.unset(Privilege.ADMIN_PRIV.getIdx());
-                LOG.debug("alter rectify privs {}: {} -> {}, modified global priv: {}",
-                        roleName, tblPattern, privs, modifiedGlobalPrivs);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("alter rectify privs {}: {} -> {}, modified global priv: {}",
+                            roleName, tblPattern, privs, modifiedGlobalPrivs);
+                }
             }
         }
         if (!modifiedGlobalPrivs.isEmpty()) {
@@ -805,7 +1019,6 @@ public class Role implements Writable, GsonPostProcessable {
                 privBitSet.or(modifiedGlobalPrivs);
             }
         }
-
         // rebuild these priv tables
         rebuildPrivTables();
     }
@@ -815,58 +1028,89 @@ public class Role implements Writable, GsonPostProcessable {
         StringBuilder sb = new StringBuilder();
         sb.append("role: ").append(roleName).append(", db table privs: ").append(tblPatternToPrivs);
         sb.append(", resource privs: ").append(resourcePatternToPrivs);
+        sb.append(", cluster privs: ").append(clusterPatternToPrivs);
+        sb.append(", stage privs: ").append(stagePatternToPrivs);
         sb.append(", workload group privs: ").append(workloadGroupPatternToPrivs);
         return sb.toString();
     }
 
     @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, GsonUtils.GSON.toJson(this));
-    }
-
-    public static Role read(DataInput in) throws IOException {
-        if (Env.getCurrentEnvJournalVersion() < FeMetaVersion.VERSION_116) {
-            Role role = new Role();
-            try {
-                role.readFields(in);
-            } catch (DdlException e) {
-                LOG.warn("grant failed,", e);
-            }
-            return role;
-        } else {
-            String json = Text.readString(in);
-            return GsonUtils.GSON.fromJson(json, Role.class);
-        }
-    }
-
-    @Deprecated
-    private void readFields(DataInput in) throws IOException, DdlException {
-        roleName = Text.readString(in);
-        int size = in.readInt();
-        for (int i = 0; i < size; i++) {
-            TablePattern tblPattern = TablePattern.read(in);
-            PrivBitSet privs = PrivBitSet.read(in);
-            tblPatternToPrivs.put(tblPattern, privs);
-            grantPrivs(tblPattern, privs.copy());
-        }
-        size = in.readInt();
-        for (int i = 0; i < size; i++) {
-            ResourcePattern resourcePattern = ResourcePattern.read(in);
-            PrivBitSet privs = PrivBitSet.read(in);
-            resourcePatternToPrivs.put(resourcePattern, privs);
-            grantPrivs(resourcePattern, privs.copy());
-        }
-        size = in.readInt();
-        for (int i = 0; i < size; i++) {
-            UserIdentity userIdentity = UserIdentity.read(in);
-            users.add(userIdentity);
-        }
-
-    }
-
-    @Override
     public void gsonPostProcess() {
+        compatibilityErrEnum();
         rebuildPrivTables();
+    }
+
+    private void compatibilityErrEnum() {
+        int currentVersion = Env.getCurrentEnvJournalVersion();
+        if (currentVersion < FeMetaVersion.VERSION_123) {
+            // For versions lower than VERSION_123, neither the community nor the cloud requires compatibility logic.
+            return;
+        }
+
+        LOG.info("auth into compatibility logic, currentVersion={}", currentVersion);
+        if (Config.isNotCloudMode() && currentVersion >= FeMetaVersion.VERSION_129) {
+            tblPatternToPrivs.values().forEach(privBitSet -> {
+                compatibilityAuthIndexChange(privBitSet);
+            });
+        } else if (Config.isCloudMode()) {
+            clusterPatternToPrivs.values().forEach(privBitSet -> {
+                compatibilityAuthIndexChange(privBitSet);
+            });
+            stagePatternToPrivs.values().forEach(privBitSet -> {
+                compatibilityAuthIndexChange(privBitSet);
+            });
+            tblPatternToPrivs.values().forEach(privBitSet -> {
+                compatibilityAuthIndexChange(privBitSet);
+            });
+        }
+    }
+
+    public static void compatibilityAuthIndexChange(PrivBitSet privBitSet) {
+        if (privBitSet == null) {
+            return;
+        }
+        int currentVersion = Env.getCurrentEnvJournalVersion();
+        // not cloud mode,
+        // For versions greater than VERSION_123,
+        // the community requires versions above VERSION_129 to follow compatibility logic.
+
+        // SHOW_VIEW_PRIV_DEPRECATED -> SHOW_VIEW_PRIV (9 -> 14)
+        if (Config.isNotCloudMode() && currentVersion >= FeMetaVersion.VERSION_129) {
+            if (privBitSet.containsPrivs(Privilege.SHOW_VIEW_PRIV_DEPRECATED)) {
+                // remove SHOW_VIEW_PRIV_DEPRECATED
+                privBitSet.unset(Privilege.SHOW_VIEW_PRIV_DEPRECATED.getIdx());
+                // add SHOW_VIEW_PRIV
+                privBitSet.set(Privilege.SHOW_VIEW_PRIV.getIdx());
+            }
+        } else if (Config.isCloudMode()) {
+            // cloud mode
+            // For versions greater than VERSION_123, the cloud requires compatibility logic.
+
+            // CLUSTER_USAGE_PRIV_DEPRECATED -> CLUSTER_USAGE_PRIV (9 -> 12)
+
+            if (privBitSet.containsPrivs(Privilege.CLUSTER_USAGE_PRIV_DEPRECATED)) {
+                // remove CLUSTER_USAGE_PRIV_DEPRECATED
+                privBitSet.unset(Privilege.CLUSTER_USAGE_PRIV_DEPRECATED.getIdx());
+                // add CLUSTER_USAGE_PRIV
+                privBitSet.set(Privilege.CLUSTER_USAGE_PRIV.getIdx());
+            }
+
+            // STAGE_USAGE_PRIV_DEPRECATED -> STAGE_USAGE_PRIV (10 -> 13)
+            if (privBitSet.containsPrivs(Privilege.STAGE_USAGE_PRIV_DEPRECATED)) {
+                // remove CLUSTER_USAGE_PRIV_DEPRECATED
+                privBitSet.unset(Privilege.STAGE_USAGE_PRIV_DEPRECATED.getIdx());
+                // add CLUSTER_USAGE_PRIV
+                privBitSet.set(Privilege.STAGE_USAGE_PRIV.getIdx());
+            }
+
+            // SHOW_VIEW_PRIV_CLOUD_DEPRECATED -> SHOW_VIEW_PRIV (11 -> 14)
+            if (privBitSet.containsPrivs(Privilege.SHOW_VIEW_PRIV_CLOUD_DEPRECATED)) {
+                // remove SHOW_VIEW_PRIV_CLOUD_DEPRECATED
+                privBitSet.unset(Privilege.SHOW_VIEW_PRIV_CLOUD_DEPRECATED.getIdx());
+                // add SHOW_VIEW_PRIV
+                privBitSet.set(Privilege.SHOW_VIEW_PRIV.getIdx());
+            }
+        }
     }
 
     private void rebuildPrivTables() {
@@ -876,25 +1120,55 @@ public class Role implements Writable, GsonPostProcessable {
         tablePrivTable = new TablePrivTable();
         resourcePrivTable = new ResourcePrivTable();
         workloadGroupPrivTable = new WorkloadGroupPrivTable();
+        cloudClusterPrivTable = new ResourcePrivTable();
+        cloudStagePrivTable = new ResourcePrivTable();
+        storageVaultPrivTable = new ResourcePrivTable();
         for (Entry<TablePattern, PrivBitSet> entry : tblPatternToPrivs.entrySet()) {
             try {
                 grantPrivs(entry.getKey(), entry.getValue().copy());
             } catch (DdlException e) {
-                LOG.warn("grant failed,", e);
+                LOG.warn("grant tblPatternToPrivs failed,", e);
             }
         }
         for (Entry<ResourcePattern, PrivBitSet> entry : resourcePatternToPrivs.entrySet()) {
             try {
                 grantPrivs(entry.getKey(), entry.getValue().copy());
             } catch (DdlException e) {
-                LOG.warn("grant failed,", e);
+                LOG.warn("grant resourcePatternToPrivs failed,", e);
+            }
+        }
+        for (Entry<ResourcePattern, PrivBitSet> entry : storageVaultPatternToPrivs.entrySet()) {
+            try {
+                grantPrivs(entry.getKey(), entry.getValue().copy());
+            } catch (DdlException e) {
+                LOG.warn("grant storageVaultPatternToPrivs failed,", e);
+            }
+        }
+        for (Entry<ResourcePattern, PrivBitSet> entry : clusterPatternToPrivs.entrySet()) {
+            try {
+                grantPrivs(entry.getKey(), entry.getValue().copy());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("cloud cluster entry {}", entry);
+                }
+            } catch (DdlException e) {
+                LOG.warn("grant failed exception {} entry {}", e, entry);
+            }
+        }
+        for (Entry<ResourcePattern, PrivBitSet> entry : stagePatternToPrivs.entrySet()) {
+            try {
+                grantPrivs(entry.getKey(), entry.getValue().copy());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("cloud stage entry {}", entry);
+                }
+            } catch (DdlException e) {
+                LOG.warn("grant failed entry {}", entry, e);
             }
         }
         for (Entry<WorkloadGroupPattern, PrivBitSet> entry : workloadGroupPatternToPrivs.entrySet()) {
             try {
                 grantPrivs(entry.getKey(), entry.getValue().copy());
             } catch (DdlException e) {
-                LOG.warn("grant failed,", e);
+                LOG.warn("grant workloadGroupPatternToPrivs failed,", e);
             }
         }
     }

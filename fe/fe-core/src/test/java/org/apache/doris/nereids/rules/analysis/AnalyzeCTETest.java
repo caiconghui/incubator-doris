@@ -26,23 +26,25 @@ import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.rules.Rule;
-import org.apache.doris.nereids.rules.RuleSet;
-import org.apache.doris.nereids.rules.implementation.AggregateStrategies;
 import org.apache.doris.nereids.rules.rewrite.InApplyToJoin;
 import org.apache.doris.nereids.rules.rewrite.PullUpProjectUnderApply;
 import org.apache.doris.nereids.rules.rewrite.UnCorrelatedApplyFilter;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
-import mockit.Mock;
-import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -67,6 +69,11 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
     private final String cteConsumerJoin = "WITH cte1 AS (SELECT s_suppkey AS sk FROM supplier WHERE s_suppkey < 5), "
             + "cte2 AS (SELECT sk FROM cte1 WHERE sk < 3)"
             + "SELECT * FROM cte1 JOIN cte2 ON cte1.sk = cte2.sk";
+
+    private final String cteLeadingJoin = "WITH cte1 AS (SELECT /*+ leading(supplier customer) */ s_suppkey AS sk "
+            + "FROM supplier join customer on c_nation = s_nation), "
+            + "cte2 AS (SELECT sk FROM cte1 WHERE sk < 3)"
+            + "SELECT /*+ leading(cte2 cte1) */ * FROM cte1 JOIN cte2 ON cte1.sk = cte2.sk";
 
     private final String cteReferToAnotherOne = "WITH V1 AS (SELECT s_suppkey FROM supplier), "
             + "V2 AS (SELECT s_suppkey FROM V1)"
@@ -109,22 +116,72 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
 
     @Test
     public void testTranslateCase() throws Exception {
-        new MockUp<RuleSet>() {
-            @Mock
-            public List<Rule> getExplorationRules() {
-                return Lists.newArrayList(new AggregateStrategies().buildRules());
-            }
-        };
-
         for (String sql : testSqls) {
             StatementScopeIdGenerator.clear();
             StatementContext statementContext = MemoTestUtils.createStatementContext(connectContext, sql);
-            PhysicalPlan plan = new NereidsPlanner(statementContext).plan(
+            PhysicalPlan plan = new NereidsPlanner(statementContext).planWithLock(
                     parser.parseSingle(sql),
                     PhysicalProperties.ANY
             );
             // Just to check whether translate will throw exception
             new PhysicalPlanTranslator(new PlanTranslatorContext()).translatePlan(plan);
+        }
+    }
+
+    @Test
+    public void testLeadingCte() throws Exception {
+        StatementScopeIdGenerator.clear();
+        StatementContext statementContext = MemoTestUtils.createStatementContext(connectContext, cteLeadingJoin);
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        planner.planWithLock(parser.parseSingle(cteLeadingJoin), PhysicalProperties.ANY);
+        Assertions.assertTrue(planner.getCascadesContext().isLeadingDisableJoinReorder());
+    }
+
+    @Test
+    public void testCaseSensitiveCteProducerBindings() {
+        assertCaseCollidingCteProducerBindings(0);
+    }
+
+    @Test
+    public void testLowercaseCteProducerBindings() {
+        assertCaseCollidingCteProducerBindings(1);
+    }
+
+    @Test
+    public void testCaseInsensitiveCteProducerBindings() {
+        assertCaseCollidingCteProducerBindings(2);
+    }
+
+    private void assertCaseCollidingCteProducerBindings(int mode) {
+        int originalMode = GlobalVariable.lowerCaseTableNames;
+        try {
+            GlobalVariable.lowerCaseTableNames = mode;
+            for (String sql : ImmutableList.of(
+                    "WITH c AS (SELECT 1 AS x), C AS (SELECT x + 1 AS y FROM c) SELECT y FROM C",
+                    "WITH c AS (SELECT 1 AS x), C AS (SELECT x + 1 AS y FROM c), "
+                            + "next_cte AS (SELECT y + 1 AS z FROM C) SELECT z FROM next_cte",
+                    "WITH c AS (SELECT 1 AS x), C AS (SELECT x + 1 AS y FROM c) "
+                            + "SELECT y FROM C UNION ALL SELECT y FROM C")) {
+                LogicalCTEAnchor<?, ?> root = (LogicalCTEAnchor<?, ?>) PlanChecker.from(connectContext)
+                        .analyze(sql).getPlan().child(0);
+                LogicalCTEProducer<?> first = (LogicalCTEProducer<?>) root.left();
+                LogicalCTEProducer<?> second = (LogicalCTEProducer<?>) root.child(1).child(0);
+                Assertions.assertEquals("x", first.getOutput().get(0).getName(), "mode=" + mode);
+                Assertions.assertEquals("y", second.getOutput().get(0).getName(), "mode=" + mode);
+                Assertions.assertNotEquals(first.getCteId(), second.getCteId());
+                Assertions.assertTrue(first.child().collectToList(p -> p instanceof LogicalCTEConsumer).isEmpty());
+                LogicalCTEConsumer dependency = second.child().<LogicalCTEConsumer>collectToList(
+                        p -> p instanceof LogicalCTEConsumer).get(0);
+                Assertions.assertEquals(first.getCteId(), dependency.getCteId());
+                Assertions.assertTrue(first.getOutput().contains(
+                        dependency.getProducerSlot(dependency.getOutput().get(0))));
+                StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                PhysicalPlan plan = new NereidsPlanner(context).planWithLock(parser.parseSingle(sql),
+                        PhysicalProperties.ANY);
+                new PhysicalPlanTranslator(new PlanTranslatorContext()).translatePlan(plan);
+            }
+        } finally {
+            GlobalVariable.lowerCaseTableNames = originalMode;
         }
     }
 
@@ -140,7 +197,7 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
                         logicalFilter(
                                 logicalProject(
                                         logicalJoin(
-                                                logicalProject(logicalAggregate()),
+                                                logicalAggregate(),
                                                 logicalProject()
                                         )
                                 )
@@ -250,6 +307,95 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
                 );
     }
 
+    @Test
+    public void testRecCteOutputNullable() {
+        String sql = new StringBuilder()
+                .append("WITH RECURSIVE test_table AS (\n")
+                .append("    SELECT 1 UNION ALL\n")
+                .append("    SELECT 2 FROM test_table\n")
+                .append(")\n")
+                .append("SELECT * FROM test_table;")
+                .toString();
+        PlanChecker.from(connectContext)
+                .analyze(sql)
+                .matches(
+                        this.logicalRecursiveUnion(
+                                logicalRecursiveUnionAnchor(
+                                logicalProject(
+                                        logicalOneRowRelation(
+                                        )
+                                ).when(project -> project.getProjects().get(0).child(0) instanceof Nullable)),
+                                logicalRecursiveUnionProducer(
+                                        logicalProject(
+                                                logicalProject(
+                                                        logicalCTEConsumer()
+                                                )
+                                        ).when(project -> project.getProjects().get(0).child(0) instanceof Nullable)
+                                )
+                        )
+                );
+    }
+
+    @Test
+    public void testRecCteWithoutRecKeyword() {
+        String sql = new StringBuilder()
+                .append("WITH RECURSIVE t1 AS (\n")
+                .append("    SELECT 1\n")
+                .append("UNION ALL\n")
+                .append("    SELECT 2 FROM t1\n")
+                .append("),\n").append("t2 AS (\n")
+                .append("    SELECT 3\n")
+                .append("UNION ALL\n")
+                .append("    SELECT 4 FROM t1, t2\n")
+                .append(")\n")
+                .append("SELECT * FROM t2;")
+                .toString();
+        PlanChecker.from(connectContext)
+                .analyze(sql)
+                .matches(
+                        this.logicalRecursiveUnion(
+                                logicalRecursiveUnionAnchor(
+                                        logicalProject(
+                                                logicalOneRowRelation(
+                                                )
+                                        )
+                                ),
+                                logicalRecursiveUnionProducer(
+                                        logicalProject(
+                                                logicalProject(
+                                                        logicalJoin()
+                                                )
+                                        )
+                                )
+                        ).when(cte -> cte.getCteName().equals("t2"))
+                );
+    }
+
+    @Test
+    public void testRecCteMultipleUnion() {
+        String sql = new StringBuilder().append("with recursive t1 as (\n").append("    select\n")
+                .append("        1 as c1,\n").append("        1 as c2\n").append("),\n").append("t2 as (\n")
+                .append("    select\n").append("        2 as c1,\n").append("        2 as c2\n").append("),\n")
+                .append("xx as (\n").append("    select\n").append("        c1,\n").append("        c2\n")
+                .append("    from\n").append("        t1\n").append("    union\n").append("    select\n")
+                .append("        c1,\n").append("        c2\n").append("    from\n").append("        t2\n")
+                .append("    union\n").append("    select\n").append("        c1,\n").append("        c2\n")
+                .append("    from\n").append("        xx\n").append(")\n").append("select\n").append("    *\n")
+                .append("from\n").append("    xx;").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                ExplainCommand.ExplainLevel.ANALYZED_PLAN);
+        MemoTestUtils.initMemoAndValidState(planner.getCascadesContext());
+        PlanChecker.from(planner.getCascadesContext()).matches(
+                this.logicalRecursiveUnion(
+                        logicalRecursiveUnionAnchor(
+                            logicalProject(
+                                    logicalUnion())),
+                        logicalRecursiveUnionProducer()).when(cte -> cte.getCteName().equals("xx")));
+    }
 
     /* ********************************************************************************************
      * Test CTE Exceptions
@@ -318,5 +464,158 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
         AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                 () -> PlanChecker.from(connectContext).analyze(sql), "Not throw expected exception.");
         Assertions.assertTrue(exception.getMessage().contains("Table [cte2] does not exist in database"));
+    }
+
+    @Test
+    public void testRecCteWithoutRecKeywordException() {
+        String sql = new StringBuilder()
+                .append("WITH t1 AS (\n")
+                .append("    SELECT 1 UNION ALL\n")
+                .append("    SELECT 2 FROM t1\n")
+                .append(")\n")
+                .append("SELECT * FROM t1;")
+                .toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN), "Not throw expected exception.");
+        Assertions.assertTrue(exception.getMessage().contains("Table [t1] does not exist in database"));
+    }
+
+    @Test
+    public void testRecursiveUnionDistinctRejectsSpatialKeys() {
+        String wkb = "'0101000000000000000000F03F0000000000000040'";
+        String geography = "st_geogfromwkb(" + wkb + ")";
+        String recursiveQuery = "with recursive r as (select %s as k "
+                + "union %s select k from r where false) select k from r";
+        for (String key : List.of("st_geometryfromwkbtyped(" + wkb + ")", geography, "array(" + geography + ")")) {
+            String sql = String.format(recursiveQuery, key, "distinct");
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> analyzeRecursiveUnion(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("GROUP BY and DISTINCT do not support spatial keys"),
+                    error::getMessage);
+            analyzeRecursiveUnion(String.format(recursiveQuery, key, "all"));
+        }
+        analyzeRecursiveUnion(String.format(recursiveQuery, "cast(1 as int)", "distinct"));
+    }
+
+    private void analyzeRecursiveUnion(String sql) {
+        LogicalPlan plan = parser.parseSingle(sql);
+        StatementContext context = new StatementContext(connectContext, new OriginStatement(sql, 0));
+        new NereidsPlanner(context).planWithLock(plan, PhysicalProperties.ANY,
+                ExplainCommand.ExplainLevel.ANALYZED_PLAN);
+    }
+
+    @Test
+    public void testRecCteDatatypeException() {
+        String sql = new StringBuilder().append("WITH RECURSIVE t1 AS (\n").append("    SELECT 1 AS number\n")
+                .append("UNION ALL\n").append("    SELECT number + 1 FROM t1 WHERE number < 100\n").append(")\n")
+                .append("SELECT number FROM t1;").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN),
+                "Not throw expected exception.");
+        Assertions.assertTrue(exception.getMessage().contains("please add cast manually to get expect datatype"));
+    }
+
+    @Test
+    public void testRecCteMultipleUnionException() {
+        String sql = new StringBuilder().append("with recursive t1 as (\n").append("    select\n")
+                .append("        1 as c1,\n").append("        1 as c2\n").append("),\n").append("t2 as (\n")
+                .append("    select\n").append("        2 as c1,\n").append("        2 as c2\n").append("),\n")
+                .append("xx as (\n").append("    select\n").append("        c1,\n").append("        c2\n")
+                .append("    from\n").append("        t1\n").append("    union\n").append("    select\n")
+                .append("        c1,\n").append("        c2\n").append("    from\n").append("        xx\n")
+                .append("    union\n").append("    select\n").append("        c1,\n").append("        c2\n")
+                .append("    from\n").append("        t2\n").append(")\n").append("select\n").append("    *\n")
+                .append("from\n").append("    xx").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN),
+                "Not throw expected exception.");
+        Assertions.assertTrue(exception.getMessage()
+                .contains("recursive reference to query xx must not appear within its non-recursive term"));
+    }
+
+    @Test
+    public void testRecCteNoUnionException() {
+        String sql = new StringBuilder().append("with recursive t1 as (\n").append("    select 1 \n")
+                .append("        intersect\n").append("    select 2 from t1\n").append(")\n").append("select\n")
+                .append("    *\n").append("from\n").append("    t1").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN),
+                "Not throw expected exception.");
+        Assertions.assertTrue(exception.getMessage().contains("recursive cte must be union"));
+    }
+
+    @Test
+    public void testRecCteAnchorException() {
+        String sql = new StringBuilder().append("with recursive t1 as (\n").append("    select 1 from t1\n")
+                .append("        union\n").append("    select 2 from t1\n").append(")\n").append("select\n")
+                .append("    *\n").append("from\n").append("    t1;").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN),
+                "Not throw expected exception.");
+        Assertions.assertTrue(exception.getMessage()
+                .contains("recursive reference to query t1 must not appear within its non-recursive term"));
+    }
+
+    @Test
+    public void testRecCteMoreThanOnceException() {
+        String sql = new StringBuilder().append("with recursive t1 as (\n").append("    select 1\n")
+                .append("        union\n").append("    select 2 from t1 x, t1 y\n").append(")\n").append("select\n")
+                .append("    *\n").append("from\n").append("    t1").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN),
+                "Not throw expected exception.");
+        Assertions.assertTrue(
+                exception.getMessage().contains("recursive reference to query t1 must not appear more than once"));
+    }
+
+    @Test
+    public void testRecCteInSubqueryException() {
+        String sql = new StringBuilder().append("with recursive t1 as (\n").append("    select\n")
+                .append("        1 as c1,\n").append("        1 as c2\n").append("),\n").append("xx as (\n")
+                .append("    select\n").append("        2 as c1,\n").append("        2 as c2\n").append("    from\n")
+                .append("        t1\n").append("    union\n").append("    select\n").append("        3 as c1,\n")
+                .append("        3 as c2\n").append("    from\n")
+                .append("        t1 where t1.c1 in (select c1 from xx)\n").append(")\n").append("select\n")
+                .append("    *\n").append("from\n").append("    xx").toString();
+        LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+        StatementContext statementContext = new StatementContext(connectContext,
+                new OriginStatement(sql, 0));
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
+                        ExplainCommand.ExplainLevel.ANALYZED_PLAN),
+                "Not throw expected exception.");
+        Assertions.assertTrue(
+                exception.getMessage().contains("Table [xx] does not exist in database"));
     }
 }

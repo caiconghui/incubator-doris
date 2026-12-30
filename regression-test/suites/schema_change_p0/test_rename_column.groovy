@@ -56,7 +56,9 @@ suite ("test_rename_column") {
     sql """ sync """
 
     // alter and test light schema change
-    sql """ALTER TABLE ${tableName} SET ("light_schema_change" = "true");"""
+    if (!isCloudMode()) {
+        sql """ALTER TABLE ${tableName} SET ("light_schema_change" = "true");"""
+    }
 
     qt_select """ SELECT * FROM ${tableName} order by user_id ASC, last_visit_date """
 
@@ -124,9 +126,11 @@ suite ("test_rename_column") {
         BUCKETS 8
         PROPERTIES ( "replication_num" = "1" , "light_schema_change" = "false")
         """
-    test {
-        sql """ ALTER table ${tableName} RENAME COLUMN  date new_date """
-        exception "not implemented"
+    if (!isCloudMode()) {
+        test {
+            sql """ ALTER table ${tableName} RENAME COLUMN  date new_date """
+            exception "not implemented"
+        }
     }
     sql """ DROP TABLE ${tableName} """
 
@@ -218,7 +222,7 @@ suite ("test_rename_column") {
     //add materialized view
     def resMv = "null"
     def mvName = "mv1"
-    sql "create materialized view ${mvName} as select user_id, sum(cost) from ${tableName} group by user_id;"
+    sql "create materialized view ${mvName} as select user_id as a1, sum(cost) from ${tableName} group by user_id;"
     max_try_time = 3000
     while (max_try_time--){
         String result = getMVJobState(tableName)
@@ -232,8 +236,11 @@ suite ("test_rename_column") {
             }
         }
     }
+    String viewName = "renameColumnView1"
+    sql "create view ${viewName} (user_id, max_cost) as select user_id, max(cost) as max_cost from ${tableName} group by user_id"
 
     qt_select """ select user_id, cost from ${tableName} order by user_id """
+    qt_select """ select user_id, max_cost, "${viewName}" from ${viewName} order by user_id """
 
     sql """ INSERT INTO ${tableName} VALUES
             (1, '2017-10-01', 'Beijing', 10, 1, 1, 30, 20, hll_hash(1), to_bitmap(1))
@@ -261,9 +268,11 @@ suite ("test_rename_column") {
     qt_desc """ desc ${tableName} """
 
     qt_select""" select * from ${tableName} order by user_id """
+    qt_select """ select user_id, max_cost, "${viewName}" from ${viewName} order by user_id """
 
     qt_select """ select user_id, sum(cost) from ${tableName} group by user_id order by user_id """
 
+    sql """ DROP VIEW ${viewName} """
     sql """ DROP TABLE ${tableName} """
 
 }

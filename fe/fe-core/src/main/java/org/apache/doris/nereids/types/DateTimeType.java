@@ -19,7 +19,15 @@ package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
+import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.types.coercion.DateLikeType;
+
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.Optional;
 
 /**
  * Datetime type in Nereids.
@@ -27,15 +35,32 @@ import org.apache.doris.nereids.types.coercion.DateLikeType;
 public class DateTimeType extends DateLikeType {
 
     public static final DateTimeType INSTANCE = new DateTimeType();
+    public static final DateTimeType NOT_CONVERSION = new DateTimeType(false);
 
     private static final int WIDTH = 16;
 
+    private final boolean shouldConversion;
+
     private DateTimeType() {
+        this.shouldConversion = true;
+    }
+
+    private DateTimeType(boolean shouldConversion) {
+        this.shouldConversion = shouldConversion;
+    }
+
+    @Override
+    public boolean isInjectiveCastTo(DataType target) {
+        // BE converts DATETIME to YYYYMMDDHHMMSS for numeric targets. This 14-digit integer fits
+        // in BIGINT and remains exact in DOUBLE because it is below 2^53.
+        return target instanceof DateTimeType || target instanceof DateTimeV2Type
+                || target instanceof BigIntType || target instanceof LargeIntType
+                || target instanceof DoubleType || target instanceof CharacterType;
     }
 
     @Override
     public DataType conversion() {
-        if (Config.enable_date_conversion) {
+        if (Config.enable_date_conversion && shouldConversion) {
             return DateTimeV2Type.SYSTEM_DEFAULT;
         }
         return this;
@@ -54,5 +79,27 @@ public class DateTimeType extends DateLikeType {
     @Override
     public int width() {
         return WIDTH;
+    }
+
+    @Override
+    public double rangeLength(double high, double low) {
+        if (high == low) {
+            return 0;
+        }
+        if (Double.isInfinite(high) || Double.isInfinite(low)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        try {
+            LocalDateTime to = toLocalDateTime(high);
+            LocalDateTime from = toLocalDateTime(low);
+            return ChronoUnit.SECONDS.between(from, to);
+        } catch (DateTimeException e) {
+            return Double.POSITIVE_INFINITY;
+        }
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new DateTimeLiteral(0, 1, 1, 0, 0, 0));
     }
 }

@@ -17,16 +17,13 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
-import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.LambdaType;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableList.Builder;
 
 import java.util.List;
 import java.util.Objects;
@@ -38,7 +35,6 @@ import java.util.stream.Collectors;
  * After bind, x -> x : arguments("x") -> children: Expression(x) ArrayItemReference(x)
  */
 public class Lambda extends Expression {
-
     private final List<String> argumentNames;
 
     /**
@@ -56,28 +52,6 @@ public class Lambda extends Expression {
         super(children);
         this.argumentNames = ImmutableList.copyOf(Objects.requireNonNull(
                 argumentNames, "argumentNames should not null"));
-    }
-
-    /**
-     * make slot according array expression
-     * @param arrays array expression
-     * @return item slots of array expression
-     */
-    public ImmutableList<ArrayItemReference> makeArguments(List<Expression> arrays) {
-        Builder<ArrayItemReference> builder = new ImmutableList.Builder<>();
-        if (arrays.size() != argumentNames.size()) {
-            throw new AnalysisException(String.format("lambda %s arguments' size is not equal parameters' size",
-                    toSql()));
-        }
-        for (int i = 0; i < arrays.size(); i++) {
-            Expression array = arrays.get(i);
-            if (!(array.getDataType() instanceof ArrayType)) {
-                throw new AnalysisException(String.format("lambda argument must be array but is %s", array));
-            }
-            String name = argumentNames.get(i);
-            builder.add(new ArrayItemReference(name, array));
-        }
-        return builder.build();
     }
 
     public String getLambdaArgumentName(int i) {
@@ -126,13 +100,13 @@ public class Lambda extends Expression {
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         StringBuilder builder = new StringBuilder();
         String argStr = argumentNames.get(0);
         if (argumentNames.size() > 1) {
             argStr = argumentNames.stream().collect(Collectors.joining(", ", "(", ")"));
         }
-        builder.append(String.format("%s -> %s", argStr, getLambdaFunction().toString()));
+        builder.append(String.format("%s -> %s", argStr, getLambdaFunction().toSql()));
         for (int i = 1; i < getArguments().size(); i++) {
             builder.append(", ").append(getArgument(i).toSql());
         }
@@ -151,6 +125,18 @@ public class Lambda extends Expression {
             builder.append(", ").append(getArgument(i).toString());
         }
         return builder.toString();
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        if (argumentNames.size() == 1) {
+            sb.append(argumentNames.get(0));
+        } else {
+            sb.append(argumentNames.stream().collect(Collectors.joining(", ", "(", ")")));
+        }
+        sb.append(" -> ").append(getLambdaFunction().toDigest());
+        return sb.toString();
     }
 
     @Override

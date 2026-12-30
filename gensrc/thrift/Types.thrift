@@ -40,81 +40,105 @@ typedef i64 TTransactionId
 typedef i64 TPartitionId
 
 enum TStorageType {
-    ROW,
-    COLUMN,
+    ROW = 0,
+    COLUMN = 1,
 }
 
 enum TStorageMedium {
-    HDD,
-    SSD,
-    S3,
-    REMOTE_CACHE,
+    HDD = 0,
+    SSD = 1,
+    S3 = 2,
+    REMOTE_CACHE = 3,
 }
 
 enum TVarType {
-    SESSION,
-    GLOBAL
+    SESSION = 0,
+    GLOBAL = 1
 }
 
 enum TPrimitiveType {
-  INVALID_TYPE,
-  NULL_TYPE,
-  BOOLEAN,
-  TINYINT,
-  SMALLINT,
-  INT,
-  BIGINT,
-  FLOAT,
-  DOUBLE,
-  DATE,
-  DATETIME,
-  BINARY,
-  DECIMAL_DEPRACTED, // not used now, only for place holder
+  INVALID_TYPE = 0,
+  NULL_TYPE = 1,
+  BOOLEAN = 2,
+  TINYINT = 3,
+  SMALLINT = 4,
+  INT = 5,
+  BIGINT = 6,
+  FLOAT = 7,
+  DOUBLE = 8,
+  DATE = 9,
+  DATETIME = 10,
+  BINARY = 11,
+  DECIMAL_DEPRACTED = 12, // not used now, only for place holder
   // CHAR(n). Currently only supported in UDAs
-  CHAR,
-  LARGEINT,
-  VARCHAR,
-  HLL,
-  DECIMALV2,
-  TIME,
-  OBJECT,
-  ARRAY,
-  MAP,
-  STRUCT,
-  STRING,
-  ALL,
-  QUANTILE_STATE,
-  DATEV2,
-  DATETIMEV2,
-  TIMEV2,
-  DECIMAL32,
-  DECIMAL64,
-  DECIMAL128I,
-  JSONB,
-  UNSUPPORTED,
-  VARIANT,
-  LAMBDA_FUNCTION,
-  AGG_STATE,
-  DECIMAL256,
-  IPV4,
-  IPV6
+  CHAR = 13,
+  LARGEINT = 14,
+  VARCHAR = 15,
+  HLL = 16,
+  DECIMALV2 = 17,
+  // TIME = 18, deprecated, use TIMEV2 instead
+  BITMAP = 19,
+  ARRAY = 20,
+  MAP = 21,
+  STRUCT = 22,
+  STRING = 23,
+  ALL = 24,
+  QUANTILE_STATE = 25,
+  DATEV2 = 26,
+  DATETIMEV2 = 27,
+  TIMEV2 = 28,
+  DECIMAL32 = 29,
+  DECIMAL64 = 30,
+  DECIMAL128I = 31,
+  JSONB = 32,
+  UNSUPPORTED = 33,
+  VARIANT = 34,
+  LAMBDA_FUNCTION = 35,
+  AGG_STATE = 36,
+  DECIMAL256 = 37,
+  IPV4 = 38,
+  IPV6 = 39,
+  UINT32 = 40, // only used in BE to represent offsets
+  UINT64 = 41,  // only used in BE to represent offsets
+  FIXED_LENGTH_OBJECT = 42 // only used in BE to represent fixed-length object
+  VARBINARY = 43, // represent varbinary type
+  TIMESTAMPTZ = 44, // timestamp with time zone
+  TIMESTAMP_NS = 45, // signed nanoseconds since the Unix epoch
+  UUID = 46,
+  FILE = 47,
+  GEOMETRY = 48,
+  GEOGRAPHY = 49
 }
 
 enum TTypeNodeType {
-    SCALAR,
-    ARRAY,
-    MAP,
-    STRUCT,
-    VARIANT,
+    SCALAR = 0,
+    ARRAY = 1,
+    MAP = 2,
+    STRUCT = 3,
+    VARIANT = 4,
+    FILE = 5,
+    AGG_STATE = 6,
 }
 
 enum TStorageBackendType {
-    BROKER,
-    S3,
-    HDFS,
-    JFS,
-    LOCAL,
-    OFS
+    BROKER = 0,
+    S3 = 1,
+    HDFS = 2,
+    JFS = 3,
+    LOCAL = 4,
+    OFS = 5,
+    AZURE = 6
+}
+
+// Enumerates the storage formats for inverted indexes in src_backends.
+// This enum is used to distinguish between different organizational methods
+// of inverted index data, affecting how the index is stored and accessed.
+enum TInvertedIndexFileStorageFormat {
+    DEFAULT = 0, // Default format, unspecified storage method.
+    V1 = 1,      // Index per idx: Each index is stored separately based on its identifier.
+    V2 = 2,      // Segment id per idx: Indexes are organized based on segment identifiers, grouping indexes by their associated segment.
+    V3 = 3,      // Position and dictionary compression
+    SNII = 4     // SNII native inverted index storage format
 }
 
 struct TScalarType {
@@ -126,6 +150,16 @@ struct TScalarType {
     // Only set for DECIMAL
     3: optional i32 precision
     4: optional i32 scale
+
+    // Only set for VARIANT
+    5: optional i32 variant_max_subcolumns_count = 0;
+    6: optional bool variant_enable_doc_mode = false;
+    // Execution-only ColumnVariantV2 marker. Table metadata never sets this field.
+    7: optional bool variant_is_v2 = false;
+    // Only set for Iceberg GEOMETRY/GEOGRAPHY types.
+    8: optional string spatial_crs;
+    // Only set for Iceberg GEOGRAPHY type.
+    9: optional string spatial_algorithm;
 }
 
 // Represents a field in a STRUCT type.
@@ -142,7 +176,7 @@ struct TTypeNode {
     // only set for scalar types
     2: optional TScalarType scalar_type
 
-    // only used for structs; has struct_fields.size() corresponding child types
+    // used for STRUCT and FILE; has struct_fields.size() corresponding child types
     3: optional list<TStructField> struct_fields
 
     // old version used for array
@@ -150,6 +184,7 @@ struct TTypeNode {
 
     // update for map/struct type
     5: optional list<bool> contains_nulls
+    6: optional TAggStateSignature &agg_state
 }
 
 // A flattened representation of a tree of column types obtained by depth-first
@@ -167,77 +202,87 @@ struct TTypeDesc {
     4: optional list<TTypeDesc> sub_types
     5: optional bool result_is_nullable
     6: optional string function_name
+    7: optional i32 be_exec_version
+}
+
+struct TAggStateSignature {
+    1: optional string function_name
+    2: optional list<TTypeDesc> sub_types
+    3: optional bool result_is_nullable
+    4: optional i32 be_exec_version
+    5: optional TTypeDesc result_type
 }
 
 enum TAggregationType {
-    SUM,
-    MAX,
-    MIN,
-    REPLACE,
-    HLL_UNION,
-    NONE,
-    BITMAP_UNION,
-    REPLACE_IF_NOT_NULL,
-    QUANTILE_UNION
+    SUM = 0,
+    MAX = 1,
+    MIN = 2,
+    REPLACE = 3,
+    HLL_UNION = 4,
+    NONE = 5,
+    BITMAP_UNION = 6,
+    REPLACE_IF_NOT_NULL = 7,
+    QUANTILE_UNION = 8
 }
 
 enum TPushType {
-    LOAD, // deprecated, it is used for old hadoop dpp load
-    DELETE,
-    LOAD_DELETE,
+    LOAD = 0, // deprecated, it is used for old hadoop dpp load
+    DELETE = 1,
+    LOAD_DELETE = 2,
     // for spark load push request
-    LOAD_V2
+    LOAD_V2 = 3
 }
 
 enum TTaskType {
-    CREATE,
-    DROP,
-    PUSH,
-    CLONE,
-    STORAGE_MEDIUM_MIGRATE,
-    ROLLUP, // Deprecated
-    SCHEMA_CHANGE,  // Deprecated
-    CANCEL_DELETE,  // Deprecated
-    MAKE_SNAPSHOT,
-    RELEASE_SNAPSHOT,
-    CHECK_CONSISTENCY,
-    UPLOAD,
-    DOWNLOAD,
-    CLEAR_REMOTE_FILE,
-    MOVE,
-    REALTIME_PUSH,
-    PUBLISH_VERSION,
-    CLEAR_ALTER_TASK,
-    CLEAR_TRANSACTION_TASK,
-    RECOVER_TABLET, // deprecated
-    STREAM_LOAD,
-    UPDATE_TABLET_META_INFO,
+    CREATE = 0,
+    DROP = 1,
+    PUSH = 2,
+    CLONE = 3,
+    STORAGE_MEDIUM_MIGRATE = 4,
+    ROLLUP = 5, // Deprecated
+    SCHEMA_CHANGE = 6,  // Deprecated
+    CANCEL_DELETE = 7,  // Deprecated
+    MAKE_SNAPSHOT = 8,
+    RELEASE_SNAPSHOT = 9,
+    CHECK_CONSISTENCY = 10,
+    UPLOAD = 11,
+    DOWNLOAD = 12,
+    CLEAR_REMOTE_FILE = 13,
+    MOVE = 14,
+    REALTIME_PUSH = 15,
+    PUBLISH_VERSION = 16,
+    CLEAR_ALTER_TASK = 17,
+    CLEAR_TRANSACTION_TASK = 18,
+    RECOVER_TABLET = 19, // deprecated
+    STREAM_LOAD = 20,
+    UPDATE_TABLET_META_INFO = 21,
     // this type of task will replace both ROLLUP and SCHEMA_CHANGE
-    ALTER,
-    INSTALL_PLUGIN,
-    UNINSTALL_PLUGIN,
-    COMPACTION,
-    STORAGE_MEDIUM_MIGRATE_V2,
-    NOTIFY_UPDATE_STORAGE_POLICY, // deprecated
-    PUSH_COOLDOWN_CONF,
-    PUSH_STORAGE_POLICY,
-    ALTER_INVERTED_INDEX,
-    GC_BINLOG
-}
+    ALTER = 22,
+    INSTALL_PLUGIN = 23,
+    UNINSTALL_PLUGIN = 24,
+    COMPACTION = 25,
+    STORAGE_MEDIUM_MIGRATE_V2 = 26,
+    NOTIFY_UPDATE_STORAGE_POLICY = 27, // deprecated
+    PUSH_COOLDOWN_CONF = 28,
+    PUSH_STORAGE_POLICY = 29,
+    ALTER_INVERTED_INDEX = 30,
+    GC_BINLOG = 31,
+    CLEAN_TRASH = 32,
+    UPDATE_VISIBLE_VERSION = 33,
+    CLEAN_UDF_CACHE = 34,
+    PUSH_INDEX_POLICY = 35,
 
-enum TStmtType {
-  QUERY,
-  DDL,  // Data definition, e.g. CREATE TABLE (includes read-only functions e.g. SHOW)
-  DML,  // Data modification e.g. INSERT
-  EXPLAIN   // EXPLAIN
+    // CLOUD
+    CALCULATE_DELETE_BITMAP = 1000,
+    MAKE_CLOUD_COMMITTED_RS_VISIBLE = 1001
 }
 
 // level of verboseness for "explain" output
 // TODO: should this go somewhere else?
 enum TExplainLevel {
-  BRIEF,
-  NORMAL,
-  VERBOSE
+  BRIEF = 0,
+  NORMAL = 1,
+  VERBOSE = 2
 }
 
 enum TRuntimeFilterMode {
@@ -255,6 +300,14 @@ enum TRuntimeFilterMode {
   GLOBAL = 3
 }
 
+// How a VARIANT column shreds its paths. It only changes what variant_max_subcolumns_count == 0
+// means: V1 materializes every dynamic path, V2 none and keeps them in the sparse column.
+// Mirrors VariantSerializeTypePB in olap_file.proto.
+enum TVariantSerializeType {
+  V1 = 0,
+  V2 = 1
+}
+
 struct TColumnType {
   1: required TPrimitiveType type
   // Only set if type == CHAR_ARRAY
@@ -262,6 +315,12 @@ struct TColumnType {
   3: optional i32 index_len
   4: optional i32 precision
   5: optional i32 scale
+  6: optional i32 variant_max_subcolumns_count = 0;
+  7: optional bool variant_enable_doc_mode = false;
+  // Only set for Iceberg GEOMETRY/GEOGRAPHY types.
+  8: optional string spatial_crs;
+  // Only set for Iceberg GEOGRAPHY type.
+  9: optional string spatial_algorithm;
 }
 
 // A TNetworkAddress is the standard host, port representation of a
@@ -279,39 +338,41 @@ struct TUniqueId {
 }
 
 enum QueryState {
-  CREATED,
-  INITIALIZED,
-  COMPILED,
-  RUNNING,
-  FINISHED,
-  EXCEPTION
+  CREATED = 0,
+  INITIALIZED = 1,
+  COMPILED = 2,
+  RUNNING = 3,
+  FINISHED = 4,
+  EXCEPTION = 5
 }
 
 enum TFunctionType {
-  SCALAR,
-  AGGREGATE,
+  SCALAR = 0,
+  AGGREGATE = 1,
 }
 
 enum TFunctionBinaryType {
   // Doris builtin. We can either run this interpreted or via codegen
   // depending on the query option.
-  BUILTIN,
+  BUILTIN = 0,
 
   // Hive UDFs, loaded from *.jar
-  HIVE,
+  HIVE = 1,
 
   // Native-interface, precompiled UDFs loaded from *.so
-  NATIVE,
+  NATIVE = 2,
 
   // Native-interface, precompiled to IR; loaded from *.ll
-  IR,
+  IR = 3,
 
   // call udfs by rpc service
-  RPC,
+  RPC = 4,
 
-  JAVA_UDF,
+  JAVA_UDF = 5,
 
-  AGG_STATE
+  AGG_STATE = 6,
+
+  PYTHON_UDF = 7
 }
 
 // Represents a fully qualified function name.
@@ -343,6 +404,11 @@ struct TAggregateFunction {
   10: optional bool is_analytic_only_fn = false
   // used for java-udaf to point user defined class
   11: optional string symbol
+}
+
+struct TDictFunction {
+  1: optional i64 dictionary_id
+  2: optional i64 version_id
 }
 
 // Represents a function in the Catalog.
@@ -378,27 +444,41 @@ struct TFunction {
   11: optional i64 id
   12: optional string checksum
   13: optional bool vectorized = false
+  14: optional bool is_udtf_function = false
+  15: optional bool is_static_load = false
+  16: optional i64 expiration_time //minutes
+  17: optional TDictFunction dict_function
+  18: optional string runtime_version
+  19: optional string function_code
+  20: optional i32 pool_size = 3
+  21: optional i64 auto_suspend = 14400 // idle timeout in seconds; -1 disables suspension
+
+  // New FE sends true for Python functions; absent fields preserve the legacy DATETIME mapping.
+  // Keep this field id reserved after removing the compatibility option.
+  2000: optional bool enable_python_udf_arrow_time_v2 = false
 }
 
 enum TJdbcOperation {
-    READ,
-    WRITE
+    READ = 0,
+    WRITE = 1
 }
 
 enum TOdbcTableType {
-    MYSQL,
-    ORACLE,
-    POSTGRESQL,
-    SQLSERVER,
-    REDIS,
-    MONGODB,
-    CLICKHOUSE,
-    SAP_HANA,
-    TRINO,
-    PRESTO,
-    OCEANBASE,
-    OCEANBASE_ORACLE,
-    NEBULA
+    MYSQL = 0,
+    ORACLE = 1,
+    POSTGRESQL = 2,
+    SQLSERVER = 3,
+    REDIS = 4,
+    MONGODB = 5,
+    CLICKHOUSE = 6,
+    SAP_HANA = 7,
+    TRINO = 8,
+    PRESTO = 9,
+    OCEANBASE = 10,
+    OCEANBASE_ORACLE = 11,
+    NEBULA = 12, // Deprecated
+    DB2 = 13,
+    GBASE = 14
 }
 
 struct TJdbcExecutorCtorParams {
@@ -424,6 +504,16 @@ struct TJdbcExecutorCtorParams {
   8: optional string driver_path
 
   9: optional TOdbcTableType table_type
+
+  10: optional i32 connection_pool_min_size
+  11: optional i32 connection_pool_max_size
+  12: optional i32 connection_pool_max_wait_time
+  13: optional i32 connection_pool_max_life_time
+  14: optional i32 connection_pool_cache_clear_time
+  15: optional bool connection_pool_keep_alive
+  16: optional i64 catalog_id
+  17: optional string jdbc_driver_checksum
+  18: optional bool is_tvf
 }
 
 struct TJavaUdfExecutorCtorParams {
@@ -473,148 +563,51 @@ struct TJavaUdfExecutorCtorParams {
   15: optional i64 output_array_string_offsets_ptr
 }
 
-// Contains all interesting statistics from a single 'memory pool' in the JVM.
-// All numeric values are measured in bytes.
-struct TJvmMemoryPool {
-  // Memory committed by the operating system to this pool (i.e. not just virtual address
-  // space)
-  1: required i64 committed
-
-  // The initial amount of memory committed to this pool
-  2: required i64 init
-
-  // The maximum amount of memory this pool will use.
-  3: required i64 max
-
-  // The amount of memory currently in use by this pool (will be <= committed).
-  4: required i64 used
-
-  // Maximum committed memory over time
-  5: required i64 peak_committed
-
-  // Should be always == init
-  6: required i64 peak_init
-
-  // Peak maximum memory over time (usually will not change)
-  7: required i64 peak_max
-
-  // Peak consumed memory over time
-  8: required i64 peak_used
-
-  // Name of this pool, defined by the JVM
-  9: required string name
-}
-
-// Response from JniUtil::GetJvmMemoryMetrics()
-struct TGetJvmMemoryMetricsResponse {
-  // One entry for every pool tracked by the Jvm, plus a synthetic aggregate pool called
-  // 'total'
-  1: required list<TJvmMemoryPool> memory_pools
-
-  // Metrics from JvmPauseMonitor, measuring how much time is spend
-  // pausing, presumably because of Garbage Collection. These
-  // names are consistent with Hadoop's metric names.
-  2: required i64 gc_num_warn_threshold_exceeded
-  3: required i64 gc_num_info_threshold_exceeded
-  4: required i64 gc_total_extra_sleep_time_millis
-
-  // Metrics for JVM Garbage Collection, from the management beans;
-  // these are cumulative across all types of GCs.
-  5: required i64 gc_count
-  6: required i64 gc_time_millis
-}
-
-// Contains information about a JVM thread
-struct TJvmThreadInfo {
-  // Summary of a JVM thread. Includes stacktraces, locked monitors
-  // and synchronizers.
-  1: required string summary
-
-  // The total CPU time for this thread in nanoseconds
-  2: required i64 cpu_time_in_ns
-
-  // The CPU time that this thread has executed in user mode in nanoseconds
-  3: required i64 user_time_in_ns
-
-  // The number of times this thread blocked to enter or reenter a monitor
-  4: required i64 blocked_count
-
-  // Approximate accumulated elapsed time (in milliseconds) that this thread has blocked
-  // to enter or reenter a monitor
-  5: required i64 blocked_time_in_ms
-
-  // True if this thread is executing native code via the Java Native Interface (JNI)
-  6: required bool is_in_native
-}
-
-// Request to get information about JVM threads
-struct TGetJvmThreadsInfoRequest {
-  // If set, return complete info about JVM threads. Otherwise, return only
-  // the total number of live JVM threads.
-  1: required bool get_complete_info
-}
-
-struct TGetJvmThreadsInfoResponse {
-  // The current number of live threads including both daemon and non-daemon threads
-  1: required i32 total_thread_count
-
-  // The current number of live daemon threads
-  2: required i32 daemon_thread_count
-
-  // The peak live thread count since the Java virtual machine started
-  3: required i32 peak_thread_count
-
-  // Information about JVM threads. It is not included when
-  // TGetJvmThreadsInfoRequest.get_complete_info is false.
-  4: optional list<TJvmThreadInfo> threads
-}
-
-struct TGetJMXJsonResponse {
-  // JMX of the JVM serialized to a json string.
-  1: required string jmx_json
-}
-
 enum TLoadJobState {
-    PENDING,
-    ETL,
-    LOADING,
-    FINISHED,
-    CANCELLED
+    PENDING = 0,
+    ETL = 1,
+    LOADING = 2,
+    FINISHED = 3,
+    CANCELLED = 4
 }
 
 enum TEtlState {
-	RUNNING,
-	FINISHED,
-	CANCELLED,
-    UNKNOWN
+	RUNNING = 0,
+	FINISHED = 1,
+	CANCELLED = 2,
+  UNKNOWN = 3
 }
 
 enum TTableType {
-    MYSQL_TABLE, // Deprecated
-    OLAP_TABLE,
-    SCHEMA_TABLE,
-    KUDU_TABLE, // Deprecated
-    BROKER_TABLE,
-    ES_TABLE,
-    ODBC_TABLE,
-    HIVE_TABLE,
-    ICEBERG_TABLE,
-    HUDI_TABLE,
-    JDBC_TABLE,
-    TEST_EXTERNAL_TABLE,
-    MAX_COMPUTE_TABLE,
+    MYSQL_TABLE = 0, // Deprecated
+    OLAP_TABLE = 1,
+    SCHEMA_TABLE = 2,
+    KUDU_TABLE = 3, // Deprecated
+    BROKER_TABLE = 4,
+    ES_TABLE = 5,
+    ODBC_TABLE = 6,
+    HIVE_TABLE = 7,
+    ICEBERG_TABLE = 8,
+    HUDI_TABLE = 9,
+    JDBC_TABLE = 10,
+    TEST_EXTERNAL_TABLE = 11,
+    MAX_COMPUTE_TABLE = 12,
+    LAKESOUL_TABLE = 13, // Deprecated: reading this format is no longer supported.
+    TRINO_CONNECTOR_TABLE = 14,
+    DICTIONARY_TABLE = 15,
+    REMOTE_DORIS_TABLE = 16
 }
 
 enum TKeysType {
-    PRIMARY_KEYS,
-    DUP_KEYS,
-    UNIQUE_KEYS,
-    AGG_KEYS
+    PRIMARY_KEYS = 0,
+    DUP_KEYS = 1,
+    UNIQUE_KEYS = 2,
+    AGG_KEYS = 3
 }
 
 enum TPriority {
-    NORMAL,
-    HIGH
+    NORMAL = 0,
+    HIGH = 1
 }
 
 struct TBackend {
@@ -632,6 +625,9 @@ struct TReplicaInfo {
     3: required TPort  http_port
     4: required TPort  brpc_port
     5: required TReplicaId replica_id
+    6: optional bool is_alive
+    7: optional i64 backend_id
+    8: optional string cloud_compute_group_id
 }
 
 struct TResourceInfo {
@@ -639,20 +635,14 @@ struct TResourceInfo {
     2: required string group
 }
 
-enum TExportState {
-    RUNNING,
-    FINISHED,
-    CANCELLED,
-    UNKNOWN
-}
-
 enum TFileType {
-    FILE_LOCAL,
-    FILE_BROKER,
-    FILE_STREAM,    // file content is streaming in the buffer
-    FILE_S3,
-    FILE_HDFS,
-    FILE_NET,       // read file by network, such as http
+    FILE_LOCAL = 0,
+    FILE_BROKER = 1,
+    FILE_STREAM = 2,    // file content is streaming in the buffer
+    FILE_S3 = 3,
+    FILE_HDFS = 4,
+    FILE_NET = 5,       // read file by network, such as http
+    FILE_HTTP = 6,
 }
 
 struct TTabletCommitInfo {
@@ -669,40 +659,67 @@ struct TErrorTabletInfo {
 }
 
 enum TLoadType {
-    MANUL_LOAD,
-    ROUTINE_LOAD,
-    MINI_LOAD
+    MANUL_LOAD = 0,
+    ROUTINE_LOAD = 1,
+    MINI_LOAD = 2
 }
 
 enum TLoadSourceType {
-    RAW,
-    KAFKA,
-    MULTI_TABLE,
+    RAW = 0,
+    KAFKA = 1,
+    MULTI_TABLE = 2,
+    KINESIS = 3,
 }
 
 enum TMergeType {
-  APPEND,
-  MERGE,
-  DELETE
+  APPEND = 0,
+  MERGE = 1,
+  DELETE = 2
+}
+
+enum TUniqueKeyUpdateMode {
+  UPSERT = 0,
+  UPDATE_FIXED_COLUMNS = 1,
+  UPDATE_FLEXIBLE_COLUMNS = 2
 }
 
 enum TSortType {
-    LEXICAL,
-    ZORDER,
+    LEXICAL = 0,
+    ZORDER = 1,
 }
 
 enum TMetadataType {
-  ICEBERG,
-  BACKENDS,
-  WORKLOAD_GROUPS,
-  FRONTENDS,
-  CATALOGS,
-  FRONTENDS_DISKS,
-  QUERIES,
+  ICEBERG = 0,
+  BACKENDS = 1,
+  FRONTENDS = 2,
+  CATALOGS = 3,
+  FRONTENDS_DISKS = 4,
+  MATERIALIZED_VIEWS = 5,
+  JOBS = 6,
+  TASKS = 7,
+  WORKLOAD_SCHED_POLICY = 8,
+  PARTITIONS = 9,
+  PARTITION_VALUES = 10,
+  HUDI = 11,
+  PAIMON = 12,
+  PARQUET = 13,
+  STREAMS = 14,
+  // Also assigned on branch-4.1 for Lance physical index entries inspection.
+  // Keep the value aligned across maintained branches. Do not renumber.
+  LANCE_INDEX_ENTRIES = 15,
+  INDEX_DISK_USAGE = 16,
+  // A metadata table function a connector plugin declares; see TConnectorTableFunctionParams.
+  CONNECTOR_TABLE_FUNCTION = 17,
 }
 
+// deprecated
 enum TIcebergQueryType {
   SNAPSHOTS
+}
+
+// deprecated
+enum THudiQueryType {
+  TIMELINE = 0
 }
 
 // represent a user identity
@@ -710,10 +727,16 @@ struct TUserIdentity {
     1: optional string username
     2: optional string host
     3: optional bool is_domain
+    // Session roles supplied by authentication / role mapping, in addition to persistent grants.
+    4: optional set<string> authenticated_roles
+}
+
+struct TColumnGroup {
+    1: required i32 sequence_column = -1
+    2: required list<i32> columns_in_group
 }
 
 const i32 TSNAPSHOT_REQ_VERSION1 = 3; // corresponding to alpha rowset
 const i32 TSNAPSHOT_REQ_VERSION2 = 4; // corresponding to beta rowset
 // the snapshot request should always set prefer snapshot version to TPREFER_SNAPSHOT_REQ_VERSION
 const i32 TPREFER_SNAPSHOT_REQ_VERSION = TSNAPSHOT_REQ_VERSION2;
-

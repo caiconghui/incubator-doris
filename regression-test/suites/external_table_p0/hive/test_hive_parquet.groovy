@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_hive_parquet", "p0,external,hive,external_docker,external_docker_hive") {
+suite("test_hive_parquet", "p0,external") {
     def q01 = {
         qt_q01 """
         select * from partition_table order by l_orderkey, l_partkey, l_suppkey;
@@ -139,11 +139,46 @@ suite("test_hive_parquet", "p0,external,hive,external_docker,external_docker_hiv
     """
     }
 
+    def q21 = {
+        qt_q21_max """
+        select max(decimal_col) from parquet_decimal90_table;
+        """
+        qt_q21_min """
+        select min(decimal_col) from parquet_decimal90_table;
+        """
+        qt_q21_sum """
+        select sum(decimal_col) from parquet_decimal90_table;
+        """
+        qt_q21_avg """
+        select avg(decimal_col) from parquet_decimal90_table;
+        """
+    }
+
+    def q22 = {
+        qt_q22_max """
+        select max(decimal_col1), max(decimal_col2), max(decimal_col3), max(decimal_col4), max(decimal_col5) from fixed_length_byte_array_decimal_table;
+        """
+        qt_q22_min """
+        select min(decimal_col1), min(decimal_col2), min(decimal_col3), min(decimal_col4), min(decimal_col5) from fixed_length_byte_array_decimal_table;
+        """
+        qt_q22_sum """
+        select sum(decimal_col1), sum(decimal_col2), sum(decimal_col3), sum(decimal_col4), sum(decimal_col5) from fixed_length_byte_array_decimal_table;
+        """
+        qt_q22_avg """
+        select avg(decimal_col1), avg(decimal_col2), avg(decimal_col3), avg(decimal_col4), avg(decimal_col5) from fixed_length_byte_array_decimal_table;
+        """
+    }
+
     String enabled = context.config.otherConfigs.get("enableHiveTest")
-    if (enabled != null && enabled.equalsIgnoreCase("true")) {
+    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
+        logger.info("diable Hive test.")
+        return;
+    }
+
+    for (String hivePrefix : ["hive3"]) {
         try {
-            String hms_port = context.config.otherConfigs.get("hms_port")
-            String catalog_name = "hive_test_parquet"
+            String hms_port = context.config.otherConfigs.get(hivePrefix + "HmsPort")
+            String catalog_name = "${hivePrefix}_test_parquet"
             String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
 
             sql """drop catalog if exists ${catalog_name}"""
@@ -151,7 +186,8 @@ suite("test_hive_parquet", "p0,external,hive,external_docker,external_docker_hiv
                 "type"="hms",
                 'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hms_port}'
             );"""
-            sql """use `${catalog_name}`.`default`"""
+            sql """switch ${catalog_name}"""
+            sql """use `default`"""
 
             sql """set enable_fallback_to_original_planner=false;"""
 
@@ -175,6 +211,8 @@ suite("test_hive_parquet", "p0,external,hive,external_docker,external_docker_hiv
             q18()
             q19()
             q20()
+            q21()
+            q22()
 
             sql """explain physical plan select l_partkey from partition_table
                 where (nation != 'cn' or city !='beijing') and (l_quantity > 28 or l_extendedprice > 30000)

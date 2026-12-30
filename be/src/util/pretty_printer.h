@@ -22,12 +22,12 @@
 
 #include <gen_cpp/RuntimeProfile_types.h>
 
-#include <boost/algorithm/string.hpp>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
+#include <type_traits>
 
-#include "util/binary_cast.hpp"
+#include "core/binary_cast.hpp"
 #include "util/cpu_info.h"
 
 /// Truncate a double to offset decimal places.
@@ -65,24 +65,26 @@ public:
         }
 
         case TUnit::UNIT: {
-            std::string unit;
-            double output = get_unit(value, &unit);
-            if (unit.empty()) {
+            std::string nest_unit;
+            double output = get_unit(value, &nest_unit);
+            if (nest_unit.empty()) {
                 ss << value;
             } else {
-                ss << std::setprecision(PRECISION) << output << unit;
+                ss << std::setprecision(PRECISION) << output << nest_unit;
             }
-            if (verbose) ss << " (" << value << ")";
+            if (verbose) {
+                ss << " (" << value << ")";
+            }
             break;
         }
 
         case TUnit::UNIT_PER_SECOND: {
-            std::string unit;
-            double output = get_unit(value, &unit);
+            std::string nest_unit;
+            double output = get_unit(value, &nest_unit);
             if (output == 0) {
                 ss << "0";
             } else {
-                ss << std::setprecision(PRECISION) << output << " " << unit << "/sec";
+                ss << std::setprecision(PRECISION) << output << " " << nest_unit << "/sec";
             }
             break;
         }
@@ -127,21 +129,23 @@ public:
         }
 
         case TUnit::BYTES: {
-            std::string unit;
-            double output = get_byte_unit(value, &unit);
+            std::string nest_unit;
+            double output = get_byte_unit(value, &nest_unit);
             if (output == 0) {
                 ss << "0";
             } else {
-                ss << std::setprecision(PRECISION) << output << " " << unit;
-                if (verbose) ss << " (" << value << ")";
+                ss << std::setprecision(PRECISION) << output << " " << nest_unit;
+                if (verbose) {
+                    ss << " (" << value << ")";
+                }
             }
             break;
         }
 
         case TUnit::BYTES_PER_SECOND: {
-            std::string unit;
-            double output = get_byte_unit(value, &unit);
-            ss << std::setprecision(PRECISION) << output << " " << unit << "/sec";
+            std::string nest_unit;
+            double output = get_byte_unit(value, &nest_unit);
+            ss << std::setprecision(PRECISION) << output << " " << nest_unit << "/sec";
             break;
         }
 
@@ -174,19 +178,20 @@ public:
     /// Utility method to print an iterable type to a stringstream like [v1, v2, v3]
     template <typename I>
     static void print_stringList(const I& iterable, TUnit::type unit, std::stringstream* out) {
-        std::vector<std::string> strings;
+        (*out) << "[";
         for (typename I::const_iterator it = iterable.begin(); it != iterable.end(); ++it) {
-            std::stringstream ss;
-            ss << PrettyPrinter::print(*it, unit);
-            strings.push_back(ss.str());
+            if (it != iterable.begin()) {
+                (*out) << ", ";
+            }
+            (*out) << PrettyPrinter::print(*it, unit);
         }
-
-        (*out) << "[" << boost::algorithm::join(strings, ", ") << "]";
+        (*out) << "]";
     }
 
     /// Convenience method
     static std::string print_bytes(int64_t value) {
-        return PrettyPrinter::print(value, TUnit::BYTES);
+        return value >= 0 ? PrettyPrinter::print(value, TUnit::BYTES)
+                          : "-" + PrettyPrinter::print(std::abs(value), TUnit::BYTES);
     }
 
 private:
@@ -243,14 +248,13 @@ private:
 
     /// Utility to perform integer modulo if T is integral, otherwise to use fmod().
     template <typename T>
-    static typename boost::enable_if_c<boost::is_integral<T>::value, int64_t>::type mod(
-            const T& value, const int modulus) {
+    static std::enable_if_t<std::is_integral<T>::value, int64_t> mod(const T& value,
+                                                                     const int modulus) {
         return value % modulus;
     }
 
     template <typename T>
-    static typename boost::enable_if_c<!boost::is_integral<T>::value, double>::type mod(
-            const T& value, int modulus) {
+    static std::enable_if_t<!std::is_integral<T>::value, double> mod(const T& value, int modulus) {
         return fmod(value, 1. * modulus);
     }
 

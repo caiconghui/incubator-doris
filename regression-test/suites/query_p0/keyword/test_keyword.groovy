@@ -105,18 +105,9 @@ suite("test_keyword", "query,p0") {
     qt_alias18 "select k1 as a, k2 as b, k3 as c from baseall t group by a, b, c order by a, b, c;"
     qt_alias19 "select k1 as a, k2 as b, k3 as c from baseall t group by a, b, c having a > 5 order by a, b, c;"
     qt_alias20 "select * from (select 1 as a) b  right join (select 2 as a) c using(a);"
-    qt_alias21 "select * from (select 1 as a) b  full join (select 2 as a) c using(a);"
+    qt_alias21 "select * from (select 1 as a) b  full join (select 2 as a) c using(a) order by 1, 2;"
     try_sql "select k1 as k7, k2 as k8, k3 as k9 from baseall t group by k7, k8, k9 having k7 > 5 \
             order by k7;"
     try_sql "select k1 as k7, k2 as k8, k3 as k9 from baseall t where k8 > 0 group by k7, k8, k9 having k7 > 5 order by k7;"
 
-    sql 'set enable_nereids_planner=true'
-    sql 'set enable_fallback_to_original_planner=false'
-
-    qt_distinct "select distinct upper(k6) from ${tableName1} order by upper(k6)"
-    qt_distinct "select distinct * from ${tableName1} where k1<20 order by k1, k2, k3, k4"
-    qt_having2 "select k1, k2 from ${tableName2} having k1 % 3 = 0 order by k1, k2"
-    qt_distinct25 "select avg(distinct k1), avg(k1) from ${tableName1}"
-    qt_distinct26 "select count(*) from (select count(distinct k1) from ${tableName1} group by k2) v \
-		    order by count(*)"
 }

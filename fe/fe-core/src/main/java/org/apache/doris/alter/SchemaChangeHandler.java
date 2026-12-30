@@ -17,30 +17,22 @@
 
 package org.apache.doris.alter;
 
-import org.apache.doris.analysis.AddColumnClause;
-import org.apache.doris.analysis.AddColumnsClause;
-import org.apache.doris.analysis.AlterClause;
-import org.apache.doris.analysis.BuildIndexClause;
-import org.apache.doris.analysis.CancelAlterTableStmt;
-import org.apache.doris.analysis.CancelStmt;
-import org.apache.doris.analysis.ColumnPosition;
-import org.apache.doris.analysis.CreateIndexClause;
-import org.apache.doris.analysis.DropColumnClause;
-import org.apache.doris.analysis.DropIndexClause;
-import org.apache.doris.analysis.IndexDef;
-import org.apache.doris.analysis.IndexDef.IndexType;
-import org.apache.doris.analysis.ModifyColumnClause;
-import org.apache.doris.analysis.ModifyTablePropertiesClause;
-import org.apache.doris.analysis.ReorderColumnsClause;
-import org.apache.doris.analysis.ShowAlterStmt.AlterType;
+import org.apache.doris.analysis.AnnIndexPropertiesChecker;
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnToThrift;
+import org.apache.doris.catalog.ColumnType;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
+import org.apache.doris.catalog.GeneratedColumnInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
@@ -57,12 +49,19 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.Replica.ReplicaContext;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletBinlogConfig;
+import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.catalog.info.ColumnPosition;
+import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -72,14 +71,34 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.BufferSizeUtil;
 import org.apache.doris.common.util.DbUtil;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
-import org.apache.doris.common.util.IdGeneratorUtil;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
+import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
+import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.CancelBuildIndexCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
+import org.apache.doris.nereids.trees.plans.commands.info.BuildIndexOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateIndexOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropIndexOp;
+import org.apache.doris.nereids.trees.plans.commands.info.IndexDefinition;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.AlterLightSchemaChangeInfo;
 import org.apache.doris.persist.RemoveAlterJobV2OperationLog;
 import org.apache.doris.persist.TableAddOrDropColumnsInfo;
@@ -92,6 +111,8 @@ import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.ClearAlterTask;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
+import org.apache.doris.thrift.TColumn;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTaskType;
@@ -104,11 +125,15 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -128,7 +153,7 @@ public class SchemaChangeHandler extends AlterHandler {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeHandler.class);
 
     // all shadow indexes should have this prefix in name
-    public static final String SHADOW_NAME_PREFIX = "__doris_shadow_";
+    public static final String SHADOW_NAME_PREFIX = Column.SHADOW_NAME_PREFIX;
 
     public static final int MAX_ACTIVE_SCHEMA_CHANGE_JOB_V2_SIZE = 10;
 
@@ -155,20 +180,20 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     /**
-     * @param alterClause
+     * @param addColumnOp
      * @param olapTable
      * @param indexSchemaMap
      * @param colUniqueIdSupplierMap for multi add columns clause, we need stash middle state of maxColUniqueId
      * @return true: can light schema change, false: cannot light schema change
      * @throws DdlException
      */
-    private boolean processAddColumn(AddColumnClause alterClause, OlapTable olapTable,
+    private boolean processAddColumn(AddColumnOp addColumnOp, OlapTable olapTable,
                                      Map<Long, LinkedList<Column>> indexSchemaMap,
                                      Map<Long, IntSupplier> colUniqueIdSupplierMap)
             throws DdlException {
-        Column column = alterClause.getColumn();
-        ColumnPosition columnPos = alterClause.getColPos();
-        String targetIndexName = alterClause.getRollupName();
+        Column column = addColumnOp.getColumn();
+        ColumnPosition columnPos = addColumnOp.getColPos();
+        String targetIndexName = addColumnOp.getRollupName();
         checkIndexExists(olapTable, targetIndexName);
 
         String baseIndexName = olapTable.getName();
@@ -182,24 +207,44 @@ public class SchemaChangeHandler extends AlterHandler {
 
         Set<String> newColNameSet = Sets.newHashSet(column.getName());
 
-        return addColumnInternal(olapTable, column, columnPos, targetIndexId, baseIndexId, indexSchemaMap,
-                newColNameSet, false, colUniqueIdSupplierMap);
+        boolean lightSchemaChange = addColumnInternal(olapTable, column, columnPos, targetIndexId, baseIndexId,
+                indexSchemaMap, newColNameSet, false, colUniqueIdSupplierMap);
+
+        // add column to changelog schema
+        long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
+        if (changelogIndexId > 0) {
+            if (!lightSchemaChange) {
+                throw new DdlException("table with changelog only support light schema change," + "add column: "
+                        + column);
+            }
+            Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+
+            LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+            boolean needHistoricalValue = olapTable.getChangelogConfig().getNeedHistoricalValue();
+            if (needHistoricalValue && !column.isKey()) {
+                newColNameSet.add(Column.generateBeforeColName(column.getName()));
+            }
+            addColumnToChangelog(changelogSchema, column, columnPos, newColNameSet, needHistoricalValue,
+                    colUniqueIdSupplierMap.get(changelogIndexId));
+        }
+
+        return lightSchemaChange;
     }
 
-    private void processAddColumn(AddColumnClause alterClause, Table externalTable, List<Column> newSchema)
+    private void processAddColumn(AddColumnOp addColumnOp, Table externalTable, List<Column> newSchema)
             throws DdlException {
-        Column column = alterClause.getColumn();
-        ColumnPosition columnPos = alterClause.getColPos();
+        Column column = addColumnOp.getColumn();
+        ColumnPosition columnPos = addColumnOp.getColPos();
         Set<String> newColNameSet = Sets.newHashSet(column.getName());
 
         addColumnInternal(column, columnPos, newSchema, newColNameSet);
     }
 
-    private void processAddColumns(AddColumnsClause alterClause, Table externalTable, List<Column> newSchema)
+    private void processAddColumns(AddColumnsOp addColumnsOp, Table externalTable, List<Column> newSchema)
             throws DdlException {
-        List<Column> columns = alterClause.getColumns();
+        List<Column> columns = addColumnsOp.getColumns();
         Set<String> newColNameSet = Sets.newHashSet();
-        for (Column column : alterClause.getColumns()) {
+        for (Column column : addColumnsOp.getColumns()) {
             newColNameSet.add(column.getName());
         }
 
@@ -209,7 +254,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     /**
-     * @param alterClause
+     * @param addColumnsOp
      * @param olapTable
      * @param indexSchemaMap
      * @param ignoreSameColumn
@@ -217,16 +262,26 @@ public class SchemaChangeHandler extends AlterHandler {
      * @return true: can light schema change, false: cannot light schema change
      * @throws DdlException
      */
-    public boolean processAddColumns(AddColumnsClause alterClause, OlapTable olapTable,
+    public boolean processAddColumns(AddColumnsOp addColumnsOp, OlapTable olapTable,
                                      Map<Long, LinkedList<Column>> indexSchemaMap, boolean ignoreSameColumn,
                                      Map<Long, IntSupplier> colUniqueIdSupplierMap) throws DdlException {
-        List<Column> columns = alterClause.getColumns();
-        String targetIndexName = alterClause.getRollupName();
+        List<Column> columns = addColumnsOp.getColumns();
+        String targetIndexName = addColumnsOp.getRollupName();
         checkIndexExists(olapTable, targetIndexName);
 
         Set<String> newColNameSet = Sets.newHashSet();
         for (Column column : columns) {
             newColNameSet.add(column.getName());
+        }
+
+        long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
+        boolean needHistoricalValue = changelogIndexId > 0 && olapTable.getChangelogConfig().getNeedHistoricalValue();
+        if (needHistoricalValue) {
+            for (Column column : columns) {
+                if (!column.isKey()) {
+                    newColNameSet.add(Column.generateBeforeColName(column.getName()));
+                }
+            }
         }
 
         String baseIndexName = olapTable.getName();
@@ -245,13 +300,265 @@ public class SchemaChangeHandler extends AlterHandler {
             if (!result) {
                 lightSchemaChange = false;
             }
+
+            // add column to changelog schema
+            if (changelogIndexId > 0) {
+                if (!lightSchemaChange) {
+                    throw new DdlException("table with changelog only support light schema change," + "add column: "
+                            + column);
+                }
+                Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+
+                LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+                addColumnToChangelog(changelogSchema, column, null, newColNameSet, needHistoricalValue,
+                        colUniqueIdSupplierMap.get(changelogIndexId));
+            }
         }
         return lightSchemaChange;
     }
 
-    private void processDropColumn(DropColumnClause alterClause, Table externalTable, List<Column> newSchema)
+    private void addColumnToChangelog(List<Column> changelogSchema, Column newColumn, ColumnPosition columnPos,
+                                    Set<String> newColNameSet, boolean needHistoricalValue,
+                                    IntSupplier columnUniqueIdSupplier) throws DdlException {
+        if (!newColumn.isVisible() && !newColumn.isKey()) {
+            // Changelog writes visible columns plus hidden key columns. Skip hidden non-key
+            // system columns such as sequence/delete/version/skip-bitmap columns.
+            return;
+        }
+
+        if (newColumn.isAutoInc()) {
+            throw new DdlException("can't add AutoInc column on table with changelog, column: "
+                    + newColumn.getDataType());
+        }
+        if (newColumn.getType().isVariantType() && newColumn.getVariantEnableNestedGroup()) {
+            throw new DdlException("can't add variant column with nested group on table with changelog, column: "
+                    + newColumn.getName());
+        }
+
+        if (newColumn.isKey()) {
+            // key (don't support now)
+            Column keyChangelogColumn = Column.generateChangelogKeyColumn(newColumn);
+            ColumnPosition keyChangelogColumnPos =
+                    convertToChangelogPosition(changelogSchema, columnPos, true, false);
+            checkAndAddColumn(changelogSchema, keyChangelogColumn, keyChangelogColumnPos, newColNameSet, false,
+                    columnUniqueIdSupplier.getAsInt());
+        } else {
+            // after value
+            Column afterChangelogColumn = Column.generateAfterValueColumn(newColumn);
+            ColumnPosition afterChangelogColumnPos =
+                    convertToChangelogPosition(changelogSchema, columnPos, false, false);
+            checkAndAddColumn(changelogSchema, afterChangelogColumn, afterChangelogColumnPos, newColNameSet, false,
+                    columnUniqueIdSupplier.getAsInt());
+
+            // before value: only exist when table needs historical value.
+            if (needHistoricalValue) {
+                Column beforeChangelogColumn = Column.generateBeforeValueColumn(newColumn);
+                ColumnPosition beforeChangelogColumnPos =
+                        convertToChangelogPosition(changelogSchema, columnPos, false, true);
+                checkAndAddColumn(changelogSchema, beforeChangelogColumn, beforeChangelogColumnPos, newColNameSet,
+                        false, columnUniqueIdSupplier.getAsInt());
+            }
+        }
+    }
+
+    private ColumnPosition convertToChangelogPosition(List<Column> changelogSchema, ColumnPosition columnPosition,
+                                                      boolean isKey, boolean before) {
+        String lastKeyCol = "";
+        String lastValueCol = "";
+        String lastBeforeValueCol = "";
+        for (Column column : changelogSchema) {
+            String columnName = column.getName();
+            if (column.isKey()) {
+                lastKeyCol = columnName;
+            } else {
+                if (Column.isChangelogBeforeColumn(columnName)) {
+                    lastBeforeValueCol = columnName;
+                } else if (columnName.equals(Column.CHANGELOG_TSO_COL) || columnName.equals(Column.CHANGELOG_LSN_COL)
+                        || columnName.equals(Column.CHANGELOG_OP_COL)) {
+                    continue;
+                } else {
+                    lastValueCol = columnName;
+                }
+            }
+        }
+        if (Strings.isNullOrEmpty(lastValueCol)) {
+            lastValueCol = lastKeyCol;
+        }
+        if (Strings.isNullOrEmpty(lastBeforeValueCol)) {
+            lastBeforeValueCol = lastValueCol;
+        }
+        if (columnPosition == null) {
+            // add to last
+            if (isKey) {
+                return new ColumnPosition(lastKeyCol);
+            } else if (!before) {
+                return new ColumnPosition(lastValueCol);
+            } else {
+                return new ColumnPosition(lastBeforeValueCol);
+            }
+        }
+        if (columnPosition == ColumnPosition.FIRST) {
+            return ColumnPosition.FIRST;
+        }
+        String lastCol = columnPosition.getLastCol();
+        if (lastCol.equals(lastKeyCol)) {
+            return new ColumnPosition(before ? lastValueCol : lastKeyCol);
+        }
+        return new ColumnPosition(before ? Column.generateBeforeColName(lastCol) : lastCol);
+    }
+
+    private void processAddSequenceMapping(Map<String, List<String>> sequenceMapping, OlapTable olapTable,
+            Map<String, String> properties, List<Column> columns) throws DdlException {
+        // not sequence mapping table
+        if (olapTable.getKeysType() != KeysType.UNIQUE_KEYS) {
+            return;
+        }
+        if (sequenceMapping.isEmpty()) {
+            // currently not supported because we do not know which column should be the sequence column
+            // If use an existed column as the sequence column, the query result may different from before
+            // May be support in the future
+            if (PropertyAnalyzer.hasSeqMapping(properties)) {
+                throw new DdlException("can not create sequence mapping after table created without sequence mapping");
+            }
+            return;
+        }
+        checkSeqMapConditionMet(olapTable, properties, columns);
+        for (Map.Entry<String, String> prop : properties.entrySet()) {
+            if (prop.getKey().startsWith(PropertyAnalyzer.PROPERTIES_SEQUENCE_MAPPING)) {
+                // sequence_mapping.s1 = c1,c2,c3
+                String sequenceColumn = prop.getKey().split("\\.")[1];
+                String[] cols = prop.getValue().replace(" ", "").split(",");
+                Set<String> columnGroup;
+                if (sequenceMapping.containsKey(sequenceColumn)) {
+                    columnGroup = Sets.newHashSet(sequenceMapping.get(sequenceColumn));
+                } else {
+                    columnGroup = Sets.newHashSet();
+                }
+                columnGroup.addAll(Arrays.stream(cols).filter(StringUtils::isNoneBlank)
+                        .map(String::toLowerCase).collect(Collectors.toSet()));
+                sequenceMapping.put(sequenceColumn, Lists.newArrayList(columnGroup));
+            }
+        }
+    }
+
+
+    private void checkSeqMapConditionMet(OlapTable olapTable, Map<String, String> props, List<Column> columns)
             throws DdlException {
-        String dropColName = alterClause.getColName();
+        if (props == null || props.isEmpty()) {
+            throw new DdlException("Sequence mapping table needs mapping info in properties when add column.");
+        }
+
+        Map<String/* sequence column */, Set<String>/* columns */> sequenceColumn2Columns = new HashMap<>();
+        String propertyNamePrefix = PropertyAnalyzer.PROPERTIES_SEQUENCE_MAPPING + ".";
+        for (Map.Entry<String, String> prop : props.entrySet()) {
+            String propertyName = prop.getKey();
+            if (!propertyName.startsWith(propertyNamePrefix)) {
+                continue;
+            }
+
+            String[] columnGroupSequence = propertyName.split("\\.");
+            if (columnGroupSequence.length != 2) {
+                throw new DdlException("The sequence column of column group "
+                        + "should be specified when add column");
+            }
+            String sequenceColumn = columnGroupSequence[1];
+            String[] columnsInGroup = prop.getValue().replace(" ", "").split(",");
+
+            Set<String> columnSet = Arrays.stream(columnsInGroup)
+                    .filter(StringUtils::isNoneBlank).collect(Collectors.toSet());
+            sequenceColumn2Columns.put(sequenceColumn, columnSet);
+        }
+
+        int total = sequenceColumn2Columns.values().stream().mapToInt(Set::size).sum();
+        int dedup = sequenceColumn2Columns.values().stream().flatMap(Collection::stream)
+                .collect(Collectors.toSet()).size();
+        if (total != dedup) {
+            throw new DdlException("columns must belong to exact one column group");
+        }
+
+        Set<String> newColNames = columns.stream().map(Column::getName)
+                .map(String::toLowerCase).collect(Collectors.toSet());
+        Set<String> baseSchemaColumns = olapTable.getBaseSchema(true).stream()
+                .map(Column::getName)
+                .collect(Collectors.toSet());
+        Set<String> keyColumns = olapTable.getBaseSchema(true).stream()
+                .filter(Column::isKey)
+                .map(Column::getName)
+                .collect(Collectors.toSet());
+        columns.stream().filter(Column::isKey).map(Column::getName).map(String::toLowerCase).forEach(keyColumns::add);
+
+        for (String seqColumn : sequenceColumn2Columns.keySet()) {
+            if (!newColNames.contains(seqColumn)) {
+                if (!baseSchemaColumns.contains(seqColumn)) {
+                    throw new DdlException("sequence column [" + seqColumn + "] in column_group does not belong to "
+                            + "current schema and new added columns");
+                }
+                if (!olapTable.isSeqMappingKeyColumn(seqColumn)) {
+                    throw new DdlException("column [" + seqColumn + "] exists but belong to other column group");
+                }
+            }
+            if (keyColumns.contains(seqColumn)) {
+                throw new DdlException("sequence column [" + seqColumn + "] in column_group can't be key column");
+            }
+        }
+
+        for (Map.Entry<String, Set<String>> seqColumn : sequenceColumn2Columns.entrySet()) {
+            for (String valueColumn : seqColumn.getValue()) {
+                if (!newColNames.contains(valueColumn)) {
+                    if (!baseSchemaColumns.contains(valueColumn)) {
+                        throw new DdlException("value column [" + valueColumn + "] in column_group ["
+                                + seqColumn.getKey() + "] does not belong to current schema and new added columns");
+                    }
+                    if (!olapTable.isSeqMappingValueColumn(valueColumn)) {
+                        throw new DdlException("value column [" + valueColumn + "] in column_group ["
+                                + seqColumn.getKey() + "] exists but it's the sequence column of other column group");
+                    }
+                    if (!olapTable.getSeqMappingKey(valueColumn).toLowerCase().equals(seqColumn.getKey())) {
+                        throw new DdlException("value column [" + valueColumn + "] belongs to other column group,"
+                                + " can't change to the sequence group [" + seqColumn.getKey() + "]");
+                    }
+                }
+                if (keyColumns.contains(valueColumn)) {
+                    throw new DdlException("value column [" + valueColumn + "] in column_group [" + seqColumn.getKey()
+                            + "] can't be key column");
+                }
+            }
+        }
+
+        for (Column newCol : columns) {
+            if (!sequenceColumn2Columns.containsKey(newCol.getName()) && sequenceColumn2Columns.values()
+                    .stream().noneMatch(v -> v.contains(newCol.getName()))) {
+                throw new DdlException("new column must be a sequence column or belong to a column group: "
+                        + newCol.getName());
+            }
+        }
+
+        for (Map.Entry<String, Set<String>> seqColumn : sequenceColumn2Columns.entrySet()) {
+            for (Column seqCol : columns) {
+                if (seqColumn.getKey().equalsIgnoreCase(seqCol.getName())) {
+                    if (!PropertyAnalyzer.validateSeqType(seqCol.getType())) {
+                        throw new DdlException("unsupported data type in sequence column");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    private void processDropColumn(DropColumnOp dropColumnOp, Table externalTable, List<Column> newSchema)
+            throws DdlException {
+        String dropColName = dropColumnOp.getColName();
+
+        String constraintName = Env.getCurrentEnv().getConstraintManager()
+                .findConstraintWithColumn(TableNameInfoUtils.fromCatalogDb(
+                        externalTable.getDatabase().getCatalog(),
+                        externalTable.getDatabase(), externalTable), dropColName);
+        if (constraintName != null) {
+            throw new DdlException(String.format(
+                    "Cannot drop column '%s' because it is used by constraint '%s'. "
+                            + "Drop the constraint first.",
+                    dropColName, constraintName));
+        }
 
         // find column in base index and remove it
         boolean found = false;
@@ -264,8 +571,8 @@ public class SchemaChangeHandler extends AlterHandler {
                     found = true;
                 } else {
                     throw new DdlException(
-                            "Do not allow remove last column of table: " + externalTable.getName() + " column: "
-                                    + dropColName);
+                        "Do not allow remove last column of table: " + externalTable.getName() + " column: "
+                            + dropColName);
                 }
                 break;
             }
@@ -277,19 +584,31 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     /**
-     * @param alterClause
+     * @param dropColumnOp
      * @param olapTable
      * @param indexSchemaMap
      * @param indexes
      * @return true: can light schema change, false: cannot
      * @throws DdlException
      */
-    private boolean processDropColumn(DropColumnClause alterClause, OlapTable olapTable,
+    private boolean processDropColumn(DropColumnOp dropColumnOp, OlapTable olapTable,
                                       Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes)
             throws DdlException {
 
-        String dropColName = alterClause.getColName();
-        String targetIndexName = alterClause.getRollupName();
+        String dropColName = dropColumnOp.getColName();
+
+        String constraintName = Env.getCurrentEnv().getConstraintManager()
+                .findConstraintWithColumn(TableNameInfoUtils.fromCatalogDb(
+                        olapTable.getDatabase().getCatalog(),
+                        olapTable.getDatabase(), olapTable), dropColName);
+        if (constraintName != null) {
+            throw new DdlException(String.format(
+                    "Cannot drop column '%s' because it is used by constraint '%s'. "
+                            + "Drop the constraint first.",
+                    dropColName, constraintName));
+        }
+
+        String targetIndexName = dropColumnOp.getRollupName();
         checkIndexExists(olapTable, targetIndexName);
 
         String baseIndexName = olapTable.getName();
@@ -304,30 +623,25 @@ public class SchemaChangeHandler extends AlterHandler {
         boolean lightSchemaChange = olapTable.getEnableLightSchemaChange();
         /*
          * UNIQUE:
-         *      Can not drop any key column.
+         *      Can not drop any key column, cluster key column
          * AGGREGATION:
          *      Can not drp any key column is has value with REPLACE method
          */
         if (KeysType.UNIQUE_KEYS == olapTable.getKeysType()) {
             List<Column> baseSchema = indexSchemaMap.get(baseIndexId);
-            boolean isKey = false;
             for (Column column : baseSchema) {
-                if (column.isKey() && column.getName().equalsIgnoreCase(dropColName)) {
-                    lightSchemaChange = false;
-                    isKey = true;
-                    break;
+                if (column.getName().equalsIgnoreCase(dropColName)) {
+                    if (column.isKey()) {
+                        throw new DdlException("Can not drop key column in Unique data model table");
+                    } else if (column.isClusterKey()) {
+                        throw new DdlException("Can not drop cluster key column in Unique data model table");
+                    }
                 }
             }
-
-            if (isKey) {
-                throw new DdlException("Can not drop key column in Unique data model table");
-            }
-
             if (olapTable.hasSequenceCol() && dropColName.equalsIgnoreCase(olapTable.getSequenceMapCol())) {
                 throw new DdlException("Can not drop sequence mapping column[" + dropColName
-                        + "] in Unique data model table[" + olapTable.getName() + "]");
+                    + "] in Unique data model table[" + olapTable.getName() + "]");
             }
-
         } else if (KeysType.AGG_KEYS == olapTable.getKeysType()) {
             if (null == targetIndexName) {
                 // drop column in base table
@@ -345,7 +659,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 if (isKey && hasReplaceColumn) {
                     throw new DdlException(
-                            "Can not drop key column when table has value column with REPLACE aggregation method");
+                        "Can not drop key column when table has value column with REPLACE aggregation method");
                 }
             } else {
                 // drop column in rollup and base index
@@ -364,7 +678,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 if (isKey && hasReplaceColumn) {
                     throw new DdlException(
-                            "Can not drop key column when rollup has value column with REPLACE aggregation method");
+                        "Can not drop key column when rollup has value column with REPLACE aggregation method");
                 }
             }
         } else if (KeysType.DUP_KEYS == olapTable.getKeysType()) {
@@ -373,6 +687,22 @@ public class SchemaChangeHandler extends AlterHandler {
                 if (column.isKey() && column.getName().equalsIgnoreCase(dropColName)) {
                     lightSchemaChange = false;
                     break;
+                }
+            }
+        }
+
+        // generated column check
+        Map<String, Column> nameToColumn = new HashMap<>();
+        for (Column c : indexSchemaMap.get(baseIndexId)) {
+            nameToColumn.put(c.getName(), c);
+        }
+        if (null == targetIndexName) {
+            if (nameToColumn.containsKey(dropColName)) {
+                Column column = nameToColumn.get(dropColName);
+                if (CollectionUtils.isNotEmpty(column.getGeneratedColumnsThatReferToThis())) {
+                    throw new DdlException(
+                            "Column '" + dropColName + "' has a generated column dependency on :"
+                                    + column.getGeneratedColumnsThatReferToThis());
                 }
             }
         }
@@ -403,11 +733,28 @@ public class SchemaChangeHandler extends AlterHandler {
                 if (column.getName().equalsIgnoreCase(dropColName)) {
                     baseIter.remove();
                     found = true;
+                    // find generated column referred column
+                    removeColumnWhenDropGeneratedColumn(column, nameToColumn);
                     break;
                 }
             }
             if (!found) {
                 throw new DdlException("Column does not exists: " + dropColName);
+            }
+
+            // drop bloom filter column
+            Set<String> bfCols = olapTable.getCopiedBfColumns();
+            if (bfCols != null) {
+                Set<String> newBfCols = null;
+                for (String bfCol : bfCols) {
+                    if (!bfCol.equalsIgnoreCase(dropColName)) {
+                        if (newBfCols == null) {
+                            newBfCols = Sets.newHashSet();
+                        }
+                        newBfCols.add(bfCol);
+                    }
+                }
+                olapTable.setBloomFilterInfo(newBfCols, olapTable.getBfFpp());
             }
 
             for (int i = 1; i < indexIds.size(); i++) {
@@ -428,7 +775,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
                     if (containedByMV) {
                         throw new DdlException("Can not drop column contained by mv, mv="
-                                + olapTable.getIndexNameById(indexIds.get(i)));
+                            + olapTable.getIndexNameById(indexIds.get(i)));
                     }
                 }
             }
@@ -453,14 +800,72 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("Column does not exists: " + dropColName);
             }
         }
+
+        // drop column to changelog schema
+        long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
+        if (changelogIndexId > 0) {
+            if (!lightSchemaChange) {
+                throw new DdlException("table with changelog only support light schema change,"
+                        + "drop column: " + dropColName);
+            }
+            Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+
+            LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+            dropColumnFromChangelog(changelogSchema, dropColumnOp);
+        }
         return lightSchemaChange;
     }
 
-    // User can modify column type and column position
-    private void processModifyColumn(ModifyColumnClause alterClause, Table externalTable, List<Column> newSchema)
+    private void dropColumnFromChangelog(List<Column> changelogSchema, DropColumnOp dropColumnOp) throws DdlException {
+        String dropColName = dropColumnOp.getColName();
+        Iterator<Column> changelogIter = changelogSchema.iterator();
+        boolean foundKey = false;
+        boolean foundAfter = false;
+        boolean foundBefore = false;
+        while (changelogIter.hasNext()) {
+            Column column = changelogIter.next();
+            if (column.getName().equalsIgnoreCase(dropColName)) {
+                changelogIter.remove();
+                if (column.isKey()) {
+                    foundKey = true;
+                    // key column only exists once
+                    continue;
+                } else {
+                    // value(after) column
+                    foundAfter = true;
+                }
+            }
+            if (column.getName().equalsIgnoreCase(Column.generateBeforeColName(dropColName))) {
+                changelogIter.remove();
+                foundBefore = true;
+                continue;
+            }
+        }
+        if (!foundKey && !foundAfter && !foundBefore) {
+            throw new DdlException("Column does not exists in changelog: " + dropColName);
+        }
+    }
+
+    private void processDropSequenceMapping(Map<String, List<String>> sequenceMapping, String colName)
             throws DdlException {
-        Column modColumn = alterClause.getColumn();
-        ColumnPosition columnPos = alterClause.getColPos();
+        colName = colName.toLowerCase();
+        if (sequenceMapping.containsKey(colName) && !sequenceMapping.get(colName).isEmpty()) {
+            throw new DdlException("Can not drop sequence column that has column group");
+        }
+        if (sequenceMapping.containsKey(colName)) {
+            sequenceMapping.remove(colName);
+            return;
+        }
+        for (List<String> colGroup : sequenceMapping.values()) {
+            colGroup.remove(colName);
+        }
+    }
+
+    // User can modify column type and column position
+    private void processModifyColumn(ModifyColumnOp modifyColumnOp, Table externalTable, List<Column> newSchema)
+            throws DdlException {
+        Column modColumn = modifyColumnOp.getColumn();
+        ColumnPosition columnPos = modifyColumnOp.getColPos();
 
         // find modified column
         String newColName = modColumn.getName();
@@ -476,7 +881,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 found = true;
             }
             if (hasColPos) {
-                if (col.getName().equalsIgnoreCase(columnPos.getLastCol())) {
+                if (col.getNonShadowName().equalsIgnoreCase(columnPos.getLastCol())) {
                     lastColIndex = i;
                 }
             } else {
@@ -524,10 +929,24 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     // User can modify column type and column position
-    private boolean processModifyColumn(ModifyColumnClause alterClause, OlapTable olapTable,
+    private boolean processModifyColumn(ModifyColumnOp modifyColumnOp, OlapTable olapTable,
                                         Map<Long, LinkedList<Column>> indexSchemaMap) throws DdlException {
-        Column modColumn = alterClause.getColumn();
+        Column modColumn = modifyColumnOp.getColumn();
         boolean lightSchemaChange = false;
+
+        // Defensive guard: no type conversions to VARIANT are allowed today, but legacy metadata
+        // may still contain VARIANT columns with light_schema_change disabled.
+        if (modColumn.getType().isVariantType() && !olapTable.getEnableLightSchemaChange()) {
+            throw new DdlException("Variant type rely on light schema change, "
+                    + "please use light_schema_change = true.");
+        }
+
+        long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
+        if (changelogIndexId > 0) {
+            throw new DdlException("table with changelog don't support modify column,"
+                    + "modify column: " + modColumn);
+        }
+
         if (KeysType.AGG_KEYS == olapTable.getKeysType()) {
             if (modColumn.isKey() && null != modColumn.getAggregationType()) {
                 throw new DdlException("Can not assign aggregation method on key column: " + modColumn.getName());
@@ -535,29 +954,29 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("Aggregate method must be specified for value column: " + modColumn.getName());
             }
         } else if (KeysType.UNIQUE_KEYS == olapTable.getKeysType()) {
-            if (null != modColumn.getAggregationType()) {
+            if (null != modColumn.getAggregationType() && modColumn.isKey()) {
                 throw new DdlException("Can not assign aggregation method" + " on column in Unique data model table: "
-                        + modColumn.getName());
+                    + modColumn.getName());
             }
             if (!modColumn.isKey()) {
                 if (olapTable.getEnableUniqueKeyMergeOnWrite()) {
-                    modColumn.setAggregationType(AggregateType.NONE, false);
+                    modColumn.setAggregationType(AggregateType.NONE, true);
                 } else {
                     modColumn.setAggregationType(AggregateType.REPLACE, true);
                 }
             }
         } else {
-            if (null != modColumn.getAggregationType()) {
+            if (null != modColumn.getAggregationType() && modColumn.isKey()) {
                 throw new DdlException(
-                        "Can not assign aggregation method" + " on column in Duplicate data model table: "
-                                + modColumn.getName());
+                    "Can not assign aggregation method" + " on column in Duplicate data model table: "
+                        + modColumn.getName());
             }
             if (!modColumn.isKey()) {
                 modColumn.setAggregationType(AggregateType.NONE, true);
             }
         }
-        ColumnPosition columnPos = alterClause.getColPos();
-        String targetIndexName = alterClause.getRollupName();
+        ColumnPosition columnPos = modifyColumnOp.getColPos();
+        String targetIndexName = modifyColumnOp.getRollupName();
         checkIndexExists(olapTable, targetIndexName);
 
         String baseIndexName = olapTable.getName();
@@ -587,18 +1006,33 @@ public class SchemaChangeHandler extends AlterHandler {
             if (col.getName().equalsIgnoreCase(newColName)) {
                 modColIndex = i;
                 found = true;
+                // Keep idempotent with ModifyColumnOp.validate(): preserve immutable internal VARIANT layout flags.
+                modColumn.inheritImmutableVariantProperties(col);
                 if (!col.equals(modColumn)) {
                     typeChanged = true;
                     // TODO:the case where columnPos is not empty has not been considered
                     if (columnPos == null && col.getDataType() == PrimitiveType.VARCHAR
                             && modColumn.getDataType() == PrimitiveType.VARCHAR) {
-                        col.checkSchemaChangeAllowed(modColumn);
+                        ColumnType.checkForTypeLengthChange(col.getType(), modColumn.getType());
                         lightSchemaChange = olapTable.getEnableLightSchemaChange();
+                    }
+                    if (columnPos == null && col.getDataType().isComplexType()
+                            && modColumn.getDataType().isComplexType()) {
+                        ColumnType.checkSupportSchemaChangeForComplexType(col.getType(), modColumn.getType(), true);
+                        lightSchemaChange = olapTable.getEnableLightSchemaChange();
+                    }
+                    // variant property-only change (e.g. variant_doc_materialization_min_rows)
+                    if (columnPos == null && col.getDataType() == PrimitiveType.VARIANT
+                            && modColumn.getDataType() == PrimitiveType.VARIANT) {
+                        lightSchemaChange = olapTable.getEnableLightSchemaChange();
+                    }
+                    if (col.isClusterKey()) {
+                        throw new DdlException("Can not modify cluster key column: " + col.getName());
                     }
                 }
             }
             if (hasColPos) {
-                if (col.getName().equalsIgnoreCase(columnPos.getLastCol())) {
+                if (col.getNonShadowName().equalsIgnoreCase(columnPos.getLastCol())) {
                     lastColIndex = i;
                 }
             } else {
@@ -635,6 +1069,11 @@ public class SchemaChangeHandler extends AlterHandler {
         modColumn.setName(oriColumn.getName());
         modColumn.setUniqueId(oriColumn.getUniqueId());
 
+        if (!modColumn.equals(oriColumn) && oriColumn.isAutoInc() != modColumn.isAutoInc()) {
+            throw new DdlException("Can't modify the column["
+                + oriColumn.getName() + "]'s auto-increment attribute.");
+        }
+
         // handle the move operation in 'indexForFindingColumn' if has
         if (hasColPos) {
             // move col
@@ -665,52 +1104,51 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 List<Column> schema = entry.getValue();
                 for (Column column : schema) {
-                    if (column.getName().equalsIgnoreCase(modColumn.getName())) {
+                    String columnName = column.getName();
+                    if (column.isMaterializedViewColumn()) {
+                        throw new DdlException("Can not modify column contained by mv, mv="
+                            + olapTable.getIndexNameById(entry.getKey()));
+                    }
+                    if (columnName.equalsIgnoreCase(modColumn.getName())) {
                         otherIndexIds.add(entry.getKey());
                         break;
                     }
                 }
             }
-
-            if (KeysType.AGG_KEYS == olapTable.getKeysType() || KeysType.UNIQUE_KEYS == olapTable.getKeysType()) {
-                for (Long otherIndexId : otherIndexIds) {
-                    List<Column> otherIndexSchema = indexSchemaMap.get(otherIndexId);
+            for (Long otherIndexId : otherIndexIds) {
+                List<Column> otherIndexSchema = indexSchemaMap.get(otherIndexId);
+                for (int i = 0; i < otherIndexSchema.size(); i++) {
                     modColIndex = -1;
-                    for (int i = 0; i < otherIndexSchema.size(); i++) {
-                        if (otherIndexSchema.get(i).getName().equalsIgnoreCase(modColumn.getName())) {
-                            modColIndex = i;
-                            break;
-                        }
+                    Column otherCol = null;
+                    Column col = otherIndexSchema.get(i);
+                    String columnName = col.getName();
+                    if (col.isMaterializedViewColumn()) {
+                        throw new DdlException("Can not modify column contained by mv, mv="
+                            + olapTable.getIndexNameById(otherIndexId));
                     }
-                    Preconditions.checkState(modColIndex != -1);
-                    // replace the old column
-                    otherIndexSchema.set(modColIndex, modColumn);
-                } //  end for other indices
-            } else {
-                // DUPLICATE data model has a little
-                for (Long otherIndexId : otherIndexIds) {
-                    List<Column> otherIndexSchema = indexSchemaMap.get(otherIndexId);
-                    modColIndex = -1;
-                    for (int i = 0; i < otherIndexSchema.size(); i++) {
-                        if (otherIndexSchema.get(i).getName().equalsIgnoreCase(modColumn.getName())) {
-                            modColIndex = i;
-                            break;
-                        }
+                    if (!columnName.equalsIgnoreCase(modColumn.getName())) {
+                        continue;
                     }
-
+                    modColIndex = i;
+                    otherCol = new Column(modColumn);
+                    otherCol.setName(col.getName());
+                    otherCol.setUniqueId(col.getUniqueId());
+                    otherCol.setDefineExpr(col.getDefineExpr());
                     Preconditions.checkState(modColIndex != -1);
+                    Preconditions.checkState(otherCol != null);
                     // replace the old column
-                    Column oldCol = otherIndexSchema.get(modColIndex);
-                    Column otherCol = new Column(modColumn);
-                    otherCol.setIsKey(oldCol.isKey());
-                    if (null != oldCol.getAggregationType()) {
+                    if (KeysType.AGG_KEYS != olapTable.getKeysType()
+                            && KeysType.UNIQUE_KEYS != olapTable.getKeysType()) {
+                        Column oldCol = otherIndexSchema.get(modColIndex);
+                        otherCol.setIsKey(oldCol.isKey());
                         otherCol.setAggregationType(oldCol.getAggregationType(), oldCol.isAggregationTypeImplicit());
-                    } else {
-                        otherCol.setAggregationType(null, oldCol.isAggregationTypeImplicit());
+                    }
+                    if (typeChanged && !lightSchemaChange) {
+                        otherCol.setName(SHADOW_NAME_PREFIX + otherCol.getName());
                     }
                     otherIndexSchema.set(modColIndex, otherCol);
                 }
-            }
+            } //  end for other indices
         } // end for handling other indices
 
         if (typeChanged && !lightSchemaChange) {
@@ -732,9 +1170,9 @@ public class SchemaChangeHandler extends AlterHandler {
         return lightSchemaChange;
     }
 
-    private void processReorderColumn(ReorderColumnsClause alterClause, Table externalTable, List<Column> newSchema)
+    private void processReorderColumn(ReorderColumnsOp reorderColumnsOp, Table externalTable, List<Column> newSchema)
             throws DdlException {
-        List<String> orderedColNames = alterClause.getColumnsByPos();
+        List<String> orderedColNames = reorderColumnsOp.getColumnsByPos();
 
         newSchema.clear();
         List<Column> targetIndexSchema = externalTable.getBaseSchema();
@@ -765,10 +1203,10 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    private void processReorderColumn(ReorderColumnsClause alterClause, OlapTable olapTable,
+    private void processReorderColumn(ReorderColumnsOp reorderColumnsOp, OlapTable olapTable,
                                       Map<Long, LinkedList<Column>> indexSchemaMap) throws DdlException {
-        List<String> orderedColNames = alterClause.getColumnsByPos();
-        String targetIndexName = alterClause.getRollupName();
+        List<String> orderedColNames = reorderColumnsOp.getColumnsByPos();
+        String targetIndexName = reorderColumnsOp.getRollupName();
         checkIndexExists(olapTable, targetIndexName);
 
         String baseIndexName = olapTable.getName();
@@ -777,12 +1215,15 @@ public class SchemaChangeHandler extends AlterHandler {
         if (targetIndexName == null) {
             targetIndexName = baseIndexName;
         }
-
         long targetIndexId = olapTable.getIndexIdByName(targetIndexName);
 
         LinkedList<Column> newSchema = new LinkedList<Column>();
         List<Column> targetIndexSchema = indexSchemaMap.get(targetIndexId);
-
+        // When rollup is specified, there is no need to check the order of generated columns.
+        // When rollup is not specified and the order of baseIndex needs to be modified, the order needs to be checked.
+        if (reorderColumnsOp.getRollupName() == null) {
+            checkOrder(targetIndexSchema, orderedColNames);
+        }
         // check and create new ordered column list
         Set<String> colNameSet = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
         for (String colName : orderedColNames) {
@@ -826,6 +1267,10 @@ public class SchemaChangeHandler extends AlterHandler {
         String newColName = newColumn.getName();
         int posIndex = -1;
         boolean hasPos = (columnPos != null && !columnPos.isFirst());
+
+        if (newColumn.isAutoInc()) {
+            throw new DdlException("Can not add auto-increment column " + newColumn.getName());
+        }
 
         for (int i = 0; i < modIndexSchema.size(); i++) {
             Column col = modIndexSchema.get(i);
@@ -896,6 +1341,14 @@ public class SchemaChangeHandler extends AlterHandler {
         boolean lightSchemaChange = olapTable.getEnableLightSchemaChange();
         String newColName = newColumn.getName();
 
+        if (newColumn.isAutoInc()) {
+            throw new DdlException("Can not add auto-increment column " + newColumn.getName());
+        }
+        if (newColumn.getType().isVariantType() && !lightSchemaChange) {
+            throw new DdlException("Variant type rely on light schema change, "
+                    + "please use light_schema_change = true.");
+        }
+
         // check the validation of aggregation method on column.
         // also fill the default aggregation method if not specified.
         if (KeysType.AGG_KEYS == olapTable.getKeysType()) {
@@ -916,7 +1369,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
             }
         } else if (KeysType.UNIQUE_KEYS == olapTable.getKeysType()) {
-            if (newColumn.getAggregationType() != null) {
+            if (newColumn.getAggregationType() != null && newColumn.isKey()) {
                 throw new DdlException(
                         "Can not assign aggregation method" + " on column in Unique data model table: " + newColName);
             }
@@ -928,7 +1381,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
             }
         } else {
-            if (newColumn.getAggregationType() != null) {
+            if (newColumn.getAggregationType() != null && newColumn.isKey()) {
                 throw new DdlException(
                         "Can not assign aggregation method" + " on column in Duplicate data model table: "
                                 + newColName);
@@ -944,6 +1397,10 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
+        if (newColumn.getType().isTimeV2()) {
+            throw new DdlException("Time type is not supported for olap table");
+        }
+
         // hll must be used in agg_keys
         if (newColumn.getType().isHllType() && KeysType.AGG_KEYS != olapTable.getKeysType()) {
             throw new DdlException("HLL type column can only be in Aggregation data model table: " + newColName);
@@ -956,7 +1413,9 @@ public class SchemaChangeHandler extends AlterHandler {
 
         //type key column do not allow light schema change.
         if (newColumn.isKey()) {
-            LOG.debug("newColumn: {}, isKey()==true", newColumn);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("newColumn: {}, isKey()==true", newColumn);
+            }
             lightSchemaChange = false;
         }
 
@@ -979,6 +1438,9 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("Can not enable sequence column support, already supported sequence column.");
             } else if (newColName.equalsIgnoreCase(Column.VERSION_COL)) {
                 throw new DdlException("Can not enable version column support, already supported version column.");
+            } else if (newColName.equalsIgnoreCase(Column.COMMIT_TSO_COL)) {
+                throw new DdlException(
+                        "Can not enable commit tso column support, already supported commit tso column.");
             } else {
                 if (ignoreSameColumn && newColumn.equals(foundColumn)) {
                     //for add columns rpc, allow add same type column.
@@ -986,6 +1448,10 @@ public class SchemaChangeHandler extends AlterHandler {
                     throw new DdlException("Can not add column which already exists in base table: " + newColName);
                 }
             }
+        }
+
+        if (newColumn.getGeneratedColumnInfo() != null) {
+            throw new DdlException("Not supporting alter table add generated columns.");
         }
 
         /*
@@ -1010,7 +1476,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     modIndexSchema = entry.getValue();
                     boolean isBaseIdex = entry.getKey() == baseIndexId;
                     IntSupplier colUniqueIdSupplier = colUniqueIdSupplierMap.get(entry.getKey());
-                    int newColumnUniqueId = olapTable.getEnableLightSchemaChange() ? colUniqueIdSupplier.getAsInt()
+                    int newColumnUniqueId = olapTable.requiresColumnUniqueIds() ? colUniqueIdSupplier.getAsInt()
                             : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
                     checkAndAddColumn(modIndexSchema, newColumn, columnPos, newColNameSet, isBaseIdex,
                             newColumnUniqueId);
@@ -1019,7 +1485,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 // 1. add to base table
                 modIndexSchema = indexSchemaMap.get(baseIndexId);
                 IntSupplier baseIndexColUniqueIdSupplier = colUniqueIdSupplierMap.get(baseIndexId);
-                int baseIndexNewColumnUniqueId = olapTable.getEnableLightSchemaChange()
+                int baseIndexNewColumnUniqueId = olapTable.requiresColumnUniqueIds()
                         ? baseIndexColUniqueIdSupplier.getAsInt() : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
                 checkAndAddColumn(modIndexSchema, newColumn, columnPos, newColNameSet, true,
                         baseIndexNewColumnUniqueId);
@@ -1029,14 +1495,14 @@ public class SchemaChangeHandler extends AlterHandler {
                 // 2. add to rollup
                 modIndexSchema = indexSchemaMap.get(targetIndexId);
                 IntSupplier targetIndexColUniqueIdSupplier = colUniqueIdSupplierMap.get(targetIndexId);
-                int rollUpNewColumnUniqueId = olapTable.getEnableLightSchemaChange()
+                int rollUpNewColumnUniqueId = olapTable.requiresColumnUniqueIds()
                         ? targetIndexColUniqueIdSupplier.getAsInt() : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
                 checkAndAddColumn(modIndexSchema, newColumn, columnPos, newColNameSet, false, rollUpNewColumnUniqueId);
             }
         } else if (KeysType.DUP_KEYS == olapTable.getKeysType()) {
             //get baseIndexColUniqueIdSupplier
             IntSupplier baseIndexColUniqueIdSupplier = colUniqueIdSupplierMap.get(baseIndexId);
-            int baseIndexNewColumnUniqueId = olapTable.getEnableLightSchemaChange()
+            int baseIndexNewColumnUniqueId = olapTable.requiresColumnUniqueIds()
                     ? baseIndexColUniqueIdSupplier.getAsInt() : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
 
             if (targetIndexId == -1L) {
@@ -1050,7 +1516,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 // add to rollup index
                 List<Column> modIndexSchema = indexSchemaMap.get(targetIndexId);
                 IntSupplier targetIndexColUniqueIdSupplier = colUniqueIdSupplierMap.get(targetIndexId);
-                int rollUpNewColumnUniqueId = olapTable.getEnableLightSchemaChange()
+                int rollUpNewColumnUniqueId = olapTable.requiresColumnUniqueIds()
                         ? targetIndexColUniqueIdSupplier.getAsInt() : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
                 checkAndAddColumn(modIndexSchema, newColumn, columnPos, newColNameSet, false, rollUpNewColumnUniqueId);
 
@@ -1072,7 +1538,7 @@ public class SchemaChangeHandler extends AlterHandler {
             // check if has default value. this should be done in Analyze phase
             // 1. add to base index first
             IntSupplier baseIndexColUniqueIdSupplier = colUniqueIdSupplierMap.get(baseIndexId);
-            int baseIndexNewColumnUniqueId = olapTable.getEnableLightSchemaChange()
+            int baseIndexNewColumnUniqueId = olapTable.requiresColumnUniqueIds()
                     ? baseIndexColUniqueIdSupplier.getAsInt() : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
             List<Column> modIndexSchema = indexSchemaMap.get(baseIndexId);
             checkAndAddColumn(modIndexSchema, newColumn, columnPos, newColNameSet, true, baseIndexNewColumnUniqueId);
@@ -1084,7 +1550,7 @@ public class SchemaChangeHandler extends AlterHandler {
 
             // 2. add to rollup index
             IntSupplier targetIndexColUniqueIdSupplier = colUniqueIdSupplierMap.get(targetIndexId);
-            int rollUpNewColumnUniqueId = olapTable.getEnableLightSchemaChange()
+            int rollUpNewColumnUniqueId = olapTable.requiresColumnUniqueIds()
                     ? targetIndexColUniqueIdSupplier.getAsInt() : Column.COLUMN_UNIQUE_ID_INIT_VALUE;
             modIndexSchema = indexSchemaMap.get(targetIndexId);
             checkAndAddColumn(modIndexSchema, newColumn, columnPos, newColNameSet, false, rollUpNewColumnUniqueId);
@@ -1168,7 +1634,9 @@ public class SchemaChangeHandler extends AlterHandler {
             // value
             modIndexSchema.add(toAddColumn);
         }
-        LOG.debug("newColumn setUniqueId({}), modIndexSchema:{}", newColumnUniqueId, modIndexSchema);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("newColumn setUniqueId({}), modIndexSchema:{}", newColumnUniqueId, modIndexSchema);
+        }
     }
 
     private void checkIndexExists(OlapTable olapTable, String targetIndexName) throws DdlException {
@@ -1187,8 +1655,23 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
+    static void checkColumnTypeConversion(Column source, Column target) throws DdlException {
+        DataType sourceType = DataType.fromCatalogType(source.getType());
+        DataType targetType = DataType.fromCatalogType(target.getType());
+        if (!CheckCast.check(sourceType, targetType, false, false)) {
+            throw new DdlException("Cannot change column '" + source.getNonShadowName()
+                    + "' from " + sourceType.toSql() + " to " + targetType.toSql()
+                    + ": incompatible cast or aggregate state signature");
+        }
+    }
+
     private void createJob(String rawSql, long dbId, OlapTable olapTable, Map<Long, LinkedList<Column>> indexSchemaMap,
-                           Map<String, String> propertyMap, List<Index> indexes) throws UserException {
+            Map<String, String> propertyMap, List<Index> indexes,
+            Map<String, List<String>> sequenceMapping) throws UserException {
+        if (hasIndexChangeJobOnTable(dbId, olapTable.getId())) {
+            throw new UserException(
+                    "current table " + olapTable.getName() + " has build index job, schema change is not allowed.");
+        }
         checkReplicaCount(olapTable);
 
         // process properties first
@@ -1240,7 +1723,7 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException(e.getMessage());
         }
 
-        // check bloom filter has change
+        // check bloom filter has been changed
         boolean hasBfChange = false;
         Set<String> oriBfColumns = olapTable.getCopiedBfColumns();
         double oriBfFpp = olapTable.getBfFpp();
@@ -1297,6 +1780,47 @@ public class SchemaChangeHandler extends AlterHandler {
 
         TStorageFormat storageFormat = PropertyAnalyzer.analyzeStorageFormat(propertyMap);
 
+        // if not explicitly specified in ALTER statement, use the current storage format of the table
+        if (!propertyMap.containsKey("storage_format")) {
+            storageFormat = olapTable.getStorageFormat();
+        }
+
+        // property store_row_column && row_store_columns
+        // eg. "store_row_column" = "true"
+        // eg. "row_store_columns" = "k1, k2"
+        List<String> rsColumns = Lists.newArrayList();
+        boolean storeRowColumn = false;
+        try {
+            storeRowColumn = PropertyAnalyzer.analyzeStoreRowColumn(propertyMap);
+            rsColumns = PropertyAnalyzer.analyzeRowStoreColumns(propertyMap,
+                        olapTable.getColumns().stream().map(Column::getName).collect(Collectors.toList()));
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
+
+        boolean hasRowStoreChanged = false;
+        if (storeRowColumn || rsColumns != null) {
+            List<String> oriRowStoreColumns = olapTable.getTableProperty().getCopiedRowStoreColumns();
+            // correct the comparison logic for null and empty list
+            boolean columnsChanged = false;
+            if (rsColumns == null) {
+                columnsChanged = oriRowStoreColumns != null;
+            } else if (oriRowStoreColumns == null) {
+                columnsChanged = true;
+            } else {
+                columnsChanged = !oriRowStoreColumns.equals(rsColumns);
+            }
+            // partial row store columns changed, or store_row_column enabled, not supported to disable at present
+            if (columnsChanged || (!olapTable.storeRowColumn() && storeRowColumn)) {
+                // only support mow and duplicate model
+                if (!(olapTable.getKeysType() == KeysType.DUP_KEYS
+                        || olapTable.getEnableUniqueKeyMergeOnWrite())) {
+                    throw new DdlException("`store_row_column` only support duplicate model or mow model");
+                }
+                hasRowStoreChanged = true;
+            }
+        }
+
         // begin checking each table
         // ATTN: DO NOT change any meta in this loop
         long tableId = olapTable.getId();
@@ -1319,6 +1843,14 @@ public class SchemaChangeHandler extends AlterHandler {
                     if (!alterColumn.equals(originSchema.get(i))) {
                         needAlterColumns.add(alterColumn);
                         hasColumnChange = true;
+                    } else {
+                        Column oriColumn = originSchema.get(i);
+                        if ((oriColumn.getGeneratedColumnInfo() != null
+                                || alterColumn.getGeneratedColumnInfo() != null)
+                                        && !oriColumn.getGeneratedColumnInfo().getExprSql()
+                                                .equals(alterColumn.getGeneratedColumnInfo().getExprSql())) {
+                            throw new DdlException("Not supporting alter table modify generated columns.");
+                        }
                     }
                 }
             }
@@ -1358,6 +1890,8 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
             } else if (hasIndexChange) {
                 needAlter = true;
+            } else if (hasRowStoreChanged) {
+                needAlter = true;
             } else if (storageFormat == TStorageFormat.V2) {
                 if (olapTable.getStorageFormat() != TStorageFormat.V2) {
                     needAlter = true;
@@ -1365,11 +1899,15 @@ public class SchemaChangeHandler extends AlterHandler {
             }
 
             if (!needAlter) {
-                LOG.debug("index[{}] is not changed. ignore", alterIndexId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("index[{}] is not changed. ignore", alterIndexId);
+                }
                 continue;
             }
 
-            LOG.debug("index[{}] is changed. start checking...", alterIndexId);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("index[{}] is changed. start checking...", alterIndexId);
+            }
             // 1. check order: a) has key; b) value after key
             boolean meetValue = false;
             boolean hasKey = false;
@@ -1396,6 +1934,10 @@ public class SchemaChangeHandler extends AlterHandler {
                         if (!alterColumn.equals(oriColumn)) {
                             // 3.1 check type
                             oriColumn.checkSchemaChangeAllowed(alterColumn);
+                            // Validate the rewrite before creating shadow tablets or persisting the job.
+                            if (!Objects.equals(oriColumn.getType(), alterColumn.getType())) {
+                                checkColumnTypeConversion(oriColumn, alterColumn);
+                            }
                         }
                     }
                 } // end for ori
@@ -1462,37 +2004,37 @@ public class SchemaChangeHandler extends AlterHandler {
             // 5. calc short key
             short newShortKeyColumnCount = Env.calcShortKeyColumnCount(alterSchema,
                     indexIdToProperties.get(alterIndexId), !olapTable.isDuplicateWithoutKey());
-            LOG.debug("alter index[{}] short key column count: {}", alterIndexId, newShortKeyColumnCount);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("alter index[{}] short key column count: {}", alterIndexId, newShortKeyColumnCount);
+            }
             indexIdToShortKeyColumnCount.put(alterIndexId, newShortKeyColumnCount);
 
             // 6. store the changed columns for edit log
             changedIndexIdToSchema.put(alterIndexId, alterSchema);
 
-            LOG.debug("schema change[{}-{}-{}] check pass.", dbId, tableId, alterIndexId);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("schema change[{}-{}-{}] check pass.", dbId, tableId, alterIndexId);
+            }
         } // end for indices
 
-        if (changedIndexIdToSchema.isEmpty() && !hasIndexChange) {
+        if (changedIndexIdToSchema.isEmpty() && !hasIndexChange && !hasRowStoreChanged) {
             throw new DdlException("Nothing is changed. please check your alter stmt.");
         }
 
         // create job
-        long bufferSize = IdGeneratorUtil.getBufferSizeForAlterTable(olapTable, changedIndexIdToSchema.keySet());
+        long bufferSize = BufferSizeUtil.getBufferSizeForAlterTable(olapTable, changedIndexIdToSchema.keySet());
         IdGeneratorBuffer idGeneratorBuffer = Env.getCurrentEnv().getIdGeneratorBuffer(bufferSize);
         long jobId = idGeneratorBuffer.getNextId();
         SchemaChangeJobV2 schemaChangeJob =
-                new SchemaChangeJobV2(rawSql, jobId, dbId, olapTable.getId(), olapTable.getName(),
+                AlterJobV2Factory.createSchemaChangeJobV2(rawSql, jobId, dbId, olapTable.getId(), olapTable.getName(),
                         timeoutSecond * 1000);
         schemaChangeJob.setBloomFilterInfo(hasBfChange, bfColumns, bfFpp);
         schemaChangeJob.setAlterIndexInfo(hasIndexChange, indexes);
-
-        // If StorageFormat is set to TStorageFormat.V2
-        // which will create tablet with preferred_rowset_type set to BETA
-        // for both base table and rollup index
-        if (hasIndexChange) {
-            // only V2 support index, so if there is index changed, storage format must be V2
-            storageFormat = TStorageFormat.V2;
-        }
+        schemaChangeJob.setStoreRowColumnInfo(hasRowStoreChanged, storeRowColumn, rsColumns);
+        // set storage format of schema change job
         schemaChangeJob.setStorageFormat(storageFormat);
+        // set sequence column mapping
+        schemaChangeJob.setColumnSeqMapping(sequenceMapping);
 
         // the following operations are done outside the 'for indices' loop
         // to avoid partial check success
@@ -1530,14 +2072,24 @@ public class SchemaChangeHandler extends AlterHandler {
                 MaterializedIndex originIndex = partition.getIndex(originIndexId);
                 ReplicaAllocation replicaAlloc = olapTable.getPartitionInfo().getReplicaAllocation(partitionId);
                 Short totalReplicaNum = replicaAlloc.getTotalReplicaNum();
+                // All shadow tablets of the same (partition, shadow index) share the same TabletMeta;
+                // build it once and bulk-publish to MaterializedIndex.tablets after the per-tablet
+                // loop to keep copy-on-write O(n). TabletInvertedIndex registration stays
+                // per-iteration because Tablet.addReplica(...) below needs the tablet present
+                // in the inverted index.
+                // Changelog tables permit only light schema changes, so this shadow index is ordinary.
+                TabletMeta shadowTabletMeta = new TabletMeta(dbId, tableId, partitionId, shadowIndexId,
+                        newSchemaHash, medium, false /* isChangelog */);
+                List<Tablet> shadowTabletsForPartition = Lists.newArrayListWithCapacity(
+                        originIndex.getTablets().size());
+                TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
                 for (Tablet originTablet : originIndex.getTablets()) {
-                    TabletMeta shadowTabletMeta = new TabletMeta(dbId, tableId, partitionId, shadowIndexId,
-                            newSchemaHash, medium);
                     long originTabletId = originTablet.getId();
                     long shadowTabletId = idGeneratorBuffer.getNextId();
 
-                    Tablet shadowTablet = new Tablet(shadowTabletId);
-                    shadowIndex.addTablet(shadowTablet, shadowTabletMeta);
+                    Tablet shadowTablet = EnvFactory.getInstance().createTablet(shadowTabletId);
+                    invertedIndex.addTablet(shadowTabletId, shadowTabletMeta);
+                    shadowTabletsForPartition.add(shadowTablet);
                     addedTablets.add(shadowTablet);
 
                     schemaChangeJob.addTabletIdMap(partitionId, shadowIndexId, shadowTabletId, originTabletId);
@@ -1560,9 +2112,19 @@ public class SchemaChangeHandler extends AlterHandler {
                         }
                         Preconditions.checkState(originReplica.getState() == ReplicaState.NORMAL,
                                 originReplica.getState());
+                        ReplicaContext context = new ReplicaContext();
+                        context.replicaId = shadowReplicaId;
+                        context.backendId = backendId;
+                        context.state = ReplicaState.ALTER;
+                        context.version = Partition.PARTITION_INIT_VERSION;
+                        context.schemaHash = newSchemaHash;
+                        context.dbId = dbId;
+                        context.tableId = tableId;
+                        context.partitionId = partitionId;
+                        context.indexId = shadowIndexId;
+                        context.originReplica = originReplica;
                         // replica's init state is ALTER, so that tablet report process will ignore its report
-                        Replica shadowReplica = new Replica(shadowReplicaId, backendId, ReplicaState.ALTER,
-                                Partition.PARTITION_INIT_VERSION, newSchemaHash);
+                        Replica shadowReplica = EnvFactory.getInstance().createReplica(context);
                         shadowTablet.addReplica(shadowReplica);
                         healthyReplicaNum++;
                     }
@@ -1584,6 +2146,9 @@ public class SchemaChangeHandler extends AlterHandler {
                                 "tablet " + originTabletId + " has few healthy replica: " + healthyReplicaNum);
                     }
                 }
+
+                // Bulk-publish all shadow tablets for this partition in one copy-on-write.
+                shadowIndex.appendTablets(shadowTabletsForPartition);
 
                 schemaChangeJob.addPartitionShadowIndex(partitionId, shadowIndexId, shadowIndex);
             } // end for partition
@@ -1684,6 +2249,10 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
+    public Map<Long, IndexChangeJob> getIndexChangeJobs() {
+        return indexChangeJobs;
+    }
+
     public List<List<Comparable>> getAllIndexChangeJobInfos() {
         List<List<Comparable>> indexChangeJobInfos = new LinkedList<>();
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
@@ -1748,7 +2317,8 @@ public class SchemaChangeHandler extends AlterHandler {
             }
             if (ctx != null) {
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ctx, db.getFullName(), alterJob.getTableName(), PrivPredicate.ALTER)) {
+                        .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(),
+                                alterJob.getTableName(), PrivPredicate.ALTER)) {
                     continue;
                 }
             }
@@ -1761,7 +2331,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     @Override
-    public void process(String rawSql, List<AlterClause> alterClauses, String clusterName, Database db,
+    public void process(String rawSql, List<AlterOp> alterOps, Database db,
                         OlapTable olapTable)
             throws UserException {
         olapTable.writeLockOrDdlException();
@@ -1770,19 +2340,34 @@ public class SchemaChangeHandler extends AlterHandler {
             //alterClauses can or cannot light schema change
             boolean lightSchemaChange = true;
             boolean lightIndexChange = false;
+            // A clause needs a heavy schema change job (a column or property change that can not be light, or
+            // an index that has to be built for the existing data). The light index change path can not run it.
+            boolean requiresHeavyChange = false;
             boolean buildIndexChange = false;
 
             // index id -> index schema
             Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
 
-            //for multi add colmuns clauses
+            // Check if the index supports light index change and session variable is enabled
+            boolean enableAddIndexForNewData = true;
+            try {
+                ConnectContext context = ConnectContext.get();
+                if (context != null && context.getSessionVariable() != null) {
+                    enableAddIndexForNewData = context.getSessionVariable().isEnableAddIndexForNewData();
+                }
+            } catch (Exception e) {
+                LOG.warn("Failed to get session variable enable_add_index_for_new_data, "
+                        + "using default value: false", e);
+            }
+
+            //for multi add columns clauses
             //index id -> index col_unique_id supplier
             Map<Long, IntSupplier> colUniqueIdSupplierMap = new HashMap<>();
-            for (Map.Entry<Long, List<Column>> entry : olapTable.getIndexIdToSchema(true).entrySet()) {
+            for (Map.Entry<Long, List<Column>> entry : olapTable.getIndexIdToSchema(true, true).entrySet()) {
                 indexSchemaMap.put(entry.getKey(), new LinkedList<>(entry.getValue()));
 
                 IntSupplier colUniqueIdSupplier = null;
-                if (olapTable.getEnableLightSchemaChange()) {
+                if (olapTable.requiresColumnUniqueIds()) {
                     colUniqueIdSupplier = new IntSupplier() {
                         public int pendingMaxColUniqueId = olapTable.getIndexMetaByIndexId(entry.getKey())
                                 .getMaxColUniqueId();
@@ -1791,22 +2376,69 @@ public class SchemaChangeHandler extends AlterHandler {
                         @Override
                         public int getAsInt() {
                             pendingMaxColUniqueId++;
-                            LOG.debug("index id:{}, pendingMaxColUniqueId:{}", indexId, pendingMaxColUniqueId);
+                            if (LOG.isDebugEnabled()) {
+                                LOG.debug("index id:{}, pendingMaxColUniqueId:{}", indexId, pendingMaxColUniqueId);
+                            }
                             return pendingMaxColUniqueId;
                         }
                     };
                 }
                 colUniqueIdSupplierMap.put(entry.getKey(), colUniqueIdSupplier);
             }
-            LOG.debug("in process indexSchemaMap:{}", indexSchemaMap);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("in process indexSchemaMap:{}", indexSchemaMap);
+            }
 
             List<Index> newIndexes = olapTable.getCopiedIndexes();
             List<Index> alterIndexes = new ArrayList<>();
-            Map<Long, Set<String>> invertedIndexOnPartitions = new HashMap<>();
+            Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
             boolean isDropIndex = false;
             Map<String, String> propertyMap = new HashMap<>();
-            for (AlterClause alterClause : alterClauses) {
-                Map<String, String> properties = alterClause.getProperties();
+            Map<String, List<String>> sequenceMapping = olapTable.getColumnSeqMapping() == null ? new HashMap<>()
+                    : new HashMap<>(olapTable.getColumnSeqMapping());
+
+            Map<String, String> sequenceMappingSettings = new HashMap<>();
+            for (AlterOp alterOp : alterOps) {
+                if (alterOp.getProperties() != null) {
+                    alterOp.getProperties().entrySet().stream().filter(
+                                    entry -> entry.getKey().startsWith(PropertyAnalyzer.PROPERTIES_SEQUENCE_MAPPING))
+                            .forEach(entry -> sequenceMappingSettings.put(entry.getKey(), entry.getValue()));
+                }
+            }
+            if (olapTable.hasRowTtl() && !sequenceMappingSettings.isEmpty()) {
+                throw new DdlException(PropertyAnalyzer.ROW_TTL_SEQUENCE_COLUMN_CONFLICT);
+            }
+
+            boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
+                    && ((CreateIndexOp) op).getIndex().isVariantValuesIndex());
+            if (addsValuesIndex) {
+                if (!Config.enable_light_index_change || !enableAddIndexForNewData) {
+                    throw new DdlException("ADD VARIANT values index requires enable_light_index_change=true"
+                            + " and enable_add_index_for_new_data=true");
+                }
+                // A heavy change rewrites historical data. Keep new-data-only ADD on the light index path,
+                // and reject before other clauses can mutate table metadata (for example bloom filter columns).
+                if (alterOps.stream().anyMatch(op -> !(op instanceof CreateIndexOp))) {
+                    throw new DdlException("ADD VARIANT values index can not be combined with other schema changes");
+                }
+            }
+
+            // A light DROP INDEX publishes the index metadata before it submits its delete jobs. Run the checks
+            // that can reject those jobs before any clause below touches table metadata (processDropColumn
+            // updates the bloom filter columns in place), so a rejected statement leaves the table unchanged.
+            checkLightDropIndexPreconditions(db, olapTable, alterOps, enableAddIndexForNewData);
+            // DROP INDEX ... PARTITION only submits partition scoped index jobs: that path ignores every other
+            // clause, and both the light index path and other partition scoped drops would apply its index to
+            // the wrong partitions. So it has to be the only clause of its statement.
+            if (alterOps.size() > 1 && alterOps.stream().anyMatch(
+                    alterOp -> alterOp instanceof DropIndexOp && ((DropIndexOp) alterOp).hasPartitionSpec())) {
+                throw new DdlException("DROP INDEX on partitions can not be combined with other clauses in one"
+                        + " ALTER statement, please run them in separate statements.");
+            }
+
+            for (AlterOp alterOp : alterOps) {
+                Map<String, String> properties = alterOp.getProperties();
+                // alter table properties
                 if (properties != null) {
                     if (propertyMap.isEmpty()) {
                         propertyMap.putAll(properties);
@@ -1825,7 +2457,7 @@ public class SchemaChangeHandler extends AlterHandler {
                         String distributionType = properties.get(PropertyAnalyzer.PROPERTIES_DISTRIBUTION_TYPE);
                         if (!distributionType.equalsIgnoreCase("random")) {
                             throw new DdlException(
-                                    "Only support modifying distribution type of table from" + " hash to random");
+                                "Only support modifying distribution type of table from" + " hash to random");
                         }
                         Env.getCurrentEnv().convertDistributionType(db, olapTable);
                         return;
@@ -1836,6 +2468,11 @@ public class SchemaChangeHandler extends AlterHandler {
                         sendClearAlterTask(db, olapTable);
                         return;
                     } else if (DynamicPartitionUtil.checkDynamicPartitionPropertiesExist(properties)) {
+                        DynamicPartitionUtil.checkDynamicPartitionPropertyKeysValid(properties);
+                        if (olapTable.getPartitionRetentionCount() > 0) {
+                            throw new DdlException("Can not use partition.retention_count and "
+                                    + "dynamic_partition properties at the same time");
+                        }
                         if (!olapTable.dynamicPartitionExists()) {
                             try {
                                 DynamicPartitionUtil.checkInputDynamicPartitionProperties(properties,
@@ -1844,8 +2481,8 @@ public class SchemaChangeHandler extends AlterHandler {
                                 // This table is not a dynamic partition table
                                 // and didn't supply all dynamic partition properties
                                 throw new DdlException("Table " + db.getFullName() + "." + olapTable.getName()
-                                        + " is not a dynamic partition table." + " Use command `HELP ALTER TABLE` "
-                                        + "to see how to change a normal table to a dynamic partition table.");
+                                    + " is not a dynamic partition table." + " Use command `HELP ALTER TABLE` "
+                                    + "to see how to change a normal table to a dynamic partition table.");
                             }
                         }
                         Env.getCurrentEnv().modifyTableDynamicPartition(db, olapTable, properties);
@@ -1864,16 +2501,31 @@ public class SchemaChangeHandler extends AlterHandler {
                         return;
                     } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_LIGHT_SCHEMA_CHANGE)) {
                         lightSchemaChange = Boolean.parseBoolean(
-                                properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_LIGHT_SCHEMA_CHANGE));
+                            properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_LIGHT_SCHEMA_CHANGE));
                         if (Objects.equals(olapTable.getEnableLightSchemaChange(), lightSchemaChange)) {
-                            throw new DdlException(
-                                    String.format("Table %s.%s has already support light_schema_change=%s",
-                                            db.getFullName(), olapTable.getName(), lightSchemaChange));
+                            return;
                         }
                         if (!lightSchemaChange) {
-                            throw new DdlException("Can not alter light_schema_change to false currently");
+                            throw new DdlException("Can not alter light_schema_change from true to false currently");
                         }
                         enableLightSchemaChange(db, olapTable);
+                        return;
+                    } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_STORE_ROW_COLUMN)
+                            || properties.containsKey(PropertyAnalyzer.PROPERTIES_ROW_STORE_COLUMNS)) {
+                        String value = properties.get(PropertyAnalyzer.PROPERTIES_STORE_ROW_COLUMN);
+                        if (value != null && value.equalsIgnoreCase("false")) {
+                            throw new DdlException("Can not alter store_row_column from true to false currently");
+                        }
+                        if (!olapTable.storeRowColumn()) {
+                            Column rowColumn = ColumnDefinition
+                                    .newRowStoreColumnDefinition(null).translateToCatalogStyle();
+                            int maxColUniqueId = olapTable
+                                    .getIndexMetaByIndexId(olapTable.getBaseIndexId()).getMaxColUniqueId();
+                            rowColumn.setUniqueId(maxColUniqueId + 1);
+                            indexSchemaMap.get(olapTable.getBaseIndexId()).add(rowColumn);
+                        }
+                    } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_STORAGE_MEDIUM)) {
+                        Env.getCurrentEnv().modifyTableProperties(db, olapTable, properties);
                         return;
                     }
                 }
@@ -1883,145 +2535,259 @@ public class SchemaChangeHandler extends AlterHandler {
                     throw new DdlException("Can not alter table when there are temp partitions in table");
                 }
 
-                if (alterClause instanceof AddColumnClause) {
+                if (alterOp instanceof AddColumnOp) {
                     // add column
-                    boolean clauseCanLightSchemaChange = processAddColumn((AddColumnClause) alterClause, olapTable,
+                    processAddSequenceMapping(sequenceMapping, olapTable, sequenceMappingSettings,
+                            Lists.newArrayList(((AddColumnOp) alterOp).getColumn()));
+                    boolean clauseCanLightSchemaChange = processAddColumn((AddColumnOp) alterOp, olapTable,
                             indexSchemaMap, colUniqueIdSupplierMap);
                     if (!clauseCanLightSchemaChange) {
                         lightSchemaChange = false;
+                        requiresHeavyChange = true;
                     }
-                } else if (alterClause instanceof AddColumnsClause) {
+                    // TODO sequence mapping do not support light schema yet
+                    if (olapTable.hasColumnSeqMapping() || !sequenceMapping.isEmpty()) {
+                        lightSchemaChange = false;
+                        requiresHeavyChange = true;
+                    }
+                } else if (alterOp instanceof AddColumnsOp) {
                     // add columns
-                    boolean clauseCanLigthSchemaChange = processAddColumns((AddColumnsClause) alterClause, olapTable,
+                    processAddSequenceMapping(sequenceMapping, olapTable, sequenceMappingSettings,
+                            ((AddColumnsOp) alterOp).getColumns());
+                    boolean clauseCanLightSchemaChange = processAddColumns((AddColumnsOp) alterOp, olapTable,
                             indexSchemaMap, false, colUniqueIdSupplierMap);
-                    if (!clauseCanLigthSchemaChange) {
+                    if (!clauseCanLightSchemaChange) {
                         lightSchemaChange = false;
+                        requiresHeavyChange = true;
                     }
-                } else if (alterClause instanceof DropColumnClause) {
+                    // TODO sequence mapping do not support light schema yet
+                    if (olapTable.hasColumnSeqMapping() || !sequenceMapping.isEmpty()) {
+                        lightSchemaChange = false;
+                        requiresHeavyChange = true;
+                    }
+                } else if (alterOp instanceof DropColumnOp) {
                     // drop column and drop indexes on this column
-                    boolean clauseCanLigthSchemaChange = processDropColumn((DropColumnClause) alterClause, olapTable,
+                    processDropSequenceMapping(sequenceMapping, ((DropColumnOp) alterOp).getColName());
+                    boolean clauseCanLightSchemaChange = processDropColumn((DropColumnOp) alterOp, olapTable,
                             indexSchemaMap, newIndexes);
-                    if (!clauseCanLigthSchemaChange) {
+                    if (!clauseCanLightSchemaChange) {
                         lightSchemaChange = false;
+                        requiresHeavyChange = true;
                     }
-                } else if (alterClause instanceof ModifyColumnClause) {
+                    // TODO sequence mapping do not support light schema yet
+                    if (olapTable.hasColumnSeqMapping() || !sequenceMapping.isEmpty()) {
+                        lightSchemaChange = false;
+                        requiresHeavyChange = true;
+                    }
+                } else if (alterOp instanceof ModifyColumnOp) {
                     // modify column
-                    boolean clauseCanLightSchemaChange = processModifyColumn((ModifyColumnClause) alterClause,
+                    boolean clauseCanLightSchemaChange = processModifyColumn((ModifyColumnOp) alterOp,
                             olapTable, indexSchemaMap);
                     if (!clauseCanLightSchemaChange) {
                         lightSchemaChange = false;
+                        requiresHeavyChange = true;
                     }
-                } else if (alterClause instanceof ReorderColumnsClause) {
+                } else if (alterOp instanceof ReorderColumnsOp) {
                     // reorder column
-                    processReorderColumn((ReorderColumnsClause) alterClause, olapTable, indexSchemaMap);
+                    processReorderColumn((ReorderColumnsOp) alterOp, olapTable, indexSchemaMap);
                     lightSchemaChange = false;
-                } else if (alterClause instanceof ModifyTablePropertiesClause) {
+                    requiresHeavyChange = true;
+                } else if (alterOp instanceof ModifyTablePropertiesOp) {
                     // modify table properties
                     // do nothing, properties are already in propertyMap
                     lightSchemaChange = false;
-                } else if (alterClause instanceof CreateIndexClause) {
-                    CreateIndexClause createIndexClause = (CreateIndexClause) alterClause;
-                    IndexDef indexDef = createIndexClause.getIndexDef();
-                    Index index = createIndexClause.getIndex();
-                    if (processAddIndex(createIndexClause, olapTable, newIndexes)) {
+                    requiresHeavyChange = true;
+                } else if (alterOp instanceof CreateIndexOp) {
+                    CreateIndexOp createIndexOp = (CreateIndexOp) alterOp;
+                    Index index = createIndexOp.getIndex();
+                    if (processAddIndex(createIndexOp, olapTable, newIndexes)) {
                         return;
                     }
                     lightSchemaChange = false;
 
-                    if (indexDef.isInvertedIndex()) {
+                    // BfIndex and NGRAM_BF use light schema change only when new-data-only indexing is enabled.
+                    // Local mode also supports INVERTED and ANN; cloud mode supports non-tokenized INVERTED.
+                    if (index.isLightAddIndexSupported(enableAddIndexForNewData)) {
                         alterIndexes.add(index);
                         isDropIndex = false;
-                        // now only support light index change for inverted index
                         lightIndexChange = true;
+                    } else {
+                        // The index has to be built for the existing data as well.
+                        requiresHeavyChange = true;
                     }
-                } else if (alterClause instanceof BuildIndexClause) {
-                    BuildIndexClause buildIndexClause = (BuildIndexClause) alterClause;
-                    IndexDef indexDef = buildIndexClause.getIndexDef();
-                    Index index = buildIndexClause.getIndex();
-                    if (!olapTable.isPartitioned()) {
-                        List<String> specifiedPartitions = indexDef.getPartitionNames();
-                        if (!specifiedPartitions.isEmpty()) {
-                            throw new DdlException("table " + olapTable.getName()
-                                    + " is not partitioned, cannot build index with partitions.");
+                } else if (alterOp instanceof BuildIndexOp) {
+                    // SNII BUILD can rebuild resident indexes from the same container.
+                    if (olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex)) {
+                        throw new DdlException("BUILD INDEX is not supported on a table with a VARIANT values index");
+                    }
+                    BuildIndexOp buildIndexOp = (BuildIndexOp) alterOp;
+                    IndexDefinition indexDef = buildIndexOp.getIndexDef();
+                    Index index = buildIndexOp.getIndex();
+
+                    for (Column column : olapTable.getBaseSchema()) {
+                        if (!column.getType().isVariantType()) {
+                            continue;
                         }
-                    }
-                    List<Index> existedIndexes = olapTable.getIndexes();
-                    boolean found = false;
-                    for (Index existedIdx : existedIndexes) {
-                        if (existedIdx.getIndexName().equalsIgnoreCase(indexDef.getIndexName())) {
-                            found = true;
-                            index.setIndexId(existedIdx.getIndexId());
-                            index.setColumns(existedIdx.getColumns());
-                            index.setProperties(existedIdx.getProperties());
-                            if (indexDef.getPartitionNames().isEmpty()) {
-                                invertedIndexOnPartitions.put(index.getIndexId(), olapTable.getPartitionNames());
-                            } else {
-                                invertedIndexOnPartitions.put(
-                                        index.getIndexId(), new HashSet<>(indexDef.getPartitionNames()));
+                        // variant type column can not support for building index
+                        for (String indexColumn : index.getColumns()) {
+                            if (column.getName().equalsIgnoreCase(indexColumn)) {
+                                throw new DdlException("BUILD INDEX operation failed: The "
+                                    + indexDef.getIndexName() + " index can not be built on the "
+                                    + indexColumn + " column, because it is a variant type column.");
                             }
-                            break;
                         }
-                    }
-                    if (!found) {
-                        throw new DdlException("index " + indexDef.getIndexName()
-                                + " not exist, cannot build it with defferred.");
                     }
 
-                    if (indexDef.isInvertedIndex()) {
-                        alterIndexes.add(index);
+                    if (indexDef.getPartitionNames().isEmpty()) {
+                        indexOnPartitions.put(index.getIndexId(), olapTable.getPartitionNames());
+                    } else {
+                        indexOnPartitions.put(
+                                index.getIndexId(), new HashSet<>(indexDef.getPartitionNames()));
                     }
+
+                    alterIndexes.add(index);
                     buildIndexChange = true;
                     lightSchemaChange = false;
-                } else if (alterClause instanceof DropIndexClause) {
-                    if (processDropIndex((DropIndexClause) alterClause, olapTable, newIndexes)) {
-                        return;
-                    }
-                    lightSchemaChange = false;
+                } else if (alterOp instanceof DropIndexOp) {
+                    DropIndexOp dropIndexOp = (DropIndexOp) alterOp;
 
-                    DropIndexClause dropIndexClause = (DropIndexClause) alterClause;
-                    List<Index> existedIndexes = olapTable.getIndexes();
-                    Index found = null;
-                    for (Index existedIdx : existedIndexes) {
-                        if (existedIdx.getIndexName().equalsIgnoreCase(dropIndexClause.getIndexName())) {
-                            found = existedIdx;
-                            break;
+                    if (dropIndexOp.hasPartitionSpec()) {
+                        // DROP INDEX ON PARTITION: only delete physical index files,
+                        // do not modify table-level index metadata.
+                        List<Index> existedIndexes = olapTable.getIndexes();
+                        Index found = null;
+                        for (Index existedIdx : existedIndexes) {
+                            if (existedIdx.getIndexName().equalsIgnoreCase(dropIndexOp.getIndexName())) {
+                                found = existedIdx;
+                                break;
+                            }
                         }
-                    }
-                    IndexDef.IndexType indexType = found.getIndexType();
-                    if (indexType == IndexType.INVERTED) {
+                        if (found == null) {
+                            if (dropIndexOp.isSetIfExists()) {
+                                LOG.info("drop index[{}] which does not exist on table[{}]",
+                                        dropIndexOp.getIndexName(), olapTable.getName());
+                                return;
+                            }
+                            throw new DdlException("index " + dropIndexOp.getIndexName() + " does not exist");
+                        }
+                        if (found.isVariantValuesIndex()) {
+                            throw new DdlException(
+                                    "DROP INDEX is not supported for a VARIANT values index");
+                        }
+                        if (found.getIndexType() != IndexType.INVERTED) {
+                            throw new DdlException(
+                                    "Only inverted index supports DROP INDEX ON PARTITION");
+                        }
+                        // For a VARIANT column the BE finds only values indexes under the root column, so a
+                        // partition drop of any other index on it would finish without deleting anything.
+                        for (String indexColumn : found.getColumns()) {
+                            Column column = olapTable.getColumn(indexColumn);
+                            if (column != null && column.getType().isVariantType()) {
+                                throw new DdlException("DROP INDEX ON PARTITION is not supported for index "
+                                        + found.getIndexName() + " on VARIANT column " + column.getName());
+                            }
+                        }
+                        if (!olapTable.isPartitionedTable()) {
+                            throw new DdlException("table " + olapTable.getName()
+                                    + " is not partitioned, cannot drop index with partitions");
+                        }
+                        Set<String> specifiedPartitions = new HashSet<>(dropIndexOp.getPartitionNames());
+                        for (String partName : specifiedPartitions) {
+                            Partition partition = olapTable.getPartition(partName);
+                            if (partition == null) {
+                                throw new DdlException("partition " + partName + " does not exist");
+                            }
+                            checkPartitionHoldsOnlyLocalData(olapTable, partition);
+                        }
+
                         alterIndexes.add(found);
+                        indexOnPartitions.put(found.getIndexId(), specifiedPartitions);
                         isDropIndex = true;
-                        lightIndexChange = true;
+                        buildIndexChange = true;
+                        lightSchemaChange = false;
+                    } else {
+                        // Original full-table DROP INDEX logic
+                        if (processDropIndex(dropIndexOp, olapTable, newIndexes)) {
+                            return;
+                        }
+                        lightSchemaChange = false;
+
+                        List<Index> existedIndexes = olapTable.getIndexes();
+                        Index found = null;
+                        for (Index existedIdx : existedIndexes) {
+                            if (existedIdx.getIndexName().equalsIgnoreCase(dropIndexOp.getIndexName())) {
+                                found = existedIdx;
+                                break;
+                            }
+                        }
+                        if (found != null && isLightDropIndexSupported(found, enableAddIndexForNewData)) {
+                            alterIndexes.add(found);
+                            isDropIndex = true;
+                            lightIndexChange = true;
+                        }
                     }
                 } else {
                     Preconditions.checkState(false);
                 }
             } // end for alter clauses
 
-            LOG.debug("table: {}({}), lightSchemaChange: {}, lightIndexChange: {},"
-                    + " buildIndexChange: {}, indexSchemaMap:{}",
-                    olapTable.getName(), olapTable.getId(), lightSchemaChange,
-                    lightIndexChange, buildIndexChange, indexSchemaMap);
+            PropertyAnalyzer.validateVariantTable(olapTable.getVariantEscapeDotsInKeys(),
+                    indexSchemaMap.values().stream().flatMap(Collection::stream).collect(Collectors.toList()),
+                    newIndexes);
+
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("table: {}({}), lightSchemaChange: {}, lightIndexChange: {},"
+                        + " buildIndexChange: {}, indexSchemaMap:{}",
+                        olapTable.getName(), olapTable.getId(), lightSchemaChange,
+                        lightIndexChange, buildIndexChange, indexSchemaMap);
+            }
+
+            // The light index change path only publishes the new schema and submits index delete jobs. When a
+            // clause also needs a heavy schema change, the whole statement runs as a heavy schema change job,
+            // which applies the index changes as well.
+            boolean useLightIndexChange = Config.enable_light_index_change && lightIndexChange
+                    && !requiresHeavyChange;
+            if (addsValuesIndex && !useLightIndexChange) {
+                throw new DdlException("ADD VARIANT values index supports only light index changes for new data");
+            }
+            if (olapTable.hasChangelog() && !(lightSchemaChange || useLightIndexChange)) {
+                throw new DdlException("only support light schema change operator when use table with changelog");
+            }
 
             if (lightSchemaChange) {
                 long jobId = Env.getCurrentEnv().getNextId();
                 //for schema change add/drop value column optimize, direct modify table meta.
                 modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, newIndexes,
-                                             null, isDropIndex, jobId, false);
-            } else if (lightIndexChange) {
+                        null, isDropIndex, jobId, false, propertyMap);
+            } else if (useLightIndexChange) {
+                Index.checkConflict(newIndexes, olapTable.getCopiedBfColumns());
                 long jobId = Env.getCurrentEnv().getNextId();
-                //for schema change add/drop inverted index optimize, direct modify table meta firstly.
+                // For light index changes, directly modify table metadata first.
                 modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, newIndexes,
-                                             alterIndexes, isDropIndex, jobId, false);
+                        alterIndexes, isDropIndex, jobId, false, propertyMap);
             } else if (buildIndexChange) {
+                if (alterIndexes.isEmpty()) {
+                    throw new DdlException("Altered index is empty. please check your alter stmt.");
+                }
+                // BUILD INDEX and DROP INDEX ... PARTITION run only as index change jobs.
+                if (!Config.enable_light_index_change) {
+                    throw new DdlException("BUILD INDEX and DROP INDEX ... PARTITION require"
+                            + " enable_light_index_change=true");
+                }
                 buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
-                                                  alterIndexes, invertedIndexOnPartitions, false);
+                        alterIndexes, indexOnPartitions, isDropIndex);
             } else {
-                createJob(rawSql, db.getId(), olapTable, indexSchemaMap, propertyMap, newIndexes);
+                createJob(rawSql, db.getId(), olapTable, indexSchemaMap, propertyMap, newIndexes, sequenceMapping);
             }
         } finally {
             olapTable.writeUnlock();
         }
+    }
+
+    @Override
+    public void processForNereids(String rawSql, List<AlterCommand> alterCommands, Database db,
+                               OlapTable olapTable) throws UserException {
+        // TODO: convert alterClauses to alterSystemCommands for schema change
     }
 
 
@@ -2050,7 +2816,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     @Override
-    public void processExternalTable(List<AlterClause> alterClauses, Database db, Table externalTable)
+    public void processExternalTable(List<AlterOp> alterOps, Database db, Table externalTable)
             throws UserException {
         externalTable.writeLockOrDdlException();
         try {
@@ -2058,22 +2824,22 @@ public class SchemaChangeHandler extends AlterHandler {
             List<Column> newSchema = Lists.newArrayList();
             newSchema.addAll(externalTable.getBaseSchema(true));
 
-            for (AlterClause alterClause : alterClauses) {
-                if (alterClause instanceof AddColumnClause) {
+            for (AlterOp alterOp : alterOps) {
+                if (alterOp instanceof AddColumnOp) {
                     // add column
-                    processAddColumn((AddColumnClause) alterClause, externalTable, newSchema);
-                } else if (alterClause instanceof AddColumnsClause) {
+                    processAddColumn((AddColumnOp) alterOp, externalTable, newSchema);
+                } else if (alterOp instanceof AddColumnsOp) {
                     // add columns
-                    processAddColumns((AddColumnsClause) alterClause, externalTable, newSchema);
-                } else if (alterClause instanceof DropColumnClause) {
+                    processAddColumns((AddColumnsOp) alterOp, externalTable, newSchema);
+                } else if (alterOp instanceof DropColumnOp) {
                     // drop column and drop indexes on this column
-                    processDropColumn((DropColumnClause) alterClause, externalTable, newSchema);
-                } else if (alterClause instanceof ModifyColumnClause) {
+                    processDropColumn((DropColumnOp) alterOp, externalTable, newSchema);
+                } else if (alterOp instanceof ModifyColumnOp) {
                     // modify column
-                    processModifyColumn((ModifyColumnClause) alterClause, externalTable, newSchema);
-                } else if (alterClause instanceof ReorderColumnsClause) {
+                    processModifyColumn((ModifyColumnOp) alterOp, externalTable, newSchema);
+                } else if (alterOp instanceof ReorderColumnsOp) {
                     // reorder column
-                    processReorderColumn((ReorderColumnsClause) alterClause, externalTable, newSchema);
+                    processReorderColumn((ReorderColumnsOp) alterOp, externalTable, newSchema);
                 } else {
                     Preconditions.checkState(false);
                 }
@@ -2096,8 +2862,9 @@ public class SchemaChangeHandler extends AlterHandler {
                     int schemaHash = olapTable.getSchemaHashByIndexId(index.getId());
                     for (Tablet tablet : index.getTablets()) {
                         for (Replica replica : tablet.getReplicas()) {
-                            ClearAlterTask alterTask = new ClearAlterTask(replica.getBackendId(), db.getId(),
-                                    olapTable.getId(), partition.getId(), index.getId(), tablet.getId(), schemaHash);
+                            ClearAlterTask alterTask = new ClearAlterTask(replica.getBackendIdWithoutException(),
+                                    db.getId(), olapTable.getId(), partition.getId(),
+                                    index.getId(), tablet.getId(), schemaHash);
                             batchTask.addTask(alterTask);
                         }
                     }
@@ -2133,8 +2900,38 @@ public class SchemaChangeHandler extends AlterHandler {
      */
     public void updateTableProperties(Database db, String tableName, Map<String, String> properties)
             throws UserException {
+        final Set<String> allowedProps = new HashSet<String>() {
+            {
+                add(PropertyAnalyzer.PROPERTIES_INMEMORY);
+                add(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY);
+                add(PropertyAnalyzer.PROPERTIES_IS_BEING_SYNCED);
+                add(PropertyAnalyzer.PROPERTIES_COMPACTION_POLICY);
+                add(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_GOAL_SIZE_MBYTES);
+                add(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_FILE_COUNT_THRESHOLD);
+                add(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_TIME_THRESHOLD_SECONDS);
+                add(PropertyAnalyzer.PROPERTIES_GROUP_COMMIT_MODE);
+                add(PropertyAnalyzer.PROPERTIES_GROUP_COMMIT_INTERVAL_MS);
+                add(PropertyAnalyzer.PROPERTIES_GROUP_COMMIT_DATA_BYTES);
+                add(PropertyAnalyzer.PROPERTIES_ENABLE_MOW_LIGHT_DELETE);
+                add(PropertyAnalyzer.PROPERTIES_DISABLE_AUTO_COMPACTION);
+                add(PropertyAnalyzer.PROPERTIES_SKIP_WRITE_INDEX_ON_LOAD);
+                add(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_EMPTY_ROWSETS_THRESHOLD);
+                add(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_LEVEL_THRESHOLD);
+                add(PropertyAnalyzer.PROPERTIES_VERTICAL_COMPACTION_NUM_COLUMNS_PER_GROUP);
+                add(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY);
+                add(PropertyAnalyzer.PROPERTIES_STORAGE_MEDIUM);
+                add(PropertyAnalyzer.PROPERTIES_PARTITION_RETENTION_COUNT);
+            }
+        };
+        List<String> notAllowedProps = properties.keySet().stream().filter(s -> !allowedProps.contains(s))
+                .collect(Collectors.toList());
+        if (!notAllowedProps.isEmpty()) {
+            throw new UserException("modifying property " + notAllowedProps + " is forbidden");
+        }
+
+        Env.getCurrentEnv().getAlterInstance().checkNoForceProperty(properties);
         List<Partition> partitions = Lists.newArrayList();
-        OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableName, TableType.OLAP);
         boolean enableUniqueKeyMergeOnWrite = false;
         olapTable.readLock();
         try {
@@ -2154,11 +2951,6 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
         String storagePolicy = properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY);
-        if (enableUniqueKeyMergeOnWrite && !Strings.isNullOrEmpty(storagePolicy)) {
-            throw new UserException(
-                    "Can not set UNIQUE KEY table that enables Merge-On-write" + " with storage policy(" + storagePolicy
-                            + ")");
-        }
         long storagePolicyId = storagePolicyNameToId(storagePolicy);
 
         String compactionPolicy = properties.get(PropertyAnalyzer.PROPERTIES_COMPACTION_POLICY);
@@ -2168,6 +2960,11 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new UserException("Table compaction policy only support for "
                                                 + PropertyAnalyzer.TIME_SERIES_COMPACTION_POLICY
                                                 + " or " + PropertyAnalyzer.SIZE_BASED_COMPACTION_POLICY);
+        }
+
+        if (compactionPolicy != null && compactionPolicy.equals(PropertyAnalyzer.TIME_SERIES_COMPACTION_POLICY)
+                && olapTable.getKeysType() == KeysType.UNIQUE_KEYS) {
+            throw new UserException("Time series compaction policy is not supported for unique key table");
         }
 
         Map<String, Long> timeSeriesCompactionConfig = new HashMap<>();
@@ -2190,18 +2987,54 @@ public class SchemaChangeHandler extends AlterHandler {
                         .get(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_TIME_THRESHOLD_SECONDS)));
         }
 
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_EMPTY_ROWSETS_THRESHOLD)) {
+            timeSeriesCompactionConfig
+                        .put(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_EMPTY_ROWSETS_THRESHOLD,
+                        Long.parseLong(properties
+                        .get(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_EMPTY_ROWSETS_THRESHOLD)));
+        }
+
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_LEVEL_THRESHOLD)) {
+            timeSeriesCompactionConfig
+                        .put(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_LEVEL_THRESHOLD,
+                        Long.parseLong(properties
+                        .get(PropertyAnalyzer.PROPERTIES_TIME_SERIES_COMPACTION_LEVEL_THRESHOLD)));
+        }
+
+
+        int verticalCompactionNumColumnsPerGroup = -1; // < 0 means don't update
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_VERTICAL_COMPACTION_NUM_COLUMNS_PER_GROUP)) {
+            verticalCompactionNumColumnsPerGroup = Integer.parseInt(
+                    properties.get(PropertyAnalyzer.PROPERTIES_VERTICAL_COMPACTION_NUM_COLUMNS_PER_GROUP));
+        }
+
         if (isInMemory < 0 && storagePolicyId < 0 && compactionPolicy == null && timeSeriesCompactionConfig.isEmpty()
+                && verticalCompactionNumColumnsPerGroup < 0
                 && !properties.containsKey(PropertyAnalyzer.PROPERTIES_IS_BEING_SYNCED)
-                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_SINGLE_REPLICA_COMPACTION)
-                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_SKIP_WRITE_INDEX_ON_LOAD)) {
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_MOW_LIGHT_DELETE)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_DISABLE_AUTO_COMPACTION)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_GROUP_COMMIT_INTERVAL_MS)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_GROUP_COMMIT_MODE)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_GROUP_COMMIT_DATA_BYTES)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_SKIP_WRITE_INDEX_ON_LOAD)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_STORAGE_MEDIUM)
+                && !properties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_RETENTION_COUNT)) {
             LOG.info("Properties already up-to-date");
             return;
         }
 
-        String singleCompaction = properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_SINGLE_REPLICA_COMPACTION);
-        int enableSingleCompaction = -1; // < 0 means don't update
-        if (singleCompaction != null) {
-            enableSingleCompaction = Boolean.parseBoolean(singleCompaction) ? 1 : 0;
+        String enableMowLightDelete = properties.get(
+                PropertyAnalyzer.PROPERTIES_ENABLE_MOW_LIGHT_DELETE);
+        if (enableMowLightDelete != null && !enableUniqueKeyMergeOnWrite) {
+            throw new UserException(
+                    "enable_mow_light_delete property is only supported for unique merge-on-write table");
+        }
+
+        String disableAutoCompactionBoolean = properties.get(PropertyAnalyzer.PROPERTIES_DISABLE_AUTO_COMPACTION);
+        int disableAutoCompaction = -1; // < 0 means don't update
+        if (disableAutoCompactionBoolean != null) {
+            disableAutoCompaction = Boolean.parseBoolean(disableAutoCompactionBoolean) ? 1 : 0;
         }
 
         String skipWriteIndexOnLoad = properties.get(PropertyAnalyzer.PROPERTIES_SKIP_WRITE_INDEX_ON_LOAD);
@@ -2210,16 +3043,64 @@ public class SchemaChangeHandler extends AlterHandler {
             skip = Boolean.parseBoolean(skipWriteIndexOnLoad) ? 1 : 0;
         }
 
-        for (Partition partition : partitions) {
-            updatePartitionProperties(db, olapTable.getName(), partition.getName(), storagePolicyId, isInMemory,
-                                    null, compactionPolicy, timeSeriesCompactionConfig, enableSingleCompaction, skip);
+        // Only iterate partitions when there are properties that actually need to be
+        // dispatched to each partition's tablets. Pure catalog-level metadata properties
+        // such as partition.retention_count do not require per-partition updates, and
+        // iterating over a stale partition snapshot can race with concurrent partition
+        // drops (e.g., by DynamicPartitionScheduler when retention_count or dynamic_partition
+        // is enabled) and fail with "Partition does not exist".
+        boolean needPerPartitionUpdate = isInMemory >= 0 || storagePolicyId >= 0
+                || compactionPolicy != null || !timeSeriesCompactionConfig.isEmpty()
+                || skip >= 0 || disableAutoCompaction >= 0
+                || verticalCompactionNumColumnsPerGroup >= 0;
+        if (needPerPartitionUpdate) {
+            for (Partition partition : partitions) {
+                try {
+                    updatePartitionProperties(db, olapTable.getName(), partition.getName(),
+                            storagePolicyId, isInMemory, null, compactionPolicy, timeSeriesCompactionConfig,
+                            skip, disableAutoCompaction,
+                            verticalCompactionNumColumnsPerGroup);
+                } catch (DdlException e) {
+                    // The partition may have been dropped concurrently (e.g., by
+                    // DynamicPartitionScheduler). It is safe to skip the meta dispatch
+                    // for a partition that no longer exists.
+                    if (olapTable.getPartition(partition.getName()) == null) {
+                        LOG.info("partition {} of table {} was dropped concurrently, "
+                                + "skip updating its properties", partition.getName(), olapTable.getName());
+                        continue;
+                    }
+                    throw e;
+                }
+            }
         }
 
         olapTable.writeLockOrDdlException();
         try {
+            checkPartitionRetentionCount(olapTable, properties);
             Env.getCurrentEnv().modifyTableProperties(db, olapTable, properties);
         } finally {
             olapTable.writeUnlock();
+        }
+
+        // after modifyTableProperties, buildPartitionRetentionCount has been done.
+        DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), olapTable, false);
+    }
+
+    protected void checkPartitionRetentionCount(OlapTable olapTable, Map<String, String> properties)
+            throws UserException {
+        if (!properties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_RETENTION_COUNT)) {
+            return;
+        }
+        if (!(olapTable.getPartitionInfo().enableAutomaticPartition()
+                && olapTable.getPartitionInfo().getType() == PartitionType.RANGE)) {
+            throw new UserException("Only AUTO RANGE PARTITION table could set "
+                    + PropertyAnalyzer.PROPERTIES_PARTITION_RETENTION_COUNT);
+        }
+        // Dynamic partition creation and retention-count cleanup are mutually exclusive scheduler modes.
+        if (olapTable.dynamicPartitionExists()
+                && olapTable.getTableProperty().getDynamicPartitionProperty().getEnable()) {
+            throw new UserException("Can not use partition.retention_count and "
+                    + "dynamic_partition properties at the same time");
         }
     }
 
@@ -2228,6 +3109,9 @@ public class SchemaChangeHandler extends AlterHandler {
      */
     public void updatePartitionsProperties(Database db, String tableName, List<String> partitionNames,
                                            Map<String, String> properties) throws DdlException, MetaNotFoundException {
+        Preconditions.checkState(properties.containsKey(PropertyAnalyzer.PROPERTIES_INMEMORY)
+                || properties.containsKey(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
+
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
         String inMemory = properties.get(PropertyAnalyzer.PROPERTIES_INMEMORY);
         int isInMemory = -1; // < 0 means don't update inMemory properties
@@ -2254,8 +3138,8 @@ public class SchemaChangeHandler extends AlterHandler {
 
         for (String partitionName : partitionNames) {
             try {
-                updatePartitionProperties(db, olapTable.getName(), partitionName, storagePolicyId,
-                                                                                isInMemory, null, null, null, -1, -1);
+                updatePartitionProperties(db, olapTable.getName(), partitionName,
+                        storagePolicyId, isInMemory, null, null, null, -1, -1, -1);
             } catch (Exception e) {
                 String errMsg = "Failed to update partition[" + partitionName + "]'s 'in_memory' property. "
                         + "The reason is [" + e.getMessage() + "]";
@@ -2269,21 +3153,53 @@ public class SchemaChangeHandler extends AlterHandler {
      * This operation may return partial successfully, with an exception to inform user to retry
      */
     public void updatePartitionProperties(Database db, String tableName, String partitionName, long storagePolicyId,
-                                          int isInMemory, BinlogConfig binlogConfig, String compactionPolicy,
+                                          int isInMemory, TabletBinlogConfig binlogConfig, String compactionPolicy,
                                           Map<String, Long> timeSeriesCompactionConfig,
-                                          int enableSingleCompaction, int skipWriteIndexOnLoad) throws UserException {
-        // be id -> <tablet id,schemaHash>
-        Map<Long, Set<Pair<Long, Integer>>> beIdToTabletIdWithHash = Maps.newHashMap();
+                                          int skipWriteIndexOnLoad,
+                                          int disableAutoCompaction,
+                                          int verticalCompactionNumColumnsPerGroup) throws UserException {
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        Partition partition;
         olapTable.readLock();
         try {
-            Partition partition = olapTable.getPartition(partitionName);
+            partition = olapTable.getPartition(partitionName);
             if (partition == null) {
                 throw new DdlException(
                         "Partition[" + partitionName + "] does not exist in table[" + olapTable.getName() + "]");
             }
+        } finally {
+            olapTable.readUnlock();
+        }
+        updatePartitionProperties(db, olapTable, partition, storagePolicyId, isInMemory, binlogConfig,
+                compactionPolicy, timeSeriesCompactionConfig, skipWriteIndexOnLoad, disableAutoCompaction,
+                verticalCompactionNumColumnsPerGroup);
+    }
 
-            for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.VISIBLE)) {
+    protected void updatePartitionProperties(Database db, OlapTable olapTable, Partition partition,
+            long storagePolicyId, int isInMemory, TabletBinlogConfig binlogConfig, String compactionPolicy,
+            Map<String, Long> timeSeriesCompactionConfig, int skipWriteIndexOnLoad, int disableAutoCompaction,
+            int verticalCompactionNumColumnsPerGroup) throws UserException {
+        updatePartitionProperties(db, olapTable, partition, storagePolicyId, isInMemory, binlogConfig,
+                compactionPolicy, timeSeriesCompactionConfig, skipWriteIndexOnLoad, disableAutoCompaction,
+                verticalCompactionNumColumnsPerGroup, null);
+    }
+
+    protected void updatePartitionProperties(Database db, OlapTable olapTable, Partition partition,
+            long storagePolicyId, int isInMemory, TabletBinlogConfig binlogConfig, String compactionPolicy,
+            Map<String, Long> timeSeriesCompactionConfig, int skipWriteIndexOnLoad, int disableAutoCompaction,
+            int verticalCompactionNumColumnsPerGroup, RowTtlConfig rowTtlConfig) throws UserException {
+        String tableName = olapTable.getName();
+        String partitionName = partition.getName();
+        // Use the captured partition identity, including temporary partitions with the same name.
+        Map<Long, Set<Pair<Long, Integer>>> beIdToTabletIdWithHash = Maps.newHashMap();
+        // Changelog tablets keep the changelog compaction policy they are created with, so a new compaction
+        // policy or time series setting must not reach them. ALTER sets one table property at a time,
+        // so such an update has nothing else for them.
+        boolean includeChangelog = rowTtlConfig == null && compactionPolicy == null
+                && (timeSeriesCompactionConfig == null || timeSeriesCompactionConfig.isEmpty());
+        olapTable.readLock();
+        try {
+            for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.VISIBLE, includeChangelog)) {
                 int schemaHash = olapTable.getSchemaHashByIndexId(index.getId());
                 for (Tablet tablet : index.getTablets()) {
                     for (Replica replica : tablet.getReplicas()) {
@@ -2304,7 +3220,9 @@ public class SchemaChangeHandler extends AlterHandler {
             countDownLatch.addMark(kv.getKey(), kv.getValue());
             UpdateTabletMetaInfoTask task = new UpdateTabletMetaInfoTask(kv.getKey(), kv.getValue(), isInMemory,
                                             storagePolicyId, binlogConfig, countDownLatch, compactionPolicy,
-                                            timeSeriesCompactionConfig, enableSingleCompaction, skipWriteIndexOnLoad);
+                                            timeSeriesCompactionConfig, skipWriteIndexOnLoad,
+                                            disableAutoCompaction, verticalCompactionNumColumnsPerGroup);
+            task.setRowTtlConfig(rowTtlConfig);
             batchTask.addTask(task);
         }
         if (!FeConstants.runningUnitTest) {
@@ -2347,19 +3265,13 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    @Override
-    public void cancel(CancelStmt stmt) throws DdlException {
-        CancelAlterTableStmt cancelAlterTableStmt = (CancelAlterTableStmt) stmt;
-        if (cancelAlterTableStmt.getAlterType() == AlterType.INDEX) {
-            cancelIndexJob(cancelAlterTableStmt);
-        } else {
-            cancelColumnJob(cancelAlterTableStmt);
-        }
+    public void cancel(CancelAlterTableCommand command) throws DdlException {
+        cancelColumnJob(command);
     }
 
-    private void cancelColumnJob(CancelAlterTableStmt cancelAlterTableStmt) throws DdlException {
-        String dbName = cancelAlterTableStmt.getDbName();
-        String tableName = cancelAlterTableStmt.getTableName();
+    private void cancelColumnJob(CancelAlterTableCommand command) throws DdlException {
+        String dbName = command.getDbName();
+        String tableName = command.getTableName();
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName));
         Preconditions.checkState(!Strings.isNullOrEmpty(tableName));
 
@@ -2381,7 +3293,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     : Iterables.getOnlyElement(schemaChangeJobV2List);
             if (schemaChangeJobV2 == null) {
                 throw new DdlException(
-                        "Table[" + tableName + "] is under schema change state" + " but could not find related job");
+                    "Table[" + tableName + "] is under schema change state" + " but could not find related job");
             }
         } finally {
             olapTable.writeUnlock();
@@ -2392,13 +3304,12 @@ public class SchemaChangeHandler extends AlterHandler {
             if (!schemaChangeJobV2.cancel("user cancelled")) {
                 throw new DdlException("Job can not be cancelled. State: " + schemaChangeJobV2.getJobState());
             }
-            return;
         }
     }
 
-    private void cancelIndexJob(CancelAlterTableStmt cancelAlterTableStmt) throws DdlException {
-        String dbName = cancelAlterTableStmt.getDbName();
-        String tableName = cancelAlterTableStmt.getTableName();
+    public void cancelIndexJob(CancelBuildIndexCommand command) throws DdlException {
+        String dbName = command.getDbName();
+        String tableName = command.getTableName();
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName));
         Preconditions.checkState(!Strings.isNullOrEmpty(tableName));
 
@@ -2410,21 +3321,25 @@ public class SchemaChangeHandler extends AlterHandler {
         olapTable.writeLock();
         try {
             // find from index change jobs first
-            if (cancelAlterTableStmt.getAlterJobIdList() != null
-                    && cancelAlterTableStmt.getAlterJobIdList().size() > 0) {
-                for (Long jobId : cancelAlterTableStmt.getAlterJobIdList()) {
+            if (command.getAlterJobIdList() != null
+                    && command.getAlterJobIdList().size() > 0) {
+                for (Long jobId : command.getAlterJobIdList()) {
                     IndexChangeJob job = indexChangeJobs.get(jobId);
                     if (job == null) {
                         continue;
                     }
                     jobList.add(job);
-                    LOG.debug("add build index job {} on table {} for specific id", jobId, tableName);
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("add build index job {} on table {} for specific id", jobId, tableName);
+                    }
                 }
             } else {
                 for (IndexChangeJob job : indexChangeJobs.values()) {
                     if (!job.isDone() && job.getTableId() == olapTable.getId()) {
                         jobList.add(job);
-                        LOG.debug("add build index job {} on table {} for all", job.getJobId(), tableName);
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("add build index job {} on table {} for all", job.getJobId(), tableName);
+                        }
                     }
                 }
             }
@@ -2436,7 +3351,9 @@ public class SchemaChangeHandler extends AlterHandler {
         if (jobList.size() > 0) {
             for (IndexChangeJob job : jobList) {
                 long jobId = job.getJobId();
-                LOG.debug("cancel build index job {} on table {}", jobId, tableName);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("cancel build index job {} on table {}", jobId, tableName);
+                }
                 if (!job.cancel("user cancelled")) {
                     LOG.warn("cancel build index job {} on table {} failed", jobId, tableName);
                     throw new DdlException("Job can not be cancelled. State: " + job.getJobState());
@@ -2451,21 +3368,96 @@ public class SchemaChangeHandler extends AlterHandler {
 
     /**
      * Returns true if the index already exists, there is no need to create the job to add the index.
-     * Otherwise return false, there is need to create a job to add the index.
+     * Otherwise, return false, there is need to create a job to add the index.
      */
-    private boolean processAddIndex(CreateIndexClause alterClause, OlapTable olapTable, List<Index> newIndexes)
-            throws UserException {
-        Index alterIndex = alterClause.getIndex();
+    private boolean processAddIndex(CreateIndexOp createIndexOp, OlapTable olapTable, List<Index> newIndexes)
+             throws UserException {
+        Index alterIndex = createIndexOp.getIndex();
         if (alterIndex == null) {
             return false;
         }
 
         List<Index> existedIndexes = olapTable.getIndexes();
-        IndexDef indexDef = alterClause.getIndexDef();
+        IndexDefinition indexDef = createIndexOp.getIndexDef();
         Set<String> newColset = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-        newColset.addAll(indexDef.getColumns());
-        for (Index existedIdx : existedIndexes) {
-            if (existedIdx.getIndexName().equalsIgnoreCase(indexDef.getIndexName())) {
+        newColset.addAll(indexDef.getColumnNames());
+        Set<Long> existedIndexIdSet = Sets.newHashSet();
+        if (checkDuplicateIndexes(existedIndexes, indexDef, newColset, existedIndexIdSet, olapTable)) {
+            return true;
+        }
+        if (checkDuplicateIndexes(newIndexes, indexDef, newColset, existedIndexIdSet, olapTable)) {
+            return true;
+        }
+
+        // The restored olap table may not reset the index id, which comes from the upstream,
+        // so we need to check and reset the index id here, to avoid confliction.
+        // See OlapTable.resetIdsForRestore for details.
+        while (existedIndexIdSet.contains(alterIndex.getIndexId())) {
+            alterIndex.setIndexId(Env.getCurrentEnv().getNextId());
+        }
+
+        if (indexDef.isAnnIndex()) {
+            if (olapTable.getKeysType() != KeysType.DUP_KEYS
+                    && !(olapTable.getKeysType() == KeysType.UNIQUE_KEYS
+                    && olapTable.getEnableUniqueKeyMergeOnWrite())) {
+                throw new AnalysisException(
+                        "ANN index can only be built on table with DUP_KEYS or UNIQUE_KEYS"
+                                + " with merge-on-write enabled");
+            }
+            AnnIndexPropertiesChecker.checkProperties(indexDef.getProperties());
+        }
+
+        TInvertedIndexFileStorageFormat indexStorageFormat = olapTable.getInvertedIndexFileStorageFormat();
+        if (indexDef.getIndexType() == IndexType.INVERTED
+                && indexStorageFormat == TInvertedIndexFileStorageFormat.V1) {
+            throw new DdlException("Inverted index V1 is deprecated and no longer allowed for new index creation."
+                    + " Upgrading inverted_index_storage_format via ALTER TABLE is not supported;"
+                    + " recreate the table with inverted_index_storage_format = V2.");
+        }
+
+        if (indexDef.isVariantValuesIndex() && Config.isCloudMode()) {
+            // Match CREATE TABLE by validating the index against the effective partition format.
+            indexStorageFormat = olapTable.getPartitionInvertedIndexFileStorageFormat();
+            if (indexStorageFormat != TInvertedIndexFileStorageFormat.SNII
+                    || olapTable.getPartitions().stream().anyMatch(partition ->
+                            olapTable.getInvertedIndexFileStorageFormatForPartition(partition.getId())
+                                    != TInvertedIndexFileStorageFormat.SNII)) {
+                throw new DdlException("VARIANT values index requires SNII for all existing and future partitions");
+            }
+        }
+
+        for (String col : indexDef.getColumnNames()) {
+            Column column = olapTable.getColumn(col);
+            if (column != null) {
+                indexDef.checkColumn(column, olapTable.getKeysType(),
+                        olapTable.getEnableUniqueKeyMergeOnWrite(), indexStorageFormat);
+                if (!InvertedIndexUtil.getInvertedIndexFieldPattern(indexDef.getProperties()).isEmpty()) {
+                    throw new DdlException("Can not create index with field pattern");
+                }
+            } else {
+                throw new DdlException("index column does not exist in table. invalid column: " + col);
+            }
+        }
+
+        // CreateIndexOp#validate materializes the IndexDefinition into alterIndex before
+        // checkColumn runs, so the property defaults that are only filled in during checkColumn
+        // (currently the gram family's support_phrase=false) have to be written back here, or the
+        // index that is persisted and shipped to BE would lose them.
+        indexDef.applyPropertiesTo(alterIndex);
+
+        // the column name in CreateIndexClause is not check case sensitivity,
+        // when send index description to BE, there maybe cannot find column by name,
+        // so here update column name in CreateIndexClause after checkColumn for indexDef,
+        // there will use the column name in olapTable instead of the column name in CreateIndexClause.
+        alterIndex.setColumns(indexDef.getColumnNames());
+        newIndexes.add(alterIndex);
+        return false;
+    }
+
+    private boolean checkDuplicateIndexes(List<Index> indexes, IndexDefinition indexDef, Set<String> newColset,
+                                          Set<Long> existedIndexIdSet, OlapTable olapTable) throws DdlException {
+        for (Index index : indexes) {
+            if (index.getIndexName().equalsIgnoreCase(indexDef.getIndexName())) {
                 if (indexDef.isSetIfNotExists()) {
                     LOG.info("create index[{}] which already exists on table[{}]", indexDef.getIndexName(),
                             olapTable.getName());
@@ -2474,30 +3466,58 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("index `" + indexDef.getIndexName() + "` already exist.");
             }
             Set<String> existedIdxColSet = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-            existedIdxColSet.addAll(existedIdx.getColumns());
-            if (existedIdx.getIndexType() == indexDef.getIndexType() && newColset.equals(existedIdxColSet)) {
-                throw new DdlException(
-                        indexDef.getIndexType() + " index for columns (" + String.join(",", indexDef.getColumns())
-                                + " ) already exist.");
+            existedIdxColSet.addAll(index.getColumns());
+            // Values indexes and path indexes have disjoint scopes.
+            if (index.getIndexType() == indexDef.getIndexType() && newColset.equals(existedIdxColSet)
+                    && index.isVariantValuesIndex() == indexDef.isVariantValuesIndex()) {
+                if (index.isVariantValuesIndex()) {
+                    throw new DdlException("VARIANT column supports only one values index");
+                }
+                if (newColset.size() == 1
+                        && olapTable.getInvertedIndexFileStorageFormat()
+                        .compareTo(TInvertedIndexFileStorageFormat.V2) >= 0) {
+                    String columnName = indexDef.getColumnNames().get(0);
+                    Column column = olapTable.getColumn(columnName);
+                    if (column != null && (column.getType().isStringType() || column.getType().isVariantType())) {
+                        if (index.getIndexType() == IndexType.INVERTED) {
+                            if (InvertedIndexUtil.hasSameNonIkAnalyzerSelector(
+                                    index.getProperties(), indexDef.getProperties())) {
+                                throw new DdlException(indexDef.getIndexType()
+                                        + " index for column (" + columnName
+                                        + ") with the same analyzer selector already exists.");
+                            }
+                            String existingIdentity = InvertedIndexUtil.getAnalyzerIdentity(index);
+                            String newIdentity = indexDef.getAnalyzerIdentity();
+                            if (Objects.equals(existingIdentity, newIdentity)) {
+                                String analyzerDesc = "__default__".equals(newIdentity)
+                                        ? "default analyzer"
+                                        : "analyzer identity '" + newIdentity + "'";
+                                throw new DdlException(indexDef.getIndexType()
+                                        + " index for column (" + columnName + ") with analyzer "
+                                        + analyzerDesc + " already exists.");
+                            }
+                        } else {
+                            boolean isExistingIndexAnalyzer = index.isAnalyzedInvertedIndex();
+                            boolean isNewIndexAnalyzer = indexDef.isAnalyzedInvertedIndex();
+                            if (isExistingIndexAnalyzer == isNewIndexAnalyzer) {
+                                throw new DdlException(
+                                    indexDef.getIndexType() + " index for column (" + columnName + ") with "
+                                        + (isNewIndexAnalyzer ? "analyzed" : "non-analyzed")
+                                        + " type already exists.");
+                            }
+                        }
+                    } else {
+                        throw new DdlException(
+                            indexDef.getIndexType() + " index for column (" + columnName + ") already exists.");
+                    }
+                } else {
+                    throw new DdlException(
+                        indexDef.getIndexType() + " index for columns (" + String.join(",", indexDef.getColumnNames())
+                            + ") already exist.");
+                }
             }
+            existedIndexIdSet.add(index.getIndexId());
         }
-
-        for (String col : indexDef.getColumns()) {
-            Column column = olapTable.getColumn(col);
-            if (column != null) {
-                indexDef.checkColumn(column, olapTable.getKeysType(),
-                        olapTable.getTableProperty().getEnableUniqueKeyMergeOnWrite());
-            } else {
-                throw new DdlException("index column does not exist in table. invalid column: " + col);
-            }
-        }
-
-        // the column name in CreateIndexClause is not check case sensitivity,
-        // when send index description to BE, there maybe cannot find column by name,
-        // so here update column name in CreateIndexClause after checkColumn for indexDef,
-        // there will use the column name in olapTable insead of the column name in CreateIndexClause.
-        alterIndex.setColumns(indexDef.getColumns());
-        newIndexes.add(alterIndex);
         return false;
     }
 
@@ -2505,9 +3525,9 @@ public class SchemaChangeHandler extends AlterHandler {
      * Returns true if the index does not exist, there is no need to create the job to drop the index.
      * Otherwise return false, there is need to create a job to drop the index.
      */
-    private boolean processDropIndex(DropIndexClause alterClause, OlapTable olapTable, List<Index> indexes)
+    private boolean processDropIndex(DropIndexOp dropIndexOp, OlapTable olapTable, List<Index> indexes)
             throws DdlException {
-        String indexName = alterClause.getIndexName();
+        String indexName = dropIndexOp.getIndexName();
         List<Index> existedIndexes = olapTable.getIndexes();
         Index found = null;
         for (Index existedIdx : existedIndexes) {
@@ -2517,17 +3537,21 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
         if (found == null) {
-            if (alterClause.isSetIfExists()) {
+            if (dropIndexOp.isSetIfExists()) {
                 LOG.info("drop index[{}] which does not exist on table[{}]", indexName, olapTable.getName());
                 return true;
             }
             throw new DdlException("index " + indexName + " does not exist");
         }
 
+        if (!InvertedIndexUtil.getInvertedIndexFieldPattern(found.getProperties()).isEmpty()) {
+            throw new DdlException("Can not drop index with field pattern");
+        }
+
         Iterator<Index> itr = indexes.iterator();
         while (itr.hasNext()) {
             Index idx = itr.next();
-            if (idx.getIndexName().equalsIgnoreCase(alterClause.getIndexName())) {
+            if (idx.getIndexName().equalsIgnoreCase(dropIndexOp.getIndexName())) {
                 itr.remove();
                 break;
             }
@@ -2536,7 +3560,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     @Override
-    public void addAlterJobV2(AlterJobV2 alterJob) {
+    public void addAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
         super.addAlterJobV2(alterJob);
         runnableSchemaChangeJobV2.put(alterJob.getJobId(), alterJob);
     }
@@ -2544,7 +3568,7 @@ public class SchemaChangeHandler extends AlterHandler {
     public void addIndexChangeJob(IndexChangeJob indexChangeJob) {
         indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
         runnableIndexChangeJob.put(indexChangeJob.getJobId(), indexChangeJob);
-        LOG.info("add inverted index job {}", indexChangeJob.getJobId());
+        LOG.info("add inverted/ann index change job {}", indexChangeJob.getJobId());
     }
 
     private void clearFinishedOrCancelledSchemaChangeJobV2() {
@@ -2563,7 +3587,7 @@ public class SchemaChangeHandler extends AlterHandler {
             IndexChangeJob indexChangeJob = iterator.next().getValue();
             if (indexChangeJob.isExpire()) {
                 iterator.remove();
-                LOG.info("remove expired inverted index job {}. finish at {}",
+                LOG.info("remove expired inverted/ann index change job {}. finish at {}",
                         indexChangeJob.getJobId(), TimeUtils.longToTimeString(indexChangeJob.getFinishedTimeMs()));
             }
         }
@@ -2586,7 +3610,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     @Override
-    public void replayAlterJobV2(AlterJobV2 alterJob) {
+    public void replayAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
         if (!alterJob.isDone() && !runnableSchemaChangeJobV2.containsKey(alterJob.getJobId())) {
             runnableSchemaChangeJobV2.put(alterJob.getJobId(), alterJob);
         }
@@ -2597,11 +3621,13 @@ public class SchemaChangeHandler extends AlterHandler {
     public void modifyTableLightSchemaChange(String rawSql, Database db, OlapTable olapTable,
                                              Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
                                              List<Index> alterIndexes, boolean isDropIndex,
-                                             long jobId, boolean isReplay)
-            throws DdlException {
+                                             long jobId, boolean isReplay, Map<String, String> propertyMap)
+            throws DdlException, AnalysisException {
 
-        LOG.debug("indexSchemaMap:{}, indexes:{}", indexSchemaMap, indexes);
-        // for bitmapIndex
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("indexSchemaMap:{}, indexes:{}", indexSchemaMap, indexes);
+        }
+        // for index
         boolean hasIndexChange = false;
         Set<Index> newSet = new HashSet<>(indexes);
         Set<Index> oriSet = new HashSet<>(olapTable.getIndexes());
@@ -2614,7 +3640,7 @@ public class SchemaChangeHandler extends AlterHandler {
         try {
             changedIndexIdToSchema = checkTable(db, olapTable, indexSchemaMap);
         } catch (DdlException e) {
-            throw new DdlException("Table " + db.getFullName() + "." + olapTable.getName() + " check failed");
+            throw new DdlException("Table " + db.getFullName() + "." + olapTable.getName() + " check failed", e);
         }
 
         if (changedIndexIdToSchema.isEmpty() && !hasIndexChange) {
@@ -2623,7 +3649,8 @@ public class SchemaChangeHandler extends AlterHandler {
 
         //for compatibility, we need create a finished state schema change job v2
 
-        SchemaChangeJobV2 schemaChangeJob = new SchemaChangeJobV2(rawSql, jobId, db.getId(), olapTable.getId(),
+        SchemaChangeJobV2 schemaChangeJob = AlterJobV2Factory.createSchemaChangeJobV2(
+                rawSql, jobId, db.getId(), olapTable.getId(),
                 olapTable.getName(), 1000);
 
         for (Map.Entry<Long, List<Column>> entry : changedIndexIdToSchema.entrySet()) {
@@ -2639,23 +3666,28 @@ public class SchemaChangeHandler extends AlterHandler {
         }
 
         //update base index schema
+        Map<Long, List<Column>> oldIndexSchemaMap = olapTable.getCopiedIndexIdToSchema(true, true);
         try {
             updateBaseIndexSchema(olapTable, indexSchemaMap, indexes);
         } catch (Exception e) {
             throw new DdlException(e.getMessage());
         }
 
-        // set Job state then add job
-        schemaChangeJob.setJobState(AlterJobV2.JobState.FINISHED);
-        schemaChangeJob.setFinishedTimeMs(System.currentTimeMillis());
-        this.addAlterJobV2(schemaChangeJob);
+        schemaChangeJob.stateWait("FE.LIGHT_SCHEMA_CHANGE");
 
         if (alterIndexes != null) {
             if (!isReplay) {
                 TableAddOrDropInvertedIndicesInfo info = new TableAddOrDropInvertedIndicesInfo(rawSql, db.getId(),
                         olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId);
-                LOG.debug("logModifyTableAddOrDropInvertedIndices info:{}", info);
-                Env.getCurrentEnv().getEditLog().logModifyTableAddOrDropInvertedIndices(info);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("logModifyTableAddOrDropInvertedIndices info:{}", info);
+                }
+                if (!FeConstants.runningUnitTest) {
+                    Env.getCurrentEnv().getEditLog().logModifyTableAddOrDropInvertedIndices(info);
+                    // Drop table column stats after light schema change finished.
+                    Env.getCurrentEnv().getAnalysisManager().removeTableStats(olapTable.getId());
+                    Env.getCurrentEnv().getAnalysisManager().dropStats(olapTable, null);
+                }
 
                 if (isDropIndex) {
                     // send drop rpc to be
@@ -2665,7 +3697,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
                     try {
                         buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
-                                              alterIndexes, invertedIndexOnPartitions, true);
+                                alterIndexes, invertedIndexOnPartitions, true);
                     } catch (Exception e) {
                         throw new DdlException(e.getMessage());
                     }
@@ -2676,18 +3708,55 @@ public class SchemaChangeHandler extends AlterHandler {
                     olapTable.getName(), jobId, isReplay);
         } else {
             if (!isReplay) {
-                TableAddOrDropColumnsInfo info = new TableAddOrDropColumnsInfo(rawSql, db.getId(), olapTable.getId(),
-                        indexSchemaMap, indexes, jobId);
-                LOG.debug("logModifyTableAddOrDropColumns info:{}", info);
-                Env.getCurrentEnv().getEditLog().logModifyTableAddOrDropColumns(info);
+                Map<String, Long> indexNameToId = new HashMap<>(olapTable.getIndexNameToId());
+                TableAddOrDropColumnsInfo info = new TableAddOrDropColumnsInfo(
+                        rawSql, db.getId(), olapTable.getId(), olapTable.getBaseIndexId(),
+                        indexSchemaMap, oldIndexSchemaMap, indexNameToId, indexes, jobId);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("logModifyTableAddOrDropColumns info:{}", info);
+                }
+                if (!FeConstants.runningUnitTest) {
+                    Env.getCurrentEnv().getEditLog().logModifyTableAddOrDropColumns(info);
+                    // Drop table column stats after light schema change finished.
+                    Env.getCurrentEnv().getAnalysisManager().removeTableStats(olapTable.getId());
+                    Env.getCurrentEnv().getAnalysisManager().dropStats(olapTable, null);
+                }
             }
             LOG.info("finished modify table's add or drop or modify columns. table: {}, job: {}, is replay: {}",
                     olapTable.getName(), jobId, isReplay);
         }
+        // for bloom filter, rebuild bloom filter info by table schema in replay
+        if (isReplay) {
+            Set<String> bfCols = olapTable.getCopiedBfColumns();
+            if (bfCols != null) {
+                List<Column> columns = olapTable.getBaseSchema();
+                Set<String> newBfCols = null;
+                for (String bfCol : bfCols) {
+                    for (Column column : columns) {
+                        if (column.getName().equalsIgnoreCase(bfCol)) {
+                            if (newBfCols == null) {
+                                newBfCols = Sets.newHashSet();
+                            }
+                            newBfCols.add(column.getName());
+                        }
+                    }
+                }
+                olapTable.setBloomFilterInfo(newBfCols, olapTable.getBfFpp());
+            }
+        }
+
+        // add job after edit log
+        // set Job state then add job
+        schemaChangeJob.setJobState(AlterJobV2.JobState.FINISHED);
+        schemaChangeJob.setFinishedTimeMs(System.currentTimeMillis());
+        this.addAlterJobV2(schemaChangeJob);
     }
 
-    public void replayModifyTableLightSchemaChange(TableAddOrDropColumnsInfo info) throws MetaNotFoundException {
-        LOG.debug("info:{}", info);
+    public void replayModifyTableLightSchemaChange(TableAddOrDropColumnsInfo info)
+            throws MetaNotFoundException, AnalysisException {
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("info:{}", info);
+        }
         long dbId = info.getDbId();
         long tableId = info.getTableId();
         Map<Long, LinkedList<Column>> indexSchemaMap = info.getIndexSchemaMap();
@@ -2696,9 +3765,11 @@ public class SchemaChangeHandler extends AlterHandler {
 
         Database db = Env.getCurrentEnv().getInternalCatalog().getDbOrMetaException(dbId);
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableId, TableType.OLAP);
+        Env.getCurrentEnv().getAnalysisManager().removeTableStats(tableId);
         olapTable.writeLock();
         try {
-            modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, indexes, null, false, jobId, true);
+            modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, indexes, null, false, jobId,
+                    true, new HashMap<>());
         } catch (DdlException e) {
             // should not happen
             LOG.warn("failed to replay modify table add or drop or modify columns", e);
@@ -2715,7 +3786,9 @@ public class SchemaChangeHandler extends AlterHandler {
             // Must get all columns including invisible columns.
             // Because in alter process, all columns must be considered.
             List<Column> alterSchema = indexSchemaMap.get(alterIndexId);
-            LOG.debug("index[{}] is changed. start checking...", alterIndexId);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("index[{}] is changed. start checking...", alterIndexId);
+            }
             // 1. check order: a) has key; b) value after key
             boolean meetValue = false;
             boolean hasKey = false;
@@ -2781,7 +3854,9 @@ public class SchemaChangeHandler extends AlterHandler {
             // 5. store the changed columns for edit log
             changedIndexIdToSchema.put(alterIndexId, alterSchema);
 
-            LOG.debug("schema change[{}-{}-{}] check pass.", db.getId(), olapTable.getId(), alterIndexId);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("schema change[{}-{}-{}] check pass.", db.getId(), olapTable.getId(), alterIndexId);
+            }
         } // end for indices
         return changedIndexIdToSchema;
     }
@@ -2792,6 +3867,10 @@ public class SchemaChangeHandler extends AlterHandler {
         List<Long> indexIds = new ArrayList<Long>();
         indexIds.add(baseIndexId);
         indexIds.addAll(olapTable.getIndexIdListExceptBaseIndex());
+        long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
+        if (changelogIndexId > 0 && indexSchemaMap.containsKey(changelogIndexId)) {
+            indexIds.add(changelogIndexId);
+        }
         for (int i = 0; i < indexIds.size(); i++) {
             List<Column> indexSchema = indexSchemaMap.get(indexIds.get(i));
             MaterializedIndexMeta currentIndexMeta = olapTable.getIndexMetaByIndexId(indexIds.get(i));
@@ -2813,11 +3892,14 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         olapTable.setIndexes(indexes);
         olapTable.rebuildFullSchema();
+        olapTable.rebuildDistributionInfo();
     }
 
     public void replayModifyTableAddOrDropInvertedIndices(TableAddOrDropInvertedIndicesInfo info)
             throws MetaNotFoundException {
-        LOG.debug("info:{}", info);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("info:{}", info);
+        }
         long dbId = info.getDbId();
         long tableId = info.getTableId();
         Map<Long, LinkedList<Column>> indexSchemaMap = info.getIndexSchemaMap();
@@ -2828,16 +3910,36 @@ public class SchemaChangeHandler extends AlterHandler {
 
         Database db = Env.getCurrentEnv().getInternalCatalog().getDbOrMetaException(dbId);
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableId, TableType.OLAP);
+        Env.getCurrentEnv().getAnalysisManager().removeTableStats(tableId);
         olapTable.writeLock();
         try {
             modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, newIndexes,
-                                             alterIndexes, isDropIndex, jobId, true);
+                                             alterIndexes, isDropIndex, jobId, true, new HashMap<>());
         } catch (UserException e) {
             // should not happen
             LOG.warn("failed to replay modify table add or drop indexes", e);
         } finally {
             olapTable.writeUnlock();
         }
+    }
+
+    private String getCloudClusterName() throws UserException {
+        String clusterName = "";
+        if (Config.isCloudMode()) {
+            ConnectContext context = ConnectContext.get();
+            try {
+                clusterName = context.getCloudCluster();
+            } catch (ComputeGroupException e) {
+                LOG.warn("failed to get compute group name", e);
+                throw new UserException("Get cluster failed when submit build index job.");
+            }
+            if (!Strings.isNullOrEmpty(clusterName)) {
+                return clusterName;
+            } else {
+                throw new UserException("It should specify a cluster when submit build index job.");
+            }
+        }
+        return clusterName;
     }
 
     public void buildOrDeleteTableInvertedIndices(Database db, OlapTable olapTable,
@@ -2848,6 +3950,8 @@ public class SchemaChangeHandler extends AlterHandler {
         // for now table's state can only be NORMAL
         Preconditions.checkState(olapTable.getState() == OlapTableState.NORMAL, olapTable.getState().name());
 
+        // remove the index which is not the base index, only base index can be built inverted index
+        indexSchemaMap.entrySet().removeIf(entry -> !entry.getKey().equals(olapTable.getBaseIndexId()));
         // begin checking each table
         Map<Long, List<Column>> changedIndexIdToSchema = Maps.newHashMap();
         try {
@@ -2860,59 +3964,217 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("Nothing is changed. please check your alter stmt.");
         }
 
-        for (Map.Entry<Long, List<Column>> entry : changedIndexIdToSchema.entrySet()) {
-            long originIndexId = entry.getKey();
-            for (Partition partition : olapTable.getPartitions()) {
-                // create job
-                long jobId = Env.getCurrentEnv().getNextId();
-                IndexChangeJob indexChangeJob = new IndexChangeJob(
-                        jobId, db.getId(), olapTable.getId(), olapTable.getName());
-                indexChangeJob.setOriginIndexId(originIndexId);
-                indexChangeJob.setAlterInvertedIndexInfo(isDropOp, alterIndexes);
-                long partitionId = partition.getId();
-                String partitionName = partition.getName();
-                boolean found = false;
-                for (Set<String> partitions : invertedIndexOnPartitions.values()) {
-                    if (partitions.contains(partitionName)) {
-                        found = true;
-                        break;
+        String cloudClusterName = getCloudClusterName();
+
+        try {
+            long timeoutSecond = Config.alter_table_timeout_second;
+            for (Map.Entry<Long, List<Column>> entry : changedIndexIdToSchema.entrySet()) {
+                long originIndexId = entry.getKey();
+
+                MaterializedIndexMeta indexMeta = olapTable.getIndexMetaByIndexId(originIndexId);
+                List<Column> colList = indexMeta.getSchema(true);
+                for (Column col : colList) {
+                    TColumn tColumn = ColumnToThrift.toThrift(col);
+                    ColumnToThrift.setIndexFlag(tColumn, olapTable);
+                }
+                List<Index> indexList = indexMeta.getIndexes();
+                int schemaVersion = indexMeta.getSchemaVersion();
+
+                for (Partition partition : olapTable.getPartitions()) {
+                    // create job
+                    long jobId = Env.getCurrentEnv().getNextId();
+                    IndexChangeJob indexChangeJob = new IndexChangeJob(
+                            jobId, db.getId(), olapTable.getId(), olapTable.getName(), timeoutSecond * 1000,
+                            schemaVersion, colList, indexList);
+                    indexChangeJob.setOriginIndexId(originIndexId);
+                    indexChangeJob.setAlterInvertedIndexInfo(isDropOp, alterIndexes);
+                    indexChangeJob.setCloudClusterName(cloudClusterName);
+                    long partitionId = partition.getId();
+                    String partitionName = partition.getName();
+                    boolean found = false;
+                    for (Set<String> partitions : invertedIndexOnPartitions.values()) {
+                        if (partitions.contains(partitionName)) {
+                            found = true;
+                            break;
+                        }
                     }
-                }
-                if (!found) {
-                    continue;
-                }
+                    if (!found) {
+                        continue;
+                    }
 
-                if (hasIndexChangeJobOnPartition(originIndexId, db.getId(), olapTable.getId(),
-                        partitionName, alterIndexes, isDropOp)) {
-                    throw new DdlException("partition " + partitionName + " has been built specified index."
-                                           + " please check your build stmt.");
-                }
+                    if (hasIndexChangeJobOnPartition(originIndexId, db.getId(), olapTable.getId(),
+                            partitionId, alterIndexes)) {
+                        throw new DdlException("partition " + partitionName + " has been built specified index."
+                                            + " please check your build stmt.");
+                    }
 
-                indexChangeJob.setPartitionId(partitionId);
-                indexChangeJob.setPartitionName(partitionName);
+                    indexChangeJob.setPartitionId(partitionId);
+                    indexChangeJob.setPartitionName(partitionName);
 
-                addIndexChangeJob(indexChangeJob);
+                    addIndexChangeJob(indexChangeJob);
 
-                // write edit log
-                Env.getCurrentEnv().getEditLog().logIndexChangeJob(indexChangeJob);
-                LOG.info("finish create table's inverted index job. table: {}, partition: {}, job: {}",
-                        olapTable.getName(), partitionName, jobId);
-            } // end for partition
-        } // end for index
+                    // write edit log
+                    if (!FeConstants.runningUnitTest) {
+                        Env.getCurrentEnv().getEditLog().logIndexChangeJob(indexChangeJob);
+                    }
+                    LOG.info("finish create table's inverted index job. table: {}, partition: {}, job: {}",
+                            olapTable.getName(), partitionName, jobId);
+                } // end for partition
+            } // end for index
+        } catch (Exception e) {
+            LOG.warn("Exception:", e);
+            throw new UserException(e.getMessage());
+        }
     }
 
+    // Inverted index supports light schema change in both cloud and local mode.
+    // NGRAM_BF and BfIndex support it only in cloud mode.
+    private static boolean isLightDropIndexSupported(Index index, boolean enableAddIndexForNewData) {
+        if (Config.isCloudMode()) {
+            return enableAddIndexForNewData
+                    && (index.getIndexType() == IndexType.NGRAM_BF
+                    || index.getIndexType() == IndexType.BLOOMFILTER
+                    || index.getIndexType() == IndexType.INVERTED);
+        }
+        return index.getIndexType() == IndexType.INVERTED || index.getIndexType() == IndexType.ANN;
+    }
+
+    // Throws if a full-table DROP INDEX in alterOps takes the light index change path and would then fail to
+    // submit its delete jobs: no compute group, or an unfinished index change job on the dropped index.
+    // Also rejects a light DROP INDEX together with a light ADD INDEX: their delete jobs carry one direction
+    // for all altered indexes, so the added index would be deleted or the dropped one would be kept.
+    private void checkLightDropIndexPreconditions(Database db, OlapTable olapTable, List<AlterOp> alterOps,
+            boolean enableAddIndexForNewData) throws UserException {
+        if (!Config.enable_light_index_change) {
+            return;
+        }
+        List<Index> droppedIndexes = new ArrayList<>();
+        for (AlterOp alterOp : alterOps) {
+            if (!(alterOp instanceof DropIndexOp) || ((DropIndexOp) alterOp).hasPartitionSpec()) {
+                continue;
+            }
+            String indexName = ((DropIndexOp) alterOp).getIndexName();
+            olapTable.getIndexes().stream()
+                    .filter(index -> index.getIndexName().equalsIgnoreCase(indexName))
+                    .filter(index -> isLightDropIndexSupported(index, enableAddIndexForNewData))
+                    .findFirst()
+                    .ifPresent(droppedIndexes::add);
+        }
+        if (droppedIndexes.isEmpty()) {
+            return;
+        }
+        if (alterOps.stream().anyMatch(alterOp -> alterOp instanceof CreateIndexOp
+                && ((CreateIndexOp) alterOp).getIndex().isLightAddIndexSupported(enableAddIndexForNewData))) {
+            throw new DdlException("Can not add and drop indexes in one ALTER statement,"
+                    + " please run them in separate statements.");
+        }
+        getCloudClusterName();
+        checkNoIndexChangeJobOnPartitions(db, olapTable, droppedIndexes, new HashSet<>(olapTable.getPartitionIds()));
+    }
+
+    // Throws if any of the partitions still has an unfinished index change job on the base index.
+    // Jobs are matched by partition ID because a partition can be renamed while its job is unfinished.
+    private void checkNoIndexChangeJobOnPartitions(Database db, OlapTable olapTable, List<Index> alterIndexes,
+            Set<Long> partitionIds) throws DdlException {
+        // Scan the retained job history once instead of once per partition, the table write lock is held here.
+        for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
+            // Cheap partition check first, the predicate compares index lists.
+            if (partitionIds.contains(indexChangeJob.getPartitionId())
+                    && isConflictingIndexChangeJob(indexChangeJob, olapTable.getBaseIndexId(), db.getId(),
+                    olapTable.getId(), alterIndexes)) {
+                throw new DdlException("partition " + olapTable.getPartition(indexChangeJob.getPartitionId()).getName()
+                        + " of table " + olapTable.getName()
+                        + " has an unfinished index change job, please retry after it finishes.");
+            }
+        }
+    }
+
+    // Jobs are matched by partition ID because a partition can be renamed while its job is unfinished.
     public boolean hasIndexChangeJobOnPartition(
-            long originIndexId, long dbId, long tableId, String partitionName,
-            List<Index> alterIndexes, boolean isDrop) {
+            long originIndexId, long dbId, long tableId, long partitionId, List<Index> alterIndexes) {
         // TODO: this is temporary methods
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
-            if (indexChangeJob.getOriginIndexId() == originIndexId
-                    && indexChangeJob.getDbId() == dbId
+            if (indexChangeJob.getPartitionId() == partitionId
+                    && isConflictingIndexChangeJob(indexChangeJob, originIndexId, dbId, tableId, alterIndexes)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isConflictingIndexChangeJob(IndexChangeJob indexChangeJob, long originIndexId,
+            long dbId, long tableId, List<Index> alterIndexes) {
+        // if JobState is done (CANCELLED or FINISHED), also allow user to create job again
+        return indexChangeJob.getOriginIndexId() == originIndexId
+                && indexChangeJob.getDbId() == dbId
+                && indexChangeJob.getTableId() == tableId
+                && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
+                || Config.isCloudMode())
+                && !indexChangeJob.isDone();
+    }
+
+    // Throws if the BE can keep rowsets of the partition in remote storage, where it does not drop an index.
+    // New tablets of a partition without its own storage policy get the table's policy, so that one counts too.
+    static void checkPartitionHoldsOnlyLocalData(OlapTable olapTable, Partition partition) throws DdlException {
+        String storagePolicy = olapTable.getPartitionInfo().getDataProperty(partition.getId()).getStoragePolicy();
+        if (!Strings.isNullOrEmpty(storagePolicy) || !Strings.isNullOrEmpty(olapTable.getStoragePolicy())
+                || partition.getRemoteDataSize() > 0) {
+            throw new DdlException("DROP INDEX ON PARTITION is not supported for partition " + partition.getName()
+                    + " because it has a storage policy or data in remote storage");
+        }
+    }
+
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, String storagePolicy)
+            throws DdlException {
+        checkCanSetStoragePolicy(db, olapTable, null, storagePolicy);
+    }
+
+    // Throws if a storage policy is set on a partition with an unfinished DROP INDEX ... PARTITION job, since
+    // rowsets that cool before the job runs would keep the index. Jobs are matched by partition ID because a
+    // partition can be renamed while its job is unfinished.
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, Collection<String> partitionNames,
+            String storagePolicy) throws DdlException {
+        if (Strings.isNullOrEmpty(storagePolicy)) {
+            return;
+        }
+        olapTable.readLock();
+        try {
+            Set<Long> partitionIds;
+            if (partitionNames == null) {
+                partitionIds = new HashSet<>(olapTable.getPartitionIds());
+            } else {
+                partitionIds = Sets.newHashSetWithExpectedSize(partitionNames.size());
+                for (String partitionName : partitionNames) {
+                    Partition partition = olapTable.getPartition(partitionName);
+                    if (partition != null) {
+                        partitionIds.add(partition.getId());
+                    }
+                }
+            }
+            if (partitionIds.isEmpty()) {
+                return;
+            }
+            for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
+                if (indexChangeJob.getDbId() == db.getId() && indexChangeJob.getTableId() == olapTable.getId()
+                        && !indexChangeJob.isDone() && partitionIds.contains(indexChangeJob.getPartitionId())
+                        && indexChangeJob.isPartitionIndexDrop(olapTable)) {
+                    throw new DdlException("partition "
+                            + olapTable.getPartition(indexChangeJob.getPartitionId()).getName() + " of table "
+                            + olapTable.getName() + " has an unfinished DROP INDEX ... PARTITION job,"
+                            + " please set the storage policy after it finishes.");
+                }
+            }
+        } finally {
+            olapTable.readUnlock();
+        }
+    }
+
+    // schema change job is not allowed when index change job is running
+    boolean hasIndexChangeJobOnTable(long dbId, long tableId) {
+        for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
+            if (indexChangeJob.getDbId() == dbId
                     && indexChangeJob.getTableId() == tableId
-                    && indexChangeJob.getPartitionName().equals(partitionName)
-                    && indexChangeJob.hasSameAlterInvertedIndex(isDrop, alterIndexes)
                     && !indexChangeJob.isDone()) {
-                // if JobState is done (CANCELLED or FINISHED), also allow user to create job again
                 return true;
             }
         }
@@ -2930,16 +4192,18 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    public boolean updateBinlogConfig(Database db, OlapTable olapTable, List<AlterClause> alterClauses)
+    public boolean updateBinlogConfig(Database db, OlapTable olapTable, List<AlterOp> alterOps)
             throws DdlException, UserException {
         List<Partition> partitions = Lists.newArrayList();
         BinlogConfig oldBinlogConfig;
         BinlogConfig newBinlogConfig;
+        boolean hasChangelog;
 
         olapTable.readLock();
         try {
             oldBinlogConfig = new BinlogConfig(olapTable.getBinlogConfig());
             newBinlogConfig = new BinlogConfig(oldBinlogConfig);
+            hasChangelog = olapTable.hasChangelog();
             partitions.addAll(olapTable.getPartitions());
         } catch (Exception e) {
             throw new DdlException(e.getMessage());
@@ -2947,39 +4211,19 @@ public class SchemaChangeHandler extends AlterHandler {
             olapTable.readUnlock();
         }
 
-        for (AlterClause alterClause : alterClauses) {
-            Map<String, String> properties = alterClause.getProperties();
+        for (AlterOp alterOp : alterOps) {
+            Map<String, String> properties = alterOp.getProperties();
             if (properties == null) {
                 continue;
             }
 
-            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE)) {
-                boolean binlogEnable = Boolean.parseBoolean(properties.get(
-                        PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE));
-                if (binlogEnable != oldBinlogConfig.isEnable()) {
-                    newBinlogConfig.setEnable(binlogEnable);
+            try {
+                Map<String, String> binlogConfigMap = PropertyAnalyzer.analyzeBinlogConfig(Maps.newHashMap(properties));
+                if (binlogConfigMap != null) {
+                    newBinlogConfig.mergeFromProperties(binlogConfigMap);
                 }
-            }
-            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_TTL_SECONDS)) {
-                Long binlogTtlSeconds = Long.parseLong(properties.get(
-                        PropertyAnalyzer.PROPERTIES_BINLOG_TTL_SECONDS));
-                if (binlogTtlSeconds != oldBinlogConfig.getTtlSeconds()) {
-                    newBinlogConfig.setTtlSeconds(binlogTtlSeconds);
-                }
-            }
-            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_MAX_BYTES)) {
-                Long binlogMaxBytes = Long.parseLong(properties.get(
-                        PropertyAnalyzer.PROPERTIES_BINLOG_MAX_BYTES));
-                if (binlogMaxBytes != oldBinlogConfig.getMaxBytes()) {
-                    newBinlogConfig.setMaxBytes(binlogMaxBytes);
-                }
-            }
-            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_MAX_HISTORY_NUMS)) {
-                Long binlogMaxHistoryNums = Long.parseLong(properties.get(
-                        PropertyAnalyzer.PROPERTIES_BINLOG_MAX_HISTORY_NUMS));
-                if (binlogMaxHistoryNums != oldBinlogConfig.getMaxHistoryNums()) {
-                    newBinlogConfig.setMaxHistoryNums(binlogMaxHistoryNums);
-                }
+            } catch (AnalysisException e) {
+                throw new DdlException(e.getMessage());
             }
         }
 
@@ -2990,6 +4234,19 @@ public class SchemaChangeHandler extends AlterHandler {
             return true;
         }
 
+        // CCR binlog and changelog are mutually exclusive, and a changelog table ships its changelog
+        // configuration instead of the binlog one, see TabletBinlogConfig.
+        if (hasChangelog) {
+            throw new DdlException("Can not change binlog properties of table " + olapTable.getName()
+                    + " because the table enables changelog");
+        }
+
+        if (newBinlogConfig.isEnableForCCR()) {
+            if (Config.isCloudMode()) {
+                throw new DdlException("Binlog<CCR> is not supported in cloud mode");
+            }
+        }
+
         // check db binlog config, if db binlog config is not same as table binlog config, throw exception
         BinlogConfig dbBinlogConfig;
         db.readLock();
@@ -2998,18 +4255,18 @@ public class SchemaChangeHandler extends AlterHandler {
         } finally {
             db.readUnlock();
         }
-        boolean dbBinlogEnable = (dbBinlogConfig != null && dbBinlogConfig.isEnable());
-        if (dbBinlogEnable && !newBinlogConfig.isEnable()) {
+        boolean dbBinlogEnable = (dbBinlogConfig != null && dbBinlogConfig.isEnableForCCR());
+        if (dbBinlogEnable && !newBinlogConfig.isEnableForCCR()) {
             throw new DdlException("db binlog is enable, but table binlog is disable");
         }
 
         LOG.info("begin to update table's binlog config. table: {}, old binlog: {}, new binlog: {}",
                 olapTable.getName(), oldBinlogConfig, newBinlogConfig);
 
-
+        TabletBinlogConfig tabletBinlogConfig = TabletBinlogConfig.of(newBinlogConfig, new ChangelogConfig());
         for (Partition partition : partitions) {
             updatePartitionProperties(db, olapTable.getName(), partition.getName(), -1, -1,
-                                                newBinlogConfig, null, null, -1, -1);
+                    tabletBinlogConfig, null, null, -1, -1, -1);
         }
 
         olapTable.writeLockOrDdlException();
@@ -3020,5 +4277,228 @@ public class SchemaChangeHandler extends AlterHandler {
         }
 
         return false;
+    }
+
+    public void updateRowTtl(Database db, OlapTable table, String ttl) throws UserException {
+        long durationUs = PropertyAnalyzer.parseRowTtlDurationMicros(ttl);
+        RowTtlConfig config;
+        List<Partition> partitions;
+        Map<Long, Set<Long>> replicas;
+        table.writeLockOrDdlException();
+        try {
+            table.checkNormalStateForAlter();
+            if (!table.hasRowTtl() || table.isDirectRowTtl()) {
+                throw new DdlException("function_column.ttl can only be changed on a source-column row TTL table");
+            }
+            // Independent replica/rollup GC makes resurrection of previously expired rows
+            // nondeterministic. Source cells alone cannot safely support retention extensions.
+            if (durationUs > table.getRowTtlDurationMicros()) {
+                throw new DdlException("Increasing function_column.ttl is not supported because expired rows "
+                        + "may already have been reclaimed independently by replicas");
+            }
+            config = new RowTtlConfig(durationUs, Math.addExact(table.getRowTtlConfig().getConfigVersion(), 1));
+            Map<String, String> published = config.toProperties();
+            // Persist the shorter query policy before authorizing deletion. New replicas
+            // created while these RPCs run inherit this policy and its generation.
+            published.put(RowTtlConfig.TTL_PROPERTY, ttl);
+            Env.getCurrentEnv().modifyTableProperties(db, table, published);
+            partitions = Lists.newArrayList(table.getAllPartitions());
+            replicas = rowTtlReplicas(table);
+        } finally {
+            table.writeUnlock();
+        }
+        int updatedPartitions = 0;
+        for (Partition partition : partitions) {
+            int failAfter = DebugPointUtil.getDebugParamOrDefault(
+                    "SchemaChangeHandler.updateRowTtl.fail_after_partitions", -1);
+            if (failAfter >= 0 && updatedPartitions >= failAfter) {
+                throw new DdlException("debug point: row TTL update failed after " + updatedPartitions + " partitions");
+            }
+            updatePartitionProperties(db, table, partition, -1, -1, null, null, null, -1, -1, -1, config);
+            updatedPartitions++;
+        }
+        table.writeLockOrDdlException();
+        try {
+            if (table.getRowTtlConfig().getConfigVersion() != config.getConfigVersion()
+                    || !replicas.equals(rowTtlReplicas(table))) {
+                throw new DdlException("Table changed during row TTL update; retry ALTER TABLE");
+            }
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    private Map<Long, Set<Long>> rowTtlReplicas(OlapTable table) {
+        Map<Long, Set<Long>> replicas = new HashMap<>();
+        for (Partition partition : table.getAllPartitions()) {
+            for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.VISIBLE)) {
+                for (Tablet tablet : index.getTablets()) {
+                    // A clone may have captured the old policy before these RPCs. Require
+                    // a retry so every current replica acknowledges the new GC policy.
+                    replicas.put(tablet.getId(), tablet.getReplicas().stream()
+                            .map(Replica::getId).collect(Collectors.toSet()));
+                }
+            }
+        }
+        return replicas;
+    }
+
+    public boolean updateChangelogConfig(Database db, OlapTable olapTable, List<AlterOp> alterOps)
+            throws UserException {
+        ChangelogConfig oldChangelogConfig;
+        olapTable.readLock();
+        try {
+            oldChangelogConfig = new ChangelogConfig(olapTable.getChangelogConfig());
+        } finally {
+            olapTable.readUnlock();
+        }
+
+        ChangelogConfig newChangelogConfig = new ChangelogConfig(oldChangelogConfig);
+        boolean setTtl = false;
+        for (AlterOp alterOp : alterOps) {
+            Map<String, String> properties = alterOp.getProperties();
+            if (properties == null) {
+                continue;
+            }
+            try {
+                newChangelogConfig.alterFromProperties(
+                        PropertyAnalyzer.analyzeChangelogConfig(Maps.newHashMap(properties)));
+            } catch (AnalysisException e) {
+                throw new DdlException(e.getMessage());
+            }
+            setTtl |= properties.containsKey(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS);
+        }
+
+        if (!oldChangelogConfig.isEnable()) {
+            // Changelog can not be turned on, and a table without changelog has no retention.
+            if (setTtl) {
+                throw new DdlException(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS
+                        + " can not be set because changelog is not enabled for table: " + olapTable.getName());
+            }
+            LOG.info("table {} changelog config is same as the previous version, so nothing need to do",
+                    olapTable.getName());
+            return true;
+        }
+
+        LOG.info("begin to update table's changelog config. table: {}, old changelog: {}, new changelog: {}",
+                olapTable.getName(), oldChangelogConfig, newChangelogConfig);
+        updateChangelogConfig(db, olapTable, oldChangelogConfig, newChangelogConfig);
+        return false;
+    }
+
+    private void updateChangelogConfig(Database db, OlapTable table, ChangelogConfig oldConfig,
+            ChangelogConfig newConfig) throws UserException {
+        List<Partition> partitions;
+        BinlogConfig binlogConfig;
+        table.writeLockOrDdlException();
+        try {
+            if (!table.getChangelogConfig().equals(oldConfig)) {
+                throw new DdlException("Changelog configuration changed concurrently; retry ALTER TABLE");
+            }
+            // Journal a new generation even for an identical retry. Earlier timed-out tasks
+            // must not overwrite tablets after a later retention extension has succeeded.
+            newConfig.setConfigVersion(Math.addExact(oldConfig.getConfigVersion(), 1));
+            ChangelogConfig published = new ChangelogConfig(newConfig);
+            if (oldConfig.isTtlEnabled() && newConfig.getTtlSeconds() > oldConfig.getTtlSeconds()) {
+                // An extension is visible only after every tablet accepts the longer TTL.
+                published.setTtlSeconds(oldConfig.getTtlSeconds());
+            }
+            // A shorter TTL authorizes irreversible deletion. Persist it before any RPC.
+            Env.getCurrentEnv().updateChangelogConfig(db, table, published);
+            partitions = Lists.newArrayList(table.getAllPartitions());
+            binlogConfig = new BinlogConfig(table.getBinlogConfig());
+        } finally {
+            table.writeUnlock();
+        }
+
+        TabletBinlogConfig tabletBinlogConfig = TabletBinlogConfig.of(binlogConfig, newConfig);
+        int updatedPartitions = 0;
+        for (Partition partition : partitions) {
+            int failAfter = DebugPointUtil.getDebugParamOrDefault(
+                    "SchemaChangeHandler.updateChangelogConfig.fail_after_partitions", -1);
+            if (failAfter >= 0 && updatedPartitions >= failAfter) {
+                throw new DdlException("debug point: changelog configuration update failed after "
+                        + updatedPartitions + " partitions");
+            }
+            updatePartitionProperties(db, table, partition, -1, -1,
+                    tabletBinlogConfig, null, null, -1, -1, -1);
+            updatedPartitions++;
+        }
+
+        table.writeLockOrDdlException();
+        try {
+            if (table.getChangelogConfig().getConfigVersion() != newConfig.getConfigVersion()) {
+                throw new DdlException("Changelog configuration changed concurrently; retry ALTER TABLE");
+            }
+            Set<Long> updatedIds = partitions.stream().map(Partition::getId).collect(Collectors.toSet());
+            Set<Long> currentIds = table.getAllPartitions().stream().map(Partition::getId).collect(Collectors.toSet());
+            if (!updatedIds.equals(currentIds)) {
+                throw new DdlException(
+                        "Partitions changed during changelog configuration update; retry ALTER TABLE");
+            }
+            if (!table.getChangelogConfig().equals(newConfig)) {
+                Env.getCurrentEnv().updateChangelogConfig(db, table, newConfig);
+            }
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    private void removeColumnWhenDropGeneratedColumn(Column dropColumn, Map<String, Column> nameToColumn) {
+        GeneratedColumnInfo generatedColumnInfo = dropColumn.getGeneratedColumnInfo();
+        if (generatedColumnInfo == null) {
+            return;
+        }
+        String dropColName = dropColumn.getName();
+        Expr expr = generatedColumnInfo.getExpr();
+        Set<Expr> slotRefsInGeneratedExpr = new HashSet<>();
+        expr.collect(e -> e instanceof SlotRef, slotRefsInGeneratedExpr);
+        for (Expr slotRef : slotRefsInGeneratedExpr) {
+            String name = ((SlotRef) slotRef).getColumnName();
+            if (!nameToColumn.containsKey(name)) {
+                continue;
+            }
+            Column c = nameToColumn.get(name);
+            if (CollectionUtils.isNotEmpty(c.getGeneratedColumnsThatReferToThis())) {
+                c.getGeneratedColumnsThatReferToThis().remove(dropColName);
+            }
+        }
+    }
+
+    private void checkOrder(List<Column> targetIndexSchema, List<String> orderedColNames) throws DdlException {
+        Set<String> nameSet = new HashSet<>();
+        for (Column column : targetIndexSchema) {
+            if (column.isVisible() && null == column.getGeneratedColumnInfo()) {
+                nameSet.add(column.getName());
+            }
+        }
+        for (String colName : orderedColNames) {
+            Column oneCol = null;
+            for (Column column : targetIndexSchema) {
+                if (column.getName().equalsIgnoreCase(colName) && column.isVisible()) {
+                    oneCol = column;
+                    break;
+                }
+            }
+            if (oneCol == null) {
+                throw new DdlException("Column[" + colName + "] not exists");
+            }
+            if (null == oneCol.getGeneratedColumnInfo()) {
+                continue;
+            }
+            Expr expr = oneCol.getGeneratedColumnInfo().getExpr();
+            Set<Expr> slotRefsInGeneratedExpr = new HashSet<>();
+            expr.collect(e -> e instanceof SlotRef, slotRefsInGeneratedExpr);
+            for (Expr slotRef : slotRefsInGeneratedExpr) {
+                String slotName = ((SlotRef) slotRef).getColumnName();
+                if (!nameSet.contains(slotName)) {
+                    throw new DdlException("The specified column order is incorrect, `" + colName
+                            + "` should come after `" + slotName
+                            + "`, because both of them are generated columns, and `"
+                            + colName + "` refers to `" + slotName + "`.");
+                }
+            }
+            nameSet.add(colName);
+        }
     }
 }

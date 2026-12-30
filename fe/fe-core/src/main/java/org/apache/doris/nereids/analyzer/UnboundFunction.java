@@ -17,17 +17,19 @@
 
 package org.apache.doris.nereids.analyzer;
 
+import org.apache.doris.common.NameFormatUtils;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
-import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.base.Joiner;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
@@ -35,35 +37,67 @@ import java.util.stream.Collectors;
  */
 public class UnboundFunction extends Function implements Unbound, PropagateNullable {
     private final String dbName;
-    private final String name;
     private final boolean isDistinct;
+    private final boolean isSkew;
+    // for create view stmt, the start and end position of the function string in original sql
+    private final Optional<Pair<Integer, Integer>> indexInSqlString;
+    // the start and end position of the function string in original sql
+    private final Optional<FunctionIndexInSql> functionIndexInSql;
+
+    /**
+     * FunctionIndexInSql
+     */
+    public static class FunctionIndexInSql {
+        public final int functionNameBegin;
+        public final int functionNameEnd;
+        public final int functionExpressionEnd;
+
+        public FunctionIndexInSql(int nameBegin, int nameEnd, int expressionEnd) {
+            this.functionNameBegin = nameBegin;
+            this.functionNameEnd = nameEnd;
+            this.functionExpressionEnd = expressionEnd;
+        }
+
+        public FunctionIndexInSql indexInQueryPart(int offset) {
+            return new FunctionIndexInSql(functionNameBegin - offset, functionNameEnd - offset,
+                    functionExpressionEnd - offset);
+        }
+    }
 
     public UnboundFunction(String name, List<Expression> arguments) {
-        this(null, name, false, arguments);
+        this(null, name, false, arguments, false, Optional.empty(), Optional.empty());
     }
 
     public UnboundFunction(String dbName, String name, List<Expression> arguments) {
-        this(dbName, name, false, arguments);
+        this(dbName, name, false, arguments, false, Optional.empty(), Optional.empty());
     }
 
     public UnboundFunction(String name, boolean isDistinct, List<Expression> arguments) {
-        this(null, name, isDistinct, arguments);
+        this(null, name, isDistinct, arguments, false, Optional.empty(), Optional.empty());
     }
 
-    public UnboundFunction(String dbName, String name, boolean isDistinct, List<Expression> arguments) {
-        super(arguments);
+    public UnboundFunction(String dbName, String name, boolean isDistinct, List<Expression> arguments, boolean isSkew) {
+        this(dbName, name, isDistinct, arguments, isSkew, Optional.empty(), Optional.empty());
+    }
+
+    /**UnboundFunction*/
+    public UnboundFunction(String dbName, String name, boolean isDistinct,
+            List<Expression> arguments, boolean isSkew, Optional<FunctionIndexInSql> functionIndexInSql,
+            Optional<Pair<Integer, Integer>> indexInSqlString) {
+        super(name, arguments);
         this.dbName = dbName;
-        this.name = Objects.requireNonNull(name, "name cannot be null");
         this.isDistinct = isDistinct;
-    }
-
-    public String getName() {
-        return name;
+        this.functionIndexInSql = functionIndexInSql;
+        this.indexInSqlString = indexInSqlString;
+        this.isSkew = isSkew;
     }
 
     @Override
-    protected String getExpressionName() {
-        return Utils.normalizeName(getName(), DEFAULT_EXPRESSION_NAME);
+    public String getExpressionName() {
+        if (!this.exprName.isPresent()) {
+            this.exprName = Optional.of(NameFormatUtils.normalizeName(getName(), DEFAULT_EXPRESSION_NAME));
+        }
+        return this.exprName.get();
     }
 
     public String getDbName() {
@@ -74,22 +108,36 @@ public class UnboundFunction extends Function implements Unbound, PropagateNulla
         return isDistinct;
     }
 
-    public List<Expression> getArguments() {
-        return children();
+    public boolean isSkew() {
+        return isSkew;
     }
 
     @Override
-    public String toSql() throws UnboundException {
+    public String computeToSql() throws UnboundException {
         String params = children.stream()
                 .map(Expression::toSql)
                 .collect(Collectors.joining(", "));
-        return name + "(" + (isDistinct ? "distinct " : "") + params + ")";
+        return getName() + "(" + (isDistinct ? "distinct " : "") + params + ")";
     }
 
     @Override
     public String toString() {
         String params = Joiner.on(", ").join(children);
-        return "'" + name + "(" + (isDistinct ? "distinct " : "") + params + ")";
+        return "'" + getName() + "(" + (isDistinct ? "distinct " : "") + params + ")";
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(getName().toUpperCase());
+        sb.append("(");
+        sb.append(isDistinct ? "distinct " : "");
+        sb.append(
+                children.stream().map(Expression::toDigest)
+                        .collect(Collectors.joining(", "))
+        );
+        sb.append(")");
+        return sb.toString();
     }
 
     @Override
@@ -99,7 +147,17 @@ public class UnboundFunction extends Function implements Unbound, PropagateNulla
 
     @Override
     public UnboundFunction withChildren(List<Expression> children) {
-        return new UnboundFunction(dbName, name, isDistinct, children);
+        return new UnboundFunction(dbName, getName(), isDistinct, children, isSkew, functionIndexInSql,
+                indexInSqlString);
+    }
+
+    public Optional<FunctionIndexInSql> getFunctionIndexInSql() {
+        return functionIndexInSql;
+    }
+
+    public UnboundFunction withIndexInSqlString(Optional<FunctionIndexInSql> functionIndexInSql) {
+        return new UnboundFunction(dbName, getName(), isDistinct, children, isSkew, functionIndexInSql,
+                indexInSqlString);
     }
 
     @Override
@@ -114,11 +172,20 @@ public class UnboundFunction extends Function implements Unbound, PropagateNulla
             return false;
         }
         UnboundFunction that = (UnboundFunction) o;
-        return isDistinct == that.isDistinct && name.equals(that.name);
+        return isDistinct == that.isDistinct && getName().equals(that.getName());
     }
 
     @Override
-    public int hashCode() {
-        return Objects.hash(name, isDistinct);
+    public int computeHashCode() {
+        return Objects.hash(getName(), isDistinct);
+    }
+
+    public UnboundFunction withIndexInSql(Pair<Integer, Integer> index) {
+        return new UnboundFunction(dbName, getName(), isDistinct, children, isSkew, functionIndexInSql,
+                Optional.ofNullable(index));
+    }
+
+    public Optional<Pair<Integer, Integer>> getIndexInSqlString() {
+        return indexInSqlString;
     }
 }
