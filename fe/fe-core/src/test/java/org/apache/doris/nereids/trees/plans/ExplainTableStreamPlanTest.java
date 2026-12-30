@@ -43,6 +43,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -51,6 +52,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
@@ -62,6 +64,7 @@ import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
 import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.thrift.TChangelogScanType;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -641,9 +644,47 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         List<Plan> tmpPlans = planner.getCascadesContext().getStatementContext().getTmpPlanForMvRewrite();
         Assertions.assertFalse(tmpPlans.isEmpty());
         for (Plan tmpPlan : tmpPlans) {
-            Assertions.assertFalse(containsLogicalStreamScan(tmpPlan),
+            Assertions.assertFalse(containsRawStreamScan(tmpPlan),
                     "tmp plan for mv pre rewrite should have normalized stream scans inside cte children");
         }
+    }
+
+    @Test
+    public void testStreamScanInsideMaterializedCteIsNormalized() {
+        connectContext.getSessionVariable().inlineCTEReferencedThreshold = 0;
+        try {
+            Plan plan = PlanChecker.from(connectContext)
+                    .analyze("with cte as (select k1, k2, __DORIS_STREAM_CHANGE_TYPE_COL__ as change_type"
+                            + " from test_stream.s2) select a.k1, b.change_type from cte a join cte b"
+                            + " on a.k1 = b.k1 where a.change_type = 'APPEND'")
+                    .rewrite()
+                    .getPlan();
+            Assertions.assertTrue(plan.anyMatch(LogicalCTEProducer.class::isInstance), plan.treeString());
+            Assertions.assertTrue(plan.anyMatch(LogicalOlapTableStreamScan.class::isInstance), plan.treeString());
+            Assertions.assertFalse(containsRawStreamScan(plan), plan.treeString());
+        } finally {
+            connectContext.getSessionVariable().inlineCTEReferencedThreshold =
+                    VariableMgr.newSessionVariable().inlineCTEReferencedThreshold;
+        }
+    }
+
+    @Test
+    public void testStreamBuildSideKeepsRuntimeFilter() {
+        // Without statistics a runtime filter built from a whole table is pruned, but the changes of a
+        // stream are a part of the table.
+        Assertions.assertEquals(0, countRuntimeFilters("tbl_dup_stream_ttl"));
+        Assertions.assertEquals(1, countRuntimeFilters("s2"));
+        Assertions.assertEquals(1, countRuntimeFilters("tbl_stream_base@incr('incrementType'='MIN_DELTA')"));
+    }
+
+    private int countRuntimeFilters(String buildSide) {
+        PlanChecker checker = PlanChecker.from(connectContext)
+                .analyze("select p.k2 from test_stream.tbl_stream_base p join [broadcast] test_stream." + buildSide
+                        + " b on p.k2 = b.k2")
+                .rewrite()
+                .implement();
+        new PlanPostProcessors(checker.getCascadesContext()).process(checker.getPhysicalPlan());
+        return checker.getCascadesContext().getRuntimeFilterContext().getNereidsRuntimeFilter().size();
     }
 
     private static Slot findSlot(LogicalOlapTableStreamScan scan, String name) {
@@ -668,12 +709,12 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         return null;
     }
 
-    private boolean containsLogicalStreamScan(Plan plan) {
-        if (plan instanceof LogicalOlapTableStreamScan) {
+    private boolean containsRawStreamScan(Plan plan) {
+        if (plan instanceof LogicalOlapTableStreamScan && !((LogicalOlapTableStreamScan) plan).isNormalized()) {
             return true;
         }
         for (Plan child : plan.children()) {
-            if (containsLogicalStreamScan(child)) {
+            if (containsRawStreamScan(child)) {
                 return true;
             }
         }

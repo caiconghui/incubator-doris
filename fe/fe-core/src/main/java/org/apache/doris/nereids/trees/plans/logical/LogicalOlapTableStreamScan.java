@@ -297,10 +297,10 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
      */
     @Override
     public LogicalOlapTableStreamScan withSelectedPartitionIds(List<Long> selectedPartitionIds,
-                                                               boolean isPartitionPruned) {
+                                                               boolean hasPartitionPredicate) {
         return new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
                         groupExpression, Optional.of(getLogicalProperties()),
-                        selectedPartitionIds, isPartitionPruned, hasPartitionPredicate, selectedTabletIds,
+                        selectedPartitionIds, true, hasPartitionPredicate, selectedTabletIds,
                         selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
                         hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
                         colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
@@ -325,6 +325,93 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
                         colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
                         scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
                         partitionPrunablePredicates, scanParams, isNormalized, isIncrementalScan);
+    }
+
+    /** withMaterializedIndexSelected */
+    @Override
+    public LogicalOlapTableStreamScan withMaterializedIndexSelected(long indexId) {
+        return new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
+                        Optional.empty(), Optional.of(getLogicalProperties()),
+                        selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
+                        indexId, true, PreAggStatus.unset(), manuallySpecifiedPartitions,
+                        hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                        colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
+                        scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
+                        partitionPrunablePredicates, scanParams, isNormalized, isIncrementalScan);
+    }
+
+    /** withColToSubPathsMap */
+    @Override
+    public LogicalOlapTableStreamScan withColToSubPathsMap(Map<String, Set<List<String>>> colToSubPathsMap) {
+        return new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
+                        Optional.empty(), Optional.empty(),
+                        selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
+                        selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
+                        hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                        colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
+                        scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
+                        partitionPrunablePredicates, scanParams, isNormalized, isIncrementalScan);
+    }
+
+    @Override
+    public LogicalOlapTableStreamScan withRelationId(RelationId relationId) {
+        return new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
+                        Optional.empty(), Optional.empty(),
+                        selectedPartitionIds, false, false, selectedTabletIds,
+                        selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
+                        hints, Maps.newHashMap(), Optional.empty(), tableSample, directMvScan,
+                        colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
+                        scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
+                        partitionPrunablePredicates, scanParams, isNormalized, isIncrementalScan);
+    }
+
+    @Override
+    public LogicalOlapTableStreamScan withVirtualColumns(List<NamedExpression> virtualColumns) {
+        List<Slot> output = outputWithVirtualColumns(virtualColumns);
+        return new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
+                        groupExpression, Optional.of(new LogicalProperties(() -> output, this::computeDataTrait)),
+                        selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
+                        selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
+                        hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                        colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
+                        scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
+                        partitionPrunablePredicates, scanParams, isNormalized, isIncrementalScan);
+    }
+
+    @Override
+    public LogicalOlapTableStreamScan appendVirtualColumns(List<NamedExpression> additionalVirtualColumns) {
+        return appendVirtualColumnsAndTopN(additionalVirtualColumns, annOrderKeys, annLimit, scoreOrderKeys,
+                scoreLimit, scoreRangeInfo);
+    }
+
+    @Override
+    public LogicalOlapTableStreamScan appendVirtualColumnsAndTopN(
+            List<NamedExpression> additionalVirtualColumns,
+            List<OrderKey> annOrderKeys,
+            Optional<Long> annLimit,
+            List<OrderKey> scoreOrderKeys,
+            Optional<Long> scoreLimit,
+            Optional<ScoreRangeInfo> scoreRangeInfo) {
+        List<Slot> output = outputWithVirtualColumns(additionalVirtualColumns);
+        List<NamedExpression> mergedVirtualColumns = ImmutableList.<NamedExpression>builder()
+                .addAll(this.virtualColumns)
+                .addAll(additionalVirtualColumns)
+                .build();
+        return new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
+                        groupExpression, Optional.of(new LogicalProperties(() -> output, this::computeDataTrait)),
+                        selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
+                        selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
+                        hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                        colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, mergedVirtualColumns,
+                        scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
+                        partitionPrunablePredicates, scanParams, isNormalized, isIncrementalScan);
+    }
+
+    private List<Slot> outputWithVirtualColumns(List<NamedExpression> additionalVirtualColumns) {
+        ImmutableList.Builder<Slot> output = ImmutableList.builder();
+        output.addAll(getLogicalProperties().getOutput());
+        additionalVirtualColumns.forEach(column -> output.add(column.toSlot()));
+        return output.build();
     }
 
     /** withTableScanParams */

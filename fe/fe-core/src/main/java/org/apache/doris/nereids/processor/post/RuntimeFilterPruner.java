@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.processor.post;
 
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -33,6 +34,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalIntersect;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalNestedLoopJoin;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
@@ -54,7 +56,8 @@ import java.util.Set;
  * 1. the build column value range covers part of that of probe column, OR
  * 2. the build column ndv is less than that of probe column, OR
  * 3. the build column's ColumnStats.selectivity < 1, OR
- * 4. the build column is reduced by another RF, which satisfies above criterions.
+ * 4. the build column is reduced by another RF, which satisfies above criterions, OR
+ * 5. the build side reads the changes of a table, through a table stream or @incr.
  *
  * TODO: item 2 is not used since the estimation is not accurate now.
  */
@@ -223,6 +226,12 @@ public class RuntimeFilterPruner extends PlanPostProcessor {
     @Override
     public PhysicalRelation visitPhysicalRelation(PhysicalRelation scan, CascadesContext context) {
         RuntimeFilterContext rfCtx = context.getRuntimeFilterContext();
+        if (scan instanceof PhysicalOlapScan && (((PhysicalOlapScan) scan).isIncrementalScan()
+                || ((PhysicalOlapScan) scan).getTable() instanceof OlapChangelogTableWrapper)) {
+            // Statistics describe the base table, not the changes this scan returns.
+            rfCtx.addEffectiveSrcNode(scan, RuntimeFilterContext.EffectiveSrcType.NATIVE);
+            return scan;
+        }
         List<Slot> slots = rfCtx.getTargetListByScan(scan);
         for (Slot slot : slots) {
             //if this scan node is the target of any effective RF, it is effective source

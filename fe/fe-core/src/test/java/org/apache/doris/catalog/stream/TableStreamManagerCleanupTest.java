@@ -175,8 +175,8 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
             Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
         }
 
-        Map<Long, Long> leaderOffsets = new HashMap<>(
-                Deencapsulation.getField(context.stream, "partitionOffset"));
+        Map<Long, PartitionStreamState> leaderStates = new HashMap<>(
+                Deencapsulation.getField(context.stream, "partitionStates"));
         setPartitionState(context.stream, keptPartitionId, removedPartitionId);
         for (Object journal : journalOrder) {
             if (journal instanceof OlapTableStreamUpdate) {
@@ -187,8 +187,8 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
             }
         }
 
-        Map<Long, Long> replayedOffsets = Deencapsulation.getField(context.stream, "partitionOffset");
-        Assertions.assertEquals(leaderOffsets, replayedOffsets);
+        Map<Long, PartitionStreamState> replayedStates = Deencapsulation.getField(context.stream, "partitionStates");
+        Assertions.assertEquals(leaderStates, replayedStates);
     }
 
     @Test
@@ -250,8 +250,8 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
             }
         }
 
-        Map<Long, Long> leaderOffsets = new HashMap<>(
-                Deencapsulation.getField(context.stream, "partitionOffset"));
+        Map<Long, PartitionStreamState> leaderStates = new HashMap<>(
+                Deencapsulation.getField(context.stream, "partitionStates"));
         setPartitionState(context.stream, keptPartitionId, removedPartitionId);
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream_cleanup");
         for (Object journal : journalOrder) {
@@ -267,9 +267,9 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
             }
         }
 
-        Map<Long, Long> replayedOffsets = Deencapsulation.getField(context.stream, "partitionOffset");
-        Assertions.assertEquals(leaderOffsets, replayedOffsets);
-        Assertions.assertTrue(replayedOffsets.containsKey(removedPartitionId));
+        Map<Long, PartitionStreamState> replayedStates = Deencapsulation.getField(context.stream, "partitionStates");
+        Assertions.assertEquals(leaderStates, replayedStates);
+        Assertions.assertTrue(replayedStates.containsKey(removedPartitionId));
     }
 
     @Test
@@ -374,39 +374,17 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
     }
 
     private void setPartitionState(OlapTableStream stream, long keptPartitionId, long removedPartitionId) {
-        Map<Long, Long> partitionOffset = new HashMap<>();
-        partitionOffset.put(keptPartitionId, 11L);
-        partitionOffset.put(removedPartitionId, 22L);
-        Map<Long, Long> partitionConsumptionTime = new HashMap<>();
-        partitionConsumptionTime.put(keptPartitionId, 111L);
-        partitionConsumptionTime.put(removedPartitionId, 222L);
-        Map<Long, Long> historicalPartitionOffset = new HashMap<>();
-        historicalPartitionOffset.put(keptPartitionId, 101L);
-        historicalPartitionOffset.put(removedPartitionId, 202L);
-        Map<Long, Long> historicalPartitionTSO = new HashMap<>();
-        historicalPartitionTSO.put(keptPartitionId, 1001L);
-        historicalPartitionTSO.put(removedPartitionId, 2002L);
-        Deencapsulation.setField(stream, "partitionOffset", partitionOffset);
-        Deencapsulation.setField(stream, "partitionConsumptionTime", partitionConsumptionTime);
-        Deencapsulation.setField(stream, "historicalPartitionOffset", historicalPartitionOffset);
-        Deencapsulation.setField(stream, "historicalPartitionTSO", historicalPartitionTSO);
+        Map<Long, PartitionStreamState> states = new HashMap<>();
+        states.put(keptPartitionId, PartitionStreamState.initial().atOffset(11L).committedAt(111L));
+        states.put(removedPartitionId, PartitionStreamState.initial().atHistory(2002L, 202L));
+        Deencapsulation.setField(stream, "partitionStates", states);
     }
 
     private void assertPartitionState(OlapTableStream stream, long keptPartitionId, long removedPartitionId,
             boolean removedExpected) {
-        Map<Long, Long> partitionOffset = Deencapsulation.getField(stream, "partitionOffset");
-        Map<Long, Long> partitionConsumptionTime = Deencapsulation.getField(stream, "partitionConsumptionTime");
-        Map<Long, Long> historicalPartitionOffset = Deencapsulation.getField(stream, "historicalPartitionOffset");
-        Map<Long, Long> historicalPartitionTSO = Deencapsulation.getField(stream, "historicalPartitionTSO");
-
-        Assertions.assertTrue(partitionOffset.containsKey(keptPartitionId));
-        Assertions.assertTrue(partitionConsumptionTime.containsKey(keptPartitionId));
-        Assertions.assertTrue(historicalPartitionOffset.containsKey(keptPartitionId));
-        Assertions.assertTrue(historicalPartitionTSO.containsKey(keptPartitionId));
-        Assertions.assertEquals(!removedExpected, partitionOffset.containsKey(removedPartitionId));
-        Assertions.assertEquals(!removedExpected, partitionConsumptionTime.containsKey(removedPartitionId));
-        Assertions.assertEquals(!removedExpected, historicalPartitionOffset.containsKey(removedPartitionId));
-        Assertions.assertEquals(!removedExpected, historicalPartitionTSO.containsKey(removedPartitionId));
+        Map<Long, PartitionStreamState> states = Deencapsulation.getField(stream, "partitionStates");
+        Assertions.assertTrue(states.containsKey(keptPartitionId));
+        Assertions.assertEquals(!removedExpected, states.containsKey(removedPartitionId));
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {

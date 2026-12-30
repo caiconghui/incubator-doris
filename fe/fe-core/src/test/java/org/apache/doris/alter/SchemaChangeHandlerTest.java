@@ -396,7 +396,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         expectException("ALTER TABLE test." + tableName + " MODIFY COLUMN v1 BIGINT", "Table With changelog");
 
         // 1b) RENAME COLUMN / REORDER COLUMNS are not allowed on changelog tables either.
-        expectException("ALTER TABLE test." + tableName + " RENAME COLUMN v1 TO v1_renamed",
+        expectException("ALTER TABLE test." + tableName + " RENAME COLUMN v1 v1_renamed",
                 "Table With changelog");
         expectException("ALTER TABLE test." + tableName + " ORDER BY (k1, v1)", "Table With changelog");
 

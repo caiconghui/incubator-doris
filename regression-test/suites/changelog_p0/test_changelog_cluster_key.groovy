@@ -31,7 +31,7 @@ suite("test_changelog_cluster_key", "nonConcurrent") {
         )
     """
 
-    setFeConfigTemporary([random_add_order_by_keys_for_mow: true]) {
+    setFeConfigTemporary([random_add_cluster_keys_for_mow: true]) {
         test {
             sql """
                 CREATE TABLE test_changelog_cluster_key (
@@ -40,7 +40,7 @@ suite("test_changelog_cluster_key", "nonConcurrent") {
                     payload VARCHAR(32) NOT NULL
                 )
                 UNIQUE KEY(id)
-                ORDER BY(cluster_value)
+                CLUSTER BY(cluster_value)
                 DISTRIBUTED BY HASH(id) BUCKETS 1
                 PROPERTIES (
                     "replication_num" = "1",

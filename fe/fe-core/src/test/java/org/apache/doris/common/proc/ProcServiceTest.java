@@ -27,6 +27,7 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
@@ -222,6 +223,7 @@ public class ProcServiceTest {
         Mockito.when(table.getPartition(tabletMeta.getPartitionId())).thenReturn(partition);
         Mockito.when(partition.getIndex(tabletMeta.getIndexId())).thenReturn(index);
         Mockito.when(index.getTablet(tabletId)).thenReturn(tablet);
+        Mockito.when(tablet.getCooldownConf()).thenReturn(Pair.of(-1L, -1L));
 
         Mockito.when(replica.getId()).thenReturn(6006L);
         Mockito.when(replica.getBackendIdWithoutException()).thenReturn(backendId);

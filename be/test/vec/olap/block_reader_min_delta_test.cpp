@@ -84,7 +84,7 @@ TEST_F(BlockReaderMinDeltaTest, SemanticScenarios) {
     EXPECT_EQ(ResultType::DELETE, changelog::AggregateFunctionMinDelta::calculate_result(
                                           CHANGELOG_OP_UPDATE, CHANGELOG_OP_DELETE));
 
-    // Scenario 3: delete then insert (rebuild) is treated as INSERT.
+    // Scenario 3: delete then insert (rebuild) is treated as UPDATE.
     EXPECT_EQ(ResultType::UPDATE_BEFORE_AFTER, changelog::AggregateFunctionMinDelta::calculate_result(
                                           CHANGELOG_OP_DELETE, CHANGELOG_OP_APPEND));
 }
@@ -120,8 +120,8 @@ TEST_F(BlockReaderMinDeltaTest, CrossRowsetSameKeyScenarios) {
     // Scenario 3: key1 appended in one rowset and deleted in a later rowset -> SKIP.
     EXPECT_EQ(ResultType::SKIP, calc_from_rowsets({{CHANGELOG_OP_APPEND}, {CHANGELOG_OP_DELETE}}));
 
-    // Scenario 4: key1 deleted first, then appended in later rowset -> INSERT.
-    EXPECT_EQ(ResultType::INSERT, calc_from_rowsets({{CHANGELOG_OP_DELETE}, {CHANGELOG_OP_APPEND}}));
+    // Scenario 4: key1 deleted first, then appended in later rowset -> UPDATE.
+    EXPECT_EQ(ResultType::UPDATE_BEFORE_AFTER, calc_from_rowsets({{CHANGELOG_OP_DELETE}, {CHANGELOG_OP_APPEND}}));
 
     // Scenario 5: empty rowsets around the same key should not affect folding.
     EXPECT_EQ(ResultType::DELETE,

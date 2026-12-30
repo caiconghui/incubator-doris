@@ -134,6 +134,9 @@ Status ChangelogSegmentWriter::append_block(const vectorized::Block* block, size
                              _changelog_opts.source.partial_update_info->is_partial_update() &&
                              _changelog_opts.source.source_write_type == DataWriteType::TYPE_DIRECT &&
                              !_changelog_opts.source.is_transient_rowset_writer;
+    if (is_partial_update && _changelog_opts.source.partial_update_info->is_flexible_partial_update()) {
+        return Status::NotSupported("changelog does not support flexible partial update");
+    }
     std::vector<uint32_t> partial_cids =
             is_partial_update ? _changelog_opts.source.partial_update_info->update_cids
                               : std::vector<uint32_t>();
