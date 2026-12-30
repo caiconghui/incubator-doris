@@ -959,7 +959,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         if (olapScan.isIncrementalScan()) {
-            olapScanNode.setSelectedIndexInfo(olapTable.getBaseIndexId(), false, "changelog read");
+            // The changelog keeps every row, like a duplicate key table. The backend returns the requested columns
+            // at their positions only when pre-aggregation is on.
+            olapScanNode.setSelectedIndexInfo(olapTable.getBaseIndexId(), true, null);
         } else {
             // TODO:  remove this switch?
             switch (olapScan.getTable().getKeysType()) {

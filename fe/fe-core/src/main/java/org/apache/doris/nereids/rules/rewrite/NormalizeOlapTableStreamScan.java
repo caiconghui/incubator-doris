@@ -85,6 +85,11 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                         new VarcharLiteral("UPDATE_AFTER"))), new VarcharLiteral("UNKNOWN"));
     }
 
+    private static Column findColumn(List<Column> schema, String name) {
+        return schema.stream().filter(column -> column.getName().equalsIgnoreCase(name)).findFirst()
+                .orElseThrow(() -> new IllegalStateException("column " + name + " not found in changelog"));
+    }
+
     private Plan normalize(LogicalOlapTableStreamScan scan) {
         List<Long> selectedPartitionIds = scan.getSelectedPartitionIds();
         if (selectedPartitionIds.isEmpty()) {
@@ -163,21 +168,19 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         if (!incrementalPartitionIds.isEmpty()) {
             // reject expired offsets while planning
             incrementalPartitionIds.forEach(((OlapTableStreamWrapper) scan.getTable())::getIncrementalStartTso);
-            List<Slot> scanSlots = new ArrayList<>(newSlots);
+            List<Column> changelogSchema = ((OlapTableStreamWrapper) scan.getTable()).getChangelogSchema();
+            // Read the changelog columns, whose unique ids differ from those of the base columns once a column
+            // was added.
+            List<Slot> scanSlots = newSlots.stream()
+                    .map(slot -> ((SlotReference) slot).withColumn(findColumn(changelogSchema, slot.getName())))
+                    .collect(Collectors.toList());
             // add slot from changelog
-            Slot opSlot = null;
-            Slot seqSlot = null;
-            for (Column column : ((OlapTableStreamWrapper) scan.getTable()).getChangelogSchema()) {
-                if (column.getName().equals(Column.CHANGELOG_TSO_COL)) {
-                    seqSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
-                            column, scan.qualified());
-                    scanSlots.add(seqSlot);
-                } else if (column.getName().equals(Column.CHANGELOG_OP_COL)) {
-                    opSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
-                            column, scan.qualified());
-                    scanSlots.add(opSlot);
-                }
-            }
+            Slot seqSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
+                    findColumn(changelogSchema, Column.CHANGELOG_TSO_COL), scan.qualified());
+            scanSlots.add(seqSlot);
+            Slot opSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
+                    findColumn(changelogSchema, Column.CHANGELOG_OP_COL), scan.qualified());
+            scanSlots.add(opSlot);
             Map<String, String> scanParams = new HashMap<>();
             scanParams.put(OlapScanNode.OLAP_INCREMENT_TYPE,
                     ((OlapTableStreamWrapper) scan.getTable()).getStreamScanType().toString());
