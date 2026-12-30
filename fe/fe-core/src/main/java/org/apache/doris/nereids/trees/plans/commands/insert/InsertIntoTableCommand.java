@@ -21,17 +21,12 @@ import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.stream.AbstractTableStreamUpdate;
-import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
-import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.ProfileManager.ProfileType;
 import org.apache.doris.common.util.DebugUtil;
@@ -81,9 +76,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.planner.DataSink;
-import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
-import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.Coordinator;
@@ -98,16 +91,12 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /**
  * insert into select command implementation
@@ -291,47 +280,14 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                 return insertExecutor;
             }
 
-            List<ScanNode> tableStreamScanNodes =
-                    buildResult.planner.getScanNodes().stream()
-                            .filter((s -> (s.getTableIf() instanceof OlapTableStreamWrapper
-                                    || s instanceof OlapScanNode && ((OlapScanNode) s).isIncrementalScan())))
-                            .collect(Collectors.toList());
-
-            if (!tableStreamScanNodes.isEmpty()) {
+            List<TableStreamUpdateInfo> streamUpdateInfos = StreamConsumptionInfoExtractor.extract(analyzedPlan);
+            if (!streamUpdateInfos.isEmpty()) {
                 if (!Config.enable_feature_changelog) {
                     throw new AnalysisException("Insert plan with Table stream failed."
                             + " should enable changelog feature in FE config.");
                 }
-                // stream id -> <partition id, offset>
-                Map<Pair<Long, Long>, AbstractTableStreamUpdate> distinctUpdate =
-                        new HashMap<>(tableStreamScanNodes.size());
-                for (ScanNode scanNode : tableStreamScanNodes) {
-                    // only support OlapScanNode currently
-                    Preconditions.checkArgument(scanNode instanceof OlapScanNode);
-                    OlapScanNode olapScanNode = (OlapScanNode) scanNode;
-                    OlapTableStreamWrapper wrapper;
-                    if (scanNode.getTableIf() instanceof OlapTableStreamWrapper) {
-                        wrapper = (OlapTableStreamWrapper) scanNode.getTableIf();
-                    } else {
-                        Preconditions.checkArgument(scanNode.getTableIf() instanceof OlapChangelogTableWrapper,
-                                "OlapChangelogTableWrapper expected");
-                        Preconditions.checkArgument(((OlapChangelogTableWrapper) scanNode.getTableIf())
-                                .getParent().isPresent(), "OlapChangelogTableWrapper parent expected");
-                        wrapper = ((OlapChangelogTableWrapper) scanNode.getTableIf()).getParent().get();
-                    }
-                    if (!distinctUpdate.containsKey(
-                            Pair.of(wrapper.getStreamDbId(), wrapper.getStreamId()))) {
-                        distinctUpdate.put(Pair.of(wrapper.getStreamDbId(), wrapper.getStreamId()),
-                                new OlapTableStreamUpdate());
-                    }
-                    distinctUpdate.get(Pair.of(wrapper.getStreamDbId(), wrapper.getStreamId()))
-                                    .merge(olapScanNode.getStreamUpdate());
-                }
-                List<TableStreamUpdateInfo> infos = new ArrayList<>(distinctUpdate.size());
-                distinctUpdate.forEach((key, value) -> infos.add(new TableStreamUpdateInfo(key.first,
-                        key.second, value)));
                 // put offset into executor
-                insertExecutor.setStreamUpdateInfos(infos);
+                insertExecutor.setStreamUpdateInfos(streamUpdateInfos);
                 insertExecutor.registerListener(new InsertExecutorListener() {
                     @Override
                     public void beforeComplete(AbstractInsertExecutor insertExecutor, StmtExecutor executor,

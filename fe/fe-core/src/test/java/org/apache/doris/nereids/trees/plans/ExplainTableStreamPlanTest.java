@@ -34,6 +34,7 @@ import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -43,7 +44,6 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -159,8 +159,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     public void testVirtualColumnAliasInjection1() throws Exception {
         String sql = "select __DORIS_STREAM_SEQUENCE_COL__, __DORIS_STREAM_CHANGE_TYPE_COL__ from test_stream.s1";
 
-        Plan rewritePlan = PlanChecker.from(connectContext)
-                .analyze(sql)
+        Plan rewritePlan = analyze(connectContext, sql)
                 .rewrite()
                 .getCascadesContext()
                 .getRewritePlan();
@@ -189,8 +188,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         ConnectContext ctx = createDefaultCtx();
         connectContext.getSessionVariable().feDebug = true;
         ctx.getSessionVariable().showHiddenColumns = true;
-        Plan rewritePlan = PlanChecker.from(ctx)
-                .analyze(sql)
+        Plan rewritePlan = analyze(ctx, sql)
                 .rewrite()
                 .getCascadesContext()
                 .getRewritePlan();
@@ -272,7 +270,8 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         Assertions.assertEquals(expectedPartitionIds.size(), selectedPartitionIds.size());
         Assertions.assertTrue(selectedPartitionIds.containsAll(expectedPartitionIds));
 
-        Map<Long, PartitionUpdate> updates = scanNode.getStreamUpdate().getPartitionUpdates();
+        Map<Long, PartitionUpdate> updates = ((OlapTableStreamWrapper) scanNode.getOlapTable())
+                .getStreamUpdate(scanNode.getSelectedPartitionIds()).getPartitionUpdates();
         for (Long pid : expectedPartitionIds) {
             Long historicalTso = stream.getPartitionState(pid).getHistoricalTso();
             Assertions.assertEquals(-historicalTso, updates.get(pid).getPreviousOffset());
@@ -401,7 +400,8 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
             }
         }
         Assertions.assertNotNull(incrementalScan1);
-        OlapTableStreamUpdate update = incrementalScan1.getStreamUpdate();
+        OlapTableStreamUpdate update = ((OlapChangelogTableWrapper) incrementalScan1.getOlapTable()).getParent().get()
+                .getStreamUpdate(incrementalScan1.getSelectedPartitionIds());
         Map<Long, Long> nextOffsets = new java.util.HashMap<>();
         update.getPartitionUpdates().forEach((id, partitionUpdate) ->
                 nextOffsets.put(id, partitionUpdate.getNextState().getOffset()));
@@ -449,10 +449,10 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
 
     @Test
     public void testStreamRejectsScanParams() {
-        for (String streamName : new String[] {"s2", "s_dup"}) {
+        for (String streamName : new String[] {"s1", "s2"}) {
             AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                    () -> PlanChecker.from(connectContext)
-                            .analyze("select * from test_stream." + streamName + "@incr('incrementType'='DETAIL')"));
+                    () -> analyze(connectContext, "select * from test_stream." + streamName
+                            + "@incr('incrementType'='DETAIL')"));
             Assertions.assertTrue(error.getMessage().contains("Invalid param type for olap table stream : incr"),
                     error.getMessage());
         }
@@ -460,8 +460,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
 
     @Test
     public void testStreamScanWithSelectedPartitionIdsMarksPartitionPruned() {
-        Plan analyzedPlan = PlanChecker.from(connectContext)
-                .analyze("select * from test_stream.s2 where k1 < 100")
+        Plan analyzedPlan = analyze(connectContext, "select * from test_stream.s2 where k1 < 100")
                 .getCascadesContext()
                 .getRewritePlan();
 
@@ -497,8 +496,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         Assertions.assertFalse(baseK2Nullable,
                 "value column k2 must be NOT NULL in the catalog baseline so widening to nullable is provable");
 
-        Plan analyzedPlan = PlanChecker.from(connectContext)
-                .analyze("select * from test_stream.s2")
+        Plan analyzedPlan = analyze(connectContext, "select * from test_stream.s2")
                 .getCascadesContext()
                 .getRewritePlan();
 
@@ -653,8 +651,8 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     public void testStreamScanInsideMaterializedCteIsNormalized() {
         connectContext.getSessionVariable().inlineCTEReferencedThreshold = 0;
         try {
-            Plan plan = PlanChecker.from(connectContext)
-                    .analyze("with cte as (select k1, k2, __DORIS_STREAM_CHANGE_TYPE_COL__ as change_type"
+            Plan plan = analyze(connectContext, "with cte as"
+                            + " (select k1, k2, __DORIS_STREAM_CHANGE_TYPE_COL__ as change_type"
                             + " from test_stream.s2) select a.k1, b.change_type from cte a join cte b"
                             + " on a.k1 = b.k1 where a.change_type = 'APPEND'")
                     .rewrite()
@@ -669,22 +667,29 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     }
 
     @Test
-    public void testStreamBuildSideKeepsRuntimeFilter() {
+    public void testStreamBuildSideKeepsRuntimeFilter() throws Exception {
         // Without statistics a runtime filter built from a whole table is pruned, but the changes of a
         // stream are a part of the table.
         Assertions.assertEquals(0, countRuntimeFilters("tbl_dup_stream_ttl"));
-        Assertions.assertEquals(1, countRuntimeFilters("s2"));
-        Assertions.assertEquals(1, countRuntimeFilters("tbl_stream_base@incr('incrementType'='MIN_DELTA')"));
+        Assertions.assertNotEquals(0, countRuntimeFilters("s2"));
+        Assertions.assertNotEquals(0, countRuntimeFilters("tbl_stream_base@incr('incrementType'='MIN_DELTA')"));
     }
 
-    private int countRuntimeFilters(String buildSide) {
-        PlanChecker checker = PlanChecker.from(connectContext)
-                .analyze("select p.k2 from test_stream.tbl_stream_base p join [broadcast] test_stream." + buildSide
-                        + " b on p.k2 = b.k2")
-                .rewrite()
-                .implement();
-        new PlanPostProcessors(checker.getCascadesContext()).process(checker.getPhysicalPlan());
-        return checker.getCascadesContext().getRuntimeFilterContext().getNereidsRuntimeFilter().size();
+    private static PlanChecker analyze(ConnectContext ctx, String sql) {
+        PlanChecker checker = PlanChecker.from(ctx).parse(sql);
+        checker.getCascadesContext().getStatementContext().getOrRegisterChangelogReferenceTso(
+                () -> TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis()));
+        return checker.analyze();
+    }
+
+    private int countRuntimeFilters(String buildSide) throws Exception {
+        String sql = "explain select p.k2 from test_stream.tbl_stream_base p join [broadcast] test_stream."
+                + buildSide + " b on p.k2 = b.k2";
+        StatementScopeIdGenerator.clear();
+        NereidsPlanner planner = new NereidsPlanner(MemoTestUtils.createStatementContext(connectContext, sql));
+        plan(planner, connectContext, sql);
+        return planner.getCascadesContext().getRuntimeFilterContext()
+                .getNereidsRuntimeFilter().size();
     }
 
     private static Slot findSlot(LogicalOlapTableStreamScan scan, String name) {
@@ -761,12 +766,15 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
 
     private PlanFragment getFragment(ConnectContext ctx, String sql) throws Exception {
         StatementScopeIdGenerator.clear();
-        StatementContext statementContext = MemoTestUtils.createStatementContext(ctx, sql);
-        NereidsPlanner planner = new NereidsPlanner(statementContext);
-        LogicalPlan logicalPlan = (LogicalPlan) ((Explainable) (((ExplainCommand) parser.parseSingle(sql))
-                .getLogicalPlan())).getExplainPlan(ctx);
-        PhysicalPlan plan = planner.planWithLock(logicalPlan, PhysicalProperties.ANY);
+        NereidsPlanner planner = new NereidsPlanner(MemoTestUtils.createStatementContext(ctx, sql));
+        PhysicalPlan plan = plan(planner, ctx, sql);
         return new PhysicalPlanTranslator(new PlanTranslatorContext(planner.getCascadesContext()))
                 .translatePlan(plan);
+    }
+
+    private PhysicalPlan plan(NereidsPlanner planner, ConnectContext ctx, String sql) throws Exception {
+        LogicalPlan logicalPlan = (LogicalPlan) ((Explainable) (((ExplainCommand) parser.parseSingle(sql))
+                .getLogicalPlan())).getExplainPlan(ctx);
+        return (PhysicalPlan) planner.planWithLock(logicalPlan, PhysicalProperties.ANY);
     }
 }

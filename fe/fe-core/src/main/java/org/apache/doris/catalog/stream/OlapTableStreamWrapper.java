@@ -23,16 +23,21 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.tso.TSOTimestamp;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 // runtime-only class for unified query/insert experience, created when bind relation with OlapTableStream
@@ -40,8 +45,21 @@ public class OlapTableStreamWrapper extends OlapTable {
     private OlapTableStream stream;
     private OlapTable baseTable;
     private final KeysType keysType;
+    // Stream state and base table TSO of every partition when the statement was planned. One statement
+    // reads and commits the same range even if another consumer moves the stream in the meantime.
+    private final Map<Long, PartitionReadState> partitionReadStates;
     // Changes at or before this TSO have expired. Null if the changelog of the base table never expires.
     private Long changelogCutoffTso;
+
+    private static class PartitionReadState {
+        private final PartitionStreamState streamState;
+        private final long tso;
+
+        private PartitionReadState(PartitionStreamState streamState, long tso) {
+            this.streamState = streamState;
+            this.tso = tso;
+        }
+    }
 
     public OlapTableStreamWrapper(OlapTableStream stream, OlapTable baseTable) {
         super(stream.getId(), stream.getName(), stream.getFullSchema(), baseTable.getKeysType(),
@@ -55,6 +73,9 @@ public class OlapTableStreamWrapper extends OlapTable {
         this.stream = stream;
         this.baseTable = baseTable;
         this.keysType = baseTable.getKeysType();
+        this.partitionReadStates = baseTable.getPartitions().stream().collect(ImmutableMap.toImmutableMap(
+                Partition::getId,
+                partition -> new PartitionReadState(stream.getPartitionState(partition.getId()), partition.getTso())));
         this.getOrCreatTableProperty().setEnableUniqueKeyMergeOnWrite(baseTable.getEnableUniqueKeyMergeOnWrite());
     }
 
@@ -130,7 +151,39 @@ public class OlapTableStreamWrapper extends OlapTable {
     }
 
     public PartitionStreamState getPartitionState(Long partitionId) {
-        return stream.getPartitionState(partitionId);
+        return partitionReadStates.get(partitionId).streamState;
+    }
+
+    /** The inclusive end TSO of an incremental read of this partition. */
+    public long getPartitionTso(Long partitionId) {
+        return partitionReadStates.get(partitionId).tso;
+    }
+
+    /** What consuming these partitions changes in the stream. */
+    public OlapTableStreamUpdate getStreamUpdate(Collection<Long> partitionIds) {
+        Map<Long, PartitionUpdate> updates = Maps.newHashMapWithExpectedSize(partitionIds.size());
+        for (Long partitionId : partitionIds) {
+            PartitionStreamState state = getPartitionState(partitionId);
+            if (state.getHistoricalTso() != null) {
+                // Consuming the initial rows moves the stream to the TSO they were captured at. A
+                // negative previous offset denotes such a TSO.
+                updates.put(partitionId, new PartitionUpdate(-state.getHistoricalTso(),
+                        state.atOffset(state.getHistoricalTso())));
+            } else if (hasUnconsumedData(partitionId)) {
+                updates.put(partitionId, new PartitionUpdate(state.getOffset(),
+                        state.atOffset(getPartitionTso(partitionId))));
+            }
+        }
+        return new OlapTableStreamUpdate(updates);
+    }
+
+    private boolean hasUnconsumedData(Long partitionId) {
+        return getPartition(partitionId).hasData()
+                && !Objects.equals(getPartitionState(partitionId).getOffset(), getPartitionTso(partitionId));
+    }
+
+    private boolean hasHistoricalData(Long partitionId) {
+        return getPartitionState(partitionId).getHistoricalTso() != null;
     }
 
     public void setChangelogCutoffTso(long changelogCutoffTso) {
@@ -179,7 +232,7 @@ public class OlapTableStreamWrapper extends OlapTable {
     public List<Long> selectNonEmptyPartitionIds(Collection<Long> partitionIds) {
         List<Long> nonEmptyIds = Lists.newArrayListWithCapacity(partitionIds.size());
         for (Long partitionId : partitionIds) {
-            if (stream.hasData(getPartition(partitionId))) {
+            if (hasUnconsumedData(partitionId)) {
                 nonEmptyIds.add(partitionId);
             }
         }
@@ -192,14 +245,13 @@ public class OlapTableStreamWrapper extends OlapTable {
 
     public List<Long> filterHistoryPartitionIds(List<Long> partitionIds) {
         return partitionIds.stream()
-                .filter(partitionId -> stream.hasHistoricalData(partitionId))
+                .filter(this::hasHistoricalData)
                 .collect(Collectors.toList());
     }
 
     public List<Long> filterIncrementalPartitionIds(List<Long> partitionIds) {
         return partitionIds.stream()
-                .filter(partitionId -> !stream.hasHistoricalData(partitionId)
-                        && stream.hasData(getPartition(partitionId)))
+                .filter(partitionId -> !hasHistoricalData(partitionId) && hasUnconsumedData(partitionId))
                 .collect(Collectors.toList());
     }
 

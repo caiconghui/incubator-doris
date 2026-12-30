@@ -269,12 +269,6 @@ public class OlapTableStream extends BaseTableStream {
         }
     }
 
-    public boolean hasData(Partition partition) {
-        // if all available visible data has been consumed, return false
-        return !Objects.equals(getPartitionState(partition.getId()).getOffset(), partition.getTso())
-                && partition.hasData();
-    }
-
     public boolean hasHistoricalData(long partitionId) {
         return getPartitionState(partitionId).getHistoricalTso() != null;
     }

@@ -49,9 +49,6 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Tablet;
-import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
-import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
-import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.qe.ComputeGroupException;
@@ -583,7 +580,8 @@ public class OlapScanNode extends ScanNode {
                     // Read up to the current committed TSO. toExclusiveBound returns null for a
                     // partition that never got a real TSO (getTso() == -1), in which case we leave
                     // endTso unset (no upper bound) instead of using -1.
-                    Long endTso = TSOTimestamp.toExclusiveBound(partition.getTso());
+                    Long endTso = TSOTimestamp.toExclusiveBound(
+                            getStreamWrapper().getPartitionTso(partition.getId()));
                     if (endTso != null) {
                         paloRange.setEndTso(endTso);
                     }
@@ -1547,23 +1545,6 @@ public class OlapScanNode extends ScanNode {
             return olapTable.getCatalogId();
         }
         return super.getCatalogId();
-    }
-
-    public OlapTableStreamUpdate getStreamUpdate() {
-        Map<Long, PartitionUpdate> updates = Maps.newHashMap();
-        for (Long partitionId : getSelectedPartitionIds()) {
-            PartitionStreamState state = getStreamWrapper().getPartitionState(partitionId);
-            if (state.getHistoricalTso() != null) {
-                // Consuming the initial rows moves the stream to the TSO they were captured at. A
-                // negative previous offset denotes such a TSO.
-                updates.put(partitionId, new PartitionUpdate(-state.getHistoricalTso(),
-                        state.atOffset(state.getHistoricalTso())));
-            } else {
-                updates.put(partitionId, new PartitionUpdate(state.getOffset(),
-                        state.atOffset(olapTable.getPartition(partitionId).getTso())));
-            }
-        }
-        return new OlapTableStreamUpdate(updates);
     }
 
     private OlapTableStreamWrapper getStreamWrapper() {
