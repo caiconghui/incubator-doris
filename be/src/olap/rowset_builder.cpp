@@ -242,6 +242,7 @@ Status RowsetBuilder::init() {
     // build tablet schema in request level
     RETURN_IF_ERROR(_build_current_tablet_schema(_req.index_id, _req.table_schema_param.get(),
                                                  *_tablet->tablet_schema()));
+    context.tablet_schema = _tablet_schema;
 
     context.mow_context = mow_context;
 
