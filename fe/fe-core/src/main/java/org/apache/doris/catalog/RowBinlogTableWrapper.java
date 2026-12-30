@@ -33,7 +33,7 @@ public class RowBinlogTableWrapper extends OlapTableWrapper {
 
     private final MaterializedIndexMeta rowBinlogMeta;
     private final Optional<OlapTableStreamWrapper> parent;
-    // Partition id -> TSO range (start, end] of an @incr query. A null end means no upper bound.
+    // Partition id -> TSO range [start, end) of an @incr query. A null end means no upper bound.
     private final Map<Long, Pair<Long, Long>> partitionTsoRanges;
 
     public RowBinlogTableWrapper(OlapTable originTable) {
