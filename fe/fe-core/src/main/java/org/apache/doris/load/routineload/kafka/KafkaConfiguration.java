@@ -17,9 +17,12 @@
 
 package org.apache.doris.load.routineload.kafka;
 
+import org.apache.doris.common.util.DatasourcePrintableMap;
+
 import com.google.common.base.Splitter;
 
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -46,6 +49,41 @@ public enum KafkaConfiguration {
 
     KAFKA_TEXT_TABLE_NAME_FIELD_DELIMITER("kafka_text_table_name_field_delimiter", ",",
             value -> value.replace(" ", ""));
+
+    // Common Kafka property names used for security and authentication
+    // These are passed through property.* prefix and validated for correctness
+    public static final String SECURITY_PROTOCOL = "security.protocol";
+    public static final String SASL_MECHANISM = "sasl.mechanism";
+    public static final String SASL_JAAS_CONFIG = "sasl.jaas.config";
+
+    // AWS MSK IAM authentication properties
+    public static final String AWS_REGION = "aws.region";
+    public static final String AWS_ACCESS_KEY = "aws.access_key";
+    public static final String AWS_SECRET_KEY = "aws.secret_key";
+    public static final String AWS_MSK_IAM_ROLE_ARN = "aws.role_arn";
+    public static final String AWS_EXTERNAL_ID = "aws.external_id";
+    public static final String AWS_PROFILE_NAME = "aws.profile_name";
+    public static final String AWS_CREDENTIALS_PROVIDER = "aws.credentials_provider";
+
+    public static boolean isSensitiveProperty(String key) {
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        return SASL_JAAS_CONFIG.equals(lowerKey)
+                || AWS_ACCESS_KEY.equals(lowerKey)
+                || DatasourcePrintableMap.isSensitiveKey(key)
+                || lowerKey.endsWith(".password")
+                || lowerKey.endsWith(".secret")
+                || lowerKey.endsWith(".secret_key")
+                || lowerKey.endsWith(".secret.key")
+                || lowerKey.endsWith(".session_key")
+                || lowerKey.endsWith(".session.token")
+                || lowerKey.contains(".private.key.")
+                || lowerKey.endsWith(".private.key")
+                || lowerKey.endsWith(".private_key")
+                || lowerKey.endsWith(".passphrase")
+                || "ssl.keystore.key".equals(lowerKey)
+                || "ssl.key.pem".equals(lowerKey);
+    }
+
     private final String name;
 
     public String getName() {

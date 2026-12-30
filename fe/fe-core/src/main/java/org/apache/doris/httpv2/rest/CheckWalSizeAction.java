@@ -20,23 +20,23 @@ package org.apache.doris.httpv2.rest;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.system.SystemInfoService.HostInfo;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
 import java.util.List;
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
 
 /**
  * cal wal size of specific be
@@ -57,41 +57,44 @@ public class CheckWalSizeAction extends RestBaseController {
     @RequestMapping(path = "/api/get_wal_size", method = RequestMethod.GET)
     public Object execute(HttpServletRequest request, HttpServletResponse response) {
         // check user auth
-        executeCheckPassword(request, response);
-        checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.OPERATOR);
+        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
+        checkGlobalAuth(authInfo.userIdentity, PrivPredicate.OPERATOR);
 
         String hostPorts = request.getParameter(HOST_PORTS);
+        List<Backend> backends = new ArrayList<>();
         if (Strings.isNullOrEmpty(hostPorts)) {
-            return ResponseEntityBuilder.badRequest("No host:port specified");
-        }
-
-        String[] hostPortArr = hostPorts.split(",");
-        if (hostPortArr.length == 0) {
-            return ResponseEntityBuilder.badRequest("No host:port specified");
-        }
-
-        List<HostInfo> hostInfos = Lists.newArrayList();
-        for (String hostPort : hostPortArr) {
             try {
-                HostInfo hostInfo = SystemInfoService.getHostAndPort(hostPort);
-                hostInfos.add(hostInfo);
+                backends = Env.getCurrentSystemInfo().getAllBackendsByAllCluster().values().asList();
             } catch (AnalysisException e) {
-                return ResponseEntityBuilder.badRequest(e.getMessage());
+                return ResponseEntityBuilder.okWithCommonError(e.getMessage());
+            }
+        } else {
+            String[] hostPortArr = hostPorts.split(",");
+            if (hostPortArr.length == 0) {
+                return ResponseEntityBuilder.badRequest("No host:port specified");
+            }
+            List<HostInfo> hostInfos = new ArrayList<>();
+            for (String hostPort : hostPortArr) {
+                try {
+                    HostInfo hostInfo = SystemInfoService.getHostAndPort(hostPort);
+                    hostInfos.add(hostInfo);
+                } catch (AnalysisException e) {
+                    return ResponseEntityBuilder.badRequest(e.getMessage());
+                }
+            }
+            try {
+                backends = getBackends(hostInfos);
+            } catch (DdlException e) {
+                return ResponseEntityBuilder.okWithCommonError(e.getMessage());
             }
         }
 
-        try {
-            List<Backend> backends = getBackends(hostInfos);
-            List<String> backendsList = new ArrayList<>();
-            for (Backend backend : backends) {
-                long size = Env.getCurrentEnv().getGroupCommitManager()
-                        .getAllWalQueueSize(backend);
-                backendsList.add(backend.getHost() + ":" + backend.getHeartbeatPort() + ":" + size);
-            }
-            return ResponseEntityBuilder.ok(backendsList);
-        } catch (DdlException e) {
-            return ResponseEntityBuilder.okWithCommonError(e.getMessage());
+        List<String> backendsList = new ArrayList<>();
+        for (Backend backend : backends) {
+            long size = Env.getCurrentEnv().getGroupCommitManager().getAllWalQueueSize(backend);
+            backendsList.add(backend.getHost() + ":" + backend.getHeartbeatPort() + ":" + size);
         }
+        return ResponseEntityBuilder.ok(backendsList);
     }
 
     private List<Backend> getBackends(List<HostInfo> hostInfos) throws DdlException {

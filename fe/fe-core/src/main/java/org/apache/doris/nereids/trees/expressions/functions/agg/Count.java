@@ -20,10 +20,10 @@ package org.apache.doris.nereids.trees.expressions.functions.agg;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.window.SupportWindowAnalytic;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
@@ -36,8 +36,9 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 
 /** count agg function. */
-public class Count extends AggregateFunction
-        implements ExplicitlyCastableSignature, AlwaysNotNullable, SupportWindowAnalytic, CouldRollUp {
+public class Count extends NotNullableAggregateFunction
+        implements ExplicitlyCastableSignature, SupportWindowAnalytic, RollUpTrait, SupportMultiDistinct,
+        NullIgnoringAggregateFunction, FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             // count(*)
@@ -60,14 +61,24 @@ public class Count extends AggregateFunction
     }
 
     public Count(boolean distinct, Expression arg0, Expression... varArgs) {
-        super("count", distinct, ExpressionUtils.mergeArguments(arg0, varArgs));
+        this(distinct, false, arg0, varArgs);
+    }
+
+    public Count(boolean distinct, boolean isSkew, Expression arg0, Expression... varArgs) {
+        super("count", distinct, isSkew, ExpressionUtils.mergeArguments(arg0, varArgs));
         this.isStar = false;
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private Count(boolean isStar, AggregateFunctionParams functionParams) {
+        super(functionParams);
+        this.isStar = isStar;
     }
 
     public boolean isCountStar() {
         return isStar
                 || children.isEmpty()
-                || (children.size() == 1 && child(0) instanceof Literal);
+                || (children.size() == 1 && child(0) instanceof Literal && !child(0).isNullLiteral());
     }
 
     @Override
@@ -76,17 +87,46 @@ public class Count extends AggregateFunction
         if (arity() > 1 && !distinct) {
             throw new AnalysisException("COUNT must have DISTINCT for multiple arguments: " + this.toSql());
         }
+        if (distinct) {
+            for (Expression argument : getArguments()) {
+                checkSpatialDistinctArgument(argument);
+            }
+        }
     }
 
     @Override
     public void checkLegalityAfterRewrite() {
         // after rewrite, count(distinct bitmap_column) should be rewritten to bitmap_union_count(bitmap_column)
         for (Expression argument : getArguments()) {
-            if (distinct && (argument.getDataType().isComplexType()
-                    || argument.getDataType().isObjectType() || argument.getDataType().isJsonType())) {
-                throw new AnalysisException("COUNT DISTINCT could not process type " + this.toSql());
+            if (distinct) {
+                checkDistinctArgument(argument, this);
             }
         }
+    }
+
+    static void checkDistinctArgument(Expression argument, Expression function) {
+        checkSpatialDistinctArgument(argument);
+        DataType argumentType = argument.getDataType();
+        if (isUnsupportedDistinctArgument(argumentType)) {
+            throwDistinctArgumentException(function);
+        }
+    }
+
+    private static void checkSpatialDistinctArgument(Expression argument) {
+        if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("COUNT DISTINCT does not support spatial arguments");
+        }
+    }
+
+    private static boolean isUnsupportedDistinctArgument(DataType argumentType) {
+        return argumentType.isComplexType()
+                || argumentType.isObjectType()
+                || argumentType.isJsonType()
+                || !argumentType.allowsKeyUse(DataType.KeyUse.GROUP_EQUALITY);
+    }
+
+    private static void throwDistinctArgumentException(Expression function) {
+        throw new AnalysisException("COUNT DISTINCT could not process type " + function.toSql());
     }
 
     public boolean isStar() {
@@ -105,25 +145,29 @@ public class Count extends AggregateFunction
 
     @Override
     public Count withDistinctAndChildren(boolean distinct, List<Expression> children) {
-        if (children.size() == 0) {
-            if (distinct) {
-                throw new AnalysisException("Can not count distinct empty arguments");
-            }
-            return new Count();
-        } else if (children.size() == 1) {
-            return new Count(distinct, children.get(0));
-        } else {
-            return new Count(distinct, children.get(0),
-                    children.subList(1, children.size()).toArray(new Expression[0]));
-        }
+        return withAttribute(distinct, isSkew, children);
     }
 
     @Override
-    public String toSql() {
+    public Expression withIsSkew(boolean isSkew) {
+        return withAttribute(distinct, isSkew, children);
+    }
+
+    private Count withAttribute(boolean distinct, boolean isSkew, List<Expression> children) {
+        if (children.isEmpty()) {
+            if (distinct) {
+                throw new AnalysisException("Can not count distinct empty arguments");
+            }
+        }
+        return new Count(isStar, getFunctionParams(distinct, isSkew, children));
+    }
+
+    @Override
+    public String computeToSql() {
         if (isStar) {
             return "count(*)";
         }
-        return super.toSql();
+        return super.computeToSql();
     }
 
     @Override
@@ -132,6 +176,14 @@ public class Count extends AggregateFunction
             return "count(*)";
         }
         return super.toString();
+    }
+
+    @Override
+    public String toDigest() {
+        if (isStar) {
+            return "count(*)";
+        }
+        return super.toDigest();
     }
 
     @Override
@@ -149,7 +201,27 @@ public class Count extends AggregateFunction
         if (this.isDistinct()) {
             return new BitmapUnionCount(param);
         } else {
-            return new Sum(param);
+            // sum0, not sum: count returns 0 on empty input while sum returns NULL
+            return new Sum0(param);
         }
+    }
+
+    @Override
+    public boolean canRollUp() {
+        return true;
+    }
+
+    @Override
+    public Expression resultForEmptyInput() {
+        return new BigIntLiteral(0);
+    }
+
+    @Override
+    public AggregateFunction convertToMultiDistinct() {
+        MultiDistinctCount function = new MultiDistinctCount(getArgument(0),
+                getArguments().subList(1, arity()).toArray(new Expression[0]));
+        // Physical aggregate strategies can create this function after the analysis checks.
+        function.checkLegalityBeforeTypeCoercion();
+        return function;
     }
 }

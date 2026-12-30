@@ -19,10 +19,11 @@ package org.apache.doris.common.util;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.foundation.format.FileCompression;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
@@ -34,19 +35,20 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 
-import java.io.BufferedReader;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -58,8 +60,6 @@ import java.util.function.Predicate;
 public class Util {
     private static final Logger LOG = LogManager.getLogger(Util.class);
     private static final Map<PrimitiveType, String> TYPE_STRING_MAP = new HashMap<PrimitiveType, String>();
-
-    private static final long DEFAULT_EXEC_CMD_TIMEOUT_MS = 600000L;
 
     private static final String[] ORDINAL_SUFFIX
             = new String[] { "th", "st", "nd", "rd", "th", "th", "th", "th", "th", "th" };
@@ -79,6 +79,8 @@ public class Util {
         TYPE_STRING_MAP.put(PrimitiveType.DATETIME, "datetime");
         TYPE_STRING_MAP.put(PrimitiveType.DATEV2, "datev2");
         TYPE_STRING_MAP.put(PrimitiveType.DATETIMEV2, "datetimev2");
+        TYPE_STRING_MAP.put(PrimitiveType.TIMESTAMP_NS, "timestamp_ns");
+        TYPE_STRING_MAP.put(PrimitiveType.TIMESTAMPTZ, "timestamptz");
         TYPE_STRING_MAP.put(PrimitiveType.CHAR, "char(%d)");
         TYPE_STRING_MAP.put(PrimitiveType.VARCHAR, "varchar(%d)");
         TYPE_STRING_MAP.put(PrimitiveType.JSONB, "json");
@@ -113,143 +115,21 @@ public class Util {
         };
     }
 
-    private static class CmdWorker extends Thread {
-        private final Process process;
-        private Integer exitValue;
-
-        private StringBuffer outBuffer;
-        private StringBuffer errBuffer;
-
-        public CmdWorker(final Process process) {
-            this.process = process;
-            this.outBuffer = new StringBuffer();
-            this.errBuffer = new StringBuffer();
-        }
-
-        public Integer getExitValue() {
-            return exitValue;
-        }
-
-        public String getStdOut() {
-            return this.outBuffer.toString();
-        }
-
-        public String getErrOut() {
-            return this.errBuffer.toString();
-        }
-
-        @Override
-        public void run() {
-            BufferedReader outReader = null;
-            BufferedReader errReader = null;
-            String line = null;
-            try {
-                outReader = new BufferedReader(new InputStreamReader(process.getInputStream()));
-                while ((line = outReader.readLine()) != null) {
-                    outBuffer.append(line + '\n');
-                }
-
-                errReader = new BufferedReader(new InputStreamReader(process.getErrorStream()));
-                while ((line = errReader.readLine()) != null) {
-                    errBuffer.append(line + '\n');
-                }
-
-                exitValue = process.waitFor();
-            } catch (InterruptedException e) {
-                LOG.warn("get exception", e);
-            } catch (IOException e) {
-                LOG.warn("get exception", e);
-            } finally {
-                try {
-                    if (outReader != null) {
-                        outReader.close();
-                    }
-                    if (errReader != null) {
-                        errReader.close();
-                    }
-                } catch (IOException e) {
-                    LOG.warn("close buffered reader error", e);
-                }
-            }
-        }
+    public static void updateMessageDigest(MessageDigest digest, byte value) {
+        digest.update(value);
     }
 
-    public static CommandResult executeCommand(String cmd, String[] envp) {
-        return executeCommand(cmd, envp, DEFAULT_EXEC_CMD_TIMEOUT_MS);
+    public static void updateMessageDigest(MessageDigest digest, long value) {
+        digest.update((byte) (value >>> 56));
+        digest.update((byte) (value >>> 48));
+        digest.update((byte) (value >>> 40));
+        digest.update((byte) (value >>> 32));
+        digest.update((byte) (value >>> 24));
+        digest.update((byte) (value >>> 16));
+        digest.update((byte) (value >>> 8));
+        digest.update((byte) value);
     }
 
-    public static CommandResult executeCommand(String cmd, String[] envp, long timeoutMs) {
-        CommandResult result = new CommandResult();
-        List<String> cmdList = shellSplit(cmd);
-        String[] cmds = cmdList.toArray(new String[0]);
-
-        try {
-            Process p = Runtime.getRuntime().exec(cmds, envp);
-            CmdWorker cmdWorker = new CmdWorker(p);
-            cmdWorker.start();
-
-            Integer exitValue = -1;
-            try {
-                cmdWorker.join(timeoutMs);
-                exitValue = cmdWorker.getExitValue();
-                if (exitValue == null) {
-                    // if we get this far then we never got an exit value from the worker thread
-                    // as a result of a timeout
-                    LOG.warn("exec command [{}] timed out.", cmd);
-                    exitValue = -1;
-                }
-            } catch (InterruptedException ex) {
-                cmdWorker.interrupt();
-                Thread.currentThread().interrupt();
-                throw ex;
-            } finally {
-                p.destroy();
-            }
-
-            result.setReturnCode(exitValue);
-            result.setStdout(cmdWorker.getStdOut());
-            result.setStderr(cmdWorker.getErrOut());
-        } catch (IOException e) {
-            LOG.warn("execute command error", e);
-        } catch (InterruptedException e) {
-            LOG.warn("execute command error", e);
-        }
-
-        return result;
-    }
-
-    public static List<String> shellSplit(CharSequence string) {
-        List<String> tokens = new ArrayList<String>();
-        boolean escaping = false;
-        char quoteChar = ' ';
-        boolean quoting = false;
-        StringBuilder current = new StringBuilder();
-        for (int i = 0; i < string.length(); i++) {
-            char c = string.charAt(i);
-            if (escaping) {
-                current.append(c);
-                escaping = false;
-            } else if (c == '\\' && !(quoting && quoteChar == '\'')) {
-                escaping = true;
-            } else if (quoting && c == quoteChar) {
-                quoting = false;
-            } else if (!quoting && (c == '\'' || c == '"')) {
-                quoting = true;
-                quoteChar = c;
-            } else if (!quoting && Character.isWhitespace(c)) {
-                if (current.length() > 0) {
-                    tokens.add(current.toString());
-                    current = new StringBuilder();
-                }
-            } else {
-                current.append(c);
-            }
-        }
-        if (current.length() > 0) {
-            tokens.add(current.toString());
-        }
-        return tokens;
-    }
 
     // Get a string represent the schema signature, contains:
     // list of columns and bloom filter column info.
@@ -315,47 +195,6 @@ public class Util {
         return sb.toString();
     }
 
-    // get response body as a string from the given url.
-    // "encodedAuthInfo", the base64 encoded auth info. like:
-    //      Base64.encodeBase64String("user:passwd".getBytes());
-    // If no auth info, pass a null.
-    public static String getResultForUrl(String urlStr, String encodedAuthInfo, int connectTimeoutMs,
-            int readTimeoutMs) {
-        StringBuilder sb = new StringBuilder();
-        InputStream stream = null;
-        try {
-            URL url = new URL(urlStr);
-            URLConnection conn = url.openConnection();
-            if (encodedAuthInfo != null) {
-                conn.setRequestProperty("Authorization", "Basic " + encodedAuthInfo);
-            }
-            conn.setConnectTimeout(connectTimeoutMs);
-            conn.setReadTimeout(readTimeoutMs);
-
-            stream = (InputStream) conn.getContent();
-            BufferedReader br = new BufferedReader(new InputStreamReader(stream));
-
-            String line;
-            while ((line = br.readLine()) != null) {
-                sb.append(line);
-            }
-        } catch (Exception e) {
-            LOG.warn("failed to get result from url: {}. {}", urlStr, e.getMessage());
-            return null;
-        } finally {
-            if (stream != null) {
-                try {
-                    stream.close();
-                } catch (IOException e) {
-                    LOG.warn("failed to close stream when get result from url: {}", urlStr, e);
-                    return null;
-                }
-            }
-        }
-        LOG.debug("get result from url {}: {}", urlStr, sb.toString());
-        return sb.toString();
-    }
-
     public static long getLongPropertyOrDefault(String valStr, long defaultVal, Predicate<Long> pred,
             String hintMsg) throws AnalysisException {
         if (Strings.isNullOrEmpty(valStr)) {
@@ -417,8 +256,30 @@ public class Util {
         }
     }
 
-    public static void stdoutWithTime(String msg) {
-        System.out.println("[" + TimeUtils.longToTimeString(System.currentTimeMillis()) + "] " + msg);
+    public static boolean getBooleanPropertyOrDefault(Map<String, String> properties,
+            String propertyName, boolean defaultValue) throws AnalysisException {
+        if (!properties.containsKey(propertyName)) {
+            return defaultValue;
+        }
+        return parseBooleanProperty(properties.get(propertyName), propertyName);
+    }
+
+    public static Boolean getOptionalBooleanProperty(Map<String, String> properties,
+            String propertyName) throws AnalysisException {
+        if (!properties.containsKey(propertyName)) {
+            return null;
+        }
+        return parseBooleanProperty(properties.get(propertyName), propertyName);
+    }
+
+    public static boolean parseBooleanProperty(String value, String propertyName) throws AnalysisException {
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        throw new AnalysisException(propertyName + " should be a boolean");
     }
 
     // not support encode negative value now
@@ -470,14 +331,26 @@ public class Util {
     // If no auth info, pass a null.
     public static InputStream getInputStreamFromUrl(String urlStr, String encodedAuthInfo, int connectTimeoutMs,
             int readTimeoutMs) throws IOException {
-        URL url = new URL(urlStr);
-        URLConnection conn = url.openConnection();
-        if (encodedAuthInfo != null) {
-            conn.setRequestProperty("Authorization", "Basic " + encodedAuthInfo);
+        boolean needSecurityCheck = !(urlStr.startsWith("/") || urlStr.startsWith("file://"));
+        try {
+            if (needSecurityCheck) {
+                SecurityChecker.getInstance().startSSRFChecking(urlStr);
+            }
+            URL url = new URL(urlStr);
+            URLConnection conn = url.openConnection();
+            if (encodedAuthInfo != null) {
+                conn.setRequestProperty("Authorization", "Basic " + encodedAuthInfo);
+            }
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            return conn.getInputStream();
+        } catch (Exception e) {
+            throw new IOException(e);
+        } finally {
+            if (needSecurityCheck) {
+                SecurityChecker.getInstance().stopSSRFChecking();
+            }
         }
-        conn.setConnectTimeout(connectTimeoutMs);
-        conn.setReadTimeout(readTimeoutMs);
-        return conn.getInputStream();
     }
 
     public static boolean showHiddenColumns() {
@@ -513,15 +386,6 @@ public class Util {
         }
     }
 
-    public static boolean isS3CompatibleStorageSchema(String schema) {
-        for (String objectStorage : Config.s3_compatible_object_storages.split(",")) {
-            if (objectStorage.equalsIgnoreCase(schema)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static final char[] HEX_ARRAY = "0123456789ABCDEF".toCharArray();
 
     public static String bytesToHex(byte[] bytes) {
@@ -538,7 +402,10 @@ public class Util {
     @NotNull
     public static TFileFormatType getFileFormatTypeFromPath(String path) {
         String lowerCasePath = path.toLowerCase();
-        if (lowerCasePath.contains(".parquet") || lowerCasePath.contains(".parq")) {
+        // A final Avro suffix takes precedence over directories and earlier suffixes.
+        if (lowerCasePath.endsWith(".avro")) {
+            return TFileFormatType.FORMAT_AVRO;
+        } else if (lowerCasePath.contains(".parquet") || lowerCasePath.contains(".parq")) {
             return TFileFormatType.FORMAT_PARQUET;
         } else if (lowerCasePath.contains(".orc")) {
             return TFileFormatType.FORMAT_ORC;
@@ -555,15 +422,17 @@ public class Util {
             return TFileFormatType.FORMAT_PARQUET;
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_ORC)) {
             return TFileFormatType.FORMAT_ORC;
+        } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_AVRO)) {
+            return TFileFormatType.FORMAT_AVRO;
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_JSON)) {
             return TFileFormatType.FORMAT_JSON;
             // csv/csv_with_name/csv_with_names_and_types treat as csv format
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_CSV)
                 || lowerFileFormat.equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES)
-                || lowerFileFormat.equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES_AND_TYPES)
-                // TODO: Add TEXTFILE to TFileFormatType to Support hive text file format.
-                || lowerFileFormat.equals(FileFormatConstants.FORMAT_HIVE_TEXT)) {
+                || lowerFileFormat.equals(FileFormatConstants.FORMAT_CSV_WITH_NAMES_AND_TYPES)) {
             return TFileFormatType.FORMAT_CSV_PLAIN;
+        } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_HIVE_TEXT)) {
+            return TFileFormatType.FORMAT_TEXT;
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_WAL)) {
             return TFileFormatType.FORMAT_WAL;
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_ARROW)) {
@@ -578,34 +447,26 @@ public class Util {
      *
      * @param path of file to be inferred.
      */
+
     @NotNull
     public static TFileCompressType inferFileCompressTypeByPath(String path) {
-        String lowerCasePath = path.toLowerCase();
-        if (lowerCasePath.endsWith(".gz")) {
-            return TFileCompressType.GZ;
-        } else if (lowerCasePath.endsWith(".bz2")) {
-            return TFileCompressType.BZ2;
-        } else if (lowerCasePath.endsWith(".lz4")) {
-            return TFileCompressType.LZ4FRAME;
-        } else if (lowerCasePath.endsWith(".lzo")) {
-            return TFileCompressType.LZOP;
-        } else if (lowerCasePath.endsWith(".lzo_deflate")) {
-            return TFileCompressType.LZO;
-        } else if (lowerCasePath.endsWith(".deflate")) {
-            return TFileCompressType.DEFLATE;
-        } else if (lowerCasePath.endsWith(".snappy")) {
-            return TFileCompressType.SNAPPYBLOCK;
-        } else {
-            return TFileCompressType.PLAIN;
-        }
+        return TFileCompressType.valueOf(FileCompression.fromPath(path).name());
     }
 
-    public static TFileCompressType getFileCompressType(String compressType) {
+    public static TFileCompressType getFileCompressType(String compressType) throws AnalysisException {
         if (Strings.isNullOrEmpty(compressType)) {
             return TFileCompressType.UNKNOWN;
         }
         final String upperCaseType = compressType.toUpperCase();
-        return TFileCompressType.valueOf(upperCaseType);
+        try {
+            // for compatibility, convert lz4 to lz4frame
+            if (upperCaseType.equals("LZ4")) {
+                return TFileCompressType.LZ4FRAME;
+            }
+            return TFileCompressType.valueOf(upperCaseType);
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException("Unknown compression type: " + compressType);
+        }
     }
 
     /**
@@ -629,6 +490,16 @@ public class Util {
                 || fileFormatType == TFileFormatType.FORMAT_CSV_PLAIN;
     }
 
+    public static boolean isCasePreservingFormat(String formatName) {
+        return !Strings.isNullOrEmpty(formatName)
+                && isCasePreservingFormat(getFileFormatTypeFromName(formatName));
+    }
+
+    public static boolean isCasePreservingFormat(TFileFormatType fileFormatType) {
+        return fileFormatType == TFileFormatType.FORMAT_JSON
+                || fileFormatType == TFileFormatType.FORMAT_ARROW;
+    }
+
     public static void logAndThrowRuntimeException(Logger logger, String msg, Throwable e) {
         logger.warn(msg, e);
         throw new RuntimeException(msg, e);
@@ -636,12 +507,40 @@ public class Util {
 
     public static String getRootCauseMessage(Throwable t) {
         String rootCause = "unknown";
+        if (t == null) {
+            return rootCause;
+        }
         Throwable p = t;
-        while (p != null) {
-            rootCause = p.getClass().getName() + ": " + p.getMessage();
+        while (p.getCause() != null) {
             p = p.getCause();
         }
+        String message = p.getMessage();
+        if (message == null) {
+            rootCause = p.getClass().getName();
+        } else {
+            rootCause = p.getClass().getName() + ": " + message;
+        }
         return rootCause;
+    }
+
+    public static String getRootCauseWithSuppressedMessage(Throwable t) {
+        String rootCause;
+        Throwable p = t;
+        while (p.getCause() != null) {
+            p = p.getCause();
+        }
+        String message = p.getMessage();
+        if (message == null) {
+            rootCause = p.getClass().getName();
+        } else {
+            rootCause = p.getClass().getName() + ": " + p.getMessage();
+        }
+        StringBuilder msg = new StringBuilder(rootCause);
+        Throwable[] suppressed = p.getSuppressed();
+        for (int i = 0; i < suppressed.length; i++) {
+            msg.append(" With suppressed").append("[").append(i).append("]:").append(suppressed[i].getMessage());
+        }
+        return msg.toString();
     }
 
     // Return the stack of the root cause
@@ -658,5 +557,92 @@ public class Util {
         PrintWriter pw = new PrintWriter(sw);
         p.printStackTrace(pw);
         return sw.toString();
+    }
+
+    public static Throwable getRootCause(Throwable t) {
+        Throwable p = t;
+        Throwable r = t;
+        while (p != null) {
+            r = p;
+            p = p.getCause();
+        }
+        return r;
+    }
+
+    public static long sha256long(String str) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(str.getBytes(StandardCharsets.UTF_8));
+            ByteBuffer buffer = ByteBuffer.wrap(hash);
+            long result = buffer.getLong();
+            // Handle Long.MIN_VALUE case to ensure non-negative ID generation
+            if (result == Long.MIN_VALUE) {
+                return str.hashCode();
+            }
+            return result;
+        } catch (NoSuchAlgorithmException e) {
+            return str.hashCode();
+        }
+    }
+
+    // Only used for external db/table's id generation
+    // And the db/table's id must >=0, see DescriptorTable.toThrift()
+    public static long genIdByName(String... names) {
+        return Math.abs(sha256long(String.join(".", names)));
+    }
+
+    public static String generateTempTableInnerName(String tableName) {
+        if (tableName.indexOf(FeNameFormat.TEMPORARY_TABLE_SIGN) != -1) {
+            return tableName;
+        }
+
+        ConnectContext ctx = ConnectContext.get();
+        // when replay edit log, no need to generate temp table name
+        return ctx == null ? tableName : ctx.getSessionId() + FeNameFormat.TEMPORARY_TABLE_SIGN + tableName;
+    }
+
+    public static String getTempTableDisplayName(String tableName) {
+        return tableName.indexOf(FeNameFormat.TEMPORARY_TABLE_SIGN) != -1
+            ? tableName.split(FeNameFormat.TEMPORARY_TABLE_SIGN)[1] : tableName;
+    }
+
+    public static String getTempTableSessionId(String tableName) {
+        return tableName.indexOf(FeNameFormat.TEMPORARY_TABLE_SIGN) != -1
+            ? tableName.split(FeNameFormat.TEMPORARY_TABLE_SIGN)[0] : "";
+    }
+
+    public static boolean isTempTable(String tableName) {
+        return tableName.indexOf(FeNameFormat.TEMPORARY_TABLE_SIGN) != -1;
+    }
+
+    public static boolean isTempTableInCurrentSession(String tableName) {
+        return getTempTableSessionId(tableName).equals(ConnectContext.get().getSessionId());
+    }
+
+    // randomly return the Long from given long arrays
+    public static Long getRandomLong(long... numbers) {
+        if (numbers == null || numbers.length == 0) {
+            return null;
+        }
+        int index = (int) (Math.random() * numbers.length);
+        return numbers[index];
+    }
+
+    // randomly return the Long from given long arrays
+    public static Integer getRandomInt(int... numbers) {
+        if (numbers == null || numbers.length == 0) {
+            return null;
+        }
+        int index = (int) (Math.random() * numbers.length);
+        return numbers[index];
+    }
+
+    // randomly return the String from given String arrays
+    public static String getRandomString(String... strs) {
+        if (strs == null || strs.length == 0) {
+            return null;
+        }
+        int index = (int) (Math.random() * strs.length);
+        return strs[index];
     }
 }

@@ -18,13 +18,16 @@
 package org.apache.doris.nereids.trees.plans.logical;
 
 import org.apache.doris.nereids.memo.GroupExpression;
-import org.apache.doris.nereids.properties.FunctionalDependencies;
+import org.apache.doris.nereids.properties.DataTrait;
+import org.apache.doris.nereids.properties.DataTrait.Builder;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.algebra.Except;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 
@@ -35,12 +38,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Supplier;
 
 /**
  * Logical Except.
  */
-public class LogicalExcept extends LogicalSetOperation {
+public class LogicalExcept extends LogicalSetOperation implements Except {
 
     public LogicalExcept(Qualifier qualifier, List<Plan> inputs) {
         super(PlanType.LOGICAL_EXCEPT, qualifier, inputs);
@@ -60,10 +62,20 @@ public class LogicalExcept extends LogicalSetOperation {
 
     @Override
     public String toString() {
-        return Utils.toSqlString("LogicalExcept",
+        return Utils.toSqlStringSkipNull("LogicalExcept",
                 "qualifier", qualifier,
                 "outputs", outputs,
-                "regularChildrenOutputs", regularChildrenOutputs);
+                "regularChildrenOutputs", regularChildrenOutputs,
+                "stats", statistics);
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("(").append(child(0).toDigest()).append(")");
+        sb.append(" EXCEPT ").append(qualifier).append(" ");
+        sb.append("(").append(child(1).toDigest()).append(")");
+        return sb.toString();
     }
 
     @Override
@@ -73,7 +85,8 @@ public class LogicalExcept extends LogicalSetOperation {
 
     @Override
     public LogicalExcept withChildren(List<Plan> children) {
-        return new LogicalExcept(qualifier, outputs, regularChildrenOutputs, children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalExcept(qualifier, outputs, regularChildrenOutputs, children));
     }
 
     @Override
@@ -82,44 +95,65 @@ public class LogicalExcept extends LogicalSetOperation {
         Preconditions.checkArgument(children.size() == childrenOutputs.size(),
                 "children size %s is not equals with children outputs size %s",
                 children.size(), childrenOutputs.size());
-        return new LogicalExcept(qualifier, outputs, childrenOutputs, children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalExcept(qualifier, outputs, childrenOutputs, children));
     }
 
     @Override
     public LogicalExcept withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalExcept(qualifier, outputs, regularChildrenOutputs, groupExpression,
-                Optional.of(getLogicalProperties()), children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalExcept(qualifier, outputs, regularChildrenOutputs, groupExpression,
+                Optional.of(getLogicalProperties()), children));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new LogicalExcept(qualifier, outputs, regularChildrenOutputs,
-                groupExpression, logicalProperties, children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalExcept(qualifier, outputs, regularChildrenOutputs,
+                groupExpression, logicalProperties, children));
     }
 
     @Override
     public LogicalExcept withNewOutputs(List<NamedExpression> newOutputs) {
-        return new LogicalExcept(qualifier, newOutputs, regularChildrenOutputs,
-                Optional.empty(), Optional.empty(), children);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalExcept(qualifier, newOutputs, regularChildrenOutputs,
+                Optional.empty(), Optional.empty(), children));
+    }
+
+    private Map<Slot, Slot> constructReplaceMapForChild(int index) {
+        Map<Slot, Slot> replaceMap = new HashMap<>();
+        List<Slot> output = getOutput();
+        for (int i = 0; i < output.size(); i++) {
+            replaceMap.put(regularChildrenOutputs.get(index).get(i), output.get(i));
+        }
+        return replaceMap;
     }
 
     @Override
-    public FunctionalDependencies computeFuncDeps(Supplier<List<Slot>> outputSupplier) {
-        FunctionalDependencies.Builder builder = new FunctionalDependencies
-                .Builder(child(0).getLogicalProperties().getFunctionalDependencies());
-        Map<Slot, Slot> replaceMap = new HashMap<>();
-        List<Slot> output = outputSupplier.get();
-        List<? extends Slot> originalOutputs = regularChildrenOutputs.isEmpty()
-                ? child(0).getOutput()
-                : regularChildrenOutputs.get(0);
-        for (int i = 0; i < output.size(); i++) {
-            replaceMap.put(originalOutputs.get(i), output.get(i));
-        }
-        builder.replace(replaceMap);
+    public void computeUnique(Builder builder) {
+        builder.addUniqueSlot(child(0).getLogicalProperties().getTrait());
         if (qualifier == Qualifier.DISTINCT) {
-            builder.addUniqueSlot(ImmutableSet.copyOf(outputSupplier.get()));
+            builder.addUniqueSlot(ImmutableSet.copyOf(getOutput()));
         }
-        return builder.build();
+        builder.replaceUniqueBy(constructReplaceMapForChild(0));
+    }
+
+    @Override
+    public void computeEqualSet(DataTrait.Builder builder) {
+        builder.addEqualSet(child(0).getLogicalProperties().getTrait());
+        builder.replaceEqualSetBy(constructReplaceMapForChild(0));
+    }
+
+    @Override
+    public void computeFd(DataTrait.Builder builder) {
+        builder.addFuncDepsDG(child(0).getLogicalProperties().getTrait());
+        builder.replaceFuncDepsBy(constructReplaceMapForChild(0));
+    }
+
+    @Override
+    public void computeUniform(Builder builder) {
+        builder.addUniformSlot(child(0).getLogicalProperties().getTrait());
+        builder.replaceUniformBy(constructReplaceMapForChild(0));
     }
 }

@@ -20,13 +20,11 @@
 
 #pragma once
 
-#include "gutil/port.h"
 #include "util/bit_packing.h"
 #include "util/bit_util.h"
 #include "util/faststring.h"
 
 using doris::BitUtil;
-
 namespace doris {
 
 // Utility class to write bit/byte streams.  This class can write data to either be
@@ -61,7 +59,9 @@ public:
 
     // Write a Vlq encoded int to the buffer. The value is written byte aligned.
     // For more details on vlq: en.wikipedia.org/wiki/Variable-length_quantity
-    void PutVlqInt(int32_t v);
+    // Takes an unsigned value on purpose: the encoding shifts `v` right until it
+    // is exhausted, which only terminates for a logical shift.
+    void PutVlqInt(uint32_t v);
 
     // Get the index to the next aligned byte and advance the underlying buffer by num_bytes.
     size_t GetByteIndexAndAdvance(int num_bytes) {
@@ -101,6 +101,10 @@ public:
     // there are not enough bytes left. num_bits must be <= 32.
     template <typename T>
     bool GetValue(int num_bits, T* v);
+
+    // Reads up to num_values packed integers and returns the number of complete values.
+    template <typename T>
+    size_t GetValues(int num_bits, T* values, size_t num_values);
 
     // Reads a 'num_bytes'-sized value from the buffer and stores it in 'v'. T needs to be a
     // little-endian native type and big enough to store 'num_bytes'. The value is assumed
@@ -145,7 +149,14 @@ public:
 
     bool is_initialized() const { return buffer_ != nullptr; }
 
+    const uint8_t* buffer() const { return buffer_; }
+
+    int max_bytes() const { return max_bytes_; }
+
 private:
+    // Unpacks up to 'num_values' consecutive bits into 0/1 bytes and returns the count read.
+    size_t GetBitValues(size_t num_values, uint8_t* values);
+
     // Used by SeekToBit() and GetValue() to fetch the
     // the next word into buffer_.
     void BufferValues();
@@ -231,16 +242,8 @@ public:
     template <typename UINT_T>
     bool GetUleb128(UINT_T* v);
 
-    /// Read a ZigZag encoded int from the stream. The encoded int must start at the
-    /// beginning of a byte. Return false if there were not enough bytes in the buffer or
-    /// the int is invalid. For more details on ZigZag encoding:
-    /// https://developers.google.com/protocol-buffers/docs/encoding#signed-integers
-    /// INT_T must be a signed integer type.
-    template <typename INT_T>
-    bool GetZigZagInteger(INT_T* v);
-
     /// Returns the number of bytes left in the stream.
-    int bytes_left() { return buffer_end_ - buffer_pos_; }
+    int bytes_left() { return static_cast<int>(buffer_end_ - buffer_pos_); }
 
     /// Maximum byte length of a vlq encoded integer of type T.
     template <typename T>
@@ -258,5 +261,4 @@ private:
     /// Pointer to the byte after the end of the buffer.
     const uint8_t* buffer_end_ = nullptr;
 };
-
 } // namespace doris

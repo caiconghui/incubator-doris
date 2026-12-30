@@ -18,19 +18,28 @@
 package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.types.coercion.Int64OrLessType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
+
+import java.util.Optional;
 
 /**
  * BigInt data type in Nereids.
  */
 public class BigIntType extends IntegralType implements Int64OrLessType {
 
-    public static final BigIntType INSTANCE = new BigIntType();
+    public static final BigIntType INSTANCE = new BigIntType("bigint");
+    public static final BigIntType SIGNED = new BigIntType("signed");
 
+    public static final int RANGE = 19; // The maximum number of digits that BigInt can represent.
     private static final int WIDTH = 8;
 
-    private BigIntType() {
+    private final String simpleName;
+
+    private BigIntType(String simpleName) {
+        this.simpleName = simpleName;
     }
 
     @Override
@@ -45,7 +54,7 @@ public class BigIntType extends IntegralType implements Int64OrLessType {
 
     @Override
     public String simpleString() {
-        return "bigint";
+        return simpleName;
     }
 
     @Override
@@ -56,5 +65,15 @@ public class BigIntType extends IntegralType implements Int64OrLessType {
     @Override
     public int width() {
         return WIDTH;
+    }
+
+    @Override
+    public int range() {
+        return RANGE;
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new BigIntLiteral(0));
     }
 }

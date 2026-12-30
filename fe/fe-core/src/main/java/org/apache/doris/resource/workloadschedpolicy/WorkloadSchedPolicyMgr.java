@@ -17,9 +17,6 @@
 
 package org.apache.doris.resource.workloadschedpolicy;
 
-import org.apache.doris.analysis.AlterWorkloadSchedPolicyStmt;
-import org.apache.doris.analysis.CreateWorkloadSchedPolicyStmt;
-import org.apache.doris.analysis.DropWorkloadSchedPolicyStmt;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
@@ -28,18 +25,24 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.proc.BaseProcResult;
 import org.apache.doris.common.proc.ProcResult;
-import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.service.ExecuteEnv;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.thrift.TCompareOperator;
+import org.apache.doris.thrift.TUserIdentity;
+import org.apache.doris.thrift.TWorkloadActionType;
+import org.apache.doris.thrift.TWorkloadMetricType;
+import org.apache.doris.thrift.TopicInfo;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -52,9 +55,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
@@ -62,15 +65,63 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(WorkloadSchedPolicyMgr.class);
 
     @SerializedName(value = "idToPolicy")
-    private Map<Long, WorkloadSchedPolicy> idToPolicy = Maps.newConcurrentMap();
+    private ConcurrentMap<Long, WorkloadSchedPolicy> idToPolicy = Maps.newConcurrentMap();
     private Map<String, WorkloadSchedPolicy> nameToPolicy = Maps.newHashMap();
 
     private PolicyProcNode policyProcNode = new PolicyProcNode();
 
     public static final ImmutableList<String> WORKLOAD_SCHED_POLICY_NODE_TITLE_NAMES
             = new ImmutableList.Builder<String>()
-            .add("Id").add("Name").add("ItemName").add("ItemValue")
+            .add("Id").add("Name").add("Condition").add("Action").add("Priority").add("Enabled").add("Version")
+            .add("WorkloadGroup")
             .build();
+
+    public static final ImmutableMap<WorkloadConditionOperator, TCompareOperator> OP_MAP
+            = new ImmutableMap.Builder<WorkloadConditionOperator, TCompareOperator>()
+            .put(WorkloadConditionOperator.EQUAL, TCompareOperator.EQUAL)
+            .put(WorkloadConditionOperator.GREATER, TCompareOperator.GREATER)
+            .put(WorkloadConditionOperator.GREATER_EQUAL, TCompareOperator.GREATER_EQUAL)
+            .put(WorkloadConditionOperator.LESS, TCompareOperator.LESS)
+            .put(WorkloadConditionOperator.LESS_EQUAl, TCompareOperator.LESS_EQUAL).build();
+
+    public static final ImmutableSet<WorkloadActionType> BE_ACTION_SET
+            = new ImmutableSet.Builder<WorkloadActionType>().add(WorkloadActionType.MOVE_QUERY_TO_GROUP)
+            .add(WorkloadActionType.CANCEL_QUERY).build();
+
+    public static final ImmutableSet<WorkloadMetricType> BE_METRIC_SET
+            = new ImmutableSet.Builder<WorkloadMetricType>().add(WorkloadMetricType.BE_SCAN_ROWS)
+            .add(WorkloadMetricType.BE_SCAN_BYTES)
+            // Treat remote scan bytes as a BE-only runtime metric.
+            .add(WorkloadMetricType.BE_SCAN_BYTES_FROM_REMOTE_STORAGE).add(WorkloadMetricType.QUERY_TIME)
+            .add(WorkloadMetricType.QUERY_BE_MEMORY_BYTES).add(WorkloadMetricType.USERNAME).build();
+
+    // used for convert fe type to thrift type
+    public static final ImmutableMap<WorkloadMetricType, TWorkloadMetricType> METRIC_MAP
+            = new ImmutableMap.Builder<WorkloadMetricType, TWorkloadMetricType>()
+            .put(WorkloadMetricType.QUERY_TIME, TWorkloadMetricType.QUERY_TIME)
+            .put(WorkloadMetricType.BE_SCAN_ROWS, TWorkloadMetricType.BE_SCAN_ROWS)
+            .put(WorkloadMetricType.BE_SCAN_BYTES, TWorkloadMetricType.BE_SCAN_BYTES)
+            // Map the new FE metric enum to the appended thrift metric enum.
+            .put(WorkloadMetricType.BE_SCAN_BYTES_FROM_REMOTE_STORAGE,
+                    TWorkloadMetricType.BE_SCAN_BYTES_FROM_REMOTE_STORAGE)
+            .put(WorkloadMetricType.QUERY_BE_MEMORY_BYTES, TWorkloadMetricType.QUERY_BE_MEMORY_BYTES)
+            .put(WorkloadMetricType.USERNAME, TWorkloadMetricType.USERNAME).build();
+    public static final ImmutableMap<WorkloadActionType, TWorkloadActionType> ACTION_MAP
+            = new ImmutableMap.Builder<WorkloadActionType, TWorkloadActionType>()
+            .put(WorkloadActionType.MOVE_QUERY_TO_GROUP, TWorkloadActionType.MOVE_QUERY_TO_GROUP)
+            .put(WorkloadActionType.CANCEL_QUERY, TWorkloadActionType.CANCEL_QUERY).build();
+
+    public static final Map<String, WorkloadMetricType> STRING_METRIC_MAP = new HashMap<>();
+    public static final Map<String, WorkloadActionType> STRING_ACTION_MAP = new HashMap<>();
+
+    static {
+        for (WorkloadMetricType metricType : BE_METRIC_SET) {
+            STRING_METRIC_MAP.put(metricType.toString(), metricType);
+        }
+        for (WorkloadActionType actionType : BE_ACTION_SET) {
+            STRING_ACTION_MAP.put(actionType.toString(), actionType);
+        }
+    }
 
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
@@ -81,118 +132,50 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
         }
     };
 
-    private Thread policyExecThread = new Thread() {
-
-        @Override
-        public void run() {
-            while (true) {
-                try {
-                    // todo(wb) add more query info source, not only comes from connectionmap
-                    // 1 get query info map
-                    Map<Integer, ConnectContext> connectMap = ExecuteEnv.getInstance().getScheduler()
-                            .getConnectionMap();
-                    List<WorkloadQueryInfo> queryInfoList = new ArrayList<>();
-
-                    // a snapshot for connect context
-                    Set<Integer> keySet = new HashSet<>();
-                    keySet.addAll(connectMap.keySet());
-
-                    for (Integer connectId : keySet) {
-                        ConnectContext cctx = connectMap.get(connectId);
-                        if (cctx == null || cctx.isKilled()) {
-                            continue;
-                        }
-
-                        String username = cctx.getQualifiedUser();
-                        long queryTime = System.currentTimeMillis() - cctx.getStartTime();
-
-                        WorkloadQueryInfo policyQueryInfo = new WorkloadQueryInfo();
-                        policyQueryInfo.queryId = cctx.queryId() == null ? null : DebugUtil.printId(cctx.queryId());
-                        policyQueryInfo.tUniqueId = cctx.queryId();
-                        policyQueryInfo.context = cctx;
-                        policyQueryInfo.metricMap = new HashMap<>();
-                        policyQueryInfo.metricMap.put(WorkloadMetricType.USERNAME, username);
-                        policyQueryInfo.metricMap.put(WorkloadMetricType.QUERY_TIME, String.valueOf(queryTime));
-
-                        queryInfoList.add(policyQueryInfo);
-                    }
-
-                    // 2 exec policy
-                    if (queryInfoList.size() > 0) {
-                        execPolicy(queryInfoList);
-                    }
-                } catch (Throwable t) {
-                    LOG.error("[policy thread]error happens when exec policy");
-                }
-
-                // 3 sleep
-                try {
-                    Thread.sleep(Config.workload_sched_policy_interval_ms);
-                } catch (InterruptedException e) {
-                    LOG.error("error happends when policy exec thread sleep");
-                }
-            }
-        }
-    };
-
-    public void start() {
-        policyExecThread.setName("workload-auto-scheduler-thread");
-        policyExecThread.start();
-    }
-
-    public void createWorkloadSchedPolicy(CreateWorkloadSchedPolicyStmt createStmt) throws UserException {
-        String policyName = createStmt.getPolicyName();
-
+    public void createWorkloadSchedPolicy(String policyName, boolean isIfNotExists,
+            List<WorkloadConditionMeta> originConditions, List<WorkloadActionMeta> originActions,
+            Map<String, String> propMap) throws UserException {
         // 1 create condition
-        List<WorkloadConditionMeta> originConditions = createStmt.getConditions();
         List<WorkloadCondition> policyConditionList = new ArrayList<>();
         for (WorkloadConditionMeta cm : originConditions) {
             WorkloadCondition cond = WorkloadCondition.createWorkloadCondition(cm);
             policyConditionList.add(cond);
         }
+        checkPolicyCondition(policyConditionList);
 
         // 2 create action
-        List<WorkloadActionMeta> originActions = createStmt.getActions();
         List<WorkloadAction> policyActionList = new ArrayList<>();
         for (WorkloadActionMeta workloadActionMeta : originActions) {
-            WorkloadActionType actionName = workloadActionMeta.action;
-            String actionArgs = workloadActionMeta.actionArgs;
-
-            // we need convert wgName to wgId, because wgName may change
-            if (WorkloadActionType.MOVE_QUERY_TO_GROUP.equals(actionName)) {
-                Long wgId = Env.getCurrentEnv().getWorkloadGroupMgr().getWorkloadGroupIdByName(actionArgs);
-                if (wgId == null) {
-                    throw new UserException(
-                            "can not find workload group " + actionArgs + " when set workload sched policy");
-                }
-                workloadActionMeta.actionArgs = wgId.toString();
-            }
-
+            // todo(wb) support move action
             WorkloadAction ret = WorkloadAction.createWorkloadAction(workloadActionMeta);
             policyActionList.add(ret);
         }
-        checkPolicyActionConflicts(policyActionList);
+        checkPolicyAction(policyActionList);
 
         // 3 create policy
-        Map<String, String> propMap = createStmt.getProperties();
         if (propMap == null) {
             propMap = new HashMap<>();
         }
+        List<Long> wgIdList = new ArrayList<>();
         if (propMap.size() != 0) {
-            checkProperties(propMap);
+            checkProperties(propMap, wgIdList);
         }
         writeLock();
         try {
-            if (nameToPolicy.containsKey(createStmt.getPolicyName())) {
-                if (createStmt.isIfNotExists()) {
+            if (nameToPolicy.containsKey(policyName)) {
+                if (isIfNotExists) {
                     return;
                 } else {
                     throw new UserException("workload schedule policy " + policyName + " already exists ");
                 }
             }
+            if (idToPolicy.size() >= Config.workload_max_policy_num) {
+                throw new UserException(
+                        "workload scheduler policy num can not exceed " + Config.workload_max_policy_num);
+            }
             long id = Env.getCurrentEnv().getNextId();
             WorkloadSchedPolicy policy = new WorkloadSchedPolicy(id, policyName,
-                    policyConditionList, policyActionList, propMap);
+                    policyConditionList, policyActionList, propMap, wgIdList);
             policy.setConditionMeta(originConditions);
             policy.setActionMeta(originActions);
             Env.getCurrentEnv().getEditLog().logCreateWorkloadSchedPolicy(policy);
@@ -203,18 +186,22 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
         }
     }
 
-    private void checkPolicyActionConflicts(List<WorkloadAction> actionList) throws UserException {
+    private void checkPolicyCondition(List<WorkloadCondition> conditionList) throws UserException {
+        if (conditionList.size() > Config.workload_max_condition_num_in_policy) {
+            throw new UserException(
+                    "condition num in a policy can not exceed " + Config.workload_max_condition_num_in_policy);
+        }
+    }
+
+    private void checkPolicyAction(List<WorkloadAction> actionList) throws UserException {
+        if (actionList.size() > Config.workload_max_action_num_in_policy) {
+            throw new UserException(
+                    "action num in one policy can not exceed " + Config.workload_max_action_num_in_policy);
+        }
+
         Set<WorkloadActionType> actionTypeSet = new HashSet<>();
-        Set<String> setSessionVarSet = new HashSet<>();
         for (WorkloadAction action : actionList) {
-            // set session var cmd can be duplicate, but args can not be duplicate
-            if (action.getWorkloadActionType().equals(WorkloadActionType.SET_SESSION_VARIABLE)) {
-                WorkloadActionSetSessionVar setAction = (WorkloadActionSetSessionVar) action;
-                if (!setSessionVarSet.add(setAction.getVarName())) {
-                    throw new UserException(
-                            "duplicate set_session_variable action args one policy, " + setAction.getVarName());
-                }
-            } else if (!actionTypeSet.add(action.getWorkloadActionType())) {
+            if (!actionTypeSet.add(action.getWorkloadActionType())) {
                 throw new UserException("duplicate action in one policy");
             }
         }
@@ -223,54 +210,6 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
                 WorkloadActionType.MOVE_QUERY_TO_GROUP)) {
             throw new UserException(String.format("%s and %s can not exist in one policy at same time",
                     WorkloadActionType.CANCEL_QUERY, WorkloadActionType.MOVE_QUERY_TO_GROUP));
-        }
-    }
-
-    public void execPolicy(List<WorkloadQueryInfo> queryInfoList) {
-        // 1 get a snapshot of policy
-        Set<Long> policyIdSet = new HashSet<>();
-        readLock();
-        try {
-            policyIdSet.addAll(idToPolicy.keySet());
-        } finally {
-            readUnlock();
-        }
-
-        for (WorkloadQueryInfo queryInfo : queryInfoList) {
-            try {
-                // 1 check policy is match
-                Map<WorkloadActionType, Queue<WorkloadSchedPolicy>> matchedPolicyMap = Maps.newHashMap();
-                for (Long policyId : policyIdSet) {
-                    WorkloadSchedPolicy policy = idToPolicy.get(policyId);
-                    if (policy == null) {
-                        continue;
-                    }
-                    if (policy.isEnabled() && policy.isMatch(queryInfo)) {
-                        WorkloadActionType actionType = policy.getFirstActionType();
-                        // add to priority queue
-                        Queue<WorkloadSchedPolicy> queue = matchedPolicyMap.get(actionType);
-                        if (queue == null) {
-                            queue = new PriorityQueue<>(policyComparator);
-                            matchedPolicyMap.put(actionType, queue);
-                        }
-                        queue.offer(policy);
-                    }
-                }
-
-                if (matchedPolicyMap.size() == 0) {
-                    continue;
-                }
-
-                // 2 pick higher priority policy when action conflicts
-                List<WorkloadSchedPolicy> pickedPolicyList = pickPolicy(matchedPolicyMap);
-
-                // 3 exec action
-                for (WorkloadSchedPolicy policy : pickedPolicyList) {
-                    policy.execAction(queryInfo);
-                }
-            } catch (Throwable e) {
-                LOG.warn("exec policy with query {} failed ", queryInfo.queryId, e);
-            }
         }
     }
 
@@ -325,7 +264,8 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
         return ret;
     }
 
-    private void checkProperties(Map<String, String> properties) throws UserException {
+    @VisibleForTesting
+    void checkProperties(Map<String, String> properties, List<Long> wgIdList) throws UserException {
         Set<String> allInputPropKeySet = new HashSet<>();
         allInputPropKeySet.addAll(properties.keySet());
 
@@ -349,23 +289,83 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
                     throw new UserException("policy's priority can only between 0 ~ 100");
                 }
             } catch (NumberFormatException e) {
-                throw new UserException("policy's priority must be a number, input value=" + priorityStr);
+                throw new UserException(
+                        "invalid priority property value, it must be a number, input value=" + priorityStr);
             }
+        }
+
+        String workloadGroupNameStr = properties.get(WorkloadSchedPolicy.WORKLOAD_GROUP);
+        if (workloadGroupNameStr != null && !workloadGroupNameStr.isEmpty()) {
+            // Use limit=-1 so trailing empty segments are preserved; otherwise inputs like
+            // "wg." would silently collapse to ["wg"] and slip past the length check, and
+            // ".wg" would pass the length==2 check with an empty compute-group component.
+            String[] ss = workloadGroupNameStr.split("\\.", -1);
+            String cg;
+            String wg;
+            if (Config.isCloudMode()) {
+                // Cloud mode requires the fully-qualified "<compute_group>.<workload_group>" form
+                // so the binding is unambiguous across multiple compute groups.
+                if (ss.length != 2 || ss[0].isEmpty() || ss[1].isEmpty()) {
+                    throw new UserException("workload_group must be '<compute_group>.<workload_group>' "
+                            + "in cloud mode, got: " + workloadGroupNameStr);
+                }
+                cg = ss[0];
+                wg = ss[1];
+            } else {
+                // Non-cloud mode also accepts the '<compute_group>.<workload_group>' form for
+                // grammar consistency with cloud mode, but the prefix here actually refers to
+                // a resource group (Tag), not a real compute group. The bare '<workload_group>'
+                // form is also accepted and defaults the resource group to Tag.VALUE_DEFAULT_TAG.
+                if (ss.length == 1) {
+                    if (ss[0].isEmpty()) {
+                        throw new UserException("workload_group must be '<workload_group>' or "
+                                + "'<resource_group>.<workload_group>' in non-cloud mode, got: "
+                                + workloadGroupNameStr);
+                    }
+                    cg = Tag.VALUE_DEFAULT_TAG;
+                    wg = ss[0];
+                } else if (ss.length == 2) {
+                    if (ss[0].isEmpty() || ss[1].isEmpty()) {
+                        throw new UserException("workload_group must be '<workload_group>' or "
+                                + "'<resource_group>.<workload_group>' in non-cloud mode, got: "
+                                + workloadGroupNameStr);
+                    }
+                    cg = ss[0];
+                    wg = ss[1];
+                } else {
+                    throw new UserException("workload_group must be '<workload_group>' or "
+                            + "'<resource_group>.<workload_group>' in non-cloud mode, got: "
+                            + workloadGroupNameStr);
+                }
+            }
+            ConnectContext tmpCtx = new ConnectContext();
+            tmpCtx.setComputeGroup(
+                    Env.getCurrentEnv().getComputeGroupMgr().getComputeGroupByName(cg));
+            // In cloud mode ConnectContext#getComputeGroup() re-resolves the compute group via
+            // getCloudCluster() and ignores setComputeGroup(), so propagate the name through the
+            // session variable as well to make sure the downstream lookup uses the chosen cg.
+            if (Config.isCloudMode()) {
+                tmpCtx.getSessionVariable().setCloudCluster(cg);
+            }
+            tmpCtx.getSessionVariable().setWorkloadGroup(wg);
+            tmpCtx.setCurrentUserIdentity(UserIdentity.ROOT);
+            Long wgId = Env.getCurrentEnv().getWorkloadGroupMgr().getWorkloadGroup(tmpCtx)
+                    .get(0).getId();
+            wgIdList.add(wgId);
         }
     }
 
-    public void alterWorkloadSchedPolicy(AlterWorkloadSchedPolicyStmt alterStmt) throws UserException {
+    public void alterWorkloadSchedPolicy(String policyName, Map<String, String> properties) throws UserException {
         writeLock();
         try {
-            String policyName = alterStmt.getPolicyName();
             WorkloadSchedPolicy policy = nameToPolicy.get(policyName);
             if (policy == null) {
                 throw new UserException("can not find workload schedule policy " + policyName);
             }
 
-            Map<String, String> properties = alterStmt.getProperties();
-            checkProperties(properties);
-            policy.parseAndSetProperties(properties);
+            List<Long> wgIdList = new ArrayList<>();
+            checkProperties(properties, wgIdList);
+            policy.updatePropertyIfNotNull(properties, wgIdList);
             policy.incrementVersion();
             Env.getCurrentEnv().getEditLog().logAlterWorkloadSchedPolicy(policy);
         } finally {
@@ -373,13 +373,12 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
         }
     }
 
-    public void dropWorkloadSchedPolicy(DropWorkloadSchedPolicyStmt dropStmt) throws UserException {
+    public void dropWorkloadSchedPolicy(String policyName, boolean isExists) throws UserException {
         writeLock();
         try {
-            String policyName = dropStmt.getPolicyName();
             WorkloadSchedPolicy schedPolicy = nameToPolicy.get(policyName);
             if (schedPolicy == null) {
-                if (dropStmt.isIfExists()) {
+                if (isExists) {
                     return;
                 } else {
                     throw new UserException("workload schedule policy " + policyName + " not exists");
@@ -409,6 +408,22 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
 
     private void writeUnlock() {
         lock.writeLock().unlock();
+    }
+
+    public List<TopicInfo> getPublishTopicInfoList() {
+        List<TopicInfo> topicInfoList = new ArrayList();
+        readLock();
+        try {
+            for (Map.Entry<Long, WorkloadSchedPolicy> entry : idToPolicy.entrySet()) {
+                TopicInfo tInfo = entry.getValue().toTopicInfo();
+                if (tInfo != null) {
+                    topicInfoList.add(tInfo);
+                }
+            }
+        } finally {
+            readUnlock();
+        }
+        return topicInfoList;
     }
 
     public void replayCreateWorkloadSchedPolicy(WorkloadSchedPolicy policy) {
@@ -448,10 +463,30 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
         return policyProcNode.fetchResult(currentUserIdentity).getRows();
     }
 
+    public List<List<String>> getWorkloadSchedPolicyTvfInfo(TUserIdentity tcurrentUserIdentity) {
+        UserIdentity currentUserIdentity = UserIdentity.fromThrift(tcurrentUserIdentity);
+        return policyProcNode.fetchResult(currentUserIdentity).getRows();
+    }
+
+    public boolean checkWhetherGroupHasPolicy(long wgId) {
+        readLock();
+        try {
+            for (Map.Entry<Long, WorkloadSchedPolicy> entry : idToPolicy.entrySet()) {
+                if (entry.getValue().getWorkloadGroupIdList().contains(wgId)) {
+                    return true;
+                }
+            }
+        } finally {
+            readUnlock();
+        }
+        return false;
+    }
+
     public class PolicyProcNode {
         public ProcResult fetchResult(UserIdentity currentUserIdentity) {
             BaseProcResult result = new BaseProcResult();
             result.setNames(WORKLOAD_SCHED_POLICY_NODE_TITLE_NAMES);
+            Map<Long, String> idToNameMap = Env.getCurrentEnv().getWorkloadGroupMgr().getIdToNameMap();
             readLock();
             try {
                 for (WorkloadSchedPolicy policy : idToPolicy.values()) {
@@ -460,54 +495,44 @@ public class WorkloadSchedPolicyMgr implements Writable, GsonPostProcessable {
                         continue;
                     }
 
-                    String pId = String.valueOf(policy.getId());
+                    List<String> row = new ArrayList<>();
                     String pName = policy.getName();
+                    row.add(String.valueOf(policy.getId()));
+                    row.add(pName);
 
                     List<WorkloadConditionMeta> conditionList = policy.getConditionMetaList();
+                    StringBuilder cmStr = new StringBuilder();
                     for (WorkloadConditionMeta cm : conditionList) {
-                        List<String> condRow = new ArrayList<>();
-                        condRow.add(pId);
-                        condRow.add(pName);
-                        condRow.add("condition");
-                        condRow.add(cm.toString());
-                        result.addRow(condRow);
+                        cmStr.append(cm.toString()).append(";");
                     }
+                    String retStr = cmStr.toString().toLowerCase();
+                    row.add(retStr.substring(0, retStr.length() - 1));
 
                     List<WorkloadActionMeta> actionList = policy.getActionMetaList();
-                    for (WorkloadActionMeta workloadActionMeta : actionList) {
-                        List<String> actionRow = new ArrayList<>();
-                        actionRow.add(pId);
-                        actionRow.add(pName);
-                        actionRow.add("action");
-                        if (StringUtils.isEmpty(workloadActionMeta.actionArgs)) {
-                            actionRow.add(workloadActionMeta.action.toString());
-                        } else {
-                            actionRow.add(workloadActionMeta.action + " " + workloadActionMeta.actionArgs);
-                        }
-                        result.addRow(actionRow);
+                    StringBuilder actionStr = new StringBuilder();
+                    for (WorkloadActionMeta am : actionList) {
+                        actionStr.append(am.toString()).append(";");
                     }
+                    String retStr2 = actionStr.toString().toLowerCase();
+                    row.add(retStr2.substring(0, retStr2.length() - 1));
 
-                    List<String> prioRow = new ArrayList<>();
-                    prioRow.add(pId);
-                    prioRow.add(pName);
-                    prioRow.add("priority");
-                    prioRow.add(String.valueOf(policy.getPriority()));
-                    result.addRow(prioRow);
+                    row.add(String.valueOf(policy.getPriority()));
+                    row.add(String.valueOf(policy.isEnabled()));
+                    row.add(String.valueOf(policy.getVersion()));
 
-                    List<String> enabledRow = new ArrayList<>();
-                    enabledRow.add(pId);
-                    enabledRow.add(pName);
-                    enabledRow.add("enabled");
-                    enabledRow.add(String.valueOf(policy.isEnabled()));
-                    result.addRow(enabledRow);
-
-
-                    List<String> versionRow = new ArrayList<>();
-                    versionRow.add(pId);
-                    versionRow.add(pName);
-                    versionRow.add("version");
-                    versionRow.add(String.valueOf(policy.getVersion()));
-                    result.addRow(versionRow);
+                    List<Long> wgIdList = policy.getWorkloadGroupIdList();
+                    if (wgIdList.size() == 0) {
+                        row.add("");
+                    } else {
+                        Long wgId = wgIdList.get(0);
+                        String wgName = idToNameMap.get(wgId);
+                        if (wgName == null) {
+                            row.add("null");
+                        } else {
+                            row.add(wgName);
+                        }
+                    }
+                    result.addRow(row);
                 }
             } finally {
                 readUnlock();

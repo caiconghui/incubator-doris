@@ -17,9 +17,11 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
-import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
-import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
+import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
+import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -33,6 +35,12 @@ import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.TimeStampNsType;
+import org.apache.doris.nereids.util.ExpressionUtils;
+
+import com.google.common.collect.ImmutableList;
+
+import java.util.List;
 
 /**
  * F: a DateTime or DateTimeV2 column
@@ -40,11 +48,29 @@ import org.apache.doris.nereids.types.DateTimeV2Type;
  * Date(F) >= 2020-01-01 => F > 2020-01-01 00:00:00
  *
  */
-public class DateFunctionRewrite extends AbstractExpressionRewriteRule {
+public class DateFunctionRewrite implements ExpressionPatternRuleFactory {
     public static DateFunctionRewrite INSTANCE = new DateFunctionRewrite();
 
     @Override
-    public Expression visitEqualTo(EqualTo equalTo, ExpressionRewriteContext context) {
+    public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
+        return ImmutableList.of(
+                matchesType(EqualTo.class).then(DateFunctionRewrite::rewriteEqualTo)
+                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
+                matchesType(GreaterThan.class).then(DateFunctionRewrite::rewriteGreaterThan)
+                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
+                matchesType(GreaterThanEqual.class).then(DateFunctionRewrite::rewriteGreaterThanEqual)
+                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
+                matchesType(LessThan.class).then(DateFunctionRewrite::rewriteLessThan)
+                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
+                matchesType(LessThanEqual.class).then(DateFunctionRewrite::rewriteLessThanEqual)
+                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE)
+        );
+    }
+
+    private static Expression rewriteEqualTo(EqualTo equalTo) {
+        if (isTimeStampNsDateComparison(equalTo)) {
+            return rewriteTimeStampNsDateComparison(equalTo);
+        }
         if (equalTo.left() instanceof Date) {
             // V1
             if (equalTo.left().child(0).getDataType() instanceof DateTimeType
@@ -58,8 +84,10 @@ public class DateFunctionRewrite extends AbstractExpressionRewriteRule {
             // V2
             if (equalTo.left().child(0).getDataType() instanceof DateTimeV2Type
                     && equalTo.right() instanceof DateV2Literal) {
-                DateTimeV2Literal lowerBound = ((DateV2Literal) equalTo.right()).toBeginOfTheDay();
-                DateTimeV2Literal upperBound = ((DateV2Literal) equalTo.right()).toEndOfTheDay();
+                DateTimeV2Literal lowerBound = ((DateV2Literal) equalTo.right()).toBeginOfTheDay(
+                        (DateTimeV2Type) equalTo.left().child(0).getDataType());
+                DateTimeV2Literal upperBound = ((DateV2Literal) equalTo.right()).toEndOfTheDay(
+                        (DateTimeV2Type) equalTo.left().child(0).getDataType());
                 Expression newLeft = equalTo.left().child(0);
                 return new And(new GreaterThanEqual(newLeft, lowerBound),
                         new LessThanEqual(newLeft, upperBound));
@@ -68,49 +96,69 @@ public class DateFunctionRewrite extends AbstractExpressionRewriteRule {
         return equalTo;
     }
 
-    @Override
-    public Expression visitGreaterThan(GreaterThan greaterThan, ExpressionRewriteContext context) {
+    private static Expression rewriteGreaterThan(GreaterThan greaterThan) {
+        if (isTimeStampNsDateComparison(greaterThan)) {
+            return rewriteTimeStampNsDateComparison(greaterThan);
+        }
         if (greaterThan.left() instanceof Date) {
             // V1
             if (greaterThan.left().child(0).getDataType() instanceof DateTimeType
                     && greaterThan.right() instanceof DateLiteral) {
-                DateTimeLiteral newLiteral = ((DateLiteral) greaterThan.right()).toBeginOfTomorrow();
-                return new GreaterThan(greaterThan.left().child(0), newLiteral);
+                Expression dateTime = greaterThan.left().child(0);
+                DateLiteral date = (DateLiteral) greaterThan.right();
+                if (isTomorrowOutOfRange(date)) {
+                    return ExpressionUtils.falseOrNull(dateTime);
+                }
+                DateTimeLiteral newLiteral = date.toBeginOfTomorrow();
+                return new GreaterThanEqual(dateTime, newLiteral);
             }
 
             // V2
             if (greaterThan.left().child(0).getDataType() instanceof DateTimeV2Type
                     && greaterThan.right() instanceof DateV2Literal) {
-                DateTimeV2Literal newLiteral = ((DateV2Literal) greaterThan.right()).toBeginOfTomorrow();
-                return new GreaterThan(greaterThan.left().child(0), newLiteral);
+                Expression dateTime = greaterThan.left().child(0);
+                DateV2Literal date = (DateV2Literal) greaterThan.right();
+                if (isTomorrowOutOfRange(date)) {
+                    return ExpressionUtils.falseOrNull(dateTime);
+                }
+                DateTimeV2Literal newLiteral = date.toBeginOfTomorrow();
+                return new GreaterThanEqual(dateTime, newLiteral);
             }
         }
 
         return greaterThan;
     }
 
-    @Override
-    public Expression visitGreaterThanEqual(GreaterThanEqual greaterThanEqual, ExpressionRewriteContext context) {
+    private static boolean isTomorrowOutOfRange(DateLiteral date) {
+        return DateLiteral.isDateOutOfRange(date.toJavaDateType().plusDays(1));
+    }
+
+    private static Expression rewriteGreaterThanEqual(GreaterThanEqual greaterThanEqual) {
+        if (isTimeStampNsDateComparison(greaterThanEqual)) {
+            return rewriteTimeStampNsDateComparison(greaterThanEqual);
+        }
         if (greaterThanEqual.left() instanceof Date) {
             // V1
             if (greaterThanEqual.left().child(0).getDataType() instanceof DateTimeType
                     && greaterThanEqual.right() instanceof DateLiteral) {
                 DateTimeLiteral newLiteral = ((DateLiteral) greaterThanEqual.right()).toBeginOfTheDay();
-                return new GreaterThan(greaterThanEqual.left().child(0), newLiteral);
+                return new GreaterThanEqual(greaterThanEqual.left().child(0), newLiteral);
             }
 
             // V2
             if (greaterThanEqual.left().child(0).getDataType() instanceof DateTimeV2Type
                     && greaterThanEqual.right() instanceof DateV2Literal) {
                 DateTimeV2Literal newLiteral = ((DateV2Literal) greaterThanEqual.right()).toBeginOfTheDay();
-                return new GreaterThan(greaterThanEqual.left().child(0), newLiteral);
+                return new GreaterThanEqual(greaterThanEqual.left().child(0), newLiteral);
             }
         }
         return greaterThanEqual;
     }
 
-    @Override
-    public Expression visitLessThan(LessThan lessThan, ExpressionRewriteContext context) {
+    private static Expression rewriteLessThan(LessThan lessThan) {
+        if (isTimeStampNsDateComparison(lessThan)) {
+            return rewriteTimeStampNsDateComparison(lessThan);
+        }
         if (lessThan.left() instanceof Date) {
             // V1
             if (lessThan.left().child(0).getDataType() instanceof DateTimeType
@@ -129,8 +177,10 @@ public class DateFunctionRewrite extends AbstractExpressionRewriteRule {
         return lessThan;
     }
 
-    @Override
-    public Expression visitLessThanEqual(LessThanEqual lessThanEqual, ExpressionRewriteContext context) {
+    private static Expression rewriteLessThanEqual(LessThanEqual lessThanEqual) {
+        if (isTimeStampNsDateComparison(lessThanEqual)) {
+            return rewriteTimeStampNsDateComparison(lessThanEqual);
+        }
         if (lessThanEqual.left() instanceof Date) {
             // V1
             if (lessThanEqual.left().child(0).getDataType() instanceof DateTimeType
@@ -142,10 +192,22 @@ public class DateFunctionRewrite extends AbstractExpressionRewriteRule {
             // V2
             if (lessThanEqual.left().child(0).getDataType() instanceof DateTimeV2Type
                     && lessThanEqual.right() instanceof DateV2Literal) {
-                DateTimeV2Literal newLiteral = ((DateV2Literal) lessThanEqual.right()).toEndOfTheDay();
+                DateTimeV2Literal newLiteral = ((DateV2Literal) lessThanEqual.right()).toEndOfTheDay(
+                            (DateTimeV2Type) lessThanEqual.left().child(0).getDataType());
                 return new LessThanEqual(lessThanEqual.left().child(0), newLiteral);
             }
         }
         return lessThanEqual;
+    }
+
+    private static boolean isTimeStampNsDateComparison(ComparisonPredicate comparison) {
+        return comparison.left() instanceof Date
+                && comparison.left().child(0).getDataType() instanceof TimeStampNsType
+                && comparison.right() instanceof DateLiteral;
+    }
+
+    private static Expression rewriteTimeStampNsDateComparison(ComparisonPredicate comparison) {
+        return SimplifyComparisonPredicate.processDateTimeLikeComparisonPredicateDateLiteral(
+                comparison, comparison.left().child(0), (DateLiteral) comparison.right());
     }
 }

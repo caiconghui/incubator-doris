@@ -17,12 +17,11 @@
 
 package org.apache.doris.nereids.hint;
 
-import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.jobs.joinorder.hypergraph.bitmap.LongBitmap;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.plans.JoinHint;
+import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -33,11 +32,13 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.util.JoinUtils;
+import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -51,8 +52,10 @@ import java.util.Stack;
  */
 public class LeadingHint extends Hint {
     private String originalString = "";
+
+    private List<String> addJoinParameters;
+    private List<String> normalizedParameters;
     private final List<String> tablelist = new ArrayList<>();
-    private final List<Integer> levellist = new ArrayList<>();
 
     private final Map<RelationId, LogicalPlan> relationIdToScanMap = Maps.newLinkedHashMap();
 
@@ -70,6 +73,8 @@ public class LeadingHint extends Hint {
 
     private Long totalBitmap = 0L;
 
+    private final Map<String, DistributeHint> strToHint = new HashMap<>();
+
     public LeadingHint(String hintName) {
         super(hintName);
     }
@@ -79,28 +84,80 @@ public class LeadingHint extends Hint {
      * @param hintName Leading
      * @param parameters table name mixed with left and right brace
      */
-    public LeadingHint(String hintName, List<String> parameters, String originalString) {
+    public LeadingHint(String hintName, List<String> parameters, String originalString,
+            Map<String, DistributeHint> strToHint) {
         super(hintName);
         this.originalString = originalString;
-        int level = 0;
-        for (String parameter : parameters) {
-            if (parameter.equals("{")) {
-                ++level;
-            } else if (parameter.equals("}")) {
-                level--;
+        addJoinParameters = insertJoinIntoParameters(parameters);
+        normalizedParameters = parseIntoReversePolishNotation(addJoinParameters);
+        this.strToHint.putAll(strToHint);
+    }
+
+    /**
+     * insert join string into leading string
+     * @param list of sql input leading string
+     * @return list of string adding joins into tables
+     */
+    public static List<String> insertJoinIntoParameters(List<String> list) {
+        List<String> output = new ArrayList<>();
+
+        for (String item : list) {
+            if (item.startsWith("broadcast") || item.startsWith("shuffle")) {
+                output.remove(output.size() - 1);
+                output.add(item);
+                continue;
+            } else if (item.equals("{")) {
+                output.add(item);
+                continue;
+            } else if (item.equals("}")) {
+                output.remove(output.size() - 1);
+                output.add(item);
             } else {
-                tablelist.add(parameter);
-                levellist.add(level);
+                output.add(item);
+            }
+            output.add("join");
+        }
+        output.remove(output.size() - 1);
+        return output;
+    }
+
+    /**
+     * parse list string of original leading string with join string to Reverse Polish notation
+     * @param list of leading with join string
+     * @return Reverse Polish notation which can be used directly changed into logical join
+     */
+    public List<String> parseIntoReversePolishNotation(List<String> list) {
+        Stack<String> s1 = new Stack<>();
+        List<String> s2 = new ArrayList<>();
+
+        for (String item : list) {
+            if (!(item.startsWith("shuffle") || item.startsWith("broadcast") || item.equals("{")
+                    || item.equals("}") || item.equals("join"))) {
+                tablelist.add(item);
+                s2.add(item);
+            } else if (item.equals("{")) {
+                s1.push(item);
+            } else if (item.equals("}")) {
+                while (!s1.peek().equals("{")) {
+                    String pop = s1.pop();
+                    s2.add(pop);
+                }
+                s1.pop();
+            } else {
+                while (s1.size() != 0 && !s1.peek().equals("{")) {
+                    s2.add(s1.pop());
+                }
+                s1.push(item);
             }
         }
+        while (s1.size() > 0) {
+            s2.add(s1.pop());
+        }
+        return s2;
     }
 
     public List<String> getTablelist() {
         return tablelist;
-    }
-
-    public List<Integer> getLevellist() {
-        return levellist;
     }
 
     public Map<RelationId, LogicalPlan> getRelationIdToScanMap() {
@@ -109,9 +166,35 @@ public class LeadingHint extends Hint {
 
     @Override
     public String getExplainString() {
+        if (!this.isSuccess()) {
+            return originalString;
+        }
         StringBuilder out = new StringBuilder();
-        out.append(originalString);
-        return out.toString();
+        for (String parameter : addJoinParameters) {
+            if (parameter.equals("{") || parameter.equals("}") || parameter.equals("[") || parameter.equals("]")) {
+                out.append(parameter + " ");
+            } else if (parameter.startsWith("shuffle") || parameter.startsWith("broadcast")) {
+                DistributeHint distributeHint = strToHint.get(parameter);
+                if (!distributeHint.isSuccess()) {
+                    continue;
+                }
+                if (distributeHint.distributeType.equals(DistributeType.SHUFFLE_RIGHT)) {
+                    out.append("shuffle");
+                    if (distributeHint.getSkewInfo() != null && distributeHint.isSuccessInSkewRewrite()) {
+                        out.append("_skew ");
+                    } else {
+                        out.append(" ");
+                    }
+                } else {
+                    out.append("broadcast ");
+                }
+            } else if (parameter.equals("join")) {
+                continue;
+            } else {
+                out.append(parameter + " ");
+            }
+        }
+        return "leading(" + out.toString() + ")";
     }
 
     /**
@@ -139,6 +222,10 @@ public class LeadingHint extends Hint {
         for (Pair<RelationId, String> pair : relationIdAndTableName) {
             if (pair.first.equals(relationIdTableNamePair.first)) {
                 pair.second = relationIdTableNamePair.second;
+                isUpdate = true;
+            }
+            if (pair.second.equals(relationIdTableNamePair.second)) {
+                pair.first = relationIdTableNamePair.first;
                 isUpdate = true;
             }
         }
@@ -178,14 +265,14 @@ public class LeadingHint extends Hint {
         return null;
     }
 
-    private boolean hasSameName() {
+    private Optional<String> hasSameName() {
         Set<String> tableSet = Sets.newHashSet();
         for (String table : tablelist) {
             if (!tableSet.add(table)) {
-                return true;
+                return Optional.of(table);
             }
         }
-        return false;
+        return Optional.empty();
     }
 
     public Map<ExprId, String> getExprIdToTableNameMap() {
@@ -239,12 +326,14 @@ public class LeadingHint extends Hint {
     /**
      * set total bitmap used in leading before we get into leading join
      */
-    public void setTotalBitmap() {
+    public void setTotalBitmap(Set<RelationId> inputRelationSets) {
         Long totalBitmap = 0L;
-        if (hasSameName()) {
+        Optional<String> duplicateTableName = hasSameName();
+        if (duplicateTableName.isPresent()) {
             this.setStatus(HintStatus.SYNTAX_ERROR);
-            this.setErrorMessage("duplicated table");
+            this.setErrorMessage("duplicated table:" + duplicateTableName.get());
         }
+        Set<RelationId> existRelationSets = new HashSet<>();
         for (int index = 0; index < getTablelist().size(); index++) {
             RelationId id = findRelationIdAndTableName(getTablelist().get(index));
             if (id == null) {
@@ -252,9 +341,30 @@ public class LeadingHint extends Hint {
                 this.setErrorMessage("can not find table: " + getTablelist().get(index));
                 return;
             }
+            existRelationSets.add(id);
             totalBitmap = LongBitmap.set(totalBitmap, id.asInt());
         }
+        if (getTablelist().size() < inputRelationSets.size()) {
+            Set<RelationId> missRelationIds = new HashSet<>();
+            missRelationIds.addAll(inputRelationSets);
+            missRelationIds.removeAll(existRelationSets);
+            String missingTablenames = getMissingTableNames(missRelationIds);
+            this.setStatus(HintStatus.SYNTAX_ERROR);
+            this.setErrorMessage("leading should have all tables in query block, missing tables: " + missingTablenames);
+        }
         this.totalBitmap = totalBitmap;
+    }
+
+    private String getMissingTableNames(Set<RelationId> missRelationIds) {
+        String missTableNames = "";
+        for (RelationId id : missRelationIds) {
+            for (Pair<RelationId, String> pair : relationIdAndTableName) {
+                if (pair.first.equals(id)) {
+                    missTableNames += pair.second + " ";
+                }
+            }
+        }
+        return missTableNames;
     }
 
     /**
@@ -402,89 +512,69 @@ public class LeadingHint extends Hint {
         return JoinType.INNER_JOIN;
     }
 
+    private LogicalPlan makeJoinPlan(LogicalPlan leftChild, LogicalPlan rightChild, String distributeJoinType) {
+        DistributeHint distributeHint = new DistributeHint(DistributeType.NONE);
+        if (!distributeJoinType.equals("join")) {
+            distributeHint = strToHint.get(distributeJoinType);
+        }
+        List<Expression> conditions = getJoinConditions(
+                getFilters(), leftChild, rightChild);
+        Pair<List<Expression>, List<Expression>> pair = JoinUtils.extractExpressionForHashTable(
+                leftChild.getOutput(), rightChild.getOutput(), conditions);
+        // leading hint would set status inside if not success
+        JoinType joinType = computeJoinType(getBitmap(leftChild),
+                getBitmap(rightChild), conditions);
+        if (joinType == null) {
+            this.setStatus(HintStatus.SYNTAX_ERROR);
+            this.setErrorMessage("JoinType can not be null");
+        } else if (!isConditionJoinTypeMatched(conditions, joinType)) {
+            this.setStatus(HintStatus.UNUSED);
+            this.setErrorMessage("condition does not matched joinType");
+        }
+        if (!this.isSuccess()) {
+            return null;
+        }
+        // get joinType
+        LogicalJoin logicalJoin = new LogicalJoin<>(joinType, pair.first,
+                pair.second,
+                distributeHint,
+                Optional.empty(),
+                leftChild,
+                rightChild, null);
+        logicalJoin.getJoinReorderContext().setLeadingJoin(true);
+        logicalJoin.setBitmap(LongBitmap.or(getBitmap(leftChild), getBitmap(rightChild)));
+        return logicalJoin;
+    }
+
     /**
      * using leading to generate plan, it could be failed, if failed set leading status to unused or syntax error
      * @return plan
      */
     public Plan generateLeadingJoinPlan() {
-        Stack<Pair<Integer, LogicalPlan>> stack = new Stack<>();
-        int index = 0;
-        LogicalPlan logicalPlan = getLogicalPlanByName(getTablelist().get(index));
-        if (logicalPlan == null) {
-            return null;
-        }
-        logicalPlan = makeFilterPlanIfExist(getFilters(), logicalPlan);
-        assert (logicalPlan != null);
-        stack.push(Pair.of(getLevellist().get(index), logicalPlan));
-        int stackTopLevel = getLevellist().get(index++);
-        while (index < getTablelist().size()) {
-            int currentLevel = getLevellist().get(index);
-            if (currentLevel == stackTopLevel) {
-                // should return error if can not found table
-                logicalPlan = getLogicalPlanByName(getTablelist().get(index++));
-                if (logicalPlan == null) {
+        Stack<LogicalPlan> stack = new Stack<>();
+        for (String item : normalizedParameters) {
+            if (item.equals("join") || item.startsWith("shuffle") || item.startsWith("broadcast")) {
+                LogicalPlan rightChild = stack.pop();
+                LogicalPlan leftChild = stack.pop();
+                LogicalPlan joinPlan = makeJoinPlan(leftChild, rightChild, item);
+                if (joinPlan == null) {
                     return null;
                 }
-                logicalPlan = makeFilterPlanIfExist(getFilters(), logicalPlan);
-                Pair<Integer, LogicalPlan> newStackTop = stack.peek();
-                while (!(stack.isEmpty() || stackTopLevel != newStackTop.first)) {
-                    // check join is legal and get join type
-                    newStackTop = stack.pop();
-                    List<Expression> conditions = getJoinConditions(
-                            getFilters(), newStackTop.second, logicalPlan);
-                    Pair<List<Expression>, List<Expression>> pair = JoinUtils.extractExpressionForHashTable(
-                            newStackTop.second.getOutput(), logicalPlan.getOutput(), conditions);
-                    // leading hint would set status inside if not success
-                    JoinType joinType = computeJoinType(getBitmap(newStackTop.second),
-                            getBitmap(logicalPlan), conditions);
-                    if (joinType == null) {
-                        this.setStatus(HintStatus.SYNTAX_ERROR);
-                        this.setErrorMessage("JoinType can not be null");
-                    } else if (!isConditionJoinTypeMatched(conditions, joinType)) {
-                        this.setStatus(HintStatus.UNUSED);
-                        this.setErrorMessage("condition does not matched joinType");
-                    }
-                    if (!this.isSuccess()) {
-                        return null;
-                    }
-                    // get joinType
-                    LogicalJoin logicalJoin = new LogicalJoin<>(joinType, pair.first,
-                            pair.second,
-                            JoinHint.NONE,
-                            Optional.empty(),
-                            newStackTop.second,
-                            logicalPlan);
-                    logicalJoin.setBitmap(LongBitmap.or(getBitmap(newStackTop.second), getBitmap(logicalPlan)));
-                    if (stackTopLevel > 0) {
-                        if (index < getTablelist().size()) {
-                            if (stackTopLevel > getLevellist().get(index)) {
-                                stackTopLevel--;
-                            }
-                        } else {
-                            stackTopLevel--;
-                        }
-                    }
-                    if (!stack.isEmpty()) {
-                        newStackTop = stack.peek();
-                    }
-                    logicalPlan = logicalJoin;
-                }
-                stack.push(Pair.of(stackTopLevel, logicalPlan));
+                stack.push(joinPlan);
             } else {
-                // push
-                logicalPlan = getLogicalPlanByName(getTablelist().get(index++));
-                if (logicalPlan == null) {
-                    return null;
-                }
+                LogicalPlan logicalPlan = getLogicalPlanByName(item);
                 logicalPlan = makeFilterPlanIfExist(getFilters(), logicalPlan);
-                stack.push(Pair.of(currentLevel, logicalPlan));
-                stackTopLevel = currentLevel;
+                stack.push(logicalPlan);
             }
         }
 
-        LogicalJoin finalJoin = (LogicalJoin) stack.pop().second;
-        // we want all filters been remove
-        assert (filters.isEmpty());
+        LogicalJoin finalJoin = (LogicalJoin) stack.pop();
+        // we want all filters been removed
+        if (Utils.enableAssert && !filters.isEmpty()) {
+            throw new IllegalStateException(
+                    "Leading hint process failed: filter should be empty, but meet: " + filters
+            );
+        }
         if (finalJoin != null) {
             this.setStatus(HintStatus.SUCCESS);
         }
@@ -502,16 +592,6 @@ public class LeadingHint extends Hint {
                 joinConditions.add(filterPair.second);
                 filters.remove(i);
             }
-        }
-        return joinConditions;
-    }
-
-    private List<Expression> getLastConditions(List<Pair<Long, Expression>> filters) {
-        List<Expression> joinConditions = new ArrayList<>();
-        for (int i = filters.size() - 1; i >= 0; i--) {
-            Pair<Long, Expression> filterPair = filters.get(i);
-            joinConditions.add(filterPair.second);
-            filters.remove(i);
         }
         return joinConditions;
     }
@@ -544,30 +624,13 @@ public class LeadingHint extends Hint {
         } else if (root instanceof LogicalSubQueryAlias) {
             return LongBitmap.set(0L, (((LogicalSubQueryAlias) root).getRelationId().asInt()));
         } else {
-            return null;
-        }
-    }
-
-    /**
-     * get leading containing tables which means leading wants to combine tables into joins
-     * @return long value represent tables we included
-     */
-    public Long getLeadingTableBitmap(List<TableIf> tables) {
-        Long totalBitmap = 0L;
-        if (hasSameName()) {
-            this.setStatus(HintStatus.SYNTAX_ERROR);
-            this.setErrorMessage("duplicated table");
-            return totalBitmap;
-        }
-        for (int index = 0; index < getTablelist().size(); index++) {
-            RelationId id = findRelationIdAndTableName(getTablelist().get(index));
-            if (id == null) {
-                this.setStatus(HintStatus.SYNTAX_ERROR);
-                this.setErrorMessage("can not find table: " + getTablelist().get(index));
-                return totalBitmap;
+            Set<RelationId> inputRelations = root.getInputRelations();
+            if (inputRelations.size() != 1) {
+                return null;
             }
-            totalBitmap = LongBitmap.set(totalBitmap, id.asInt());
+            // the leaf could be a plan which is built on one relation, e.g. the row policy filter, the data
+            // mask project or the aggregate which is generated for the random distribution aggregate table
+            return LongBitmap.set(0L, inputRelations.iterator().next().asInt());
         }
-        return totalBitmap;
     }
 }

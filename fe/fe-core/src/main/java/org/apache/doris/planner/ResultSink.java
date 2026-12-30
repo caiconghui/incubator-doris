@@ -20,7 +20,6 @@ package org.apache.doris.planner;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TExplainLevel;
-import org.apache.doris.thrift.TFetchOption;
 import org.apache.doris.thrift.TResultSink;
 import org.apache.doris.thrift.TResultSinkType;
 
@@ -31,18 +30,21 @@ import org.apache.doris.thrift.TResultSinkType;
  */
 public class ResultSink extends DataSink {
     private final PlanNodeId exchNodeId;
-    // Two phase fetch option
-    private TFetchOption fetchOption;
-
-    private TResultSinkType resultSinkType = TResultSinkType.MYSQL_PROTOCAL;
+    private final boolean arrowFlightSqlMapAsList;
+    private TResultSinkType resultSinkType = TResultSinkType.MYSQL_PROTOCOL;
 
     public ResultSink(PlanNodeId exchNodeId) {
-        this.exchNodeId = exchNodeId;
+        this(exchNodeId, TResultSinkType.MYSQL_PROTOCOL);
     }
 
     public ResultSink(PlanNodeId exchNodeId, TResultSinkType resultSinkType) {
+        this(exchNodeId, resultSinkType, false);
+    }
+
+    public ResultSink(PlanNodeId exchNodeId, TResultSinkType resultSinkType, boolean arrowFlightSqlMapAsList) {
         this.exchNodeId = exchNodeId;
         this.resultSinkType = resultSinkType;
+        this.arrowFlightSqlMapAsList = arrowFlightSqlMapAsList;
     }
 
     @Override
@@ -51,28 +53,19 @@ public class ResultSink extends DataSink {
         strBuilder.append(prefix);
         strBuilder.append("V");
         strBuilder.append("RESULT SINK\n");
-        if (fetchOption != null) {
-            strBuilder.append(prefix).append("   ").append("OPT TWO PHASE\n");
-            if (fetchOption.isFetchRowStore()) {
-                strBuilder.append(prefix).append("   ").append("FETCH ROW STORE\n");
-            }
-        }
         strBuilder.append(prefix).append("   ").append(resultSinkType).append("\n");
         return strBuilder.toString();
-    }
-
-    public void setFetchOption(TFetchOption fetchOption) {
-        this.fetchOption = fetchOption;
     }
 
     @Override
     protected TDataSink toThrift() {
         TDataSink result = new TDataSink(TDataSinkType.RESULT_SINK);
         TResultSink tResultSink = new TResultSink();
-        if (fetchOption != null) {
-            tResultSink.setFetchOption(fetchOption);
-        }
         tResultSink.setType(resultSinkType);
+        if (resultSinkType == TResultSinkType.ARROW_FLIGHT_PROTOCOL) {
+            tResultSink.setEnableArrowTypeMetadata(true);
+            tResultSink.setArrowFlightSqlMapAsList(arrowFlightSqlMapAsList);
+        }
         result.setResultSink(tResultSink);
         return result;
     }

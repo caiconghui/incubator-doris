@@ -47,39 +47,42 @@ enum STATE {
     }
 }
 
-String[] getFiles(String dirName, int num) {
-    File[] datas = new File(dirName).listFiles()
-    if (num != datas.length) {
-        throw new Exception("num not equals,expect:" + num + " vs real:" + datas.length)
-    }
-    String[] array = new String[datas.length];
-    for (int i = 0; i < datas.length; i++) {
-        array[i] = datas[i].getPath();
-    }
-    Arrays.sort(array);
-    return array;
-}
-
 suite("test_group_commit_insert_into_lineitem_scheme_change") {
     String[] file_array;
+    def getFiles = { String dirName, int num ->
+        File[] datas = new File(dirName).listFiles()
+        if (num != datas.length) {
+            throw new Exception("num not equals,expect:" + num + " vs real:" + datas.length)
+        }
+        String[] tmp_array = new String[datas.length];
+        for (int i = 0; i < datas.length; i++) {
+            tmp_array[i] = datas[i].getPath();
+        }
+        Arrays.sort(tmp_array);
+        file_array = new String[5];
+        for (int i = 0; i < 5; i++) {
+            file_array[i] = tmp_array[i];
+        }
+    }
     def prepare = {
-        def dataDir = "${context.config.cacheDataPath}/insert_into_lineitem_scheme_change/"
+        def dataDir = "${context.config.cacheDataPath}/insert_into_lineitem_scheme_change"
         File dir = new File(dataDir)
         if (!dir.exists()) {
-            new File("${context.config.cacheDataPath}/insert_into_lineitem_scheme_change/").mkdir()
-            for (int i = 1; i <= 10; i++) {
-                logger.info("download lineitem.tbl.${i}")
-                def download_file = """/usr/bin/curl ${getS3Url()}/regression/tpch/sf1/lineitem.tbl.${i}
---output ${context.config.cacheDataPath}/insert_into_lineitem_scheme_change/lineitem.tbl.${i}""".execute().getText()
-            }
+            new File(dataDir).mkdir()
+            logger.info("download lineitem")
+            def download_file = """/usr/bin/curl ${getS3Url()}/regression/tpch/sf1/lineitem.tbl.1
+--output ${dataDir}/lineitem.tbl.1""".execute().getText()
+            def split_file = """split -l 60000 ${dataDir}/lineitem.tbl.1 ${dataDir}/""".execute().getText()
+            def rm_file = """rm ${dataDir}/lineitem.tbl.1""".execute().getText()
         }
-        file_array = getFiles(dataDir, 10)
+        getFiles(dataDir, 11)
         for (String s : file_array) {
             logger.info(s)
         }
     }
-    def insert_table = "test_lineitem_scheme_change_sf1"
-    def batch = 100;
+    def insert_table = "test_lineitem_scheme_change"
+    // Set batch to 90 to avoid JDBC driver bug. Larger batch size may trigger JDBC send COM_STMT_FETCH command.
+    def batch = 90;
     def count = 0;
     def total = 0;
 
@@ -131,7 +134,6 @@ PROPERTIES (
 );
         """
         sql """ set group_commit = async_mode; """
-        sql """ set enable_nereids_dml = false; """
     }
 
     def create_insert_table_less_column = { table_name ->
@@ -164,8 +166,31 @@ PROPERTIES (
 );
         """
         sql """ set group_commit = async_mode; """
-        sql """ set enable_nereids_dml = false; """
 
+    }
+
+    def do_insert_into = { exp_str, num ->
+        def i = 0;
+        while (true) {
+            try {
+                def result = insert_into_sql(exp_str, num);
+                logger.info("result:" + result);
+                break
+            } catch (Exception e) {
+                logger.info("msg:" + e.getMessage())
+                logger.info("got exception:" + e)
+                if (e.getMessage().contains("is blocked on schema change")) {
+                    Thread.sleep(10000)
+                }
+                Thread.sleep(2000)
+                context.reconnectFe()
+                sql """ set group_commit = async_mode; """
+            }
+            i++;
+            if (i >= 30) {
+                throw new Exception("""fail to much time""")
+            }
+        }
     }
 
     def insert_data = { file_name, table_name, index ->
@@ -184,15 +209,7 @@ PROPERTIES (
                 if (count == batch) {
                     sb.append(";");
                     String exp = sb.toString();
-                    while (true) {
-                        try {
-                            def result = insert_into_sql(exp, count);
-                            logger.info("result:" + result);
-                            break
-                        } catch (Exception e) {
-                            logger.info("got exception:" + e)
-                        }
-                    }
+                    do_insert_into(exp, count)
                     count = 0;
                 }
                 s = reader.readLine();
@@ -229,15 +246,7 @@ PROPERTIES (
                 } else if (count > 0) {
                     sb.append(";");
                     String exp = sb.toString();
-                    while (true) {
-                        try {
-                            def result = insert_into_sql(exp, count);
-                            logger.info("result:" + result);
-                            break
-                        } catch (Exception e) {
-                            logger.info("got exception:" + e)
-                        }
-                    }
+                    do_insert_into(exp, count)
                     break;
                 } else {
                     break;
@@ -252,21 +261,11 @@ PROPERTIES (
     }
 
     def getAlterTableState = { table_name ->
-        def retry = 0
-        while (true) {
-            def state = sql "show alter table column where tablename = '${table_name}' order by CreateTime desc "
-            logger.info("alter table state: ${state}")
-            logger.info("state:" + state[0][9]);
-            if (state.size() > 0 && state[0][9] == "FINISHED") {
-                return true
-            }
-            retry++
-            if (retry >= 60) {
-                return false
-            }
-            Thread.sleep(5000)
+        waitForSchemaChangeDone {
+            sql """ SHOW ALTER TABLE COLUMN WHERE tablename='${table_name}' ORDER BY createtime DESC LIMIT 1 """
+            time 600
         }
-        return false
+        return true
     }
 
     def truncate = { table_name ->
@@ -275,7 +274,7 @@ PROPERTIES (
         for (int i = 0; i < file_array.length; i++) {
             String fileName = file_array[i]
             logger.info("process file:" + fileName)
-            if (i == 5) {
+            if (i == (int) (file_array.length / 2)) {
                 getRowCount(total, table_name)
                 def retry = 0
                 while (retry < 10) {
@@ -303,14 +302,16 @@ PROPERTIES (
         for (int i = 0; i < file_array.length; i++) {
             String fileName = file_array[i]
             logger.info("process file:" + fileName)
-            if (i == 5) {
+            if (i == (int) (file_array.length / 2)) {
+                getRowCount(total, table_name)
                 def retry = 0
                 while (retry < 10) {
                     try {
-                        def rowCount = sql """select count(*) from ${table_name} where l_orderkey >=1000000 and l_orderkey <=5000000;"""
+                        def rowCount = sql """select count(*) from ${table_name} where l_orderkey >=10000;"""
                         log.info("rowCount:" + rowCount[0][0])
-                        sql """ delete from ${table_name} where l_orderkey >=1000000 and l_orderkey <=5000000; """
+                        sql """ delete from ${table_name} where l_orderkey >=10000; """
                         total -= rowCount[0][0]
+                        getRowCount(total, table_name)
                         break
                     } catch (Exception e) {
                         log.info("exception:", e)
@@ -332,7 +333,7 @@ PROPERTIES (
         for (int i = 0; i < file_array.length; i++) {
             String fileName = file_array[i]
             logger.info("process file:" + fileName)
-            if (i == 5) {
+            if (i == (int) (file_array.length / 2)) {
                 def retry = 0
                 while (retry < 10) {
                     try {
@@ -345,7 +346,7 @@ PROPERTIES (
                     Thread.sleep(2000)
                 }
             }
-            if (i < 5) {
+            if (i < (int) (file_array.length / 2)) {
                 insert_data(fileName, table_name, STATE.NORMAL.value)
             } else {
                 insert_data(fileName, table_name, STATE.DROP_COLUMN.value)
@@ -363,7 +364,7 @@ PROPERTIES (
         for (int i = 0; i < file_array.length; i++) {
             String fileName = file_array[i]
             logger.info("process file:" + fileName)
-            if (i == 5) {
+            if (i == (int) (file_array.length / 2)) {
                 def retry = 0
                 while (retry < 10) {
                     try {
@@ -394,7 +395,7 @@ PROPERTIES (
         for (int i = 0; i < file_array.length; i++) {
             String fileName = file_array[i]
             logger.info("process file:" + fileName)
-            if (i == 5) {
+            if (i == (int) (file_array.length / 2)) {
                 def retry = 0
                 while (retry < 10) {
                     try {
@@ -417,7 +418,7 @@ PROPERTIES (
 
 
     def process = { table_name ->
-        for (int i = 1; i <= 4; i++) {
+        for (int i = 1; i <= 5; i++) {
             switch (i) {
                 case SC.TRUNCATE_TABLE.value:
                     truncate(table_name)

@@ -20,47 +20,67 @@ package org.apache.doris.nereids.util;
 import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.DistributionSpec;
 import org.apache.doris.nereids.properties.DistributionSpecHash;
 import org.apache.doris.nereids.properties.DistributionSpecHash.ShuffleType;
 import org.apache.doris.nereids.properties.DistributionSpecReplicated;
+import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.rewrite.AdjustNullable;
+import org.apache.doris.nereids.rules.rewrite.ForeignKeyContext;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapContains;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Join;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
+import com.google.common.collect.ImmutableList.Builder;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * Utils for join
  */
 public class JoinUtils {
+    /**
+     * couldShuffle
+     */
     public static boolean couldShuffle(Join join) {
         // Cross-join and Null-Aware-Left-Anti-Join only can be broadcast join.
-        // Because mark join would consider null value from both build and probe side, so must use broadcast join too.
-        return !(join.getJoinType().isCrossJoin() || join.getJoinType().isNullAwareLeftAntiJoin() || join.isMarkJoin());
+        // standalone mark join would consider null value from both build and probe side, so must use broadcast join.
+        // mark join with hash conjuncts can shuffle by hash conjuncts
+        // TODO actually standalone mark join can use shuffle, but need do nullaware shuffle to broadcast null value
+        //  to all instances
+        return !(join.getJoinType().isCrossJoin() || join.getJoinType().isNullAwareLeftAntiJoin()
+                || (!join.getMarkJoinConjuncts().isEmpty() && join.getHashJoinConjuncts().isEmpty()));
     }
 
     public static boolean couldBroadcast(Join join) {
-        return !(join.getJoinType().isRightJoin() || join.getJoinType().isFullOuterJoin());
+        return !(join.getJoinType().isRightJoin() || join.getJoinType().isFullOuterJoin()
+                || join.getJoinType().isAsofRightOuterJoin());
     }
 
     /**
@@ -71,9 +91,10 @@ public class JoinUtils {
         double memLimit = sessionVariable.getMaxExecMemByte();
         double rowsLimit = sessionVariable.getBroadcastRowCountLimit();
         double brMemlimit = sessionVariable.getBroadcastHashtableMemLimitPercentage();
-        double datasize = join.getGroupExpression().get().child(1).getStatistics().computeSize();
-        double rowCount = join.getGroupExpression().get().child(1).getStatistics().getRowCount();
-        return rowCount <= rowsLimit && datasize <= memLimit * brMemlimit;
+        Statistics build = join.getGroupExpression().get().child(1).getStatistics();
+        // A one-row fallback for a historical snapshot gives no bound on the build size.
+        return !build.hasUnknownSnapshotRowCount() && build.getRowCount() <= rowsLimit
+                && build.computeSize(join.right().getOutput()) <= memLimit * brMemlimit;
     }
 
     /**
@@ -84,8 +105,8 @@ public class JoinUtils {
         Set<ExprId> rightExprIds;
 
         public JoinSlotCoverageChecker(List<Slot> left, List<Slot> right) {
-            leftExprIds = left.stream().map(Slot::getExprId).collect(Collectors.toSet());
-            rightExprIds = right.stream().map(Slot::getExprId).collect(Collectors.toSet());
+            leftExprIds = left.stream().map(Slot::getExprId).collect(ImmutableSet.toImmutableSet());
+            rightExprIds = right.stream().map(Slot::getExprId).collect(ImmutableSet.toImmutableSet());
         }
 
         /**
@@ -100,6 +121,10 @@ public class JoinUtils {
          * @return true if the equal can be used as hash join condition
          */
         public boolean isHashJoinCondition(EqualPredicate equal) {
+            if (equal.containsVolatileExpression()) {
+                return false;
+            }
+
             Set<ExprId> equalLeftExprIds = equal.left().getInputSlotExprIds();
             if (equalLeftExprIds.isEmpty()) {
                 return false;
@@ -126,52 +151,32 @@ public class JoinUtils {
     public static Pair<List<Expression>, List<Expression>> extractExpressionForHashTable(List<Slot> leftSlots,
             List<Slot> rightSlots, List<Expression> onConditions) {
         JoinSlotCoverageChecker checker = new JoinSlotCoverageChecker(leftSlots, rightSlots);
-        Map<Boolean, List<Expression>> mapper = onConditions.stream().collect(Collectors.groupingBy(
-                expr -> (expr instanceof EqualPredicate) && checker.isHashJoinCondition((EqualPredicate) expr)));
+
+        ImmutableList.Builder<Expression> hashConditions = ImmutableList.builderWithExpectedSize(onConditions.size());
+        ImmutableList.Builder<Expression> otherConditions = ImmutableList.builderWithExpectedSize(onConditions.size());
+        for (Expression expr : onConditions) {
+            if (expr instanceof EqualPredicate && checker.isHashJoinCondition((EqualPredicate) expr)) {
+                hashConditions.add(expr);
+            } else {
+                otherConditions.add(expr);
+            }
+        }
+
         return Pair.of(
-                mapper.getOrDefault(true, ImmutableList.of()),
-                mapper.getOrDefault(false, ImmutableList.of())
+                hashConditions.build(),
+                otherConditions.build()
         );
     }
 
-    /**
-     * This is used for bitmap runtime filter only.
-     * Extract bitmap_contains conjunct:
-     * like: bitmap_contains(a, b) and ..., Not(bitmap_contains(a, b)) and ...,
-     * where `a` and `b` are from right child and left child, respectively.
-     *
-     * @return condition for bitmap runtime filter: bitmap_contains
-     */
-    public static List<Expression> extractBitmapRuntimeFilterConditions(List<Slot> leftSlots,
-            List<Slot> rightSlots, List<Expression> onConditions) {
-        List<Expression> result = Lists.newArrayList();
-        for (Expression expr : onConditions) {
-            BitmapContains bitmapContains = null;
-            if (expr instanceof Not) {
-                List<Expression> notChildren = ExpressionUtils.extractConjunction(expr.child(0));
-                if (notChildren.size() == 1 && notChildren.get(0) instanceof BitmapContains) {
-                    bitmapContains = (BitmapContains) notChildren.get(0);
-                }
-            } else if (expr instanceof BitmapContains) {
-                bitmapContains = (BitmapContains) expr;
-            }
-            if (bitmapContains == null) {
-                continue;
-            }
-            //first child in right, second child in left
-            if (leftSlots.containsAll(bitmapContains.child(1).collect(Slot.class::isInstance))
-                    && rightSlots.containsAll(bitmapContains.child(0).collect(Slot.class::isInstance))) {
-                result.add(expr);
-            }
-        }
-        return result;
-    }
-
     public static boolean shouldNestedLoopJoin(Join join) {
-        return join.getHashJoinConjuncts().isEmpty();
+        // currently, mark join conjuncts only has one conjunct, so we always get the first element here
+        return join.getHashJoinConjuncts().isEmpty() && (join.getMarkJoinConjuncts().isEmpty()
+                || !(join.getMarkJoinConjuncts().get(0) instanceof EqualPredicate));
     }
 
     public static boolean shouldNestedLoopJoin(JoinType joinType, List<Expression> hashConjuncts) {
+        // this function is only called by hyper graph, which reject mark join
+        // so mark join is not processed here
         return hashConjuncts.isEmpty();
     }
 
@@ -195,12 +200,25 @@ public class JoinUtils {
      * return true if we should do bucket shuffle join when translate plan.
      */
     public static boolean shouldBucketShuffleJoin(AbstractPhysicalJoin<PhysicalPlan, PhysicalPlan> join) {
-        DistributionSpec rightDistributionSpec = join.right().getPhysicalProperties().getDistributionSpec();
-        if (!(rightDistributionSpec instanceof DistributionSpecHash)) {
+        if (isStorageBucketed(join.right().getPhysicalProperties())) {
+            return true;
+        } else if (isStorageBucketed(join.left().getPhysicalProperties())) {
+            return true;
+        }
+        return false;
+    }
+
+    /** isStorageBucketed */
+    public static boolean isStorageBucketed(PhysicalProperties physicalProperties) {
+        DistributionSpec distributionSpec = physicalProperties.getDistributionSpec();
+        if (!(distributionSpec instanceof DistributionSpecHash)) {
             return false;
         }
-        DistributionSpecHash rightHash = (DistributionSpecHash) rightDistributionSpec;
-        return rightHash.getShuffleType() == ShuffleType.STORAGE_BUCKETED;
+        DistributionSpecHash rightHash = (DistributionSpecHash) distributionSpec;
+        if (rightHash.getShuffleType() == ShuffleType.STORAGE_BUCKETED) {
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -229,13 +247,14 @@ public class JoinUtils {
             return false;
         }
         return couldColocateJoin((DistributionSpecHash) leftDistributionSpec,
-                (DistributionSpecHash) rightDistributionSpec);
+                (DistributionSpecHash) rightDistributionSpec, join.getHashJoinConjuncts());
     }
 
     /**
      * could do colocate join with left and right child distribution spec.
      */
-    public static boolean couldColocateJoin(DistributionSpecHash leftHashSpec, DistributionSpecHash rightHashSpec) {
+    public static boolean couldColocateJoin(DistributionSpecHash leftHashSpec, DistributionSpecHash rightHashSpec,
+            List<Expression> conjuncts) {
         if (ConnectContext.get() == null
                 || ConnectContext.get().getSessionVariable().isDisableColocatePlan()) {
             return false;
@@ -257,12 +276,44 @@ public class JoinUtils {
         boolean noNeedCheckColocateGroup = hitSameIndex && (leftTablePartitions.equals(rightTablePartitions))
                 && (leftTablePartitions.size() <= 1);
         ColocateTableIndex colocateIndex = Env.getCurrentColocateIndex();
-        if (noNeedCheckColocateGroup
-                || (colocateIndex.isSameGroup(leftTableId, rightTableId)
-                && !colocateIndex.isGroupUnstable(colocateIndex.getGroup(leftTableId)))) {
-            return true;
+        if (!noNeedCheckColocateGroup && (!colocateIndex.isSameGroup(leftTableId, rightTableId)
+                || colocateIndex.isGroupUnstable(colocateIndex.getGroup(leftTableId)))) {
+            return false;
         }
-        return false;
+
+        Set<Integer> equalIndices = new HashSet<>();
+        for (Expression expr : conjuncts) {
+            // only simple equal predicate can use colocate join
+            if (!(expr instanceof EqualPredicate)) {
+                return false;
+            }
+            Expression leftChild = ((EqualPredicate) expr).left();
+            Expression rightChild = ((EqualPredicate) expr).right();
+            if (!(leftChild instanceof SlotReference) || !(rightChild instanceof SlotReference)) {
+                return false;
+            }
+
+            SlotReference leftSlot = (SlotReference) leftChild;
+            SlotReference rightSlot = (SlotReference) rightChild;
+            Integer leftIndex = leftHashSpec.getExprIdToEquivalenceSet().get(leftSlot.getExprId());
+            Integer rightIndex = rightHashSpec.getExprIdToEquivalenceSet().get(rightSlot.getExprId());
+            if (leftIndex == null) {
+                leftIndex = rightHashSpec.getExprIdToEquivalenceSet().get(leftSlot.getExprId());
+                rightIndex = leftHashSpec.getExprIdToEquivalenceSet().get(rightSlot.getExprId());
+            }
+            if (!Objects.equals(leftIndex, rightIndex)) {
+                return false;
+            }
+            if (leftIndex != null) {
+                equalIndices.add(leftIndex);
+            }
+        }
+        // on conditions must contain all distributed columns
+        if (equalIndices.containsAll(leftHashSpec.getExprIdToEquivalenceSet().values())) {
+            return true;
+        } else {
+            return false;
+        }
     }
 
     public static Set<ExprId> getJoinOutputExprIdSet(Plan left, Plan right) {
@@ -273,8 +324,67 @@ public class JoinUtils {
     }
 
     private static List<Slot> applyNullable(List<Slot> slots, boolean nullable) {
-        return slots.stream().map(o -> o.withNullable(nullable))
-                .collect(ImmutableList.toImmutableList());
+        Builder<Slot> newSlots = ImmutableList.builderWithExpectedSize(slots.size());
+        for (Slot slot : slots) {
+            newSlots.add(slot.withNullable(nullable));
+        }
+        return newSlots.build();
+    }
+
+    private static Map<Slot, Slot> mapPrimaryToForeign(ImmutableEqualSet<Slot> equivalenceSet,
+            Set<Slot> foreignKeys) {
+        ImmutableMap.Builder<Slot, Slot> builder = new ImmutableMap.Builder<>();
+        for (Slot foreignSlot : foreignKeys) {
+            Set<Slot> primarySlots = equivalenceSet.calEqualSet(foreignSlot);
+            if (primarySlots.size() != 1) {
+                return ImmutableMap.of();
+            }
+            builder.put(primarySlots.iterator().next(), foreignSlot);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Check whether the given join can be eliminated by pk-fk
+     * @return null means that cannot be Eliminated By Fk. non-null means can.
+     */
+    public @Nullable static Pair<Set<Slot>, Set<Slot>> canEliminateByFk(
+            LogicalJoin<?, ?> join, Plan primaryPlan, Plan foreignPlan) {
+        if (!(join.getJoinType().isInnerJoin() || join.getJoinType().isAsofInnerJoin())
+                || !join.getOtherJoinConjuncts().isEmpty() || join.isMarkJoin()) {
+            return null;
+        }
+
+        ForeignKeyContext context = new ForeignKeyContext();
+        context.collectForeignKeyConstraint(primaryPlan);
+        context.collectForeignKeyConstraint(foreignPlan);
+
+        ImmutableEqualSet<Slot> equalSet = join.getEqualSlots();
+        Set<Slot> primaryKey = Sets.intersection(equalSet.getAllItemSet(), primaryPlan.getOutputSet());
+        Set<Slot> foreignKey = Sets.intersection(equalSet.getAllItemSet(), foreignPlan.getOutputSet());
+        if (!context.isForeignKey(foreignKey) || !context.isPrimaryKey(primaryKey)) {
+            return null;
+        }
+
+        Map<Slot, Slot> primaryToForeignKey = mapPrimaryToForeign(equalSet, foreignKey);
+        if (context.satisfyConstraint(primaryToForeignKey)) {
+            return Pair.of(primaryKey, foreignKey);
+        }
+        return null;
+    }
+
+    /**
+     * can this join be eliminated by its left child
+     */
+    public static boolean canEliminateByLeft(LogicalJoin<?, ?> join, DataTrait rightFuncDeps) {
+        if (join.getJoinType().isLeftOuterJoin() || join.getJoinType().isAsofLeftOuterJoin()) {
+            Pair<Set<Slot>, Set<Slot>> njHashKeys = join.extractNullRejectHashKeys();
+            if (!join.getOtherJoinConjuncts().isEmpty() || njHashKeys == null) {
+                return false;
+            }
+            return rightFuncDeps.isUnique(njHashKeys.second);
+        }
+        return false;
     }
 
     /**
@@ -286,34 +396,92 @@ public class JoinUtils {
      * @return return the output slots
      */
     public static List<Slot> getJoinOutput(JoinType joinType, Plan left, Plan right) {
+        return getJoinOutput(joinType, left, right, false);
+    }
+
+    /**
+     * calculate the output slot of a join operator according join type and its children
+     *
+     * @param joinType the type of join operator
+     * @param left left child
+     * @param right right child
+     * @param asteriskOutput when true, return output for asterisk
+     *
+     * @return return the output slots
+     */
+    public static List<Slot> getJoinOutput(JoinType joinType, Plan left, Plan right, boolean asteriskOutput) {
+        List<Slot> leftOutput = asteriskOutput ? left.getAsteriskOutput() : left.getOutput();
+        List<Slot> rightOutput = asteriskOutput ? right.getAsteriskOutput() : right.getOutput();
         switch (joinType) {
             case LEFT_SEMI_JOIN:
             case LEFT_ANTI_JOIN:
             case NULL_AWARE_LEFT_ANTI_JOIN:
-                return ImmutableList.copyOf(left.getOutput());
+                return ImmutableList.copyOf(leftOutput);
             case RIGHT_SEMI_JOIN:
             case RIGHT_ANTI_JOIN:
-                return ImmutableList.copyOf(right.getOutput());
+                return ImmutableList.copyOf(rightOutput);
             case LEFT_OUTER_JOIN:
+            case ASOF_LEFT_OUTER_JOIN:
                 return ImmutableList.<Slot>builder()
-                        .addAll(left.getOutput())
-                        .addAll(applyNullable(right.getOutput(), true))
+                        .addAll(leftOutput)
+                        .addAll(applyNullable(rightOutput, true))
                         .build();
             case RIGHT_OUTER_JOIN:
+            case ASOF_RIGHT_OUTER_JOIN:
                 return ImmutableList.<Slot>builder()
-                        .addAll(applyNullable(left.getOutput(), true))
-                        .addAll(right.getOutput())
+                        .addAll(applyNullable(leftOutput, true))
+                        .addAll(rightOutput)
                         .build();
             case FULL_OUTER_JOIN:
                 return ImmutableList.<Slot>builder()
-                        .addAll(applyNullable(left.getOutput(), true))
-                        .addAll(applyNullable(right.getOutput(), true))
+                        .addAll(applyNullable(leftOutput, true))
+                        .addAll(applyNullable(rightOutput, true))
                         .build();
             default:
                 return ImmutableList.<Slot>builder()
-                        .addAll(left.getOutput())
-                        .addAll(right.getOutput())
+                        .addAll(leftOutput)
+                        .addAll(rightOutput)
                         .build();
         }
+    }
+
+    public static boolean hasMarkConjuncts(Join join) {
+        return !join.getMarkJoinConjuncts().isEmpty();
+    }
+
+    public static boolean isNullAwareMarkJoin(Join join) {
+        // if mark join's hash conjuncts is empty, we use mark conjuncts as hash conjuncts
+        // and translate join type to NULL_AWARE_LEFT_SEMI_JOIN or NULL_AWARE_LEFT_ANTI_JOIN
+        return join.getHashJoinConjuncts().isEmpty() && !join.getMarkJoinConjuncts().isEmpty();
+    }
+
+    /**
+     * forbid join reorder if top join's condition use mark join slot produced by bottom join
+     */
+    public static boolean checkReorderPrecondition(LogicalJoin<?, ?> top, LogicalJoin<?, ?> bottom) {
+        Set<Slot> markSlots = top.getConditionSlot().stream()
+                .filter(MarkJoinSlotReference.class::isInstance)
+                .collect(Collectors.toSet());
+        markSlots.retainAll(bottom.getOutputSet());
+        return markSlots.isEmpty();
+    }
+
+    /**
+     * Use the children nullable property of the join to adjust the slot used by the join conjuncts.
+     * Such as 'a left join b left join c where b.condition > 1'
+     * if the join change to '(b left join c) right a where b.condition > 1',
+     * the nullable property of b.condition should be false
+     */
+    public static LogicalJoin<? extends Plan, ? extends Plan> adjustJoinConjunctsNullable(
+            LogicalJoin<? extends Plan, ? extends Plan> join) {
+        Map<ExprId, Slot> equalConjunctsSlotMap = new HashMap<>();
+        for (Plan child : join.children()) {
+            for (Slot slot : child.getOutput()) {
+                equalConjunctsSlotMap.put(slot.getExprId(), slot);
+            }
+        }
+        // other conjuncts should use join output slot
+        return AdjustNullable.doVisitLogicalJoin(
+                join, equalConjunctsSlotMap, false, false);
     }
 }

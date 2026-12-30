@@ -20,9 +20,11 @@ package org.apache.doris.nereids.trees.plans.logical;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.BlockFuncDepsPropagation;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -32,10 +34,15 @@ import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableMultimap;
+import com.google.common.collect.LinkedHashMultimap;
+import com.google.common.collect.Multimap;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -43,25 +50,21 @@ import java.util.Optional;
  * LogicalCTEConsumer
  */
 //TODO: find cte producer and propagate its functional dependencies
-public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDepsPropagation {
+public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDepsPropagation, OutputPrunable {
 
     private final String name;
     private final CTEId cteId;
+    // Insertion order is the consumer column order, including repeated producer slots.
     private final Map<Slot, Slot> consumerToProducerOutputMap;
-    private final Map<Slot, Slot> producerToConsumerOutputMap;
+    private final Multimap<Slot, Slot> producerToConsumerOutputMap;
 
     /**
      * Logical CTE consumer.
      */
     public LogicalCTEConsumer(RelationId relationId, CTEId cteId, String name,
-            Map<Slot, Slot> consumerToProducerOutputMap, Map<Slot, Slot> producerToConsumerOutputMap) {
-        super(relationId, PlanType.LOGICAL_CTE_CONSUMER, Optional.empty(), Optional.empty());
-        this.cteId = Objects.requireNonNull(cteId, "cteId should not null");
-        this.name = Objects.requireNonNull(name, "name should not null");
-        this.consumerToProducerOutputMap = Objects.requireNonNull(consumerToProducerOutputMap,
-                "consumerToProducerOutputMap should not null");
-        this.producerToConsumerOutputMap = Objects.requireNonNull(producerToConsumerOutputMap,
-                "producerToConsumerOutputMap should not null");
+            Map<Slot, Slot> consumerToProducerOutputMap, Multimap<Slot, Slot> producerToConsumerOutputMap) {
+        this(relationId, cteId, name, consumerToProducerOutputMap, producerToConsumerOutputMap,
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -71,46 +74,54 @@ public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDeps
         super(relationId, PlanType.LOGICAL_CTE_CONSUMER, Optional.empty(), Optional.empty());
         this.cteId = Objects.requireNonNull(cteId, "cteId should not null");
         this.name = Objects.requireNonNull(name, "name should not null");
-        this.consumerToProducerOutputMap = new LinkedHashMap<>();
-        this.producerToConsumerOutputMap = new LinkedHashMap<>();
-        initOutputMaps(producerPlan);
+        ImmutableMap.Builder<Slot, Slot> cToPBuilder = ImmutableMap.builder();
+        ImmutableMultimap.Builder<Slot, Slot> pToCBuilder = ImmutableMultimap.builder();
+        List<Slot> producerOutput = producerPlan.getOutput();
+        for (Slot producerOutputSlot : producerOutput) {
+            Slot consumerSlot = generateConsumerSlot(this.name, producerOutputSlot);
+            cToPBuilder.put(consumerSlot, producerOutputSlot);
+            pToCBuilder.put(producerOutputSlot, consumerSlot);
+        }
+        consumerToProducerOutputMap = cToPBuilder.build();
+        producerToConsumerOutputMap = pToCBuilder.build();
     }
 
     /**
      * Logical CTE consumer.
      */
     public LogicalCTEConsumer(RelationId relationId, CTEId cteId, String name,
-            Map<Slot, Slot> consumerToProducerOutputMap, Map<Slot, Slot> producerToConsumerOutputMap,
+            Map<Slot, Slot> consumerToProducerOutputMap, Multimap<Slot, Slot> producerToConsumerOutputMap,
             Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties) {
         super(relationId, PlanType.LOGICAL_CTE_CONSUMER, groupExpression, logicalProperties);
         this.cteId = Objects.requireNonNull(cteId, "cteId should not null");
         this.name = Objects.requireNonNull(name, "name should not null");
-        this.consumerToProducerOutputMap = Objects.requireNonNull(consumerToProducerOutputMap,
-                "consumerToProducerOutputMap should not null");
-        this.producerToConsumerOutputMap = Objects.requireNonNull(producerToConsumerOutputMap,
-                "producerToConsumerOutputMap should not null");
+        this.consumerToProducerOutputMap = ImmutableMap.copyOf(Objects.requireNonNull(consumerToProducerOutputMap,
+                "consumerToProducerOutputMap should not null"));
+        this.producerToConsumerOutputMap = ImmutableMultimap.copyOf(Objects.requireNonNull(producerToConsumerOutputMap,
+                "producerToConsumerOutputMap should not null"));
     }
 
-    private void initOutputMaps(LogicalPlan childPlan) {
-        List<Slot> producerOutput = childPlan.getOutput();
-        for (Slot producerOutputSlot : producerOutput) {
-            SlotReference slotRef =
-                    producerOutputSlot instanceof SlotReference ? (SlotReference) producerOutputSlot : null;
-            Slot consumerSlot = new SlotReference(StatementScopeIdGenerator.newExprId(),
-                    producerOutputSlot.getName(), producerOutputSlot.getDataType(),
-                    producerOutputSlot.nullable(), ImmutableList.of(name),
-                    slotRef != null ? (slotRef.getColumn().isPresent() ? slotRef.getColumn().get() : null) : null,
-                    slotRef != null ? Optional.of(slotRef.getInternalName()) : Optional.empty());
-            producerToConsumerOutputMap.put(producerOutputSlot, consumerSlot);
-            consumerToProducerOutputMap.put(consumerSlot, producerOutputSlot);
-        }
+    /**
+     * generate a consumer slot mapping from producer slot.
+     */
+    public static SlotReference generateConsumerSlot(String cteName, Slot producerOutputSlot) {
+        SlotReference slotRef =
+                producerOutputSlot instanceof SlotReference ? (SlotReference) producerOutputSlot : null;
+        return new SlotReference(StatementScopeIdGenerator.newExprId(),
+                producerOutputSlot.getName(), producerOutputSlot.getDataType(),
+                producerOutputSlot.nullable(), ImmutableList.of(cteName),
+                slotRef != null ? slotRef.getOriginalTable().orElse(null) : null,
+                slotRef != null ? slotRef.getOriginalColumn().orElse(null) : null,
+                slotRef != null ? slotRef.getOneLevelTable().orElse(null) : null,
+                slotRef != null ? slotRef.getOneLevelColumn().orElse(null) : null,
+                slotRef != null ? slotRef.getSubPath() : ImmutableList.of());
     }
 
     public Map<Slot, Slot> getConsumerToProducerOutputMap() {
         return consumerToProducerOutputMap;
     }
 
-    public Map<Slot, Slot> getProducerToConsumerOutputMap() {
+    public Multimap<Slot, Slot> getProducerToConsumerOutputMap() {
         return producerToConsumerOutputMap;
     }
 
@@ -119,30 +130,57 @@ public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDeps
         return visitor.visitLogicalCTEConsumer(this, context);
     }
 
-    public Plan withTwoMaps(Map<Slot, Slot> consumerToProducerOutputMap, Map<Slot, Slot> producerToConsumerOutputMap) {
-        return new LogicalCTEConsumer(relationId, cteId, name,
-                consumerToProducerOutputMap, producerToConsumerOutputMap,
-                Optional.empty(), Optional.empty());
+    public Plan withTwoMaps(Map<Slot, Slot> consumerToProducerOutputMap,
+            Multimap<Slot, Slot> producerToConsumerOutputMap) {
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalCTEConsumer(relationId, cteId, name,
+                consumerToProducerOutputMap, producerToConsumerOutputMap));
     }
 
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalCTEConsumer(relationId, cteId, name,
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalCTEConsumer(relationId, cteId, name,
                 consumerToProducerOutputMap, producerToConsumerOutputMap,
-                groupExpression, Optional.of(getLogicalProperties()));
+                groupExpression, Optional.of(getLogicalProperties())));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new LogicalCTEConsumer(relationId, cteId, name,
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalCTEConsumer(relationId, cteId, name,
                 consumerToProducerOutputMap, producerToConsumerOutputMap,
-                groupExpression, logicalProperties);
+                groupExpression, logicalProperties));
+    }
+
+    @Override
+    public LogicalCTEConsumer withRelationId(RelationId relationId) {
+        throw new RuntimeException("should not call LogicalCTEConsumer's withRelationId method");
     }
 
     @Override
     public List<Slot> computeOutput() {
-        return ImmutableList.copyOf(producerToConsumerOutputMap.values());
+        return ImmutableList.copyOf(consumerToProducerOutputMap.keySet());
+    }
+
+    @Override
+    public Plan pruneOutputs(List<NamedExpression> prunedOutputs) {
+        Map<Slot, Slot> consumerToProducerOutputMap = new LinkedHashMap<>(this.consumerToProducerOutputMap.size());
+        Multimap<Slot, Slot> producerToConsumerOutputMap = LinkedHashMultimap.create(
+                this.consumerToProducerOutputMap.size(), this.consumerToProducerOutputMap.size());
+        for (Entry<Slot, Slot> consumerToProducerSlot : this.consumerToProducerOutputMap.entrySet()) {
+            if (prunedOutputs.contains(consumerToProducerSlot.getKey())) {
+                consumerToProducerOutputMap.put(consumerToProducerSlot.getKey(), consumerToProducerSlot.getValue());
+                producerToConsumerOutputMap.put(consumerToProducerSlot.getValue(), consumerToProducerSlot.getKey());
+            }
+        }
+        return withTwoMaps(consumerToProducerOutputMap, producerToConsumerOutputMap);
+    }
+
+    @Override
+    public List<NamedExpression> getOutputs() {
+        return (List) this.getOutput();
     }
 
     public CTEId getCteId() {
@@ -162,9 +200,27 @@ public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDeps
 
     @Override
     public String toString() {
-        return Utils.toSqlString("LogicalCteConsumer[" + id.asInt() + "]",
+        return Utils.toSqlStringSkipNull("LogicalCteConsumer[" + id.asInt() + "]",
                 "cteId", cteId,
                 "relationId", relationId,
-                "name", name);
+                "name", name,
+                "stats", statistics);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        if (!super.equals(o)) {
+            return false;
+        }
+        LogicalCTEConsumer that = (LogicalCTEConsumer) o;
+        return Objects.equals(consumerToProducerOutputMap, that.consumerToProducerOutputMap);
+    }
+
+    @Override
+    public int hashCode() {
+        return super.hashCode();
     }
 }

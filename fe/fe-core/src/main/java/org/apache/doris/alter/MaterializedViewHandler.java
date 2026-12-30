@@ -17,30 +17,24 @@
 
 package org.apache.doris.alter;
 
-import org.apache.doris.analysis.AddRollupClause;
-import org.apache.doris.analysis.AlterClause;
-import org.apache.doris.analysis.CancelAlterTableStmt;
-import org.apache.doris.analysis.CancelStmt;
 import org.apache.doris.analysis.CastExpr;
-import org.apache.doris.analysis.CreateMaterializedViewStmt;
-import org.apache.doris.analysis.DropMaterializedViewStmt;
-import org.apache.doris.analysis.DropRollupClause;
 import org.apache.doris.analysis.MVColumnItem;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexState;
-import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.MetaIdGenerator.IdGeneratorBuffer;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.Replica.ReplicaContext;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
@@ -49,17 +43,27 @@ import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.util.IdGeneratorUtil;
+import org.apache.doris.common.util.BufferSizeUtil;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
+import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
+import org.apache.doris.nereids.trees.plans.commands.DropMaterializedViewCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.AddRollupOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropRollupOp;
 import org.apache.doris.persist.BatchDropInfo;
 import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
@@ -83,7 +87,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 /*
  * MaterializedViewHandler is responsible for ADD/DROP materialized view.
@@ -110,12 +116,12 @@ public class MaterializedViewHandler extends AlterHandler {
     private Map<Long, Set<Long>> tableRunningJobMap = new ConcurrentHashMap<>();
 
     @Override
-    public void addAlterJobV2(AlterJobV2 alterJob) {
+    public void addAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
         super.addAlterJobV2(alterJob);
         addAlterJobV2ToTableNotFinalStateJobMap(alterJob);
     }
 
-    protected void batchAddAlterJobV2(List<AlterJobV2> alterJobV2List) {
+    protected void batchAddAlterJobV2(List<AlterJobV2> alterJobV2List) throws AnalysisException {
         for (AlterJobV2 alterJobV2 : alterJobV2List) {
             addAlterJobV2(alterJobV2);
         }
@@ -158,6 +164,10 @@ public class MaterializedViewHandler extends AlterHandler {
             if (tableNotFinalStateJobIdset == null) {
                 // This could happen when this job is already removed before.
                 // return false, so that we will not set table's to NORMAL again.
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("alter job is already removed before. tableId: {}, jobId: {}",
+                            tableId, jobId);
+                }
                 return false;
             }
             tableNotFinalStateJobIdset.remove(jobId);
@@ -172,32 +182,61 @@ public class MaterializedViewHandler extends AlterHandler {
     /**
      * There are 2 main steps in this function.
      * Step1: validate the request.
-     *   Step1.1: semantic analysis: the name of olapTable must be same as the base table name in addMVClause.
+     *   Step1.1: semantic analysis: the name of olapTable must be same as the base table name in createMvCommand.
      *   Step1.2: base table validation: the status of base table and partition could be NORMAL.
      *   Step1.3: materialized view validation: the name and columns of mv is checked.
      * Step2: create mv job
-     * @param addMVClause
+     * @param createMvCommand
      * @param db
      * @param olapTable
      * @throws DdlException
      */
-    public void processCreateMaterializedView(CreateMaterializedViewStmt addMVClause, Database db, OlapTable olapTable)
-            throws DdlException, AnalysisException {
+    public void processCreateMaterializedView(CreateMaterializedViewCommand createMvCommand, Database db,
+            OlapTable olapTable) throws DdlException, AnalysisException {
+        if (olapTable.hasRowTtl()) {
+            throw new DdlException(
+                    "Synchronous materialized views do not support tables with row ttl: " + olapTable.getName());
+        }
+        // wait wal delete
+        Env.getCurrentEnv().getGroupCommitManager().blockTable(olapTable.getId());
+        Env.getCurrentEnv().getGroupCommitManager().waitWalFinished(olapTable.getId());
         olapTable.writeLockOrDdlException();
         try {
             olapTable.checkNormalStateForAlter();
             if (olapTable.existTempPartitions()) {
                 throw new DdlException("Can not alter table when there are temp partitions in table");
             }
+            if (olapTable.hasColumnSeqMapping()) {
+                throw new DdlException("Can not add materialized view when table use column sequence mapping");
+            }
+            if (createMvCommand.isIfNotExists()
+                    && olapTable.hasMaterializedIndex(createMvCommand.getMVName())) {
+                LOG.info("materialized view[{}] already exists on table[{}], skip creating it",
+                        createMvCommand.getMVName(), olapTable.getName());
+                return;
+            }
+            // check no duplicate column name in full schema
+            Set<String> allColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (Column column : olapTable.getFullSchema()) {
+                // we don't check the duplicate name of historic mv for backwards compatibility
+                allColumnNames.add(column.getName());
+            }
+
+            for (MVColumnItem mvColumnItem : createMvCommand.getMVColumnItemList()) {
+                String colName = mvColumnItem.getName();
+                if (!allColumnNames.add(colName)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_DUP_FIELDNAME, colName);
+                }
+            }
 
             // Step1.1: semantic analysis
             // TODO(ML): support the materialized view as base index
-            if (!addMVClause.getBaseIndexName().equals(olapTable.getName())) {
+            if (!createMvCommand.getBaseIndexName().equals(olapTable.getName())) {
                 throw new DdlException("The name of table in from clause must be same as the name of alter table");
             }
             // Step1.2: base table validation
-            String baseIndexName = addMVClause.getBaseIndexName();
-            String mvIndexName = addMVClause.getMVName();
+            String baseIndexName = createMvCommand.getBaseIndexName();
+            String mvIndexName = createMvCommand.getMVName();
             LOG.info("process add materialized view[{}] based on [{}]", mvIndexName, baseIndexName);
 
             // avoid conflict against with batch add rollup job
@@ -205,14 +244,17 @@ public class MaterializedViewHandler extends AlterHandler {
 
             long baseIndexId = checkAndGetBaseIndex(baseIndexName, olapTable);
             // Step1.3: mv clause validation
-            List<Column> mvColumns = checkAndPrepareMaterializedView(addMVClause, olapTable);
+            Map<String, String> sessionVariables = ConnectContextUtil.getAffectQueryResultInPlanVariables(
+                    ConnectContext.get());
+            List<Column> mvColumns = checkAndPrepareMaterializedView(createMvCommand, olapTable, sessionVariables);
 
             // Step2: create mv job
             RollupJobV2 rollupJobV2 =
-                    createMaterializedViewJob(addMVClause.toSql(), mvIndexName, baseIndexName, mvColumns,
-                            addMVClause.getWhereClauseItemExpr(olapTable),
-                            addMVClause.getProperties(), olapTable, db, baseIndexId,
-                            addMVClause.getMVKeysType(), addMVClause.getOrigStmt());
+                    createMaterializedViewJob(null, mvIndexName, baseIndexName, mvColumns,
+                            createMvCommand.getWhereClauseItemColumn(),
+                            createMvCommand.getProperties(), olapTable, db, baseIndexId,
+                            createMvCommand.getMVKeysType(), createMvCommand.getOriginStatement(),
+                            sessionVariables);
 
             addAlterJobV2(rollupJobV2);
 
@@ -221,6 +263,11 @@ public class MaterializedViewHandler extends AlterHandler {
             Env.getCurrentEnv().getEditLog().logAlterJob(rollupJobV2);
             LOG.info("finished to create materialized view job: {}", rollupJobV2.getJobId());
         } finally {
+            if (olapTable.getState() != OlapTableState.ROLLUP) {
+                // state is not ROLLUP, means encountered some exception before jobs submitted,
+                // so we need to unblock table here.
+                Env.getCurrentEnv().getGroupCommitManager().unblockTable(olapTable.getId());
+            }
             olapTable.writeUnlock();
         }
     }
@@ -231,15 +278,20 @@ public class MaterializedViewHandler extends AlterHandler {
      *   Step1.1: base table validation: the status of base table and partition could be NORMAL.
      *   Step1.2: rollup validation: the name and columns of rollup is checked.
      * Step2: create rollup job
-     * @param alterClauses
+     * @param alterOps
      * @param db
      * @param olapTable
      * @throws DdlException
      * @throws AnalysisException
      */
-    public void processBatchAddRollup(String rawSql, List<AlterClause> alterClauses, Database db, OlapTable olapTable)
+    public void processBatchAddRollup(String rawSql, List<AlterOp> alterOps, Database db, OlapTable olapTable)
             throws DdlException, AnalysisException {
         checkReplicaCount(olapTable);
+
+        // wait wal delete
+        Env.getCurrentEnv().getGroupCommitManager().blockTable(olapTable.getId());
+        Env.getCurrentEnv().getGroupCommitManager().waitWalFinished(olapTable.getId());
+
         Map<String, RollupJobV2> rollupNameJobMap = new LinkedHashMap<>();
         // save job id for log
         Set<Long> logJobIdSet = new HashSet<>();
@@ -249,29 +301,32 @@ public class MaterializedViewHandler extends AlterHandler {
             if (olapTable.existTempPartitions()) {
                 throw new DdlException("Can not alter table when there are temp partitions in table");
             }
+            if  (olapTable.hasColumnSeqMapping()) {
+                throw new DdlException("Can not add rollup when table use column sequence mapping");
+            }
 
             // 1 check and make rollup job
-            for (AlterClause alterClause : alterClauses) {
-                AddRollupClause addRollupClause = (AddRollupClause) alterClause;
+            for (AlterOp alterOp : alterOps) {
+                AddRollupOp addRollupOp = (AddRollupOp) alterOp;
 
                 // step 1 check whether current alter is change storage format
-                String rollupIndexName = addRollupClause.getRollupName();
+                String rollupIndexName = addRollupOp.getRollupName();
                 boolean changeStorageFormat = false;
                 if (rollupIndexName.equalsIgnoreCase(olapTable.getName())) {
                     // for upgrade test to create segment v2 rollup index by using the sql:
                     // alter table table_name add rollup table_name (columns) properties ("storage_format" = "v2");
-                    Map<String, String> properties = addRollupClause.getProperties();
+                    Map<String, String> properties = addRollupOp.getProperties();
                     if (properties == null || !properties.containsKey(PropertyAnalyzer.PROPERTIES_STORAGE_FORMAT)
                             || !properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_FORMAT).equalsIgnoreCase("v2")) {
                         throw new DdlException("Table[" + olapTable.getName() + "] can not "
-                                + "add segment v2 rollup index without setting storage format to v2.");
+                            + "add segment v2 rollup index without setting storage format to v2.");
                     }
                     rollupIndexName = NEW_STORAGE_FORMAT_INDEX_NAME_PREFIX + olapTable.getName();
                     changeStorageFormat = true;
                 }
 
                 // get base index schema
-                String baseIndexName = addRollupClause.getBaseRollupName();
+                String baseIndexName = addRollupOp.getBaseRollupName();
                 if (baseIndexName == null) {
                     // use table name as base table name
                     baseIndexName = olapTable.getName();
@@ -283,15 +338,15 @@ public class MaterializedViewHandler extends AlterHandler {
 
                 // step 2.2  check rollup schema
                 List<Column> rollupSchema = checkAndPrepareMaterializedView(
-                        addRollupClause, olapTable, baseIndexId, changeStorageFormat);
+                        addRollupOp, olapTable, baseIndexId, changeStorageFormat);
 
                 // step 3 create rollup job
                 RollupJobV2 alterJobV2 =
                         createMaterializedViewJob(rawSql, rollupIndexName, baseIndexName, rollupSchema, null,
-                                addRollupClause.getProperties(), olapTable, db, baseIndexId, olapTable.getKeysType(),
-                                null);
+                        addRollupOp.getProperties(), olapTable, db, baseIndexId, olapTable.getKeysType(),
+                        null, ConnectContextUtil.getAffectQueryResultInPlanVariables(ConnectContext.get()));
 
-                rollupNameJobMap.put(addRollupClause.getRollupName(), alterJobV2);
+                rollupNameJobMap.put(addRollupOp.getRollupName(), alterJobV2);
                 logJobIdSet.add(alterJobV2.getJobId());
             }
 
@@ -300,6 +355,7 @@ public class MaterializedViewHandler extends AlterHandler {
             // ATTN: This order is not mandatory, because database lock will protect us,
             // but this order is more reasonable
             olapTable.setState(OlapTableState.ROLLUP);
+
             // 2 batch submit rollup job
             List<AlterJobV2> rollupJobV2List = new ArrayList<>(rollupNameJobMap.values());
             batchAddAlterJobV2(rollupJobV2List);
@@ -320,6 +376,11 @@ public class MaterializedViewHandler extends AlterHandler {
             }
             throw e;
         } finally {
+            if (olapTable.getState() != OlapTableState.ROLLUP) {
+                // state is not ROLLUP, means encountered some exception before jobs submitted,
+                // so we need to unblock table here.
+                Env.getCurrentEnv().getGroupCommitManager().unblockTable(olapTable.getId());
+            }
             olapTable.writeUnlock();
         }
     }
@@ -341,7 +402,7 @@ public class MaterializedViewHandler extends AlterHandler {
     private RollupJobV2 createMaterializedViewJob(String rawSql, String mvName, String baseIndexName,
             List<Column> mvColumns, Column whereColumn, Map<String, String> properties,
             OlapTable olapTable, Database db, long baseIndexId, KeysType mvKeysType,
-            OriginStatement origStmt) throws DdlException, AnalysisException {
+            OriginStatement origStmt, Map<String, String> sessionVariables) throws DdlException, AnalysisException {
         if (mvKeysType == null) {
             // assign rollup index's key type, same as base index's
             mvKeysType = olapTable.getKeysType();
@@ -363,14 +424,15 @@ public class MaterializedViewHandler extends AlterHandler {
         long tableId = olapTable.getId();
         int baseSchemaHash = olapTable.getSchemaHashByIndexId(baseIndexId);
         Env env = Env.getCurrentEnv();
-        long bufferSize = IdGeneratorUtil.getBufferSizeForAlterTable(olapTable, Sets.newHashSet(baseIndexId));
+        long bufferSize = BufferSizeUtil.getBufferSizeForAlterTable(olapTable, Sets.newHashSet(baseIndexId));
         IdGeneratorBuffer idGeneratorBuffer = env.getIdGeneratorBuffer(bufferSize);
         long jobId = idGeneratorBuffer.getNextId();
         long mvIndexId = idGeneratorBuffer.getNextId();
-        RollupJobV2 mvJob = new RollupJobV2(rawSql, jobId, dbId, tableId, olapTable.getName(), timeoutMs,
+        RollupJobV2 mvJob = AlterJobV2Factory.createRollupJobV2(
+                rawSql, jobId, dbId, tableId, olapTable.getName(), timeoutMs,
                 baseIndexId, mvIndexId, baseIndexName, mvName,
                 mvColumns, whereColumn, baseSchemaHash, mvSchemaHash,
-                mvKeysType, mvShortKeyColumnCount, origStmt);
+                mvKeysType, mvShortKeyColumnCount, origStmt, sessionVariables);
         String newStorageFormatIndexName = NEW_STORAGE_FORMAT_INDEX_NAME_PREFIX + olapTable.getName();
         if (mvName.equals(newStorageFormatIndexName)) {
             mvJob.setStorageFormat(TStorageFormat.V2);
@@ -391,14 +453,22 @@ public class MaterializedViewHandler extends AlterHandler {
             MaterializedIndex mvIndex = new MaterializedIndex(mvIndexId, IndexState.SHADOW);
             MaterializedIndex baseIndex = partition.getIndex(baseIndexId);
             short replicationNum = olapTable.getPartitionInfo().getReplicaAllocation(partitionId).getTotalReplicaNum();
+            // All MV tablets of the same (partition, mv index) share the same TabletMeta;
+            // build it once and bulk-publish to MaterializedIndex.tablets after the per-tablet
+            // loop to keep copy-on-write O(n). TabletInvertedIndex registration stays
+            // per-iteration because Tablet.addReplica(...) below needs the tablet present
+            // in the inverted index.
+            TabletMeta mvTabletMeta = new TabletMeta(
+                    dbId, tableId, partitionId, mvIndexId, mvSchemaHash, medium, false /* isChangelog */);
+            List<Tablet> mvTabletsForPartition = Lists.newArrayListWithCapacity(baseIndex.getTablets().size());
+            TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
             for (Tablet baseTablet : baseIndex.getTablets()) {
-                TabletMeta mvTabletMeta = new TabletMeta(
-                        dbId, tableId, partitionId, mvIndexId, mvSchemaHash, medium);
                 long baseTabletId = baseTablet.getId();
                 long mvTabletId = idGeneratorBuffer.getNextId();
 
-                Tablet newTablet = new Tablet(mvTabletId);
-                mvIndex.addTablet(newTablet, mvTabletMeta);
+                Tablet newTablet = EnvFactory.getInstance().createTablet(mvTabletId);
+                invertedIndex.addTablet(mvTabletId, mvTabletMeta);
+                mvTabletsForPartition.add(newTablet);
                 addedTablets.add(newTablet);
 
                 mvJob.addTabletIdMap(partitionId, mvTabletId, baseTabletId);
@@ -407,7 +477,7 @@ public class MaterializedViewHandler extends AlterHandler {
                 int healthyReplicaNum = 0;
                 for (Replica baseReplica : baseReplicas) {
                     long mvReplicaId = idGeneratorBuffer.getNextId();
-                    long backendId = baseReplica.getBackendId();
+                    long backendId = baseReplica.getBackendIdWithoutException();
                     if (baseReplica.getState() == ReplicaState.CLONE
                             || baseReplica.getState() == ReplicaState.DECOMMISSION
                             || baseReplica.getState() == ReplicaState.COMPACTION_TOO_SLOW
@@ -419,9 +489,19 @@ public class MaterializedViewHandler extends AlterHandler {
                     }
                     Preconditions.checkState(baseReplica.getState() == ReplicaState.NORMAL,
                             baseReplica.getState());
+                    ReplicaContext context = new ReplicaContext();
+                    context.replicaId = mvReplicaId;
+                    context.backendId = backendId;
+                    context.state = ReplicaState.ALTER;
+                    context.version = Partition.PARTITION_INIT_VERSION;
+                    context.schemaHash = mvSchemaHash;
+                    context.dbId = dbId;
+                    context.tableId = tableId;
+                    context.partitionId = partitionId;
+                    context.indexId = mvIndexId;
+                    context.originReplica = baseReplica;
                     // replica's init state is ALTER, so that tablet report process will ignore its report
-                    Replica mvReplica = new Replica(mvReplicaId, backendId, ReplicaState.ALTER,
-                            Partition.PARTITION_INIT_VERSION, mvSchemaHash);
+                    Replica mvReplica = EnvFactory.getInstance().createReplica(context);
                     newTablet.addReplica(mvReplica);
                     healthyReplicaNum++;
                 } // end for baseReplica
@@ -443,24 +523,30 @@ public class MaterializedViewHandler extends AlterHandler {
                 }
             } // end for baseTablets
 
+            // Bulk-publish all MV tablets for this partition in one copy-on-write.
+            mvIndex.appendTablets(mvTabletsForPartition);
+
             mvJob.addMVIndex(partitionId, mvIndex);
 
-            LOG.debug("create materialized view index {} based on index {} in partition {}",
-                    mvIndexId, baseIndexId, partitionId);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("create materialized view index {} based on index {} in partition {}",
+                        mvIndexId, baseIndexId, partitionId);
+            }
         } // end for partitions
 
         LOG.info("finished to create materialized view job: {}", mvJob.getJobId());
         return mvJob;
     }
 
-    private List<Column> checkAndPrepareMaterializedView(CreateMaterializedViewStmt addMVClause, OlapTable olapTable)
+    private List<Column> checkAndPrepareMaterializedView(CreateMaterializedViewCommand createMvCommand,
+                                                         OlapTable olapTable, Map<String, String> sessionVariables)
             throws DdlException {
         // check if mv index already exists
-        if (olapTable.hasMaterializedIndex(addMVClause.getMVName())) {
-            throw new DdlException("Materialized view[" + addMVClause.getMVName() + "] already exists");
+        if (olapTable.hasMaterializedIndex(createMvCommand.getMVName())) {
+            throw new DdlException("Materialized view[" + createMvCommand.getMVName() + "] already exists");
         }
-        if (olapTable.getEnableUniqueKeyMergeOnWrite()) {
-            throw new DdlException("MergeOnWrite table can't create materialized view.");
+        if (olapTable.getRowStoreCol() != null) {
+            throw new DdlException("RowStore table can't create materialized view.");
         }
         // check if mv columns are valid
         // a. Aggregate table:
@@ -470,21 +556,21 @@ public class MaterializedViewHandler extends AlterHandler {
         // b. Unique table:
         // 1. mv must not contain group expr
         // 2. all slot's isKey same with mv column
+        // 3. mv must contain all key column
         // c. Duplicate table:
         // 1. Columns resolved by semantics are legal
         // 2. Key column not allow float/double type.
 
         // update mv columns
-        List<MVColumnItem> mvColumnItemList = addMVClause.getMVColumnItemList();
+        List<MVColumnItem> mvColumnItemList = createMvCommand.getMVColumnItemList();
         List<Column> newMVColumns = Lists.newArrayList();
 
         if (olapTable.getKeysType().isAggregationFamily()) {
-            if (!addMVClause.isReplay() && olapTable.getKeysType() == KeysType.AGG_KEYS
-                    && addMVClause.getMVKeysType() != KeysType.AGG_KEYS) {
+            if (olapTable.getKeysType() == KeysType.AGG_KEYS && createMvCommand.getMVKeysType() != KeysType.AGG_KEYS) {
                 throw new DdlException("The materialized view of aggregation table must has grouping columns");
             }
-            if (!addMVClause.isReplay() && olapTable.getKeysType() == KeysType.UNIQUE_KEYS
-                    && addMVClause.getMVKeysType() == KeysType.AGG_KEYS) {
+            if (olapTable.getKeysType() == KeysType.UNIQUE_KEYS
+                    && createMvCommand.getMVKeysType() == KeysType.AGG_KEYS) {
                 // check b.1
                 throw new DdlException("The materialized view of unique table must not has grouping columns");
             }
@@ -493,11 +579,7 @@ public class MaterializedViewHandler extends AlterHandler {
                 if (olapTable.getKeysType() == KeysType.UNIQUE_KEYS) {
                     mvColumnItem.setIsKey(false);
                     for (String slotName : mvColumnItem.getBaseColumnNames()) {
-                        if (!addMVClause.isReplay()
-                                && olapTable
-                                        .getColumn(MaterializedIndexMeta
-                                                .normalizeName(CreateMaterializedViewStmt.mvColumnBreaker(slotName)))
-                                        .isKey()) {
+                        if (olapTable.getColumn(slotName).isKey()) {
                             mvColumnItem.setIsKey(true);
                         }
                     }
@@ -508,23 +590,17 @@ public class MaterializedViewHandler extends AlterHandler {
 
                 // check a.2 and b.2
                 for (String slotName : mvColumnItem.getBaseColumnNames()) {
-                    if (!addMVClause.isReplay() && olapTable
-                            .getColumn(MaterializedIndexMeta
-                                    .normalizeName(CreateMaterializedViewStmt.mvColumnBreaker(slotName)))
-                            .isKey() != mvColumnItem.isKey()) {
+                    if (olapTable.getColumn(slotName).isKey() != mvColumnItem.isKey()) {
                         throw new DdlException("The mvItem[" + mvColumnItem.getName()
                                 + "]'s isKey must same with all slot, mvItem.isKey="
                                 + (mvColumnItem.isKey() ? "true" : "false"));
                     }
                 }
 
-                if (!addMVClause.isReplay() && !mvColumnItem.isKey() && olapTable.getKeysType() == KeysType.AGG_KEYS) {
+                if (!mvColumnItem.isKey() && olapTable.getKeysType() == KeysType.AGG_KEYS) {
                     // check a.1
                     for (String slotName : mvColumnItem.getBaseColumnNames()) {
-                        if (olapTable
-                                .getColumn(MaterializedIndexMeta
-                                        .normalizeName(CreateMaterializedViewStmt.mvColumnBreaker(slotName)))
-                                .getAggregationType() != mvColumnItem.getAggregationType()) {
+                        if (olapTable.getColumn(slotName).getAggregationType() != mvColumnItem.getAggregationType()) {
                             throw new DdlException("The mvItem[" + mvColumnItem.getName()
                                     + "]'s AggregationType must same with all slot");
                         }
@@ -534,12 +610,12 @@ public class MaterializedViewHandler extends AlterHandler {
                     if (!mvColumnItem.getAggregationType().isReplaceFamily()
                             && !(mvColumnItem.getDefineExpr() instanceof SlotRef)
                             && !((mvColumnItem.getDefineExpr() instanceof CastExpr)
-                                    && mvColumnItem.getDefineExpr().getChild(0) instanceof SlotRef)) {
+                            && mvColumnItem.getDefineExpr().getChild(0) instanceof SlotRef)) {
                         throw new DdlException(
                                 "The mvItem[" + mvColumnItem.getName() + "] require slot because it is value column");
                     }
                 }
-                newMVColumns.add(mvColumnItem.toMVColumn(olapTable));
+                newMVColumns.add(mvColumnItem.toMVColumn(sessionVariables));
             }
         } else {
             for (MVColumnItem mvColumnItem : mvColumnItemList) {
@@ -548,10 +624,16 @@ public class MaterializedViewHandler extends AlterHandler {
                     throw new DdlException("Base columns is null");
                 }
 
-                newMVColumns.add(mvColumnItem.toMVColumn(olapTable));
+                newMVColumns.add(mvColumnItem.toMVColumn(sessionVariables));
             }
         }
 
+        try {
+            PropertyAnalyzer.validateVariantTable(olapTable.getVariantEscapeDotsInKeys(),
+                    newMVColumns, Collections.emptyList());
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
         for (Column column : newMVColumns) {
             // check c.2
             if (column.isKey() && column.getType().isFloatingPointType()) {
@@ -559,17 +641,32 @@ public class MaterializedViewHandler extends AlterHandler {
             }
         }
 
-        if (newMVColumns.size() == olapTable.getBaseSchema().size() && !addMVClause.isReplay()) {
+        // check b.3
+        if (olapTable.getKeysType() == KeysType.UNIQUE_KEYS) {
+            Set<String> originColumns = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+            for (Column column : newMVColumns) {
+                originColumns.add(column.tryGetBaseColumnName());
+            }
+            for (Column column : olapTable.getBaseSchema()) {
+                if (column.isKey() && !originColumns.contains(column.getName())) {
+                    throw new DdlException("The materialized view of uniq table must contain all key columns. column:"
+                            + column.getName());
+                }
+            }
+        }
+
+        if (newMVColumns.size() == olapTable.getBaseSchema().size()
+                && createMvCommand.getMVKeysType() == olapTable.getKeysType()) {
             boolean allKeysMatch = true;
             for (int i = 0; i < newMVColumns.size(); i++) {
-                if (!CreateMaterializedViewStmt.mvColumnBreaker(newMVColumns.get(i).getName())
-                        .equalsIgnoreCase(olapTable.getBaseSchema().get(i).getName())) {
+                String baseColumnName = newMVColumns.get(i).tryGetBaseColumnName();
+                if (!baseColumnName.equalsIgnoreCase(olapTable.getBaseSchema().get(i).getName())) {
                     allKeysMatch = false;
                     break;
                 }
             }
-            if (allKeysMatch) {
-                throw new DdlException("MV same with base table is useless.");
+            if (allKeysMatch && createMvCommand.getWhereClauseItem() == null) {
+                throw new DdlException("MV same with base table without where clause is useless.");
             }
         }
 
@@ -590,13 +687,13 @@ public class MaterializedViewHandler extends AlterHandler {
                 throw new DdlException("The " + column.getDataType() + " column[" + column + "] not support "
                         + "to create materialized view");
             }
-            if (addMVClause.getMVKeysType() != KeysType.AGG_KEYS
+            if (createMvCommand.getMVKeysType() != KeysType.AGG_KEYS
                     && (column.getType().isBitmapType() || column.getType().isHllType())) {
                 throw new DdlException("Bitmap/HLL type only support aggregate table");
             }
         }
 
-        if (olapTable.getEnableLightSchemaChange()) {
+        if (olapTable.requiresColumnUniqueIds()) {
             int nextColUniqueId = Column.COLUMN_UNIQUE_ID_INIT_VALUE + 1;
             for (Column column : newMVColumns) {
                 column.setUniqueId(nextColUniqueId);
@@ -607,18 +704,20 @@ public class MaterializedViewHandler extends AlterHandler {
                 column.setUniqueId(Column.COLUMN_UNIQUE_ID_INIT_VALUE);
             });
         }
-        LOG.debug("lightSchemaChange:{}, newMVColumns:{}", olapTable.getEnableLightSchemaChange(), newMVColumns);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("lightSchemaChange:{}, newMVColumns:{}", olapTable.getEnableLightSchemaChange(), newMVColumns);
+        }
         return newMVColumns;
     }
 
-    public List<Column> checkAndPrepareMaterializedView(AddRollupClause addRollupClause, OlapTable olapTable,
-            long baseIndexId, boolean changeStorageFormat)
+    public List<Column> checkAndPrepareMaterializedView(AddRollupOp addRollupOp, OlapTable olapTable,
+                                                        long baseIndexId, boolean changeStorageFormat)
             throws DdlException {
-        if (olapTable.getEnableUniqueKeyMergeOnWrite()) {
-            throw new DdlException("MergeOnWrite table can't create materialized view.");
+        if (olapTable.getRowStoreCol() != null) {
+            throw new DdlException("RowStore table can't create materialized view.");
         }
-        String rollupIndexName = addRollupClause.getRollupName();
-        List<String> rollupColumnNames = addRollupClause.getColumnNames();
+        String rollupIndexName = addRollupOp.getRollupName();
+        List<String> rollupColumnNames = addRollupOp.getColumnNames();
         if (changeStorageFormat) {
             String newStorageFormatIndexName = NEW_STORAGE_FORMAT_INDEX_NAME_PREFIX + olapTable.getName();
             rollupIndexName = newStorageFormatIndexName;
@@ -666,7 +765,7 @@ public class MaterializedViewHandler extends AlterHandler {
                 if (baseColumn.isKey()) {
                     if (baseColumn.getType().isFloatingPointType()) {
                         throw new DdlException(
-                                "Do not support float/double type on group by, you can change it to decimal");
+                            "Do not support float/double type on group by, you can change it to decimal");
                     }
                     keysNumOfRollup += 1;
                     hasKey = true;
@@ -715,12 +814,12 @@ public class MaterializedViewHandler extends AlterHandler {
                 }
                 if (allKeysMatch) {
                     throw new DdlException("Rollup contains all keys in base table with same order for "
-                            + "aggregation or unique table is useless.");
+                        + "aggregation or unique table is useless.");
                 }
             }
         } else if (KeysType.DUP_KEYS == keysType) {
             // supplement the duplicate key
-            if (addRollupClause.getDupKeys() == null || addRollupClause.getDupKeys().isEmpty()) {
+            if (addRollupOp.getDupKeys() == null || addRollupOp.getDupKeys().isEmpty()) {
                 // check the column meta
                 boolean allColumnsMatch = true;
                 for (int i = 0; i < rollupColumnNames.size(); i++) {
@@ -751,10 +850,9 @@ public class MaterializedViewHandler extends AlterHandler {
                             break;
                         }
                     }
-                    if (column.getType().isFloatingPointType()) {
+                    if (!column.getType().couldBeShortKey()) {
                         break;
                     }
-
                     column.setIsKey(true);
 
                     if (column.getType().getPrimitiveType() == PrimitiveType.VARCHAR) {
@@ -773,7 +871,7 @@ public class MaterializedViewHandler extends AlterHandler {
                 }
                 if (allColumnsMatch) {
                     throw new DdlException("Rollup contain the columns of the base table in prefix order for "
-                            + "duplicate table is useless.");
+                        + "duplicate table is useless.");
                 }
             } else {
                 /*
@@ -793,7 +891,7 @@ public class MaterializedViewHandler extends AlterHandler {
                  * 1. (k1) dup key (k1)
                  */
                 // user specify the duplicate keys for rollup index
-                List<String> dupKeys = addRollupClause.getDupKeys();
+                List<String> dupKeys = addRollupOp.getDupKeys();
                 if (dupKeys.size() > rollupColumnNames.size()) {
                     throw new DdlException("Num of duplicate keys should less than or equal to num of rollup columns.");
                 }
@@ -836,11 +934,15 @@ public class MaterializedViewHandler extends AlterHandler {
                 }
                 if (allColumnsMatch) {
                     throw new DdlException("Rollup contain the columns of the base table in prefix order for "
-                            + "duplicate table is useless.");
+                        + "duplicate table is useless.");
                 }
             }
         }
-        if (olapTable.getEnableLightSchemaChange()) {
+        if (olapTable.hasRowTtl()
+                && rollupSchema.stream().noneMatch(Column::isTtlColumn)) {
+            rollupSchema.add(new Column(olapTable.getTtlColumn()));
+        }
+        if (olapTable.requiresColumnUniqueIds()) {
             int nextColUniqueId = Column.COLUMN_UNIQUE_ID_INIT_VALUE + 1;
             for (Column column : rollupSchema) {
                 column.setUniqueId(nextColUniqueId);
@@ -851,8 +953,11 @@ public class MaterializedViewHandler extends AlterHandler {
                 column.setUniqueId(Column.COLUMN_UNIQUE_ID_INIT_VALUE);
             });
         }
-        LOG.debug("lightSchemaChange:{}, rollupSchema:{}, baseSchema:{}",
-                olapTable.getEnableLightSchemaChange(), rollupSchema, olapTable.getSchemaByIndexId(baseIndexId, true));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("lightSchemaChange:{}, rollupSchema:{}, baseSchema:{}",
+                    olapTable.getEnableLightSchemaChange(),
+                    rollupSchema, olapTable.getSchemaByIndexId(baseIndexId, true));
+        }
         return rollupSchema;
     }
 
@@ -880,8 +985,9 @@ public class MaterializedViewHandler extends AlterHandler {
         return baseIndexId;
     }
 
-    public void processBatchDropRollup(List<AlterClause> dropRollupClauses, Database db, OlapTable olapTable)
+    public void processBatchDropRollup(List<AlterOp> alterOps, Database db, OlapTable olapTable)
             throws DdlException, MetaNotFoundException {
+        List<Long> deleteIndexList = null;
         olapTable.writeLockOrDdlException();
         try {
             olapTable.checkNormalStateForAlter();
@@ -890,20 +996,18 @@ public class MaterializedViewHandler extends AlterHandler {
             }
 
             // check drop rollup index operation
-            for (AlterClause alterClause : dropRollupClauses) {
-                DropRollupClause dropRollupClause = (DropRollupClause) alterClause;
-                checkDropMaterializedView(dropRollupClause.getRollupName(), olapTable);
+            for (AlterOp alterOp : alterOps) {
+                DropRollupOp dropRollupOp = (DropRollupOp) alterOp;
+                checkDropMaterializedView(dropRollupOp.getRollupName(), olapTable);
             }
 
             // drop data in memory
-            Set<Long> indexIdSet = new HashSet<>();
-            Set<String> rollupNameSet = new HashSet<>();
-            for (AlterClause alterClause : dropRollupClauses) {
-                DropRollupClause dropRollupClause = (DropRollupClause) alterClause;
-                String rollupIndexName = dropRollupClause.getRollupName();
+            Map<Long, String> rollupNameMap = new HashMap<>();
+            for (AlterOp alterOp : alterOps) {
+                DropRollupOp dropRollupOp = (DropRollupOp) alterOp;
+                String rollupIndexName = dropRollupOp.getRollupName();
                 long rollupIndexId = dropMaterializedView(rollupIndexName, olapTable);
-                indexIdSet.add(rollupIndexId);
-                rollupNameSet.add(rollupIndexName);
+                rollupNameMap.put(rollupIndexId, rollupIndexName);
             }
 
             // batch log drop rollup operation
@@ -911,31 +1015,35 @@ public class MaterializedViewHandler extends AlterHandler {
             long dbId = db.getId();
             long tableId = olapTable.getId();
             String tableName = olapTable.getName();
-            editLog.logBatchDropRollup(new BatchDropInfo(dbId, tableId, tableName, indexIdSet));
+            editLog.logBatchDropRollup(new BatchDropInfo(dbId, tableId, tableName, rollupNameMap));
+            deleteIndexList = rollupNameMap.keySet().stream().collect(Collectors.toList());
             LOG.info("finished drop rollup index[{}] in table[{}]",
-                    String.join("", rollupNameSet), olapTable.getName());
+                    String.join("", rollupNameMap.values()), olapTable.getName());
         } finally {
             olapTable.writeUnlock();
         }
+        Env.getCurrentInternalCatalog().eraseDroppedIndex(db.getId(), olapTable.getId(), deleteIndexList);
     }
 
-    public void processDropMaterializedView(DropMaterializedViewStmt dropMaterializedViewStmt, Database db,
+    public void processDropMaterializedView(DropMaterializedViewCommand dropMaterializedViewCommand, Database db,
             OlapTable olapTable) throws DdlException, MetaNotFoundException {
+        List<Long> deleteIndexList = new ArrayList<Long>();
         olapTable.writeLockOrDdlException();
         try {
             olapTable.checkNormalStateForAlter();
-            String mvName = dropMaterializedViewStmt.getMvName();
+            String mvName = dropMaterializedViewCommand.getMvName();
             // Step1: check drop mv index operation
             checkDropMaterializedView(mvName, olapTable);
             // Step2; drop data in memory
             long mvIndexId = dropMaterializedView(mvName, olapTable);
             // Step3: log drop mv operation
             EditLog editLog = Env.getCurrentEnv().getEditLog();
-            editLog.logDropRollup(
-                    new DropInfo(db.getId(), olapTable.getId(), olapTable.getName(), mvIndexId, false, 0));
+            editLog.logDropRollup(new DropInfo(db.getId(), olapTable.getId(), olapTable.getName(),
+                    mvIndexId, mvName, false, false, 0));
+            deleteIndexList.add(mvIndexId);
             LOG.info("finished drop materialized view [{}] in table [{}]", mvName, olapTable.getName());
         } catch (MetaNotFoundException e) {
-            if (dropMaterializedViewStmt.isIfExists()) {
+            if (dropMaterializedViewCommand.isIfExists()) {
                 LOG.info(e.getMessage());
             } else {
                 throw e;
@@ -943,6 +1051,7 @@ public class MaterializedViewHandler extends AlterHandler {
         } finally {
             olapTable.writeUnlock();
         }
+        Env.getCurrentInternalCatalog().eraseDroppedIndex(db.getId(), olapTable.getId(), deleteIndexList);
     }
 
     /**
@@ -1030,6 +1139,10 @@ public class MaterializedViewHandler extends AlterHandler {
         } finally {
             olapTable.writeUnlock();
         }
+
+        List<Long> deleteIndexList = new ArrayList<Long>();
+        deleteIndexList.add(rollupIndexId);
+        Env.getCurrentInternalCatalog().eraseDroppedIndex(db.getId(), olapTable.getId(), deleteIndexList);
         LOG.info("replay drop rollup {}", dropInfo.getIndexId());
     }
 
@@ -1075,7 +1188,7 @@ public class MaterializedViewHandler extends AlterHandler {
 
     // replay the alter job v2
     @Override
-    public void replayAlterJobV2(AlterJobV2 alterJob) {
+    public void replayAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
         super.replayAlterJobV2(alterJob);
         if (!alterJob.isDone()) {
             addAlterJobV2ToTableNotFinalStateJobMap(alterJob);
@@ -1125,9 +1238,11 @@ public class MaterializedViewHandler extends AlterHandler {
                 tableRunningJobSet.add(jobId);
                 shouldJobRun = true;
             } else {
-                LOG.debug("number of running alter job {} in table {} exceed limit {}. job {} is suspended",
-                        tableRunningJobSet.size(), rollupJobV2.getTableId(),
-                        Config.max_running_rollup_job_num_per_table, rollupJobV2.getJobId());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("number of running alter job {} in table {} exceed limit {}. job {} is suspended",
+                            tableRunningJobSet.size(), rollupJobV2.getTableId(),
+                            Config.max_running_rollup_job_num_per_table, rollupJobV2.getJobId());
+                }
                 shouldJobRun = false;
             }
         }
@@ -1160,9 +1275,15 @@ public class MaterializedViewHandler extends AlterHandler {
     private void onJobDone(AlterJobV2 alterJob) {
         removeJobFromRunningQueue(alterJob);
         if (removeAlterJobV2FromTableNotFinalStateJobMap(alterJob)) {
+            Env.getCurrentEnv().getGroupCommitManager().unblockTable(alterJob.getTableId());
             changeTableStatus(alterJob.getDbId(), alterJob.getTableId(), OlapTableState.NORMAL);
             LOG.info("set table's state to NORMAL, table id: {}, job id: {}", alterJob.getTableId(),
                     alterJob.getJobId());
+        } else {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Failed to remove job from tableNotFinalStateJobMap, table id: {}, job id: {}",
+                        alterJob.getTableId(), alterJob.getJobId());
+            }
         }
     }
 
@@ -1199,8 +1320,9 @@ public class MaterializedViewHandler extends AlterHandler {
                 continue;
             }
             if (ctx != null) {
-                if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, db.getFullName(),
-                        alterJob.getTableName(), PrivPredicate.ALTER)) {
+                if (!Env.getCurrentEnv().getAccessManager()
+                        .checkTblPriv(ctx, db.getCatalog().getName(), db.getFullName(),
+                                alterJob.getTableName(), PrivPredicate.ALTER)) {
                     continue;
                 }
             }
@@ -1209,30 +1331,27 @@ public class MaterializedViewHandler extends AlterHandler {
     }
 
     @Override
-    public void process(String rawSql, List<AlterClause> alterClauses, Database db,
+    public void process(String rawSql, List<AlterOp> alterOps, Database db,
                         OlapTable olapTable)
             throws DdlException, AnalysisException, MetaNotFoundException {
         if (olapTable.isDuplicateWithoutKey()) {
             throw new DdlException("Duplicate table without keys do not support alter rollup!");
         }
-        Optional<AlterClause> alterClauseOptional = alterClauses.stream().findAny();
-        if (alterClauseOptional.isPresent()) {
-            if (alterClauseOptional.get() instanceof AddRollupClause) {
-                processBatchAddRollup(rawSql, alterClauses, db, olapTable);
-            } else if (alterClauseOptional.get() instanceof DropRollupClause) {
-                processBatchDropRollup(alterClauses, db, olapTable);
+        Optional<AlterOp> alterOpOptional = alterOps.stream().findAny();
+        if (alterOpOptional.isPresent()) {
+            if (alterOpOptional.get() instanceof AddRollupOp) {
+                processBatchAddRollup(rawSql, alterOps, db, olapTable);
+            } else if (alterOpOptional.get() instanceof DropRollupOp) {
+                processBatchDropRollup(alterOps, db, olapTable);
             } else {
                 Preconditions.checkState(false);
             }
         }
     }
 
-    @Override
-    public void cancel(CancelStmt stmt) throws DdlException {
-        CancelAlterTableStmt cancelAlterTableStmt = (CancelAlterTableStmt) stmt;
-
-        String dbName = cancelAlterTableStmt.getDbName();
-        String tableName = cancelAlterTableStmt.getTableName();
+    public void cancel(CancelAlterTableCommand command) throws DdlException {
+        String dbName = command.getDbName();
+        String tableName = command.getTableName();
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName));
         Preconditions.checkState(!Strings.isNullOrEmpty(tableName));
 
@@ -1250,12 +1369,12 @@ public class MaterializedViewHandler extends AlterHandler {
             if (olapTable.getState() != OlapTableState.ROLLUP
                     && olapTable.getState() != OlapTableState.WAITING_STABLE) {
                 throw new DdlException("Table[" + tableName + "] is not under ROLLUP. "
-                        + "Use 'ALTER TABLE DROP ROLLUP' if you want to.");
+                    + "Use 'ALTER TABLE DROP ROLLUP' if you want to.");
             }
 
             // find from new alter jobs first
-            if (cancelAlterTableStmt.getAlterJobIdList() != null) {
-                for (Long jobId : cancelAlterTableStmt.getAlterJobIdList()) {
+            if (command.getAlterJobIdList() != null && !command.getAlterJobIdList().isEmpty()) {
+                for (Long jobId : command.getAlterJobIdList()) {
                     AlterJobV2 alterJobV2 = getUnfinishedAlterJobV2ByJobId(jobId);
                     if (alterJobV2 == null) {
                         continue;
@@ -1282,6 +1401,13 @@ public class MaterializedViewHandler extends AlterHandler {
                 }
             }
         }
+    }
+
+    @Override
+    public void processForNereids(String rawSql, List<AlterCommand> alterCommands, Database db,
+                               OlapTable olapTable)
+            throws DdlException, AnalysisException, MetaNotFoundException {
+        // TODO: convert alterClauses to alterSystemCommands for mv
     }
 
     // just for ut

@@ -37,15 +37,22 @@ public class ThriftServerEventProcessor implements TServerEventHandler {
 
     private ThriftServer thriftServer;
 
-    private static ThreadLocal<ThriftServerContext> connectionContext;
+    private static final ThreadLocal<ThriftServerContext> connectionContext = new ThreadLocal<>();
 
     public ThriftServerEventProcessor(ThriftServer thriftServer) {
         this.thriftServer = thriftServer;
-        connectionContext = new ThreadLocal<>();
     }
 
     public static ThriftServerContext getConnectionContext() {
         return connectionContext.get();
+    }
+
+    public static void setConnectionContext(ThriftServerContext thriftServerContext) {
+        connectionContext.set(thriftServerContext);
+    }
+
+    public static void clearConnectionContext() {
+        connectionContext.remove();
     }
 
     @Override
@@ -63,7 +70,9 @@ public class ThriftServerEventProcessor implements TServerEventHandler {
                 Preconditions.checkState(transport instanceof TFramedTransport);
                 // NOTE: we need patch code in TNonblockingServer, we don't use for now.
                 //  see https://issues.apache.org/jira/browse/THRI FT-1053
-                LOG.debug("TFramedTransport cannot create thrift context. server type: {}", thriftServer.getType());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("TFramedTransport cannot create thrift context. server type: {}", thriftServer.getType());
+                }
                 return null;
             case SIMPLE:
             case THREAD_POOL:
@@ -92,7 +101,9 @@ public class ThriftServerEventProcessor implements TServerEventHandler {
 
         thriftServer.addConnect(clientAddress);
 
-        LOG.debug("create thrift context. client: {}, server type: {}", clientAddress, thriftServer.getType());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("create thrift context. client: {}, server type: {}", clientAddress, thriftServer.getType());
+        }
         return new ThriftServerContext(clientAddress);
     }
 
@@ -105,9 +116,11 @@ public class ThriftServerEventProcessor implements TServerEventHandler {
         Preconditions.checkState(serverContext instanceof ThriftServerContext);
         ThriftServerContext thriftServerContext = (ThriftServerContext) serverContext;
         TNetworkAddress clientAddress = thriftServerContext.getClient();
-        connectionContext.remove();
+        clearConnectionContext();
         thriftServer.removeConnect(clientAddress);
-        LOG.debug("delete thrift context. client: {}, server type: {}", clientAddress, thriftServer.getType());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("delete thrift context. client: {}, server type: {}", clientAddress, thriftServer.getType());
+        }
     }
 
     @Override
@@ -118,6 +131,6 @@ public class ThriftServerEventProcessor implements TServerEventHandler {
 
         ThriftServerContext thriftServerContext = (ThriftServerContext) serverContext;
         TNetworkAddress clientAddress = thriftServerContext.getClient();
-        connectionContext.set(new ThriftServerContext(clientAddress));
+        setConnectionContext(new ThriftServerContext(clientAddress));
     }
 }

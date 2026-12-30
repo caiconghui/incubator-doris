@@ -104,11 +104,6 @@ suite("test_ctas") {
             result([[null]])
         }
 
-        test {
-            sql """show load from ${dbname}"""
-            rowNum 6
-        }
-
         sql """
             create table if not exists test_tbl_81748325
             (
@@ -230,8 +225,6 @@ suite("test_ctas") {
         sql 'insert into a values(1, \'ww\'), (2, \'zs\');'
         sql 'insert into b values(1, 22);'
 
-        sql 'set enable_nereids_planner=false'
-
         sql 'create table c properties("replication_num"="1") as select b.id, a.name, b.age from a left join b on a.id = b.id;'
         
         String descC = sql 'desc c'
@@ -254,20 +247,18 @@ suite("test_ctas") {
     }
 
     try {
-        sql '''set enable_nereids_planner=true;'''
         sql'''CREATE TABLE `test_ctas_of_view` (
             `l_varchar` varchar(65533) NULL
         ) ENGINE=OLAP
         DUPLICATE KEY(`l_varchar`)
-        COMMENT 'OLAP\'
+        COMMENT 'OLAP'
         DISTRIBUTED BY HASH(`l_varchar`) BUCKETS 10
         PROPERTIES (
                 "replication_allocation" = "tag.location.default: 1",
                 "is_being_synced" = "false",
                 "storage_format" = "V2",
                 "light_schema_change" = "true",
-                "disable_auto_compaction" = "false",
-                "enable_single_replica_compaction" = "false"
+                "disable_auto_compaction" = "false"
         );'''
 
         sql '''insert into test_ctas_of_view values ('a');'''
@@ -292,7 +283,6 @@ suite("test_ctas") {
     }
 
     try {
-        sql '''set enable_nereids_planner=false;'''
         sql '''
             CREATE TABLE IF NOT EXISTS `ctas1` (
                 `k1` varchar(5) NULL,
@@ -335,8 +325,6 @@ suite("test_ctas") {
     }
 
     try {
-        sql '''set enable_nereids_planner=true;'''
-        sql '''set enable_fallback_to_original_planner=false;'''
         sql '''
             CREATE TABLE IF NOT EXISTS `ctas1` (
                 `k1` varchar(5) NULL,

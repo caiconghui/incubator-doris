@@ -26,6 +26,7 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -47,7 +48,17 @@ public class MurmurHash364 extends ScalarFunction
      * constructor with 1 or more arguments.
      */
     public MurmurHash364(Expression arg, Expression... varArgs) {
-        super("murmur_hash3_64", ExpressionUtils.mergeArguments(arg, varArgs));
+        this(ExpressionUtils.mergeArguments(arg, varArgs));
+    }
+
+    /** constructor with list arguments. */
+    public MurmurHash364(List<Expression> args) {
+        super("murmur_hash3_64", Utils.fastToImmutableList(args));
+    }
+
+    /** constructor for withChildren and reuse signature */
+    private MurmurHash364(ScalarFunctionParams functionParams) {
+        super(functionParams);
     }
 
     /**
@@ -55,9 +66,8 @@ public class MurmurHash364 extends ScalarFunction
      */
     @Override
     public MurmurHash364 withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() >= 1);
-        return new MurmurHash364(children.get(0),
-                children.subList(1, children.size()).toArray(new Expression[0]));
+        Preconditions.checkArgument(!children.isEmpty());
+        return new MurmurHash364(getFunctionParams(children));
     }
 
     @Override

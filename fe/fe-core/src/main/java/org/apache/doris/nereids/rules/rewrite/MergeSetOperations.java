@@ -19,14 +19,21 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
+import org.apache.doris.nereids.trees.plans.logical.LogicalIntersect;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Merge nodes of the same type and same qualifier.
@@ -43,29 +50,107 @@ import java.util.List;
  *     /  |  \
  * scan1 scan2 scan3
  * </pre>
+ * Notice: this rule ignore Except.
+ * Relational Algebra: Union (R U S), Intersect Syntax: (R ∩ S), Except Syntax: (R - S)
+ * TODO: Except need other Rewrite.
+ * <ul> (R - S) U T = (R U T) - S </ul>
+ * <ul> (R - S) U (T - U) = (R U T) - (S U U) </ul>
+ * <ul> R - (S U T) = (R - S) - T </ul>
+ * <ul> R - (S - T) = (R - S) U T </ul>
+ * <ul> ...... and so on </ul>
  */
 public class MergeSetOperations implements RewriteRuleFactory {
+
     @Override
     public List<Rule> buildRules() {
         return ImmutableList.of(
-                logicalSetOperation(any(), any()).when(MergeSetOperations::canMerge).then(parentSetOperation -> {
-                    ImmutableList.Builder<Plan> newChildren = ImmutableList.builder();
-                    ImmutableList.Builder<List<SlotReference>> newChildrenOutputs = ImmutableList.builder();
-                    for (int i = 0; i < parentSetOperation.arity(); i++) {
-                        Plan child = parentSetOperation.child(i);
-                        if (canMerge(parentSetOperation, child)) {
-                            LogicalSetOperation logicalSetOperation = (LogicalSetOperation) child;
-                            newChildren.addAll(logicalSetOperation.children());
-                            newChildrenOutputs.addAll(logicalSetOperation.getRegularChildrenOutputs());
-                        } else {
-                            newChildren.add(child);
-                            newChildrenOutputs.add(parentSetOperation.getRegularChildOutput(i));
-                        }
-                    }
-                    return parentSetOperation.withChildrenAndTheirOutputs(
-                            newChildren.build(), newChildrenOutputs.build());
-                }).toRule(RuleType.MERGE_SET_OPERATION)
+                RuleType.MERGE_SET_OPERATION.build(
+                        logicalIntersect(any(), any())
+                            .when(MergeSetOperations::canMerge)
+                            .then(MergeSetOperations::mergeIntersect)
+                ),
+                RuleType.MERGE_SET_OPERATION.build(
+                        logicalUnion().then(MergeSetOperations::mergeUnion)
+                )
         );
+    }
+
+    private static Plan mergeUnion(LogicalUnion parentUnion) {
+        ImmutableList.Builder<Plan> newChildren = ImmutableList.builder();
+        ImmutableList.Builder<List<SlotReference>> newChildrenOutputs = ImmutableList.builder();
+
+        ImmutableList.Builder<List<NamedExpression>> constantList = ImmutableList.builder();
+
+        boolean needMerge = false;
+        for (int i = 0; i < parentUnion.arity(); i++) {
+            Plan child = parentUnion.child(i);
+            if (canMerge(parentUnion, child) && child.getOutput().size() == parentUnion.getOutput().size()) {
+                LogicalUnion childUnion = (LogicalUnion) child;
+                newChildren.addAll(childUnion.children());
+                List<Integer> outputOrder = getChildOutputOrder(parentUnion, i, childUnion);
+                for (List<SlotReference> outputs : childUnion.getRegularChildrenOutputs()) {
+                    newChildrenOutputs.add(reorderOutputs(outputs, outputOrder));
+                }
+                for (List<NamedExpression> constants : childUnion.getConstantExprsList()) {
+                    constantList.add(reorderOutputs(constants, outputOrder));
+                }
+                needMerge = true;
+            } else {
+                newChildren.add(child);
+                newChildrenOutputs.add(parentUnion.getRegularChildOutput(i));
+            }
+        }
+        if (!needMerge) {
+            return parentUnion;
+        }
+        constantList.addAll(parentUnion.getConstantExprsList());
+        return parentUnion.withChildrenAndConstExprsList(
+                newChildren.build(), newChildrenOutputs.build(), constantList.build()
+        );
+    }
+
+    private static Plan mergeIntersect(LogicalIntersect parentSetIntersect) {
+        ImmutableList.Builder<Plan> newChildren = ImmutableList.builder();
+        ImmutableList.Builder<List<SlotReference>> newChildrenOutputs = ImmutableList.builder();
+        for (int i = 0; i < parentSetIntersect.arity(); i++) {
+            Plan child = parentSetIntersect.child(i);
+            if (canMerge(parentSetIntersect, child)) {
+                LogicalIntersect childIntersect = (LogicalIntersect) child;
+                newChildren.addAll(childIntersect.children());
+                List<Integer> outputOrder = getChildOutputOrder(parentSetIntersect, i, childIntersect);
+                for (List<SlotReference> outputs : childIntersect.getRegularChildrenOutputs()) {
+                    newChildrenOutputs.add(reorderOutputs(outputs, outputOrder));
+                }
+            } else {
+                newChildren.add(child);
+                newChildrenOutputs.add(parentSetIntersect.getRegularChildOutput(i));
+            }
+        }
+        return parentSetIntersect.withChildrenAndTheirOutputs(
+                newChildren.build(), newChildrenOutputs.build());
+    }
+
+    static List<Integer> getChildOutputOrder(
+            LogicalSetOperation parent, int childIndex, LogicalSetOperation child) {
+        Map<ExprId, Integer> outputIndexes = new HashMap<>();
+        for (int i = 0; i < child.getOutput().size(); i++) {
+            outputIndexes.put(child.getOutput().get(i).getExprId(), i);
+        }
+        ImmutableList.Builder<Integer> order = ImmutableList.builder();
+        for (SlotReference slot : parent.getRegularChildOutput(childIndex)) {
+            Integer index = outputIndexes.get(slot.getExprId());
+            Preconditions.checkState(index != null, "Set operation input must belong to child output");
+            order.add(index);
+        }
+        return order.build();
+    }
+
+    static <T> List<T> reorderOutputs(List<T> outputs, List<Integer> order) {
+        ImmutableList.Builder<T> reordered = ImmutableList.builderWithExpectedSize(order.size());
+        for (int index : order) {
+            reordered.add(outputs.get(index));
+        }
+        return reordered.build();
     }
 
     /** canMerge */

@@ -46,8 +46,13 @@ public abstract class UnaryOperator extends Expression implements UnaryExpressio
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         return "(" + symbol + " " + child().toSql() + ")";
+    }
+
+    @Override
+    public String shapeInfo() {
+        return "(" + symbol + " " + child().shapeInfo() + ")";
     }
 
     @Override
@@ -56,7 +61,15 @@ public abstract class UnaryOperator extends Expression implements UnaryExpressio
     }
 
     @Override
-    public int hashCode() {
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(" ").append(symbol).append(" ");
+        sb.append(child().toDigest());
+        return sb.toString();
+    }
+
+    @Override
+    public int computeHashCode() {
         return Objects.hash(symbol, child());
     }
 

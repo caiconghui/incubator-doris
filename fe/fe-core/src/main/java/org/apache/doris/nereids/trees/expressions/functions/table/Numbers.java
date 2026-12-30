@@ -27,9 +27,9 @@ import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
-import org.apache.doris.statistics.ColumnStatistic;
-import org.apache.doris.statistics.ColumnStatisticBuilder;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.ColumnStatisticBuilder;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.tablefunction.NumbersTableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
@@ -70,7 +70,7 @@ public class Numbers extends TableValuedFunction {
 
             Map<Expression, ColumnStatistic> columnToStatistics = Maps.newHashMap();
             ColumnStatisticBuilder statBuilder = new ColumnStatisticBuilder()
-                    .setCount(rowNum).setAvgSizeByte(8).setNumNulls(0).setDataSize(8);
+                    .setAvgSizeByte(8).setNumNulls(0).setDataSize(8);
             if (numberTvf.getUseConst()) { // a column of const value
                 long value = numberTvf.getConstValue();
                 statBuilder = statBuilder.setNdv(1).setMinValue(value).setMaxValue(value)

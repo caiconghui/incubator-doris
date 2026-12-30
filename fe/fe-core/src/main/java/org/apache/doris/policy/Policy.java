@@ -17,11 +17,6 @@
 
 package org.apache.doris.policy;
 
-import org.apache.doris.analysis.CreatePolicyStmt;
-import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.catalog.DatabaseIf;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.io.Text;
@@ -99,33 +94,6 @@ public abstract class Policy implements Writable, GsonPostProcessable {
         this.type = type;
         this.policyName = policyName;
         this.version = 0;
-    }
-
-    /**
-     * Trans stmt to Policy.
-     **/
-    public static Policy fromCreateStmt(CreatePolicyStmt stmt) throws AnalysisException {
-        long policyId = Env.getCurrentEnv().getNextId();
-        switch (stmt.getType()) {
-            case STORAGE:
-                StoragePolicy storagePolicy = new StoragePolicy(policyId, stmt.getPolicyName());
-                storagePolicy.init(stmt.getProperties(), stmt.isIfNotExists());
-                return storagePolicy;
-            case ROW:
-                // stmt must be analyzed.
-                DatabaseIf db = Env.getCurrentEnv().getCatalogMgr()
-                        .getCatalogOrAnalysisException(stmt.getTableName().getCtl())
-                        .getDbOrAnalysisException(stmt.getTableName().getDb());
-                UserIdentity userIdent = stmt.getUser();
-                if (userIdent != null) {
-                    userIdent.analyze();
-                }
-                TableIf table = db.getTableOrAnalysisException(stmt.getTableName().getTbl());
-                return new RowPolicy(policyId, stmt.getPolicyName(), db.getId(), userIdent, stmt.getRoleName(),
-                        stmt.getOrigStmt().originStmt, table.getId(), stmt.getFilterType(), stmt.getWherePredicate());
-            default:
-                throw new AnalysisException("Unknown policy type: " + stmt.getType());
-        }
     }
 
     public void modifyProperties(Map<String, String> properties) throws DdlException, AnalysisException {

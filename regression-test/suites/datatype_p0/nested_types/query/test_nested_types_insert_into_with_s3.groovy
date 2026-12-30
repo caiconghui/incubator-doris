@@ -22,9 +22,8 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_nested_types_insert_into_with_s3", "p0") {
     sql 'use regression_test_datatype_p0_nested_types'
-    sql 'set enable_nereids_planner=false'
     sql 'set max_allowed_packet=4194304'
-    sql """ADMIN SET FRONTEND CONFIG ('disable_nested_complex_type' = 'false')"""
+    sql "set time_zone = 'Asia/Shanghai'"
 
     String ak = getS3AK()
     String sk = getS3SK()
@@ -200,11 +199,13 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
     // step2. insert into doris table
     // step2. query and check
 
+    sql "set enable_insert_strict = false"
     for (int i = 0; i < 2; ++i) {
         qt_sql_arr_orc_s3 """
         select * from s3("uri" = "${orcFiles[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
                 "format" = "orc") order by k1 limit 1;
             """
 
@@ -212,6 +213,7 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
         insert into ${table_names[i]} select * from s3("uri" = "${orcFiles[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
                 "format" = "orc")
              """
 
@@ -219,16 +221,20 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
         sql "sync"
         sql "truncate table ${table_names[i]} "
     }
+    sql "set enable_insert_strict = true"
 
     // here need truncate table for insert into same table with parquet file which data is not same with orc file,
     // so select from parquet will fail
 
     
+    sql "set enable_insert_strict = false"
     for (int i = 0; i < 2; ++i) {
         qt_sql_arr_parquet_s3 """
          select * from s3("uri" = "${parquetFiles[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
+                "hive.parquet.time-zone" = "Asia/Shanghai",
                 "format" = "parquet") order by k1 limit 1;
             """
 
@@ -236,6 +242,8 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
         insert into ${table_names[i]} select * from s3("uri" = "${parquetFiles[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
+                "hive.parquet.time-zone" = "Asia/Shanghai",
                 "format" = "parquet") order by k1 limit 1;
              """
 
@@ -249,6 +257,7 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
                 "uri" = "${orcFiles[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "provider" = "${getS3Provider()}",
                 "format" = "orc") order by k1 limit 1;
             """
 
@@ -271,6 +280,7 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
             "uri" = "${parquetFiles[i]}",
             "s3.access_key"= "${ak}",
             "s3.secret_key" = "${sk}",
+            "hive.parquet.time-zone" = "Asia/Shanghai",
             "format" = "parquet") order by k1 limit 1;
             """
 
@@ -280,6 +290,7 @@ suite("test_nested_types_insert_into_with_s3", "p0") {
                 "uri" = "${parquetFiles[i]}",
                 "s3.access_key"= "${ak}",
                 "s3.secret_key" = "${sk}",
+                "hive.parquet.time-zone" = "Asia/Shanghai",
                 "format" = "parquet");"""
 
         qt_sql_arr_parquet_doris """ select c_bool,c_bigint,c_decimalv3,c_datetimev2 from ${table_names[i]} order by k1 limit 1; """

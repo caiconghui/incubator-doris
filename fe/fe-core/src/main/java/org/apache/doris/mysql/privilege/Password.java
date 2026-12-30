@@ -17,25 +17,39 @@
 
 package org.apache.doris.mysql.privilege;
 
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
-import org.apache.doris.persist.gson.GsonUtils;
-
 import com.google.gson.annotations.SerializedName;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
-
-public class Password implements Writable {
+public class Password {
     @SerializedName(value = "pwd")
     private byte[] password;
+
+    // MySQL-compatible dual password: the previous (retained) password,
+    // preserved by ordinary password changes; replaced by the next RETAIN,
+    // discarded explicitly, or cleared by an empty password or binding change.
+    // Nullable; absent in images written before this feature (GSON tolerant
+    // in both directions).
+    @SerializedName(value = "pwd2")
+    private byte[] secondaryPassword;
 
     public Password() {
     }
 
     public Password(byte[] password) {
         this.password = password;
+    }
+
+    /**
+     * A new Password holding the same two slots. Every copy of an account's
+     * credentials (the resolved-IP entries the DomainResolver derives from a
+     * domain account, and their immediate refresh after an ALTER) must carry
+     * the retained secondary password as well: a copy built from the primary
+     * alone stops authenticating the old password on that entry right after
+     * a rotation with RETAIN CURRENT PASSWORD.
+     */
+    public static Password copyOf(Password source) {
+        Password copy = new Password(source.getPassword());
+        copy.setSecondaryPassword(source.getSecondaryPassword());
+        return copy;
     }
 
     public byte[] getPassword() {
@@ -46,13 +60,15 @@ public class Password implements Writable {
         this.password = password;
     }
 
-    @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, GsonUtils.GSON.toJson(this));
+    public byte[] getSecondaryPassword() {
+        return secondaryPassword;
     }
 
-    public static Password read(DataInput in) throws IOException {
-        String json = Text.readString(in);
-        return GsonUtils.GSON.fromJson(json, Password.class);
+    public void setSecondaryPassword(byte[] secondaryPassword) {
+        this.secondaryPassword = secondaryPassword;
+    }
+
+    public boolean hasSecondaryPassword() {
+        return secondaryPassword != null && secondaryPassword.length > 0;
     }
 }

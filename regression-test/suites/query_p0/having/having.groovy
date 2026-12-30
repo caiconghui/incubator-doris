@@ -20,7 +20,6 @@
 // and modified by Doris.
 
 suite("having", "query,p0,arrow_flight_sql") {
-    sql "set enable_nereids_planner=false;"
     sql """DROP TABLE IF EXISTS supplier"""
     sql """CREATE TABLE `supplier` (
             `s_suppkey` int(11) NOT NULL,
@@ -39,8 +38,7 @@ suite("having", "query,p0,arrow_flight_sql") {
             "is_being_synced" = "false",
             "storage_format" = "V2",
             "light_schema_change" = "true",
-            "disable_auto_compaction" = "false",
-            "enable_single_replica_compaction" = "false"
+            "disable_auto_compaction" = "false"
             ); """
     sql """explain 
         select count(*)

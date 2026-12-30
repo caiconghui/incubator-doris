@@ -18,24 +18,31 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.TableIf.TableType;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.catalog.stream.BaseTableStream;
+import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
+import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
+import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
 import org.apache.doris.persist.CreateTableInfo;
+import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -51,15 +58,13 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
 /**
@@ -75,23 +80,24 @@ import java.util.stream.Collectors;
  * if the table has never been loaded * if the table loading failed on the
  * previous attempt
  */
-public class Database extends MetaObject implements Writable, DatabaseIf<Table> {
+public class Database extends MetaObject implements Writable, DatabaseIf<Table>, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(Database.class);
 
     private static final String TRANSACTION_QUOTA_SIZE = "transactionQuotaSize";
+    private static final ThreadLocal<Boolean> SKIP_REGISTER_NEREIDS_FUNCTIONS = new ThreadLocal<>();
 
     @SerializedName(value = "id")
     private long id;
     @SerializedName(value = "fullQualifiedName")
     private volatile String fullQualifiedName;
-    private ReentrantReadWriteLock rwLock;
+
+    private MonitoredReentrantReadWriteLock rwLock;
 
     // table family group map
-    private Map<Long, Table> idToTable;
-    @SerializedName(value = "nameToTable")
-    private Map<String, Table> nameToTable;
-    // table name lower cast -> table name
-    private Map<String, String> lowerCaseToTableName;
+    private final Map<Long, Table> idToTable;
+    private ConcurrentMap<String, Table> nameToTable;
+    // table name lower case -> table name
+    private final ConcurrentMap<String, String> lowerCaseToTableName;
 
     // user define function
     @SerializedName(value = "name2Function")
@@ -106,6 +112,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
     @SerializedName(value = "replicaQuotaSize")
     private volatile long replicaQuotaSize;
 
+    // from dbProperties;
     private volatile long transactionQuotaSize;
 
     private volatile boolean isDropped;
@@ -122,7 +129,17 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
     @SerializedName(value = "dbProperties")
     private DatabaseProperty dbProperties = new DatabaseProperty();
 
+    // from dbProperties;
     private BinlogConfig binlogConfig = new BinlogConfig();
+    // from dbProperties, the changelog default of the tables created in the database
+    private ChangelogConfig changelogConfig = new ChangelogConfig();
+
+    // ATTN: This field is only used for compatible with old version
+    // Do not use it except for replaying OP_CREATE_DB
+    // it will be removed in version 4.0
+    @Deprecated
+    @SerializedName(value = "cn")
+    private String ctlName;
 
     public Database() {
         this(0, null);
@@ -134,7 +151,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         if (this.fullQualifiedName == null) {
             this.fullQualifiedName = "";
         }
-        this.rwLock = new ReentrantReadWriteLock(true);
+        this.rwLock = new MonitoredReentrantReadWriteLock(true);
         this.idToTable = Maps.newConcurrentMap();
         this.nameToTable = Maps.newConcurrentMap();
         this.lowerCaseToTableName = Maps.newConcurrentMap();
@@ -148,12 +165,22 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         this.dbEncryptKey = new DatabaseEncryptKey();
     }
 
+    // DO NOT use it except for replaying OP_CREATE_DB
+    public String getCtlName() {
+        return ctlName;
+    }
+
     public void markDropped() {
         isDropped = true;
     }
 
     public void unmarkDropped() {
         isDropped = false;
+    }
+
+    /** True while the database is being dropped (before it is removed from the catalog). */
+    public boolean isDropped() {
+        return isDropped;
     }
 
     public void readLock() {
@@ -174,7 +201,14 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
 
     public boolean tryWriteLock(long timeout, TimeUnit unit) {
         try {
-            return this.rwLock.writeLock().tryLock(timeout, unit);
+            if (!this.rwLock.writeLock().tryLock(timeout, unit)) {
+                Thread owner = this.rwLock.getOwner();
+                if (owner != null) {
+                    LOG.info("database[{}] lock is held by: {}", getName(), Util.dumpThread(owner, 10));
+                }
+                return false;
+            }
+            return true;
         } catch (InterruptedException e) {
             LOG.warn("failed to try write lock at db[" + id + "]", e);
             return false;
@@ -213,17 +247,27 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         return fullQualifiedName;
     }
 
+    public String getName() {
+        String[] strs = fullQualifiedName.split(":");
+        return strs.length == 2 ? strs[1] : strs[0];
+    }
+
+    public void setNameWithoutLock(String newName) {
+        this.fullQualifiedName = newName;
+        for (Table table : idToTable.values()) {
+            table.setQualifiedDbName(fullQualifiedName);
+        }
+    }
+
     public void setNameWithLock(String newName) {
         writeLock();
         try {
-            this.fullQualifiedName = newName;
-            for (Table table : idToTable.values()) {
-                table.setQualifiedDbName(fullQualifiedName);
-            }
+            setNameWithoutLock(newName);
         } finally {
             writeUnlock();
         }
     }
+
 
     public void setDataQuota(long newQuota) {
         Preconditions.checkArgument(newQuota >= 0L);
@@ -235,6 +279,10 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         Preconditions.checkArgument(newQuota >= 0L);
         LOG.info("database[{}] set replica quota from {} to {}", fullQualifiedName, replicaQuotaSize, newQuota);
         this.replicaQuotaSize = newQuota;
+    }
+
+    public DbState getDbState() {
+        return dbState;
     }
 
     public void setTransactionQuotaSize(long newQuota) {
@@ -268,46 +316,59 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
 
     public void setDbProperties(DatabaseProperty dbProperties) {
         this.dbProperties = dbProperties;
+        buildBinlogConfig();
     }
 
-    public long getUsedDataQuotaWithLock() {
-        long usedDataQuota = 0;
-        readLock();
+    // Builds the CCR binlog config and the changelog default from dbProperties. The binlog keys the changelog.*
+    // properties replaced are dropped. A database they made a changelog default ("binlog.enable" = "true" with
+    // "binlog.format" = "ROW") would turn into a CCR database without them, so it does not enable binlog either.
+    private void buildBinlogConfig() {
+        Map<String, String> properties = dbProperties.getProperties();
+        if (PropertyAnalyzer.isLegacyChangelog(properties)) {
+            LOG.warn("database {} enables changelog with \"{}\" = \"ROW\", which is no longer supported. Reset \"{}\""
+                    + " to false, set \"{}\" = \"true\" on it to enable changelog for its new tables",
+                    fullQualifiedName, PropertyAnalyzer.PROPERTIES_LEGACY_BINLOG_FORMAT,
+                    PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE);
+            properties.put(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, "false");
+        }
+        PropertyAnalyzer.removeLegacyBinlogProperties(properties);
+        binlogConfig = dbProperties.getBinlogConfig();
+        changelogConfig = dbProperties.getChangelogConfig();
+    }
+
+    public long getUsedDataQuota() {
+        return getUsedDataSize().first;
+    }
+
+    public Pair<Long, Long> getUsedDataSize() {
+        long usedDataSize = 0;
+        long usedRemoteDataSize = 0;
         List<Table> tables = new ArrayList<>(this.idToTable.values());
-        readUnlock();
 
         for (Table table : tables) {
-            if (table.getType() != TableType.OLAP) {
+            if (!table.isManagedTable()) {
                 continue;
             }
 
             OlapTable olapTable = (OlapTable) table;
-            olapTable.readLock();
-            try {
-                usedDataQuota = usedDataQuota + olapTable.getDataSize();
-            } finally {
-                olapTable.readUnlock();
-            }
+            usedDataSize = usedDataSize + olapTable.getDataSize();
+            usedRemoteDataSize = usedRemoteDataSize + olapTable.getRemoteDataSize();
+
         }
-        return usedDataQuota;
+        return Pair.of(usedDataSize, usedRemoteDataSize);
     }
 
-    public long getReplicaCountWithLock() {
+    public long getReplicaCount() {
         readLock();
         try {
             long usedReplicaCount = 0;
             for (Table table : this.idToTable.values()) {
-                if (table.getType() != TableType.OLAP) {
+                if (!table.isManagedTable()) {
                     continue;
                 }
 
                 OlapTable olapTable = (OlapTable) table;
-                olapTable.readLock();
-                try {
-                    usedReplicaCount = usedReplicaCount + olapTable.getReplicaCount();
-                } finally {
-                    olapTable.readUnlock();
-                }
+                usedReplicaCount = usedReplicaCount + olapTable.getReplicaCount();
             }
             return usedReplicaCount;
         } finally {
@@ -316,7 +377,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
     }
 
     public long getReplicaQuotaLeftWithLock() {
-        long leftReplicaQuota = replicaQuotaSize - getReplicaCountWithLock();
+        long leftReplicaQuota = replicaQuotaSize - getReplicaCount();
         return Math.max(leftReplicaQuota, 0L);
     }
 
@@ -324,7 +385,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         Pair<Double, String> quotaUnitPair = DebugUtil.getByteUint(dataQuotaBytes);
         String readableQuota = DebugUtil.DECIMAL_FORMAT_SCALE_3.format(quotaUnitPair.first) + " "
                 + quotaUnitPair.second;
-        long usedDataQuota = getUsedDataQuotaWithLock();
+        long usedDataQuota = getUsedDataQuota();
         long leftDataQuota = Math.max(dataQuotaBytes - usedDataQuota, 0);
 
         Pair<Double, String> leftQuotaUnitPair = DebugUtil.getByteUint(leftDataQuota);
@@ -357,7 +418,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
     }
 
     public boolean isTableExist(String tableName) {
-        if (Env.isTableNamesCaseInsensitive()) {
+        if (GlobalVariable.isTableNamesCaseInsensitive()) {
             tableName = lowerCaseToTableName.get(tableName.toLowerCase());
             if (tableName == null) {
                 return false;
@@ -366,73 +427,107 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         return nameToTable.containsKey(tableName);
     }
 
-    // return pair <success?, table exist?>
     public Pair<Boolean, Boolean> createTableWithLock(
+            Table table, boolean isReplay, boolean setIfNotExist) throws DdlException {
+        writeLockOrDdlException();
+        try {
+            return createTableWithoutLock(table, isReplay, setIfNotExist);
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    // return pair <success?, table exist?>
+    // caller must hold db lock
+    public Pair<Boolean, Boolean> createTableWithoutLock(
             Table table, boolean isReplay, boolean setIfNotExist) throws DdlException {
         boolean result = true;
         // if a table is already exists, then edit log won't be executed
         // some caller of this method may need to know this message
         boolean isTableExist = false;
         table.setQualifiedDbName(fullQualifiedName);
-        writeLockOrDdlException();
-        try {
-            String tableName = table.getName();
-            if (Env.isStoredTableNamesLowerCase()) {
-                tableName = tableName.toLowerCase();
-            }
-            if (isTableExist(tableName)) {
-                result = setIfNotExist;
-                isTableExist = true;
-            } else {
-                idToTable.put(table.getId(), table);
-                nameToTable.put(table.getName(), table);
-                lowerCaseToTableName.put(tableName.toLowerCase(), tableName);
+        String tableName = table.getName();
+        if (GlobalVariable.isStoredTableNamesLowerCase()) {
+            tableName = tableName.toLowerCase();
+        }
+        if (isTableExist(tableName)) {
+            result = setIfNotExist;
+            isTableExist = true;
+        } else {
+            table.writeLock();
+            try {
+                registerTable(table);
+                if (table.isTemporary()) {
+                    Env.getCurrentEnv().registerTempTableAndSession(table);
+                }
+                if (table instanceof MTMV) {
+                    Env.getCurrentEnv().getMtmvService().createJob((MTMV) table, isReplay);
+                }
 
+                if (table instanceof BaseTableStream) {
+                    Env.getCurrentEnv().getTableStreamManager().addTableStream((BaseTableStream) table);
+                }
                 if (!isReplay) {
                     // Write edit log
-                    CreateTableInfo info = new CreateTableInfo(fullQualifiedName, table);
+                    CreateTableInfo info = new CreateTableInfo(fullQualifiedName, id, table);
                     Env.getCurrentEnv().getEditLog().logCreateTable(info);
                 }
-                if (table.getType() == TableType.ELASTICSEARCH) {
-                    Env.getCurrentEnv().getEsRepository().registerTable((EsTable) table);
-                } else if (table.getType() == TableType.MATERIALIZED_VIEW) {
-                    Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) table, id);
-                }
+            } finally {
+                table.writeUnlock();
             }
-            return Pair.of(result, isTableExist);
-        } finally {
-            writeUnlock();
         }
+        return Pair.of(result, isTableExist);
     }
 
-    public boolean createTable(Table table) {
+    @Override
+    public boolean registerTable(TableIf table) {
         boolean result = true;
-        table.setQualifiedDbName(fullQualifiedName);
-        String tableName = table.getName();
-        if (Env.isStoredTableNamesLowerCase()) {
+        Table olapTable = (Table) table;
+        olapTable.setQualifiedDbName(fullQualifiedName);
+        String tableName = olapTable.getName();
+        if (GlobalVariable.isStoredTableNamesLowerCase()) {
             tableName = tableName.toLowerCase();
         }
         if (isTableExist(tableName)) {
             result = false;
         } else {
-            idToTable.put(table.getId(), table);
-            nameToTable.put(table.getName(), table);
+            idToTable.put(olapTable.getId(), olapTable);
+            nameToTable.put(olapTable.getName(), olapTable);
             lowerCaseToTableName.put(tableName.toLowerCase(), tableName);
+            if (olapTable instanceof MTMV) {
+                Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) olapTable, id);
+            }
         }
-        table.unmarkDropped();
+        olapTable.unmarkDropped();
         return result;
     }
 
-    public void dropTable(String tableName) {
-        if (Env.isStoredTableNamesLowerCase()) {
+    @Override
+    public void unregisterTable(String tableName) {
+        if (GlobalVariable.isStoredTableNamesLowerCase()) {
             tableName = tableName.toLowerCase();
         }
         Table table = getTableNullable(tableName);
+        if (table == null) {
+            return;
+        }
+        unregisterTable(table.getId());
+    }
+
+    public void unregisterTable(Long tableId) {
+        Table table = getTableNullable(tableId);
         if (table != null) {
-            this.nameToTable.remove(tableName);
+            this.nameToTable.remove(table.getName());
+            this.lowerCaseToTableName.remove(table.getName().toLowerCase());
             this.idToTable.remove(table.getId());
-            this.lowerCaseToTableName.remove(tableName.toLowerCase());
+            if (table.isTemporary()) {
+                Env.getCurrentEnv().unregisterTempTable(table);
+            }
             table.markDropped();
+            // will check mtmv if exist by markDrop, so unregisterMTMV() need after markDropped()
+            if (table instanceof MTMV) {
+                Env.getCurrentEnv().getMtmvService().unregisterMTMV((MTMV) table);
+            }
         }
     }
 
@@ -445,6 +540,14 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         return new ArrayList<>(idToTable.values());
     }
 
+    public Map<Long, Table> getIdToTableRef() {
+        return idToTable;
+    }
+
+    public List<Long> getTableIds() {
+        return new ArrayList<>(idToTable.keySet());
+    }
+
     // tables must get read or write table in fixed order to avoid potential dead lock
     public List<Table> getTablesOnIdOrder() {
         return idToTable.values().stream()
@@ -455,6 +558,19 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
     public List<Table> getViews() {
         List<Table> views = new ArrayList<>();
         for (Table table : idToTable.values()) {
+            if (table.getType() == TableType.VIEW) {
+                views.add(table);
+            }
+        }
+        return views;
+    }
+
+    public List<Table> getViewsOnIdOrder() {
+        List<Table> tables = idToTable.values().stream()
+                .sorted(Comparator.comparing(Table::getId))
+                .collect(Collectors.toList());
+        List<Table> views = new ArrayList<>();
+        for (Table table : tables) {
             if (table.getType() == TableType.VIEW) {
                 views.add(table);
             }
@@ -484,7 +600,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         for (Long tableId : tableIdList) {
             Table table = idToTable.get(tableId);
             if (table == null) {
-                throw new MetaNotFoundException("unknown table, tableId=" + tableId);
+                throw new MetaNotFoundException("table not found, tableId=" + tableId);
             }
             tableList.add(table);
         }
@@ -503,21 +619,32 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         }
     }
 
+    public Set<String> getTableNames() {
+        return new HashSet<>(this.nameToTable.keySet());
+    }
+
     /**
      * This is a thread-safe method when nameToTable is a concurrent hash map
      */
     @Override
     public Table getTableNullable(String tableName) {
-        if (Env.isStoredTableNamesLowerCase()) {
+        if (GlobalVariable.isStoredTableNamesLowerCase()) {
             tableName = tableName.toLowerCase();
         }
-        if (Env.isTableNamesCaseInsensitive()) {
+        if (GlobalVariable.isTableNamesCaseInsensitive()) {
             tableName = lowerCaseToTableName.get(tableName.toLowerCase());
             if (tableName == null) {
                 return null;
             }
         }
-        return nameToTable.get(tableName);
+
+        // return temp table first
+        Table table = nameToTable.get(Util.generateTempTableInnerName(tableName));
+        if (table == null) {
+            table = nameToTable.get(tableName);
+        }
+
+        return table;
     }
 
     /**
@@ -528,38 +655,71 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         return idToTable.get(tableId);
     }
 
-    public int getMaxReplicationNum() {
-        int ret = 0;
-        readLock();
-        try {
-            for (Table table : idToTable.values()) {
-                if (table.getType() != TableType.OLAP) {
-                    continue;
-                }
-                OlapTable olapTable = (OlapTable) table;
-                table.readLock();
-                try {
-                    for (Partition partition : olapTable.getAllPartitions()) {
-                        short replicationNum = olapTable.getPartitionInfo()
-                                .getReplicaAllocation(partition.getId()).getTotalReplicaNum();
-                        if (ret < replicationNum) {
-                            ret = replicationNum;
-                        }
-                    }
-                } finally {
-                    table.readUnlock();
-                }
-            }
-        } finally {
-            readUnlock();
-        }
-        return ret;
+    public static Database read(DataInput in) throws IOException {
+        return read(in, false);
     }
 
-    public static Database read(DataInput in) throws IOException {
-        Database db = new Database();
-        db.readFields(in);
-        return db;
+    public static Database readForRecycleBin(DataInput in) throws IOException {
+        return read(in, true);
+    }
+
+    private static Database read(DataInput in, boolean skipRegisterNereidsFunctions) throws IOException {
+        LOG.info("read db from journal {}", in);
+        Boolean previous = SKIP_REGISTER_NEREIDS_FUNCTIONS.get();
+        SKIP_REGISTER_NEREIDS_FUNCTIONS.set(skipRegisterNereidsFunctions);
+        try {
+            Database db = GsonUtils.GSON.fromJson(Text.readString(in), Database.class);
+            db.readTables(in);
+            return db;
+        } finally {
+            if (previous == null) {
+                SKIP_REGISTER_NEREIDS_FUNCTIONS.remove();
+            } else {
+                SKIP_REGISTER_NEREIDS_FUNCTIONS.set(previous);
+            }
+        }
+    }
+
+    private void writeTables(DataOutput out) throws IOException {
+        out.writeInt(nameToTable.size());
+        for (Table table : nameToTable.values()) {
+            Text.writeString(out, GsonUtils.GSON.toJson(table));
+        }
+    }
+
+    private void readTables(DataInput in) throws IOException {
+        nameToTable = Maps.newConcurrentMap();
+        int numTables = in.readInt();
+        for (int i = 0; i < numTables; ++i) {
+            Table table = Table.read(in);
+            registerTable(table);
+        }
+    }
+
+    @Override
+    public void gsonPostProcess() throws IOException {
+        Preconditions.checkState(nameToTable.getClass() == ConcurrentHashMap.class,
+                                 "nameToTable should be ConcurrentMap");
+        nameToTable.forEach((tn, tb) -> {
+            registerTable(tb);
+        });
+
+        String txnQuotaStr = dbProperties.getOrDefault(TRANSACTION_QUOTA_SIZE,
+                String.valueOf(Config.max_running_txn_num_per_db));
+        transactionQuotaSize = Long.parseLong(txnQuotaStr);
+        buildBinlogConfig();
+
+        if (!Boolean.TRUE.equals(SKIP_REGISTER_NEREIDS_FUNCTIONS.get())) {
+            for (ImmutableList<Function> functions : name2Function.values()) {
+                for (Function function : functions) {
+                    try {
+                        FunctionUtil.translateToNereids(this.getFullName(), function);
+                    } catch (Exception e) {
+                        LOG.warn("Nereids add function failed", e);
+                    }
+                }
+            }
+        }
     }
 
     @Override
@@ -567,104 +727,21 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         StringBuilder sb = new StringBuilder(signatureVersion);
         sb.append(fullQualifiedName);
         String md5 = DigestUtils.md5Hex(sb.toString());
-        LOG.debug("get signature of database {}: {}. signature string: {}", fullQualifiedName, md5, sb.toString());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("get signature of database {}: {}. signature string: {}", fullQualifiedName, md5, sb.toString());
+        }
         return md5;
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
-        super.write(out);
-
-        out.writeLong(id);
-        Text.writeString(out, ClusterNamespace.getNameFromFullName(fullQualifiedName));
-        // write tables
-        discardHudiTable();
-        int numTables = nameToTable.size();
-        out.writeInt(numTables);
-        for (Map.Entry<String, Table> entry : nameToTable.entrySet()) {
-            entry.getValue().write(out);
-        }
-
-        out.writeLong(dataQuotaBytes);
-        Text.writeString(out, SystemInfoService.DEFAULT_CLUSTER);
-        Text.writeString(out, dbState.name());
-        Text.writeString(out, attachDbName);
-
-        // write functions
-        FunctionUtil.write(out, name2Function);
-
-        // write encryptKeys
-        dbEncryptKey.write(out);
-
-        out.writeLong(replicaQuotaSize);
-        dbProperties.write(out);
-    }
-
-    private void discardHudiTable() {
-        Iterator<Entry<String, Table>> iterator = nameToTable.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<String, Table> entry = iterator.next();
-            if (entry.getValue().getType() == TableType.HUDI) {
-                LOG.warn("hudi table is deprecated, discard it. table name: {}", entry.getKey());
-                iterator.remove();
-                idToTable.remove(entry.getValue().getId());
-            }
-        }
+        Text.writeString(out, GsonUtils.GSON.toJson(this));
+        writeTables(out);
     }
 
     public void analyze() {
         for (Table table : nameToTable.values()) {
             table.analyze(getFullName());
-        }
-    }
-
-    @Override
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-
-        id = in.readLong();
-        fullQualifiedName = Text.readString(in);
-        fullQualifiedName = ClusterNamespace.getNameFromFullName(fullQualifiedName);
-        // read groups
-        int numTables = in.readInt();
-        for (int i = 0; i < numTables; ++i) {
-            Table table = Table.read(in);
-            table.setQualifiedDbName(fullQualifiedName);
-            if (table instanceof MTMV) {
-                Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) table, id);
-            }
-            String tableName = table.getName();
-            nameToTable.put(tableName, table);
-            idToTable.put(table.getId(), table);
-            lowerCaseToTableName.put(tableName.toLowerCase(), tableName);
-        }
-
-        // read quota
-        dataQuotaBytes = in.readLong();
-        // cluster
-        Text.readString(in);
-        dbState = DbState.valueOf(Text.readString(in));
-        attachDbName = Text.readString(in);
-
-        FunctionUtil.readFields(in, this.getFullName(), name2Function);
-
-        // read encryptKeys
-        if (Env.getCurrentEnvJournalVersion() >= FeMetaVersion.VERSION_102) {
-            dbEncryptKey = DatabaseEncryptKey.read(in);
-        }
-
-        replicaQuotaSize = in.readLong();
-
-        if (Env.getCurrentEnvJournalVersion() >= FeMetaVersion.VERSION_105) {
-            dbProperties = DatabaseProperty.read(in);
-            String txnQuotaStr = dbProperties.getOrDefault(TRANSACTION_QUOTA_SIZE,
-                    String.valueOf(Config.max_running_txn_num_per_db));
-            transactionQuotaSize = Long.parseLong(txnQuotaStr);
-            binlogConfig = dbProperties.getBinlogConfig();
-        } else {
-            transactionQuotaSize = Config.default_db_max_running_txn_num == -1L
-                    ? Config.max_running_txn_num_per_db
-                    : Config.default_db_max_running_txn_num;
         }
     }
 
@@ -698,11 +775,85 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
     }
 
     public synchronized void addFunction(Function function, boolean ifNotExists) throws UserException {
-        function.checkWritable();
-        if (FunctionUtil.addFunctionImpl(function, ifNotExists, false, name2Function)) {
-            Env.getCurrentEnv().getEditLog().logAddFunction(function);
-            FunctionUtil.translateToNereids(this.getFullName(), function);
+        addFunctions(ImmutableList.of(function), ifNotExists, false);
+    }
+
+    public synchronized void addTableFunction(Function function, boolean ifNotExists) throws UserException {
+        // Doris table functions are registered as two functions: the normal function and its outer variant.
+        Function outerFunction = function.clone();
+        FunctionName name = outerFunction.getFunctionName();
+        name.setFn(name.getFunction() + "_outer");
+        List<Function> functionsToAdd = getTableFunctionsToAdd(function, outerFunction, ifNotExists);
+        if (functionsToAdd.isEmpty()) {
+            return;
         }
+        addFunctions(functionsToAdd, false, functionsToAdd.size() > 1);
+    }
+
+    private List<Function> getTableFunctionsToAdd(Function function, Function outerFunction, boolean ifNotExists)
+            throws UserException {
+        Function existingFunction = getExistingFunction(function);
+        Function existingOuterFunction = getExistingFunction(outerFunction);
+        if (existingFunction == null && existingOuterFunction == null) {
+            return ImmutableList.of(function, outerFunction);
+        }
+        if (!ifNotExists) {
+            throw new UserException(getExistingFunctionMessage(existingFunction, existingOuterFunction));
+        }
+        return ImmutableList.of();
+    }
+
+    private String getExistingFunctionMessage(Function existingFunction, Function existingOuterFunction) {
+        List<String> existingFunctionNames = Lists.newArrayList();
+        if (existingFunction != null) {
+            existingFunctionNames.add(existingFunction.functionName());
+        }
+        if (existingOuterFunction != null) {
+            existingFunctionNames.add(existingOuterFunction.functionName());
+        }
+        return "function already exists: " + String.join(", ", existingFunctionNames);
+    }
+
+    private Function getExistingFunction(Function function) {
+        try {
+            return getFunction(getFunctionSearchDesc(function));
+        } catch (AnalysisException e) {
+            return null;
+        }
+    }
+
+    private void addFunctions(List<Function> functions, boolean ifNotExists, boolean logAsBatch) throws UserException {
+        List<Function> addedFunctions = Lists.newArrayList();
+        try {
+            for (Function function : functions) {
+                function.checkWritable();
+                if (FunctionUtil.addFunctionImpl(function, ifNotExists, false, name2Function)) {
+                    addedFunctions.add(function);
+                }
+            }
+            for (Function function : addedFunctions) {
+                FunctionUtil.translateToNereidsThrows(this.getFullName(), function);
+            }
+        } catch (Exception e) {
+            for (Function function : addedFunctions) {
+                FunctionUtil.dropFromNereids(this.getFullName(), getFunctionSearchDesc(function));
+            }
+            for (int i = addedFunctions.size() - 1; i >= 0; i--) {
+                FunctionUtil.removeFunctionImpl(addedFunctions.get(i), true, name2Function);
+            }
+            throw e;
+        }
+        if (logAsBatch) {
+            Env.getCurrentEnv().getEditLog().logAddFunctions(addedFunctions);
+        } else {
+            for (Function function : addedFunctions) {
+                Env.getCurrentEnv().getEditLog().logAddFunction(function);
+            }
+        }
+    }
+
+    private FunctionSearchDesc getFunctionSearchDesc(Function function) {
+        return new FunctionSearchDesc(function.getFunctionName(), function.getArgs(), function.hasVarArgs());
     }
 
     public synchronized void replayAddFunction(Function function) {
@@ -714,7 +865,46 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         }
     }
 
-    public synchronized void dropFunction(FunctionSearchDesc function, boolean ifExists) throws UserException {
+    public synchronized List<Long> dropFunction(FunctionSearchDesc function, boolean ifExists) throws UserException {
+        Function udfFunction = null;
+        try {
+            // here we must first getFunction, as dropFunctionImpl will remove it
+            udfFunction = getFunction(function);
+        } catch (AnalysisException e) {
+            if (!ifExists) {
+                throw new UserException(e);
+            } else {
+                // ignore it, as drop it if exist, so can't sure it must exist
+                return ImmutableList.of();
+            }
+        }
+
+        List<Long> droppedFunctionIds = Lists.newArrayList();
+        dropFunctionImpl(function, ifExists);
+        droppedFunctionIds.add(udfFunction.getId());
+        if (udfFunction != null && udfFunction.isUDTFunction()) {
+            // all of the table function in doris will have two function
+            // one is the normal, and another is outer, the different of them is deal with
+            // empty: whether need to insert NULL result value
+            FunctionName name = new FunctionName(function.getName().getDb(),
+                    function.getName().getFunction() + "_outer");
+            FunctionSearchDesc functionOuter = new FunctionSearchDesc(name, function.getArgTypes(),
+                    function.isVariadic());
+            Function udfOuterFunction = null;
+            try {
+                udfOuterFunction = getFunction(functionOuter);
+            } catch (AnalysisException e) {
+                // Let dropFunctionImpl preserve the existing IF EXISTS and error behavior.
+            }
+            dropFunctionImpl(functionOuter, ifExists);
+            if (udfOuterFunction != null) {
+                droppedFunctionIds.add(udfOuterFunction.getId());
+            }
+        }
+        return droppedFunctionIds;
+    }
+
+    public synchronized void dropFunctionImpl(FunctionSearchDesc function, boolean ifExists) throws UserException {
         if (FunctionUtil.dropFunctionImpl(function, ifExists, name2Function)) {
             Env.getCurrentEnv().getEditLog().logDropFunction(function);
             FunctionUtil.dropFromNereids(this.getFullName(), function);
@@ -735,10 +925,6 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         } catch (UserException e) {
             throw new RuntimeException(e);
         }
-    }
-
-    public synchronized Function getFunction(Function desc, Function.CompareMode mode) {
-        return FunctionUtil.getFunction(desc, mode, name2Function);
     }
 
     public synchronized Function getFunction(FunctionSearchDesc function) throws AnalysisException {
@@ -837,52 +1023,132 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         return null;
     }
 
-    @Override
-    public Map<Long, TableIf> getIdToTable() {
-        return new HashMap<>(idToTable);
-    }
-
     public void replayUpdateDbProperties(Map<String, String> properties) {
         dbProperties.updateProperties(properties);
-        if (PropertyAnalyzer.hasBinlogConfig(properties)) {
-            binlogConfig = dbProperties.getBinlogConfig();
-        }
+        buildBinlogConfig();
     }
 
     public boolean updateDbProperties(Map<String, String> properties) throws DdlException {
-        if (PropertyAnalyzer.hasBinlogConfig(properties)) {
-            BinlogConfig oldBinlogConfig = getBinlogConfig();
-            BinlogConfig newBinlogConfig = BinlogConfig.fromProperties(properties);
+        BinlogConfig oldBinlogConfig = getBinlogConfig();
+        BinlogConfig newBinlogConfig = new BinlogConfig(oldBinlogConfig);
+        newBinlogConfig.mergeFromProperties(properties);
+        ChangelogConfig newChangelogConfig = new ChangelogConfig(changelogConfig);
+        newChangelogConfig.mergeFromProperties(properties);
+        if (newChangelogConfig.isEnable()) {
+            if (newChangelogConfig.getTtlSeconds() <= 0) {
+                throw new DdlException(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS + " must be greater than 0");
+            }
+            if (newBinlogConfig.isEnableForCCR()) {
+                throw new DdlException("Database " + getFullName() + " can not enable both binlog and changelog");
+            }
+        }
 
-            if (newBinlogConfig.isEnable() && !oldBinlogConfig.isEnable()) {
-                // check all tables binlog enable is true
-                for (Table table : idToTable.values()) {
-                    if (table.getType() != TableType.OLAP) {
-                        continue;
-                    }
+        if (newBinlogConfig.isEnableForCCR() && !oldBinlogConfig.isEnableForCCR()) {
+            // check all tables binlog enable is true
+            for (Table table : idToTable.values()) {
+                if (!table.isManagedTable()) {
+                    continue;
+                }
 
-                    OlapTable olapTable = (OlapTable) table;
-                    olapTable.readLock();
-                    try {
-                        if (!olapTable.getBinlogConfig().isEnable()) {
-                            String errMsg = String
-                                    .format("binlog is not enable in table[%s] in db [%s]", table.getName(),
-                                            getFullName());
-                            throw new DdlException(errMsg);
-                        }
-                    } finally {
-                        olapTable.readUnlock();
+                OlapTable olapTable = (OlapTable) table;
+                olapTable.readLock();
+                try {
+                    if (olapTable.hasChangelog()) {
+                        throw new DdlException("Can not enable binlog in database " + getFullName()
+                                + " because table " + table.getDisplayName() + " enables changelog");
                     }
+                    if (!olapTable.getBinlogConfig().isEnableForCCR()) {
+                        String errMsg = String
+                                .format("binlog is not enable in table[%s] in db [%s]",
+                                    table.getDisplayName(), getFullName());
+                        throw new DdlException(errMsg);
+                    }
+                } finally {
+                    olapTable.readUnlock();
                 }
             }
         }
 
+        checkStorageVault(properties);
         replayUpdateDbProperties(properties);
         return true;
     }
 
     public BinlogConfig getBinlogConfig() {
         return binlogConfig;
+    }
+
+    public ChangelogConfig getChangelogConfig() {
+        return changelogConfig;
+    }
+
+    /**
+     * Get the database binlog config snapshot and the effective table binlog config for creating a table.
+     *
+     * <p>The first value is the database binlog config snapshot, and the second value is the effective
+     * table binlog config after applying table properties.
+     */
+    public Pair<BinlogConfig, BinlogConfig> getBinlogConfigsForCreateTable(Map<String, String> tableProperties) {
+        BinlogConfig dbBinlogConfig;
+        readLock();
+        try {
+            dbBinlogConfig = new BinlogConfig(binlogConfig);
+        } finally {
+            readUnlock();
+        }
+        BinlogConfig createTableBinlogConfig = new BinlogConfig(dbBinlogConfig);
+        createTableBinlogConfig.mergeFromProperties(tableProperties);
+        return Pair.of(dbBinlogConfig, createTableBinlogConfig);
+    }
+
+    /**
+     * Get the effective table changelog config for creating a table: the database default after applying
+     * table properties. A table without changelog can not set the other changelog properties.
+     */
+    public ChangelogConfig getChangelogConfigForCreateTable(Map<String, String> tableProperties)
+            throws AnalysisException {
+        Map<String, String> changelogProperties = PropertyAnalyzer.analyzeChangelogConfig(
+                new HashMap<>(tableProperties));
+        ChangelogConfig createTableChangelogConfig;
+        readLock();
+        try {
+            createTableChangelogConfig = new ChangelogConfig(changelogConfig);
+        } finally {
+            readUnlock();
+        }
+        createTableChangelogConfig.mergeFromProperties(changelogProperties);
+        if (createTableChangelogConfig.isEnable()) {
+            createTableChangelogConfig.applyExplicitTtl(createTableChangelogConfig.getTtlSeconds());
+            return createTableChangelogConfig;
+        }
+        for (String key : Lists.newArrayList(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS,
+                PropertyAnalyzer.PROPERTIES_CHANGELOG_NEED_HISTORICAL_VALUE)) {
+            if (changelogProperties.containsKey(key)) {
+                throw new AnalysisException("Property " + key + " requires \""
+                        + PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE + "\" = \"true\"");
+            }
+        }
+        return createTableChangelogConfig;
+    }
+
+    public void checkStorageVault(Map<String, String> properties) throws DdlException {
+        Env env = Env.getCurrentEnv();
+        if (!Config.isCloudMode() || !((CloudEnv) env).getEnableStorageVault()) {
+            return;
+        }
+
+        Map<String, String> propertiesCheck = new HashMap<>(properties);
+        String storageVaultName = PropertyAnalyzer.analyzeStorageVaultName(propertiesCheck);
+        if (Strings.isNullOrEmpty(storageVaultName)) {
+            return;
+        }
+
+        String storageVaultId = env.getStorageVaultMgr().getVaultIdByName(storageVaultName);
+        if (Strings.isNullOrEmpty(storageVaultId)) {
+            throw new DdlException("Storage vault '" + storageVaultName + "' does not exist. "
+                    + "You can use `SHOW STORAGE VAULT` to get all available vaults, "
+                    + "or create a new one with `CREATE STORAGE VAULT`.");
+        }
     }
 
     public String toJson() {
@@ -894,10 +1160,33 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table> 
         return toJson();
     }
 
-    // Return ture if database is created for mysql compatibility.
-    // Currently, we have two dbs that are created for this purpose, InformationSchemaDb and MysqlDb,
-    public boolean isMysqlCompatibleDatabase() {
-        return false;
+    public int getTableNum() {
+        return idToTable.size();
     }
 
+    /**
+     * get mtmv num
+     *
+     * @param trigger
+     * @param method
+     * @param partitionType
+     * @return
+     */
+    public int getMTMVNum(RefreshTrigger trigger, RefreshMethod method, MTMVPartitionType partitionType) {
+        if (trigger == null || method == null || partitionType == null) {
+            return 0;
+        }
+        int res = 0;
+        for (Table table : idToTable.values()) {
+            if (table instanceof MTMV) {
+                MTMV mtmv = (MTMV) table;
+                if (mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger().equals(trigger)
+                        && mtmv.getRefreshInfo().getRefreshMethod().equals(method) && mtmv.getMvPartitionInfo()
+                        .getPartitionType().equals(partitionType)) {
+                    res++;
+                }
+            }
+        }
+        return res;
+    }
 }

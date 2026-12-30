@@ -20,8 +20,10 @@ package org.apache.doris.mysql.privilege;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.Lists;
+import com.google.gson.annotations.SerializedName;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -30,7 +32,9 @@ import java.util.List;
 
 public class UserPropertyInfo implements Writable {
 
+    @SerializedName("u")
     private String user;
+    @SerializedName("prop")
     private List<Pair<String, String>> properties = Lists.newArrayList();
 
     private UserPropertyInfo() {
@@ -51,28 +55,11 @@ public class UserPropertyInfo implements Writable {
     }
 
     public static UserPropertyInfo read(DataInput in) throws IOException {
-        UserPropertyInfo info = new UserPropertyInfo();
-        info.readFields(in);
-        return info;
+        return GsonUtils.GSON.fromJson(Text.readString(in), UserPropertyInfo.class);
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
-        Text.writeString(out, user);
-        out.writeInt(properties.size());
-        for (Pair<String, String> entry : properties) {
-            Text.writeString(out, entry.first);
-            Text.writeString(out, entry.second);
-        }
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        user = Text.readString(in);
-        int size = in.readInt();
-        for (int i = 0; i < size; i++) {
-            String key = Text.readString(in);
-            String val = Text.readString(in);
-            properties.add(Pair.of(key, val));
-        }
+        Text.writeString(out, GsonUtils.GSON.toJson(this));
     }
 }

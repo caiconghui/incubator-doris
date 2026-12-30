@@ -20,6 +20,7 @@ suite("test_query_sys", "query,p0") {
 
     def tableName = "test"
     sql "SELECT DATABASE();"
+    sql "SELECT CURRENT_DATABASE();"
     sql "SELECT \"welecome to my blog!\";"
     sql "describe ${tableName};"
     sql "select version();"
@@ -35,6 +36,7 @@ suite("test_query_sys", "query,p0") {
     }
     sql "SELECT CONNECTION_ID();"
     sql "SELECT CURRENT_USER();"
+    sql "SELECT SESSION_USER();"
     sql "SELECT CURRENT_CATALOG();"
     // sql "select now();"
     sql "select localtime();"
@@ -42,6 +44,10 @@ suite("test_query_sys", "query,p0") {
     sql "select pi();"
     sql "select e();"
     sql "select sleep(2);"
+    sql "select sleep('1.1');"
+    sql "select sleep(null);"
+    sql "select last_query_id();"
+    sql "select LAST_QUERY_ID();"
 
     // INFORMATION_SCHEMA
     sql "SELECT table_name FROM INFORMATION_SCHEMA.TABLES where table_schema=\"test_query_db\" and TABLE_TYPE = \"BASE TABLE\" order by table_name"
@@ -51,4 +57,35 @@ suite("test_query_sys", "query,p0") {
         sql "select * from http_stream('format'='csv');"
         exception "No Alive backends"
     }
+
+    test {
+        sql "select random(random());"
+        exception "The param of rand function must be constant"
+    }
+
+    sql """
+        CREATE TABLE IF NOT EXISTS `test_random` (
+        fcst_emp varchar(128) NOT NULL
+        ) ENGINE=OLAP
+        DISTRIBUTED BY HASH(`fcst_emp`)
+        PROPERTIES(
+        "replication_num" = "1",
+        "compression" = "LZ4" );
+    """
+    sql """ insert into test_random values('123,1233,4123,3131'); """
+    test {
+        sql "select random(1,array_size(split_by_string(fcst_emp,','))) from test_random;"
+        exception "The param of rand function must be constant"
+    }
+
+    // `workload_group_resource_usage` will be refresh 30s after BE startup so sleep 30s to get a stable result
+    sleep(30000)
+    sql """set parallel_pipeline_task_num=8"""
+    def rows1 = sql """ select count(*) from information_schema.workload_group_resource_usage; """
+    sql """set parallel_pipeline_task_num=1"""
+    def rows2 = sql """ select count(*) from information_schema.workload_group_resource_usage; """
+    assertEquals(rows1, rows2)
+
+    sql "set debug_skip_fold_constant=true;"
+    sql "select version();"
 }

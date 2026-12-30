@@ -17,13 +17,22 @@
 
 package org.apache.doris.master;
 
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.Tablet;
+import org.apache.doris.cloud.catalog.CloudReplica;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.common.CheckpointException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.MasterDaemon;
-import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.rest.RestApiStatusCode;
 import org.apache.doris.metric.MetricRepo;
@@ -36,6 +45,7 @@ import org.apache.doris.persist.Storage;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.system.Frontend;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -45,6 +55,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Checkpoint daemon is running on master node. handle the checkpoint work for palo.
@@ -58,6 +69,8 @@ public class Checkpoint extends MasterDaemon {
     private Env env;
     private String imageDir;
     private EditLog editLog;
+    private int memoryNotEnoughCount = 0;
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     public Checkpoint(EditLog editLog) {
         super("leaderCheckpointer", FeConstants.checkpoint_interval_second * 1000L);
@@ -85,6 +98,11 @@ public class Checkpoint extends MasterDaemon {
     // public for unit test, so that we can trigger checkpoint manually.
     // DO NOT call it manually outside the unit test.
     public synchronized void doCheckpoint() throws CheckpointException {
+        if (!Config.enable_checkpoint) {
+            LOG.warn("checkpoint is disabled. please enable the config 'enable_checkpoint'.");
+            return;
+        }
+
         if (!Env.getServingEnv().isHttpReady()) {
             LOG.info("Http server is not ready.");
             return;
@@ -96,22 +114,29 @@ public class Checkpoint extends MasterDaemon {
             storage = new Storage(imageDir);
             // get max image version
             imageVersion = storage.getLatestImageSeq();
+            long latestImageCreateTime = storage.getLatestImageCreateTime();
             // get max finalized journal id
             checkPointVersion = editLog.getFinalizedJournalId();
-            LOG.info("last checkpoint journal id: {}, current finalized journal id: {}",
-                    imageVersion, checkPointVersion);
-            if (imageVersion >= checkPointVersion) {
+            LOG.info("last checkpoint journal id: {}, create timestamp: {}. current finalized journal id: {}",
+                    imageVersion, latestImageCreateTime, checkPointVersion);
+            if (imageVersion < checkPointVersion) {
+                LOG.info("Trigger checkpoint since last checkpoint journal id: {} is less than "
+                        + "current finalized journal id: {}", imageVersion, checkPointVersion);
+            } else {
                 return;
             }
         } catch (Throwable e) {
-            LOG.error("Does not get storage info", e);
+            LOG.warn("Save image failed: " + e.getMessage(), e);
             if (MetricRepo.isInit) {
                 MetricRepo.COUNTER_IMAGE_WRITE_FAILED.increase(1L);
             }
             return;
         }
 
-        if (!checkMemoryEnoughToDoCheckpoint()) {
+        try {
+            checkMemoryEnoughToDoCheckpoint();
+        } catch (Throwable t) {
+            LOG.warn("Save image failed: " + t.getMessage(), t);
             if (MetricRepo.isInit) {
                 MetricRepo.COUNTER_IMAGE_WRITE_FAILED.increase(1L);
             }
@@ -135,6 +160,14 @@ public class Checkpoint extends MasterDaemon {
                                 checkPointVersion, env.getReplayedJournalId()));
             }
             env.postProcessAfterMetadataReplayed(false);
+            postProcessCloudMetadata();
+            try {
+                removeInvalidCloudReplicaRoutes(env);
+            } catch (Exception e) {
+                // Best effort: a failed sweep only leaves stale routes in this image, and loading it
+                // runs gsonPostProcess() which cleans them again. Never fail the checkpoint over it.
+                LOG.warn("failed to sweep stale cloud replica routes before saving image", e);
+            }
             latestImageFilePath = env.saveImage();
             replayedJournalId = env.getReplayedJournalId();
 
@@ -155,7 +188,7 @@ public class Checkpoint extends MasterDaemon {
             LOG.info("checkpoint finished save image.{}", replayedJournalId);
         } catch (Throwable e) {
             exceptionCaught = true;
-            LOG.error("Exception when generate new image file", e);
+            LOG.warn("Save image failed: " + e.getMessage(), e);
             if (MetricRepo.isInit) {
                 MetricRepo.COUNTER_IMAGE_WRITE_FAILED.increase(1L);
             }
@@ -174,8 +207,8 @@ public class Checkpoint extends MasterDaemon {
                     if (MetricRepo.isInit) {
                         MetricRepo.COUNTER_IMAGE_CLEAN_SUCCESS.increase(1L);
                     }
-                } catch (Throwable ex) {
-                    LOG.error("Master delete latest invalid image file failed.", ex);
+                } catch (Throwable t) {
+                    LOG.warn("Delete old image failed: " + t.getMessage(), t);
                     if (MetricRepo.isInit) {
                         MetricRepo.COUNTER_IMAGE_CLEAN_FAILED.increase(1L);
                     }
@@ -196,10 +229,10 @@ public class Checkpoint extends MasterDaemon {
                     // skip master itself
                     continue;
                 }
-                int port = Config.http_port;
+                int port = HttpURLUtil.getHttpPort();
 
-                String url = "http://" + NetUtils.getHostPortInAccessibleFormat(host, port) + "/put?version=" + replayedJournalId
-                        + "&port=" + port;
+                String queryParams = "version=" + replayedJournalId + "&port=" + port;
+                String url = HttpURLUtil.buildInternalFeUrl(host, "/put", queryParams);
                 LOG.info("Put image:{}", url);
 
                 try {
@@ -210,7 +243,7 @@ public class Checkpoint extends MasterDaemon {
                         LOG.warn("Failed when pushing image file. url = {},responseBody = {}", url, responseBody);
                     }
                 } catch (IOException e) {
-                    LOG.error("Exception when pushing image file. url = {}", url, e);
+                    LOG.warn("Exception when pushing image file. url = {}", url, e);
                 }
             }
 
@@ -222,11 +255,22 @@ public class Checkpoint extends MasterDaemon {
                 MetricRepo.COUNTER_IMAGE_PUSH_SUCCESS.increase(1L);
             }
         } else {
+            LOG.warn("Push image failed: totally {} nodes, push succeeded {} nodes", otherNodesCount, successPushed);
             if (MetricRepo.isInit) {
                 MetricRepo.COUNTER_IMAGE_PUSH_FAILED.increase(1L);
             }
         }
 
+        lock.writeLock().lock();
+        try {
+            deleteOldJournalsAndImages(successPushed, otherNodesCount, allFrontends, storage, checkPointVersion);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private void deleteOldJournalsAndImages(int successPushed, int otherNodesCount, List<Frontend> allFrontends,
+            Storage storage, long checkPointVersion) {
         // Delete old journals
         // only do this when the new image succeed in pushing to other nodes
         if (successPushed == otherNodesCount) {
@@ -242,7 +286,6 @@ public class Checkpoint extends MasterDaemon {
                             // skip master itself
                             continue;
                         }
-                        int port = Config.http_port;
                         String idURL;
                         HttpURLConnection conn = null;
                         try {
@@ -252,7 +295,7 @@ public class Checkpoint extends MasterDaemon {
                              * any non-master node's current replayed journal id. otherwise,
                              * this lagging node can never get the deleted journal.
                              */
-                            idURL = "http://" + NetUtils.getHostPortInAccessibleFormat(host, port) + "/journal_id";
+                            idURL = HttpURLUtil.buildInternalFeUrl(host, "/journal_id", null);
                             conn = HttpURLUtil.getConnectionWithNodeIdent(idURL);
                             conn.setConnectTimeout(CONNECT_TIMEOUT_SECOND * 1000);
                             conn.setReadTimeout(READ_TIMEOUT_SECOND * 1000);
@@ -262,6 +305,7 @@ public class Checkpoint extends MasterDaemon {
                                 minOtherNodesJournalId = id;
                             }
                         } catch (Throwable e) {
+                            int port = HttpURLUtil.getHttpPort();
                             throw new CheckpointException(String.format("Exception when getting current replayed"
                                     + " journal id. host=%s, port=%d", host, port), e);
                         } finally {
@@ -281,8 +325,8 @@ public class Checkpoint extends MasterDaemon {
                 }
                 LOG.info("journals <= {} are deleted. image version {}, other nodes min version {}",
                         deleteVersion, checkPointVersion, minOtherNodesJournalId);
-            } catch (Throwable e) {
-                LOG.error("failed to delete old edit log", e);
+            } catch (Throwable t) {
+                LOG.warn("Delete old edit log failed: " + t.getMessage(), t);
                 if (MetricRepo.isInit) {
                     MetricRepo.COUNTER_EDIT_LOG_CLEAN_FAILED.increase(1L);
                 }
@@ -297,7 +341,7 @@ public class Checkpoint extends MasterDaemon {
                 MetricRepo.COUNTER_IMAGE_CLEAN_SUCCESS.increase(1L);
             }
         } catch (Throwable e) {
-            LOG.error("Master delete old image file fail.", e);
+            LOG.warn("Master delete old image file fail.", e);
             if (MetricRepo.isInit) {
                 MetricRepo.COUNTER_IMAGE_CLEAN_FAILED.increase(1L);
             }
@@ -319,17 +363,26 @@ public class Checkpoint extends MasterDaemon {
     /*
      * Check whether can we do the checkpoint due to the memory used percent.
      */
-    private boolean checkMemoryEnoughToDoCheckpoint() {
+    private void checkMemoryEnoughToDoCheckpoint() throws CheckpointException {
         long memUsedPercent = getMemoryUsedPercent();
         LOG.info("get jvm memory used percent: {} %", memUsedPercent);
 
-        if (memUsedPercent > Config.metadata_checkpoint_memory_threshold && !Config.force_do_metadata_checkpoint) {
-            LOG.warn("the memory used percent {} exceed the checkpoint memory threshold: {}",
-                    memUsedPercent, Config.metadata_checkpoint_memory_threshold);
-            return false;
+        if (memUsedPercent <= Config.metadata_checkpoint_memory_threshold || Config.force_do_metadata_checkpoint) {
+            memoryNotEnoughCount = 0;
+            return;
         }
 
-        return true;
+        memoryNotEnoughCount += 1;
+        if (memoryNotEnoughCount != Config.checkpoint_manual_gc_threshold) {
+            throw new CheckpointException(String.format(
+                    "the memory used percent %d exceed the checkpoint memory threshold: %d, exceeded count: %d",
+                    memUsedPercent, Config.metadata_checkpoint_memory_threshold, memoryNotEnoughCount));
+        }
+
+        LOG.warn("the 'not enough memory count' has reached the manual gc threshold {}",
+                Config.checkpoint_manual_gc_threshold);
+        System.gc();
+        checkMemoryEnoughToDoCheckpoint();
     }
 
     /*
@@ -358,6 +411,114 @@ public class Checkpoint extends MasterDaemon {
             long used = jvmStats.getMem().getHeapUsed().getBytes();
             long max = jvmStats.getMem().getHeapMax().getBytes();
             return used * 100 / max;
+        }
+    }
+
+    public ReentrantReadWriteLock getLock() {
+        return lock;
+    }
+
+    @VisibleForTesting
+    static long removeInvalidCloudReplicaRoutes(Env env) {
+        if (Config.isNotCloudMode()) {
+            return 0;
+        }
+        // Sweep env's own catalog against env's own backend set -- this env is the checkpoint's private
+        // Env, so its replicas must never be judged against the serving cluster's live backends.
+        return ((CloudInternalCatalog) env.getInternalCatalog()).removeInvalidCloudReplicaRoutes(env.getClusterInfo());
+    }
+
+    private void postProcessCloudMetadata() {
+        if (Config.isNotCloudMode()) {
+            return;
+        }
+        Env servingEnv = Env.getServingEnv();
+        if (servingEnv == null) {
+            LOG.warn("serving env is null, skip process cloud metadata for checkpoint");
+            return;
+        }
+        long start = System.currentTimeMillis();
+        for (Database db : env.getInternalCatalog().getDbs()) {
+            Database servingDb = servingEnv.getInternalCatalog().getDbNullable(db.getId());
+            if (servingDb == null) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("serving db is null. dbId: {}, dbName: {}", db.getId(), db.getFullName());
+                }
+                continue;
+            }
+
+            for (Table table : db.getTables()) {
+                Table servingTable = servingDb.getTableNullable(table.getId());
+                if (servingTable == null) {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("serving table is null. dbId: {}, table: {}", db.getId(), table);
+                    }
+                    continue;
+                }
+                if (!(table instanceof OlapTable) || !(servingTable instanceof OlapTable)) {
+                    continue;
+                }
+                OlapTable olapTable = (OlapTable) table;
+                OlapTable servingOlapTable = (OlapTable) servingTable;
+
+                List<Partition> partitions = olapTable.getAllPartitions();
+                for (Partition partition : partitions) {
+                    Partition servingPartition = servingOlapTable.getPartition(partition.getId());
+                    if (servingPartition == null) {
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("serving partition is null. tableId: {}, partitionId: {}", table.getId(),
+                                    partition.getId());
+                        }
+                        continue;
+                    }
+                    // set tablet stats
+                    setTabletStats(table.getId(), partition, servingPartition);
+                }
+            }
+        }
+        LOG.info("post process cloud metadata for checkpoint finished. cost {} ms", System.currentTimeMillis() - start);
+    }
+
+    private void setTabletStats(long tableId, Partition partition, Partition servingPartition) {
+        for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            MaterializedIndex servingIndex = servingPartition.getIndex(index.getId());
+            if (servingIndex == null) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("serving index is null. tableId: {}, partitionId: {}, indexId: {}", tableId,
+                            partition.getId(), index.getId());
+                }
+                continue;
+            }
+            for (Tablet tablet : index.getTablets()) {
+                Tablet servingTablet = servingIndex.getTablet(tablet.getId());
+                if (servingTablet == null) {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("serving tablet is null. tableId: {}, partitionId: {}, indexId: {}, tabletId: {}",
+                                tableId, partition.getId(), index.getId(), tablet.getId());
+                    }
+                    continue;
+                }
+                for (Replica replica : tablet.getReplicas()) {
+                    Replica servingReplica = servingTablet.getReplicaById(replica.getId());
+                    if (servingReplica == null) {
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("serving replica is null. tableId: {}, partitionId: {}, indexId: {}, "
+                                            + "tabletId: {}, replicaId: {}", tableId, partition.getId(), index.getId(),
+                                    tablet.getId(), replica.getId());
+                        }
+                        continue;
+                    }
+                    replica.setDataSize(servingReplica.getDataSize());
+                    replica.setRowCount(servingReplica.getRowCount());
+                    replica.setLocalInvertedIndexSize(servingReplica.getLocalInvertedIndexSize());
+                    replica.setLocalSegmentSize(servingReplica.getLocalSegmentSize());
+                    // set last get stats time and stats interval index
+                    CloudReplica cloudReplica = (CloudReplica) replica;
+                    CloudReplica servingCloudReplica = (CloudReplica) servingReplica;
+                    cloudReplica.setStatsIntervalIndex(servingCloudReplica.getStatsIntervalIndex());
+                    cloudReplica.setLastGetTabletStatsTime(servingCloudReplica.getLastGetTabletStatsTime());
+                }
+            }
         }
     }
 }

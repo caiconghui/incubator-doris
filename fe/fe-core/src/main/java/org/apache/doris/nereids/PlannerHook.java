@@ -35,4 +35,16 @@ public interface PlannerHook {
      */
     default void afterAnalyze(NereidsPlanner planner) {
     }
+
+    /**
+     * the hook before rewrite
+     */
+    default void beforeRewrite(CascadesContext context) {
+    }
+
+    /**
+     * the hook after rewrite
+     */
+    default void afterRewrite(CascadesContext context) {
+    }
 }

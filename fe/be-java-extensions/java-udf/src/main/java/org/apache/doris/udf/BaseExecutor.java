@@ -17,55 +17,48 @@
 
 package org.apache.doris.udf;
 
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.exception.InternalException;
-import org.apache.doris.common.exception.UdfRuntimeException;
-import org.apache.doris.common.jni.utils.JavaUdfDataType;
-import org.apache.doris.common.jni.vec.ColumnValueConverter;
+import org.apache.doris.jni.spi.ThreadContextClassLoader;
+import org.apache.doris.jni.spi.vec.ColumnValueConverter;
+import org.apache.doris.jni.spi.vec.VectorTable;
 import org.apache.doris.thrift.TFunction;
 import org.apache.doris.thrift.TJavaUdfExecutorCtorParams;
 import org.apache.doris.thrift.TPrimitiveType;
 
 import com.esotericsoftware.reflectasm.MethodAccess;
-import org.apache.log4j.Logger;
+import com.google.common.base.Strings;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.net.MalformedURLException;
 import java.net.URLClassLoader;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Map.Entry;
 
 public abstract class BaseExecutor {
-    private static final Logger LOG = Logger.getLogger(BaseExecutor.class);
-
-    // By convention, the function in the class must be called evaluate()
-    public static final String UDF_FUNCTION_NAME = "evaluate";
-    public static final String UDAF_CREATE_FUNCTION = "create";
-    public static final String UDAF_DESTROY_FUNCTION = "destroy";
-    public static final String UDAF_ADD_FUNCTION = "add";
-    public static final String UDAF_RESET_FUNCTION = "reset";
-    public static final String UDAF_SERIALIZE_FUNCTION = "serialize";
-    public static final String UDAF_DESERIALIZE_FUNCTION = "deserialize";
-    public static final String UDAF_MERGE_FUNCTION = "merge";
-    public static final String UDAF_RESULT_FUNCTION = "getValue";
-
     // Object to deserialize ctor params from BE.
     protected static final TBinaryProtocol.Factory PROTOCOL_FACTORY = new TBinaryProtocol.Factory();
-
+    private static final Logger LOG = LoggerFactory.getLogger(BaseExecutor.class);
     protected Object udf;
     // setup by init() and cleared by close()
     protected URLClassLoader classLoader;
-
-    // Return and argument types of the function inferred from the udf method
-    // signature.
-    // The JavaUdfDataType enum maps it to corresponding primitive type.
-    protected JavaUdfDataType[] argTypes;
-    protected JavaUdfDataType retType;
-    protected Class[] argClass;
-    protected MethodAccess methodAccess;
+    protected UdfClassCache objCache;
     protected TFunction fn;
+    protected boolean isStaticLoad = false;
+    protected VectorTable outputTable = null;
+    String className;
 
     /**
      * Create a UdfExecutor, using parameters from a serialized thrift object. Used
@@ -88,65 +81,176 @@ public abstract class BaseExecutor {
         fn = request.fn;
         String jarFile = request.location;
         Type funcRetType = Type.fromThrift(request.fn.ret_type);
+        if (request.fn.is_udtf_function) {
+            funcRetType = ArrayType.create(funcRetType, true);
+        }
         init(request, jarFile, funcRetType, parameterTypes);
     }
 
     public String debugString() {
         StringBuilder res = new StringBuilder();
-        for (JavaUdfDataType type : argTypes) {
+        for (JavaUdfDataType type : objCache.argTypes) {
             res.append(type.toString());
-            if (type.getItemType() != null) {
-                res.append(" item: ").append(type.getItemType().toString()).append(" sql: ")
-                        .append(type.getItemType().toSql());
-            }
-            if (type.getKeyType() != null) {
-                res.append(" key: ").append(type.getKeyType().toString()).append(" sql: ")
-                        .append(type.getKeyType().toSql());
-            }
-            if (type.getValueType() != null) {
-                res.append(" key: ").append(type.getValueType().toString()).append(" sql: ")
-                        .append(type.getValueType().toSql());
-            }
         }
-        res.append(" return type: ").append(retType.toString());
-        if (retType.getItemType() != null) {
-            res.append(" item: ").append(retType.getItemType().toString()).append(" sql: ")
-                    .append(retType.getItemType().toSql());
-        }
-        if (retType.getKeyType() != null) {
-            res.append(" key: ").append(retType.getKeyType().toString()).append(" sql: ")
-                    .append(retType.getKeyType().toSql());
-        }
-        if (retType.getValueType() != null) {
-            res.append(" key: ").append(retType.getValueType().toString()).append(" sql: ")
-                    .append(retType.getValueType().toSql());
-        }
-        res.append(" methodAccess: ").append(methodAccess.toString());
+        res.append(" return type: ").append(objCache.retType.toString());
+        res.append(" methodAccess: ").append(objCache.methodAccess.toString());
         res.append(" fn.toString(): ").append(fn.toString());
         return res.toString();
     }
 
-    protected abstract void init(TJavaUdfExecutorCtorParams request, String jarPath,
-            Type funcRetType, Type... parameterTypes) throws UdfRuntimeException;
+    protected void init(TJavaUdfExecutorCtorParams request, String jarPath,
+            Type funcRetType, Type... parameterTypes) throws UdfRuntimeException {
+        boolean initialized = false;
+        try {
+            isStaticLoad = request.getFn().isSetIsStaticLoad() && request.getFn().is_static_load;
+            objCache = getClassCache(jarPath, request.getFn().isSetId() ? request.getFn().getId() : 0L,
+                    request.getFn().getSignature(), funcRetType, parameterTypes);
+            Constructor<?> ctor = objCache.udfClass.getConstructor();
+            try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(udfClassLoader())) {
+                udf = ctor.newInstance();
+            }
+            initialized = true;
+        } catch (MalformedURLException e) {
+            throw new UdfRuntimeException("Unable to load jar.", e);
+        } catch (SecurityException e) {
+            throw new UdfRuntimeException("Unable to load function.", e);
+        } catch (ClassNotFoundException e) {
+            throw new UdfRuntimeException("Unable to find class for Java UDF [" + className + "]: "
+                    + e.getMessage(), e);
+        } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+            // An initialization failure can be caused by a permission check, not just a missing class.
+            throw new UdfRuntimeException("Unable to load or initialize Java UDF [" + className + "]: " + e, e);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getTargetException();
+            throw new UdfRuntimeException("Unable to construct Java UDF [" + className + "]: " + cause, cause);
+        } catch (NoSuchMethodException e) {
+            throw new UdfRuntimeException(
+                    "Unable to find constructor with no arguments.", e);
+        } catch (IllegalArgumentException e) {
+            throw new UdfRuntimeException(
+                    "Unable to initialize Java UDF [" + className + "]: " + e.getMessage(), e);
+        } catch (Exception e) {
+            throw new UdfRuntimeException("Unable to call create UDF instance.", e);
+        } finally {
+            // A rejected constructor never hands an executor back to JNI for normal close().
+            if (!initialized) {
+                closeOnInitializationFailure();
+            }
+        }
+    }
+
+    protected final void closeOnInitializationFailure() {
+        // Static caches and preinstalled directories have shared ownership. Only this executor's
+        // per-JAR loader may be closed when construction/prepare fails.
+        if (!isStaticLoad && classLoader != null) {
+            try {
+                classLoader.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close Java UDF loader after initialization failure", e);
+            }
+            classLoader = null;
+        }
+    }
+
+
+    public UdfClassCache getClassCache(String jarPath, long functionId, String functionSignature,
+            Type funcRetType, Type... parameterTypes)
+            throws MalformedURLException, FileNotFoundException, ClassNotFoundException, InternalException,
+            UdfRuntimeException {
+        // Keyed by the function's id rather than by its signature - see
+        // UdfClassCacheRegistry#cacheKey for what the signature cannot tell apart.
+        String functionKey = UdfClassCacheRegistry.cacheKey(functionId, functionSignature);
+        UdfClassCache cache = null;
+        if (isStaticLoad) {
+            cache = UdfClassCacheRegistry.get(functionKey);
+            if (cache != null) {
+                // Reuse the cached classLoader to ensure dependent classes can be loaded.
+                // NOTE: cache.classLoader may be null when the function was loaded from the
+                // pre-installed directories rather than from a jar of its own; see
+                // UdfClassCache#classLoader. A null value here is a valid cached state and
+                // must NOT trigger a rebuild — only an actual cache miss does.
+                classLoader = cache.classLoader;
+            }
+        }
+        if (cache == null) {
+            ClassLoader loader;
+            if (Strings.isNullOrEmpty(jarPath)) {
+                // No jar of its own: the class is expected in plugins/java_extensions or in the
+                // deprecated custom_lib. That loader is shared by every such function, so it is
+                // deliberately not stored in the cache below - nothing may close it.
+                loader = UserFunctionLoaders.preinstalled();
+            } else {
+                classLoader = UserFunctionLoaders.forJar(jarPath);
+                loader = classLoader;
+            }
+            cache = new UdfClassCache();
+            cache.allMethods = new HashMap<>();
+            cache.classLoader = classLoader;
+            boolean initialized = false;
+            try {
+                try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(loader)) {
+                    cache.udfClass = Class.forName(className, true, loader);
+                }
+                cache.methodAccess = MethodAccess.get(cache.udfClass);
+                checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
+                if (isStaticLoad) {
+                    UdfClassCache effective = UdfClassCacheRegistry.publish(functionKey, functionSignature, cache);
+                    if (effective != cache) {
+                        // publish() closed the losing local cache; use the shared winner's loader.
+                        cache = effective;
+                        classLoader = cache.classLoader;
+                    }
+                }
+                initialized = true;
+            } finally {
+                // Own the unpublished cache on every abnormal exit, including AssertionError
+                // from a static initializer. Published static caches have shared ownership.
+                if (!initialized) {
+                    cache.close();
+                    classLoader = null;
+                }
+            }
+        }
+        return cache;
+    }
+
+    /**
+     * The classloader the user function was loaded from, to be installed as the thread context
+     * classloader around anything that runs user code.
+     *
+     * <p>BE's threads carry whatever context classloader they were created with, which is BE's
+     * system classpath - a place a user function has nothing to find. Anything the function does
+     * reflectively, or any library it calls that resolves through the context classloader, has to
+     * see the jar the function came from instead. The SPI base classes install the plugin's
+     * classloader at every scanner and writer entry point for the same reason; executors have no
+     * base class in the SPI, so each entry point below does it itself.
+     */
+    protected ClassLoader udfClassLoader() {
+        return objCache.udfClass.getClassLoader();
+    }
+
+    protected abstract void checkAndCacheUdfClass(UdfClassCache cache, Type funcRetType, Type... parameterTypes)
+            throws InternalException, UdfRuntimeException;
 
     /**
      * Close the class loader we may have created.
      */
     public void close() {
-        if (classLoader != null) {
-            try {
-                classLoader.close();
-            } catch (IOException e) {
-                // Log and ignore.
-                LOG.debug("Error closing the URLClassloader.", e);
-            }
+        // Close the output table if it exists.
+        if (outputTable != null) {
+            outputTable.close();
         }
-        // We are now un-usable (because the class loader has been
-        // closed), so null out method_ and classLoader_.
-        classLoader = null;
+        if (!isStaticLoad) {
+            // close classLoader via UdfClassCache.close() if not in static load mode.
+            // In static load mode, the classLoader is cached and should not be closed here.
+            objCache.close();
+            objCache.methodAccess = null;
+            classLoader = null;
+        }
     }
 
-    protected ColumnValueConverter getInputConverter(TPrimitiveType primitiveType, Class clz) {
+    protected ColumnValueConverter getInputConverter(TPrimitiveType primitiveType, Class clz)
+            throws UdfRuntimeException {
         switch (primitiveType) {
             case DATE:
             case DATEV2: {
@@ -175,12 +279,13 @@ public abstract class BaseExecutor {
                         return result;
                     };
                 } else if (!LocalDate.class.equals(clz)) {
-                    throw new RuntimeException("Unsupported date type: " + clz.getCanonicalName());
+                    throw new UdfRuntimeException("Unsupported date type: " + clz.getCanonicalName());
                 }
                 break;
             }
             case DATETIME:
-            case DATETIMEV2: {
+            case DATETIMEV2:
+            case TIMESTAMP_NS: {
                 if (org.joda.time.DateTime.class.equals(clz)) {
                     return (Object[] columnData) -> {
                         Object[] result = new org.joda.time.DateTime[columnData.length];
@@ -208,7 +313,45 @@ public abstract class BaseExecutor {
                         return result;
                     };
                 } else if (!LocalDateTime.class.equals(clz)) {
-                    throw new RuntimeException("Unsupported date type: " + clz.getCanonicalName());
+                    throw new UdfRuntimeException("Unsupported date type: " + clz.getCanonicalName());
+                }
+                break;
+            }
+            case STRUCT: {
+                return (Object[] columnData) -> {
+                    Object[] result = new ArrayList[columnData.length];
+                    for (int i = 0; i < columnData.length; ++i) {
+                        if (columnData[i] != null) {
+                            HashMap<String, Object> value = (HashMap<String, Object>) columnData[i];
+                            ArrayList<Object> elements = new ArrayList<>();
+                            for (Entry<String, Object> entry : value.entrySet()) {
+                                elements.add(entry.getValue());
+                            }
+                            result[i] = elements;
+                        }
+                    }
+                    return result;
+                };
+            }
+            case VARBINARY: {
+                // Support Byte[] parameter for VARBINARY by boxing from byte[]
+                if (Byte[].class.equals(clz)) {
+                    return (Object[] columnData) -> {
+                        Byte[][] result = new Byte[columnData.length][];
+                        for (int i = 0; i < columnData.length; ++i) {
+                            if (columnData[i] != null) {
+                                byte[] v = (byte[]) columnData[i];
+                                Byte[] boxed = new Byte[v.length];
+                                for (int k = 0; k < v.length; ++k) {
+                                    boxed[k] = v[k];
+                                }
+                                result[i] = boxed;
+                            }
+                        }
+                        return result;
+                    };
+                } else if (!byte[].class.equals(clz)) {
+                    throw new UdfRuntimeException("Unsupported varbinary type: " + clz.getCanonicalName());
                 }
                 break;
             }
@@ -218,8 +361,9 @@ public abstract class BaseExecutor {
         return null;
     }
 
-    protected ColumnValueConverter getOutputConverter(TPrimitiveType primitiveType, Class clz) {
-        switch (primitiveType) {
+    protected ColumnValueConverter getOutputConverter(JavaUdfDataType returnType, Class clz)
+            throws UdfRuntimeException {
+        switch (returnType.getPrimitiveType()) {
             case DATE:
             case DATEV2: {
                 if (java.util.Date.class.equals(clz)) {
@@ -245,12 +389,13 @@ public abstract class BaseExecutor {
                         return result;
                     };
                 } else if (!LocalDate.class.equals(clz)) {
-                    throw new RuntimeException("Unsupported date type: " + clz.getCanonicalName());
+                    throw new UdfRuntimeException("Unsupported date type: " + clz.getCanonicalName());
                 }
                 break;
             }
             case DATETIME:
-            case DATETIMEV2: {
+            case DATETIMEV2:
+            case TIMESTAMP_NS: {
                 if (org.joda.time.DateTime.class.equals(clz)) {
                     return (Object[] columnData) -> {
                         Object[] result = new LocalDateTime[columnData.length];
@@ -282,9 +427,68 @@ public abstract class BaseExecutor {
                 }
                 break;
             }
+            case STRUCT: {
+                return (Object[] columnData) -> {
+                    Object[] result = (HashMap<String, Object>[]) new HashMap<?, ?>[columnData.length];
+                    ArrayList<String> names = ((JavaUdfStructType) returnType).getFieldNames();
+                    for (int i = 0; i < columnData.length; ++i) {
+                        HashMap<String, Object> elements = new HashMap<String, Object>();
+                        if (columnData[i] != null) {
+                            ArrayList<Object> v = (ArrayList<Object>) columnData[i];
+                            for (int k = 0; k < v.size(); ++k) {
+                                elements.put(names.get(k), v.get(k));
+                            }
+                            result[i] = elements;
+                        }
+                    }
+                    return result;
+                };
+            }
+            case VARBINARY: {
+                // Support Byte[] return for VARBINARY by unboxing to byte[] for storage
+                if (Byte[].class.equals(clz)) {
+                    return (Object[] columnData) -> {
+                        byte[][] result = new byte[columnData.length][];
+                        for (int i = 0; i < columnData.length; ++i) {
+                            if (columnData[i] != null) {
+                                Byte[] v = (Byte[]) columnData[i];
+                                byte[] unboxed = new byte[v.length];
+                                for (int k = 0; k < v.length; ++k) {
+                                    unboxed[k] = v[k];
+                                }
+                                result[i] = unboxed;
+                            }
+                        }
+                        return result;
+                    };
+                } else if (!byte[].class.equals(clz)) {
+                    throw new UdfRuntimeException("Unsupported varbinary type: " + clz.getCanonicalName());
+                }
+                break;
+            }
             default:
                 break;
         }
         return null;
+    }
+
+    // Add unified converter methods
+    protected Map<Integer, ColumnValueConverter> getInputConverters(int numColumns, boolean isUdaf)
+            throws UdfRuntimeException {
+        Map<Integer, ColumnValueConverter> converters = new HashMap<>();
+        for (int j = 0; j < numColumns; ++j) {
+            // For UDAF, we need to offset by 1 since first arg is state
+            int argIndex = isUdaf ? j + 1 : j;
+            ColumnValueConverter converter = getInputConverter(objCache.argTypes[j].getPrimitiveType(),
+                    objCache.argClass[argIndex]);
+            if (converter != null) {
+                converters.put(j, converter);
+            }
+        }
+        return converters;
+    }
+
+    protected ColumnValueConverter getOutputConverter() throws UdfRuntimeException {
+        return getOutputConverter(objCache.retType, objCache.retClass);
     }
 }

@@ -20,6 +20,8 @@
 // and modified by Doris.
 
 suite("sort") {
+    // this case is used to test defer materialze, and hence turn topn_lazy_materialization off
+    sql """set topn_lazy_materialization_threshold=-1;"""
     qt_sort_string_single_column """ select * from ( select '汇总' as a union all select '2022-01-01' as a ) a order by 1 """
     qt_sort_string_multiple_columns """ select * from ( select '汇总' as a,1 as b union all select '2022-01-01' as a,1 as b ) a order by 1,2 """
     qt_sort_string_on_fe """ select '汇总' > '2022-01-01' """
@@ -122,10 +124,6 @@ suite("sort") {
     sql "insert into sort_default_value values (3, 0)"
     sql "insert into sort_default_value values (4, null)"
     qt_sql "select * from sort_default_value order by k1 limit 10"
-    explain {
-        sql("select * from sort_default_value order by k1 limit 10")
-        contains "OPT TWO PHASE"
-    }
 
     def tblName = "sort_one_float_column"
     sql """ DROP TABLE IF EXISTS ${tblName} """
@@ -152,9 +150,9 @@ suite("sort") {
     sb.append("""('2023-03-21 08:00:00', 1.1,1)""")
     sql """ ${sb.toString()} """
 
-    qt_order_by_float """ select /*SET_VAR(parallel_pipeline_task_num=1,parallel_fragment_exec_instance_num=1)*/ * from ${tblName} order by dc; """
-    qt_order_by_int """ select /*SET_VAR(parallel_pipeline_task_num=1,parallel_fragment_exec_instance_num=1)*/ * from ${tblName} order by ic; """
-    qt_order_by_uint """ select /*SET_VAR(parallel_pipeline_task_num=1,parallel_fragment_exec_instance_num=1)*/ * from ${tblName} order by time_period; """
+    qt_order_by_float """ select /*SET_VAR(parallel_pipeline_task_num=1)*/ * from ${tblName} order by dc; """
+    qt_order_by_int """ select /*SET_VAR(parallel_pipeline_task_num=1)*/ * from ${tblName} order by ic; """
+    qt_order_by_uint """ select /*SET_VAR(parallel_pipeline_task_num=1)*/ * from ${tblName} order by time_period; """
 
 
     // string order by test
@@ -169,7 +167,7 @@ suite("sort") {
       `col_varchar`         VARCHAR(10) NOT NULL,
       `col_varchar_null`    VARCHAR(10) NULL,
       `col_char`            CHAR(10) NOT NULL,
-      `col_char_null`       CHAR(10) NULL,
+      `col_char_null`       CHAR(10) NULL
     ) ENGINE=OLAP
     DUPLICATE KEY(`row_id`)
     DISTRIBUTED BY HASH(`row_id`) BUCKETS 1

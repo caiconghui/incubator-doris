@@ -17,61 +17,94 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.plugin.PluginDrivenSysExternalTable;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.rules.Rule;
-import org.apache.doris.nereids.rules.RuleType;
-import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.qe.ConnectContext;
+
+import org.apache.commons.collections4.CollectionUtils;
+
+import java.util.Collections;
+import java.util.Set;
 
 /**
  * Check whether a user is permitted to scan specific tables.
  */
-public class UserAuthentication extends OneAnalysisRuleFactory {
-
-    @Override
-    public Rule build() {
-        return logicalRelation()
-                .when(CatalogRelation.class::isInstance)
-                .thenApply(ctx -> checkPermission((CatalogRelation) ctx.root, ctx.connectContext))
-                .toRule(RuleType.RELATION_AUTHENTICATION);
-    }
-
-    private Plan checkPermission(CatalogRelation relation, ConnectContext connectContext) {
-        // do not check priv when replaying dump file
-        if (connectContext.getSessionVariable().isPlayNereidsDump()) {
-            return null;
-        }
-        TableIf table = relation.getTable();
+public class UserAuthentication {
+    /** checkPermission. */
+    public static void checkPermission(TableIf table, ConnectContext connectContext, Set<String> columns)
+            throws UserException {
         if (table == null) {
-            return null;
+            return;
         }
-        String tableName = table.getName();
-        DatabaseIf db = table.getDatabase();
-        // when table inatanceof FunctionGenTable,db will be null
+        TableIf authTable = table;
+        Set<String> authColumns = columns;
+        if (table instanceof PluginDrivenSysExternalTable) {
+            // After the SPI cutover a paimon sys-table ($snapshots/$files/...) is a
+            // PluginDrivenSysExternalTable; authorize against its source table (mirrors the
+            // legacy PaimonSysExternalTable branch above), so a user holding SELECT on db.tbl
+            // can query db.tbl$snapshots.
+            authTable = ((PluginDrivenSysExternalTable) table).getSourceTable();
+            authColumns = Collections.emptySet();
+        }
+        String tableName = authTable.getName();
+        DatabaseIf db = authTable.getDatabase();
+        // when table instanceof FunctionGenTable, db will be null
         if (db == null) {
-            return null;
+            return;
         }
         String dbName = db.getFullName();
+
+        if (dbName.equalsIgnoreCase(InfoSchemaDb.DATABASE_NAME)
+                && checkSpecialInfoSchemaPrivileges(tableName, connectContext)) {
+            return;
+        }
+
         CatalogIf catalog = db.getCatalog();
         if (catalog == null) {
-            return null;
+            return;
         }
         String ctlName = catalog.getName();
-        // TODO: 2023/7/19 checkColumnsPriv
-        if (!connectContext.getEnv().getAccessManager().checkTblPriv(connectContext, ctlName, dbName,
-                tableName, PrivPredicate.SELECT)) {
-            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("SELECT",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
-                    ctlName + ": " + dbName + ": " + tableName);
-            throw new AnalysisException(message);
+        AccessControllerManager accessManager = connectContext.getEnv().getAccessManager();
+        if (CollectionUtils.isEmpty(authColumns)) {
+            if (!accessManager.checkTblPriv(connectContext, ctlName, dbName, tableName, PrivPredicate.SELECT)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                        PrivPredicate.SELECT.getPrivs().toString(), tableName);
+            }
+        } else {
+            accessManager.checkColumnsPriv(connectContext, ctlName, dbName, tableName, authColumns,
+                    PrivPredicate.SELECT);
         }
-        return null;
     }
 
+    /** Returns false if the table should use the regular SELECT checks. */
+    private static boolean checkSpecialInfoSchemaPrivileges(String tableName, ConnectContext connectContext)
+            throws UserException {
+        boolean isSnapshotTable = tableName.equalsIgnoreCase("cluster_snapshots")
+                || tableName.equalsIgnoreCase("cluster_snapshot_properties");
+        if (!isSnapshotTable && !tableName.equalsIgnoreCase("active_queries")) {
+            return false;
+        }
+
+        if (isSnapshotTable && !"admin".equalsIgnoreCase(Config.cluster_snapshot_min_privilege)) {
+            UserIdentity currentUser = connectContext.getCurrentUserIdentity();
+            if (currentUser == null || !currentUser.isRootUser()) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "root privilege");
+            }
+        } else if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(connectContext, PrivPredicate.ADMIN)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
+                    PrivPredicate.ADMIN.getPrivs().toString());
+        }
+        return true;
+    }
 }

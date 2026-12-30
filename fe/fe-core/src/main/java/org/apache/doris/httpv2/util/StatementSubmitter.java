@@ -17,31 +17,20 @@
 
 package org.apache.doris.httpv2.util;
 
-
-import org.apache.doris.analysis.DdlStmt;
-import org.apache.doris.analysis.ExportStmt;
-import org.apache.doris.analysis.QueryStmt;
-import org.apache.doris.analysis.ShowStmt;
-import org.apache.doris.analysis.SqlParser;
-import org.apache.doris.analysis.SqlScanner;
-import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ThreadPoolManager;
-import org.apache.doris.common.util.SqlParserUtils;
 import org.apache.doris.httpv2.util.streamresponse.JsonStreamResponse;
 import org.apache.doris.httpv2.util.streamresponse.StreamResponseInf;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.StringReader;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -51,18 +40,24 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
-import javax.servlet.http.HttpServletResponse;
 
 /**
  * This is a simple stmt submitter for submitting a statement to the local FE.
  * It uses a fixed-size thread pool to receive query requests,
  * so it is only suitable for a small number of low-frequency request scenarios.
- * Now it support submitting the following type of stmt:
- *      QueryStmt
- *      ShowStmt
- *      InsertStmt
- *      DdlStmt
- *      ExportStmt
+ * <p>
+ * This submitter can execute any SQL statement without pre-analysis or type checking.
+ * It dynamically determines how to handle the results based on whether the statement
+ * returns a ResultSet or not:
+ *   - Statements with ResultSet (SELECT, SHOW, etc.): processed as query results
+ *   - Statements without ResultSet (DDL, DML, etc.): processed as execution status
+ * <p>
+ * Supported statement types include but are not limited to:
+ *   - Query statements (SELECT, SHOW, DESCRIBE, etc.)
+ *   - Data manipulation (INSERT, UPDATE, DELETE, etc.)
+ *   - Data definition (CREATE, DROP, ALTER, etc.)
+ *   - Session management (SET, USE, etc.)
+ *   - Export statements
  */
 public class StatementSubmitter {
     private static final Logger LOG = LogManager.getLogger(StatementSubmitter.class);
@@ -73,7 +68,8 @@ public class StatementSubmitter {
     private static final String JDBC_DRIVER = "org.mariadb.jdbc.Driver";
     private static final String DB_URL_PATTERN = "jdbc:mariadb://127.0.0.1:%d/%s";
 
-    private final ThreadPoolExecutor executor = ThreadPoolManager.newDaemonCacheThreadPool(2, "SQL submitter", true);
+    private final ThreadPoolExecutor executor = ThreadPoolManager.newDaemonCacheThreadPoolThrowException(
+                        Config.http_sql_submitter_max_worker_threads, "SQL submitter", true);
 
     public Future<ExecutionResultSet> submit(StmtContext queryCtx) {
         Worker worker = new Worker(ConnectContext.get(), queryCtx);
@@ -91,8 +87,6 @@ public class StatementSubmitter {
 
         @Override
         public ExecutionResultSet call() throws Exception {
-            StatementBase stmtBase = analyzeStmt(queryCtx.stmt);
-
             Connection conn = null;
             Statement stmt = null;
             String dbUrl = String.format(DB_URL_PATTERN, Config.query_port, ctx.getDatabase());
@@ -100,12 +94,20 @@ public class StatementSubmitter {
                 Class.forName(JDBC_DRIVER);
                 conn = DriverManager.getConnection(dbUrl, queryCtx.user, queryCtx.passwd);
                 long startTime = System.currentTimeMillis();
-                if (stmtBase instanceof QueryStmt || stmtBase instanceof ShowStmt) {
-                    stmt = conn.prepareStatement(
-                            queryCtx.stmt, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-                    // set fetch size to 1 to enable streaming result set to avoid OOM.
-                    stmt.setFetchSize(1000);
-                    ResultSet rs = ((PreparedStatement) stmt).executeQuery();
+
+                if (!queryCtx.clusterName.isEmpty()) {
+                    Statement useStmt = conn.createStatement();
+                    useStmt.execute("use @" + queryCtx.clusterName);
+                    useStmt.close();
+                }
+
+                stmt = conn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                stmt.setFetchSize(1000);
+
+                boolean hasResultSet = stmt.execute(queryCtx.stmt);
+
+                if (hasResultSet) {
+                    ResultSet rs = stmt.getResultSet();
                     if (queryCtx.isStream) {
                         StreamResponseInf streamResponse = new JsonStreamResponse(queryCtx.response);
                         streamResponse.handleQueryAndShow(rs, startTime);
@@ -115,17 +117,13 @@ public class StatementSubmitter {
                     ExecutionResultSet resultSet = generateResultSet(rs, startTime);
                     rs.close();
                     return resultSet;
-                } else if (stmtBase instanceof DdlStmt || stmtBase instanceof ExportStmt) {
-                    stmt = conn.createStatement();
-                    stmt.execute(queryCtx.stmt);
+                } else {
                     if (queryCtx.isStream) {
                         StreamResponseInf streamResponse = new JsonStreamResponse(queryCtx.response);
                         streamResponse.handleDdlAndExport(startTime);
                         return new ExecutionResultSet(null);
                     }
                     return generateExecStatus(startTime);
-                } else {
-                    throw new Exception("Unsupported statement type");
                 }
             } finally {
                 try {
@@ -148,20 +146,21 @@ public class StatementSubmitter {
         /**
          * Result json sample:
          * {
-         *  "type": "result_set",
-         *  "data": [
-         *      [1],
-         *      [2]
-         *  ],
-         *  "meta": [{
-         *      "name": "k1",
-         *      "type": "INT"
-         *        }],
-         *  "status": {},
-         *  "time" : 10
+         * "type": "result_set",
+         * "data": [
+         * [1],
+         * [2]
+         * ],
+         * "meta": [{
+         * "name": "k1",
+         * "type": "INT"
+         * }],
+         * "status": {},
+         * "time" : 10
          * }
          */
-        private ExecutionResultSet generateResultSet(ResultSet rs, long startTime) throws SQLException {
+        private ExecutionResultSet generateResultSet(ResultSet rs, long startTime)
+                throws SQLException {
             Map<String, Object> result = Maps.newHashMap();
             result.put("type", TYPE_RESULT_SET);
             if (rs == null) {
@@ -178,6 +177,7 @@ public class StatementSubmitter {
                 field.put("type", metaData.getColumnTypeName(i));
                 metaFields.add(field);
             }
+            result.put("meta", metaFields);
             // 2. data
             List<List<Object>> rows = Lists.newArrayList();
             long rowCount = 0;
@@ -187,7 +187,8 @@ public class StatementSubmitter {
                 for (int i = 1; i <= colNum; ++i) {
                     String type = rs.getMetaData().getColumnTypeName(i);
                     if ("DATE".equalsIgnoreCase(type) || "DATETIME".equalsIgnoreCase(type)
-                            || "DATEV2".equalsIgnoreCase(type) || "DATETIMEV2".equalsIgnoreCase(type)) {
+                            || "DATEV2".equalsIgnoreCase(type) || "DATETIMEV2".equalsIgnoreCase(type)
+                            || "TIMESTAMP_NS".equalsIgnoreCase(type)) {
                         row.add(rs.getString(i));
                     } else {
                         row.add(rs.getObject(i));
@@ -196,7 +197,6 @@ public class StatementSubmitter {
                 rows.add(row);
                 rowCount++;
             }
-            result.put("meta", metaFields);
             result.put("data", rows);
             result.put("time", (System.currentTimeMillis() - startTime));
             return new ExecutionResultSet(result);
@@ -217,22 +217,6 @@ public class StatementSubmitter {
             result.put("time", (System.currentTimeMillis() - startTime));
             return new ExecutionResultSet(result);
         }
-
-        private StatementBase analyzeStmt(String stmtStr) throws Exception {
-            SqlParser parser = new SqlParser(new SqlScanner(new StringReader(stmtStr)));
-            try {
-                return SqlParserUtils.getFirstStmt(parser);
-            } catch (AnalysisException e) {
-                String errorMessage = parser.getErrorMsg(stmtStr);
-                if (errorMessage == null) {
-                    throw e;
-                } else {
-                    throw new AnalysisException(errorMessage, e);
-                }
-            } catch (Exception e) {
-                throw new Exception("error happens when parsing stmt: " + e.getMessage());
-            }
-        }
     }
 
     public static class StmtContext {
@@ -243,15 +227,17 @@ public class StatementSubmitter {
         // used for stream Work
         public boolean isStream;
         public HttpServletResponse response;
+        public String clusterName;
 
         public StmtContext(String stmt, String user, String passwd, long limit,
-                            boolean isStream, HttpServletResponse response) {
+                            boolean isStream, HttpServletResponse response, String clusterName) {
             this.stmt = stmt;
             this.user = user;
             this.passwd = passwd;
             this.limit = limit;
             this.isStream = isStream;
             this.response = response;
+            this.clusterName = clusterName;
         }
     }
 }

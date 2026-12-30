@@ -19,9 +19,9 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DistributionInfo;
-import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 
 import org.apache.commons.lang3.NotImplementedException;
 
@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.Set;
 
 public class DistributionDesc {
-    protected DistributionInfoType type;
     protected int numBucket;
     protected boolean autoBucket;
 
@@ -46,10 +45,6 @@ public class DistributionDesc {
         return numBucket;
     }
 
-    public int setBuckets(int numBucket) {
-        return this.numBucket = numBucket;
-    }
-
     public boolean isAutoBucket() {
         return autoBucket;
     }
@@ -64,5 +59,13 @@ public class DistributionDesc {
 
     public DistributionInfo toDistributionInfo(List<Column> columns) throws DdlException {
         throw new NotImplementedException("toDistributionInfo not implemented");
+    }
+
+    public List<String> getDistributionColumnNames() {
+        throw new NotImplementedException("getDistributionColumnNames not implemented");
+    }
+
+    public DistributionDescriptor toDistributionDescriptor() {
+        throw new NotImplementedException("toDistributionDescriptor not implemented");
     }
 }

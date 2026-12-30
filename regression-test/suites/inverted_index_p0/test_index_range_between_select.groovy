@@ -65,7 +65,7 @@ suite("test_index_range_between_select", "inverted_index_select"){
                 INDEX ${varchar_colume1}_idx(${varchar_colume1}) USING INVERTED COMMENT '${varchar_colume1} index',
                 INDEX ${int_colume1}_idx(${int_colume1}) USING INVERTED COMMENT '${int_colume1} index',
                 INDEX ${varchar_colume2}_idx(${varchar_colume2}) USING INVERTED PROPERTIES("parser"="none") COMMENT '${varchar_colume2} index',
-                INDEX ${string_colume1}_idx(${string_colume1}) USING INVERTED PROPERTIES("parser"="english") COMMENT '${string_colume1} index',
+                INDEX ${string_colume1}_idx(${string_colume1}) using inverted properties("support_phrase" = "true", "parser" = "english", "lower_case" = "true") COMMENT '${string_colume1} index',
                 INDEX ${char_colume1}_idx(${char_colume1}) USING INVERTED PROPERTIES("parser"="standard") COMMENT '${char_colume1} index',
                 INDEX ${text_colume1}_idx(${text_colume1}) USING INVERTED PROPERTIES("parser"="standard") COMMENT '${text_colume1} index',
                 INDEX ${varchar_colume3}_idx(${varchar_colume3}) USING INVERTED PROPERTIES("parser"="standard") COMMENT ' ${varchar_colume3} index'
@@ -111,12 +111,13 @@ suite("test_index_range_between_select", "inverted_index_select"){
                     add index ${varchar_colume2}_idx(`${varchar_colume2}`) USING INVERTED PROPERTIES("parser"="none") COMMENT '${varchar_colume2} index',
                     add index ${varchar_colume3}_idx(`${varchar_colume3}`) USING INVERTED PROPERTIES("parser"="standard") COMMENT ' ${varchar_colume3} index',
                     add index ${int_colume1}_idx(`${int_colume1}`) USING INVERTED COMMENT '${int_colume1} index',
-                    add index ${string_colume1}_idx(`${string_colume1}`) USING INVERTED PROPERTIES("parser"="english") COMMENT '${string_colume1} index',
+                    add index ${string_colume1}_idx(`${string_colume1}`) using inverted properties("support_phrase" = "true", "parser" = "english", "lower_case" = "true") COMMENT '${string_colume1} index',
                     add index ${char_colume1}_idx(`${char_colume1}`) USING INVERTED PROPERTIES("parser"="standard") COMMENT '${char_colume1} index',
                     add index ${text_colume1}_idx(`${text_colume1}`) USING INVERTED PROPERTIES("parser"="standard") COMMENT '${text_colume1} index';
             """
             wait_for_latest_op_on_table_finish(indexTbName1, timeout)
         }
+        sql """ set enable_segment_limit_pushdown = true; """
 
         // case1: test simple between case
         // case1.0: test data index colume select in specific between condition
@@ -266,17 +267,17 @@ suite("test_index_range_between_select", "inverted_index_select"){
         qt_sql """
             select * from ${indexTbName1}
             where
-                ${varchar_colume1} between 'li sisi' and 'zhang san yi' and 
-                ${varchar_colume2} between 'grade 5' and 'grade 6' or 
+                ${varchar_colume1} between 'li sisi' and 'zhang san yi' and
+                ${varchar_colume2} between 'grade 5' and 'grade 6' or
                 ${varchar_colume3} between "li liuliu" and  "zhang yi"
             order by name;
             """
         qt_sql """
             select * from ${indexTbName1}
             where
-                ${varchar_colume1} between 'li sisi' and 'zhang san yi' and 
+                ${varchar_colume1} between 'li sisi' and 'zhang san yi' and
                 ${string_colume1} between "A quiet little boy" and "good at handiwork and beaty" and
-                ${char_colume1} between "tall:150cm, weight: 40kg, hobbies: sing, dancing, running" and "tall:100cm, weight: 30kg, hobbies:" or 
+                ${char_colume1} between "tall:150cm, weight: 40kg, hobbies: sing, dancing, running" and "tall:100cm, weight: 30kg, hobbies:" or
                 ${text_colume1} between "i just want go outside" and "learn makes me happy"
             order by name;
             """
@@ -284,9 +285,9 @@ suite("test_index_range_between_select", "inverted_index_select"){
         qt_sql """
             select * from ${indexTbName1}
             where
-                ${date_colume1} between "2016-10-01" and "2018-10-01" and 
-                ${int_colume1} between 11 and 9 or 
-                ${varchar_colume3} between "li liuliu" and  "zhang yi" or 
+                ${date_colume1} between "2016-10-01" and "2018-10-01" and
+                ${int_colume1} between 11 and 9 or
+                ${varchar_colume3} between "li liuliu" and  "zhang yi" or
                 ${string_colume1} between "A quiet little boy" and "good at handiwork and beaty"
             order by name;
             """

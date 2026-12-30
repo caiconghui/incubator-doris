@@ -23,10 +23,14 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
 import org.apache.doris.nereids.trees.expressions.functions.window.SupportWindowAnalytic;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.coercion.AnyDataType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -35,7 +39,8 @@ import java.util.List;
 
 /** max agg function. */
 public class Max extends NullableAggregateFunction
-        implements UnaryExpression, CustomSignature, SupportWindowAnalytic, CouldRollUp {
+        implements UnaryExpression, CustomSignature, SupportWindowAnalytic, RollUpTrait,
+        NullIgnoringAggregateFunction {
     public Max(Expression child) {
         this(false, false, child);
     }
@@ -48,16 +53,35 @@ public class Max extends NullableAggregateFunction
         super("max", false, alwaysNullable, arg);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private Max(NullableAggregateFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     @Override
     public void checkLegalityBeforeTypeCoercion() {
-        if (getArgumentType(0).isOnlyMetricType()) {
+        if (getArgumentType(0).toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("max does not support spatial arguments");
+        }
+        if (getArgumentType(0).isOnlyMetricType() && !getArgumentType(0).isArrayType()) {
             throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
         }
     }
 
     @Override
+    public void checkLegalityAfterRewrite() {
+        checkLegalityBeforeTypeCoercion();
+    }
+
+    @Override
     public FunctionSignature customSignature() {
         DataType dataType = getArgument(0).getDataType();
+        if (!AnyDataType.ORDERING_WITHOUT_INDEX.acceptsType(dataType)) {
+            SearchSignature.throwCanNotFoundFunctionException(getName(), getArguments());
+        }
+        if (dataType instanceof DecimalV2Type) {
+            dataType = DecimalV3Type.forType(dataType);
+        }
         return FunctionSignature.ret(dataType).args(dataType);
     }
 
@@ -69,12 +93,12 @@ public class Max extends NullableAggregateFunction
     @Override
     public Max withDistinctAndChildren(boolean distinct, List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new Max(distinct, alwaysNullable, children.get(0));
+        return new Max(getFunctionParams(distinct, children));
     }
 
     @Override
     public NullableAggregateFunction withAlwaysNullable(boolean alwaysNullable) {
-        return new Max(distinct, alwaysNullable, children.get(0));
+        return new Max(getAlwaysNullableFunctionParams(alwaysNullable));
     }
 
     @Override
@@ -84,6 +108,11 @@ public class Max extends NullableAggregateFunction
 
     @Override
     public Function constructRollUp(Expression param, Expression... varParams) {
-        return new Max(this.distinct, this.alwaysNullable, param);
+        return new Max(getFunctionParams(ImmutableList.of(param)));
+    }
+
+    @Override
+    public boolean canRollUp() {
+        return true;
     }
 }

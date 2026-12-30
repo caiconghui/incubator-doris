@@ -33,7 +33,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <cstdint>
 #include <sstream>
+
+#include "common/cast_set.h"
+#include "util/hash_util.hpp"
 
 #ifdef __APPLE__
 #ifndef HOST_NAME_MAX
@@ -42,7 +47,6 @@
 #endif
 
 namespace doris {
-
 InetAddress::InetAddress(std::string ip, sa_family_t family, bool is_loopback)
         : _ip_addr(ip), _family(family), _is_loopback(is_loopback) {}
 
@@ -77,23 +81,71 @@ bool is_valid_ip(const std::string& ip) {
     return (inet_pton(AF_INET6, ip.data(), buf) > 0) || (inet_pton(AF_INET, ip.data(), buf) > 0);
 }
 
-Status hostname_to_ip(const std::string& host, std::string& ip) {
-    Status status = hostname_to_ipv4(host, ip);
+bool parse_endpoint(const std::string& endpoint, std::string* host, uint16_t* port) {
+    auto p = endpoint.find_last_of(':');
+    if (p == std::string::npos || p + 1 == endpoint.size()) {
+        return false;
+    }
+
+    const char* port_base = endpoint.c_str() + p + 1;
+    char* end = nullptr;
+    long value = strtol(port_base, &end, 10);
+    if (port_base == end) {
+        return false;
+    } else if (*end) {
+        while (std::isspace(*end)) {
+            end++;
+        }
+        if (*end) {
+            return false;
+        }
+    } else if (value < 0 || 65535 < value) {
+        return false;
+    }
+
+    std::string::size_type i = 0;
+    const char* host_base = endpoint.c_str();
+    while (std::isspace(host_base[i])) {
+        i++;
+    }
+    if (i < p && host_base[i] == '[' && host_base[p - 1] == ']') {
+        i += 1;
+        p -= 1;
+    }
+    if (i >= p) {
+        return false;
+    }
+    *host = endpoint.substr(i, p - i);
+    *port = cast_set<uint16_t>(value);
+    return true;
+}
+
+Status hostname_to_ip(const std::string& host, std::string& ip, int* gai_err) {
+    auto start = std::chrono::high_resolution_clock::now();
+    Status status = hostname_to_ipv4(host, ip, gai_err);
     if (status.ok()) {
         return status;
     }
-    return hostname_to_ipv6(host, ip);
+    status = hostname_to_ipv6(host, ip, gai_err);
+
+    auto current = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(current - start);
+    if (duration.count() >= 500) {
+        LOG(WARNING) << "hostname_to_ip cost to mush time, cost_time:" << duration.count()
+                     << "ms hostname:" << host << " ip:" << ip;
+    }
+    return status;
 }
 
-Status hostname_to_ip(const std::string& host, std::string& ip, bool ipv6) {
+Status hostname_to_ip(const std::string& host, std::string& ip, bool ipv6, int* gai_err) {
     if (ipv6) {
-        return hostname_to_ipv6(host, ip);
+        return hostname_to_ipv6(host, ip, gai_err);
     } else {
-        return hostname_to_ipv4(host, ip);
+        return hostname_to_ipv4(host, ip, gai_err);
     }
 }
 
-Status hostname_to_ipv4(const std::string& host, std::string& ip) {
+Status hostname_to_ipv4(const std::string& host, std::string& ip, int* gai_err) {
     addrinfo hints, *res;
     in_addr addr;
 
@@ -101,10 +153,17 @@ Status hostname_to_ipv4(const std::string& host, std::string& ip) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = AF_INET;
     int err = getaddrinfo(host.c_str(), NULL, &hints, &res);
+    if (gai_err != nullptr) {
+        *gai_err = err;
+    }
     if (err != 0) {
         LOG(WARNING) << "failed to get ip from host: " << host << "err:" << gai_strerror(err);
-        return Status::InternalError("failed to get ip from host: {}, err: {}", host,
-                                     gai_strerror(err));
+        // No stack trace: the WARNING above already carries the host and the resolver error,
+        // and this failure is expected often enough (a decommissioned backend, a hostname
+        // whose DNS record has not propagated yet) that attaching a stack to every
+        // occurrence floods be.WARNING without adding information.
+        return Status::InternalError<false>("failed to get ip from host: {}, err: {}", host,
+                                            gai_strerror(err));
     }
 
     addr.s_addr = ((sockaddr_in*)(res->ai_addr))->sin_addr.s_addr;
@@ -114,7 +173,7 @@ Status hostname_to_ipv4(const std::string& host, std::string& ip) {
     return Status::OK();
 }
 
-Status hostname_to_ipv6(const std::string& host, std::string& ip) {
+Status hostname_to_ipv6(const std::string& host, std::string& ip, int* gai_err) {
     char ipstr2[128];
     struct sockaddr_in6* sockaddr_ipv6;
 
@@ -124,10 +183,14 @@ Status hostname_to_ipv6(const std::string& host, std::string& ip) {
     hint.ai_socktype = SOCK_STREAM;
 
     int err = getaddrinfo(host.c_str(), NULL, &hint, &answer);
+    if (gai_err != nullptr) {
+        *gai_err = err;
+    }
     if (err != 0) {
         LOG(WARNING) << "failed to get ip from host: " << host << "err:" << gai_strerror(err);
-        return Status::InternalError("failed to get ip from host: {}, err: {}", host,
-                                     gai_strerror(err));
+        // See hostname_to_ipv4() for why this error carries no stack trace.
+        return Status::InternalError<false>("failed to get ip from host: {}, err: {}", host,
+                                            gai_strerror(err));
     }
 
     sockaddr_ipv6 = reinterpret_cast<struct sockaddr_in6*>(answer->ai_addr);
@@ -242,5 +305,11 @@ std::string get_brpc_http_url(const std::string& host, int port) {
         return fmt::format("http://{}:{}", host, port);
     }
 }
-
 } // namespace doris
+
+size_t std::hash<doris::TNetworkAddress>::operator()(const doris::TNetworkAddress& address) const {
+    uint32_t seed = 0;
+    seed = doris::HashUtil::hash(address.hostname.data(), (uint32_t)address.hostname.size(), seed);
+    seed = doris::HashUtil::hash(&address.port, 4, seed);
+    return seed;
+}

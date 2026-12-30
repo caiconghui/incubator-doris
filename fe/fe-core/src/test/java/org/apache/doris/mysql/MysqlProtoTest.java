@@ -20,127 +20,111 @@ package org.apache.doris.mysql;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.cluster.ClusterNamespace;
-import org.apache.doris.common.AuthenticationException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.LdapConfig;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.FeConstants;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.ldap.LdapAuthenticate;
-import org.apache.doris.ldap.LdapManager;
+import org.apache.doris.mysql.authenticate.AuthenticateRequest;
+import org.apache.doris.mysql.authenticate.AuthenticateResponse;
+import org.apache.doris.mysql.authenticate.AuthenticatorManager;
+import org.apache.doris.mysql.authenticate.ldap.LdapAuthenticator;
+import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
 
-import mockit.Delegate;
-import mockit.Expectations;
-import mockit.Mocked;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.slf4j.Logger;
-import org.xnio.StreamConnection;
 
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
-import java.util.List;
 
 public class MysqlProtoTest {
     private static final Logger LOG = org.slf4j.LoggerFactory.getLogger(MysqlProtoTest.class);
     private static final String PASSWORD_CLEAR_TEXT = "123456";
 
-    @Mocked
-    private MysqlChannel channel;
-    @Mocked
-    private MysqlPassword password;
-    @Mocked
-    private Env env;
-    @Mocked
-    private InternalCatalog catalog;
-    @Mocked
-    private Auth auth;
-    @Mocked
-    private AccessControllerManager accessManager;
-    @Mocked
-    private LdapManager ldapManager;
-    @Mocked
-    private LdapAuthenticate ldapAuthenticate;
-    @Mocked
-    private MysqlClearTextPacket clearTextPacket;
-    @Mocked
-    StreamConnection streamConnection;
+    private MysqlChannel channel = Mockito.mock(MysqlChannel.class);
+    private Env env = Mockito.mock(Env.class);
+    private InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+    private Auth auth = Mockito.mock(Auth.class);
+    private AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+    private LdapManager ldapManager = Mockito.mock(LdapManager.class);
+    private MysqlClearTextPacket clearTextPacket = Mockito.mock(MysqlClearTextPacket.class);
+    private LdapAuthenticator ldapAuthenticator = Mockito.mock(LdapAuthenticator.class);
+    private AuthenticatorManager authenticatorManager = Mockito.mock(AuthenticatorManager.class);
 
-    @Before
-    public void setUp() throws DdlException, AuthenticationException {
+    private MockedStatic<MysqlPassword> mockedMysqlPassword;
+    private MockedStatic<Env> mockedEnv;
+
+    @BeforeEach
+    public void setUp() throws DdlException, IOException {
+        FeConstants.runningUnitTest = true;
+
+        // static mocks
+        mockedMysqlPassword = Mockito.mockStatic(MysqlPassword.class);
+        mockedMysqlPassword.when(() -> MysqlPassword.createRandomString(20)).thenReturn(new byte[20]);
+
+        mockedEnv = Mockito.mockStatic(Env.class);
+        mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
         // mock auth
-        new Expectations() {
-            {
-                accessManager.checkGlobalPriv((ConnectContext) any, (PrivPredicate) any);
-                minTimes = 0;
-                result = true;
+        Mockito.when(accessManager.checkGlobalPriv(Mockito.nullable(ConnectContext.class),
+                Mockito.any(PrivPredicate.class))).thenReturn(true);
 
-                auth.checkPassword(anyString, anyString, (byte[]) any, (byte[]) any, (List<UserIdentity>) any);
-                minTimes = 0;
-                result = new Delegate() {
-                    void fakeCheckPassword(String remoteUser, String remoteHost, byte[] remotePasswd,
-                            byte[] randomString, List<UserIdentity> currentUser) {
-                        UserIdentity userIdentity = new UserIdentity("user", "192.168.1.1");
-                        currentUser.add(userIdentity);
-                    }
-                };
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.getAuthenticatorManager()).thenReturn(authenticatorManager);
 
-                env.getInternalCatalog();
-                minTimes = 0;
-                result = catalog;
+        Mockito.when(authenticatorManager.authenticate(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
+                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
+                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class))).thenReturn(true);
 
-                catalog.getDbNullable(anyString);
-                minTimes = 0;
-                result = new Database();
+        Mockito.when(catalog.getDbNullable(Mockito.anyString())).thenReturn(new Database());
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getAuth()).thenReturn(auth);
+        Mockito.doNothing().when(env).changeDb(Mockito.nullable(ConnectContext.class), Mockito.anyString());
 
-                env.getAccessManager();
-                minTimes = 0;
-                result = accessManager;
+        // channel.getSerializer() must return a real serializer for negotiate() to work
+        Mockito.when(channel.getSerializer()).thenReturn(MysqlSerializer.newInstance());
+    }
 
-                env.getAuth();
-                minTimes = 0;
-                result = auth;
+    @AfterEach
+    public void tearDown() {
+        if (mockedMysqlPassword != null) {
+            mockedMysqlPassword.close();
+        }
+        if (mockedEnv != null) {
+            mockedEnv.close();
+        }
+    }
 
-                env.changeDb((ConnectContext) any, anyString);
-                minTimes = 0;
-            }
-        };
-
-        new Expectations(env) {
-            {
-                Env.getCurrentEnv();
-                minTimes = 0;
-                result = env;
-
-                Env.getCurrentEnv();
-                minTimes = 0;
-                result = env;
-            }
-        };
-
+    private ConnectContext createContext() throws Exception {
+        return new ConnectContext(new MysqlProtocolAdapter(channel));
     }
 
     private void mockChannel(String user, boolean sendOk) throws Exception {
+        mockChannel(user, sendOk, "database");
+    }
+
+    private void mockChannel(String user, boolean sendOk, String database) throws Exception {
         // mock channel
-        new Expectations() {
-            {
-                channel.sendAndFlush((ByteBuffer) any);
-                minTimes = 0;
-                result = new Delegate() {
-                    void sendAndFlush(ByteBuffer packet) throws IOException {
-                        if (!sendOk) {
-                            throw new IOException();
-                        }
-                    }
-                };
+        Mockito.doAnswer(inv -> {
+            if (!sendOk) {
+                throw new IOException();
             }
-        };
+            return null;
+        }).when(channel).sendAndFlush(Mockito.any(ByteBuffer.class));
 
         // mock auth packet
         MysqlSerializer serializer = MysqlSerializer.newInstance();
@@ -163,81 +147,44 @@ public class MysqlProtoTest {
         }
         serializer.writeBytes(buf);
         // database
-        serializer.writeNulTerminateString("database");
+        serializer.writeNulTerminateString(database);
 
         ByteBuffer buffer = serializer.toByteBuffer();
-        new Expectations() {
-            {
-                channel.fetchOnePacket();
-                minTimes = 0;
-                result = buffer;
-
-                channel.getRemoteIp();
-                minTimes = 0;
-                result = "192.168.1.1";
-            }
-        };
+        Mockito.when(channel.fetchOnePacket()).thenReturn(buffer);
+        Mockito.when(channel.getRemoteIp()).thenReturn("192.168.1.1");
     }
 
     private void mockMysqlClearTextPacket(String password) throws IOException {
-        new Expectations() {
-            {
-                clearTextPacket.getPassword();
-                minTimes = 0;
-                result = password;
-
-                clearTextPacket.readFrom((ByteBuffer) any);
-                minTimes = 0;
-                result = true;
-            }
-        };
+        Mockito.when(clearTextPacket.getPassword()).thenReturn(password);
+        Mockito.when(clearTextPacket.readFrom(Mockito.any(ByteBuffer.class))).thenReturn(true);
     }
 
     private void mockPassword(boolean res) {
         // mock password
-        new Expectations(password) {
-            {
-                MysqlPassword.checkScramble((byte[]) any, (byte[]) any, (byte[]) any);
-                minTimes = 0;
-                result = res;
-
-                MysqlPassword.createRandomString(20);
-                minTimes = 0;
-                result = new byte[20];
-
-                MysqlPassword.getSaltFromPassword((byte[]) any);
-                minTimes = 0;
-                result = new byte[20];
-            }
-        };
+        mockedMysqlPassword.when(() -> MysqlPassword.checkScramble(Mockito.any(byte[].class),
+                Mockito.any(byte[].class), Mockito.any(byte[].class))).thenReturn(res);
+        mockedMysqlPassword.when(() -> MysqlPassword.createRandomString(20)).thenReturn(new byte[20]);
+        mockedMysqlPassword.when(() -> MysqlPassword.getSaltFromPassword(
+                Mockito.any(byte[].class))).thenReturn(new byte[20]);
     }
 
     private void mockAccess() throws Exception {
     }
 
-    private void mockLdap(String user, boolean userExist) {
-        LdapConfig.ldap_authentication_enabled = true;
+    private void mockLdap(boolean userExist) throws IOException {
+        Config.authentication_type = "ldap";
 
-        new Expectations() {
-            {
-                LdapAuthenticate.authenticate((ConnectContext) any, anyString, anyString);
-                minTimes = 0;
-                result = new Delegate() {
-                    boolean fakeLdapAuthenticate(ConnectContext context, String password, String qualifiedUser) {
-                        return password.equals(PASSWORD_CLEAR_TEXT)
-                                && ClusterNamespace.getNameFromFullName(qualifiedUser).equals(user);
-                    }
-                };
+        Mockito.when(ldapAuthenticator.authenticate(Mockito.any(AuthenticateRequest.class))).thenReturn(new AuthenticateResponse(true));
+        Mockito.when(ldapManager.checkUserPasswd(Mockito.anyString(), Mockito.anyString())).thenReturn(userExist);
+        Mockito.when(ldapManager.doesUserExist(Mockito.anyString())).thenReturn(userExist);
+    }
 
-                ldapManager.checkUserPasswd(anyString, anyString);
-                minTimes = 0;
-                result = userExist;
-
-                ldapManager.doesUserExist(anyString);
-                minTimes = 0;
-                result = userExist;
-            }
-        };
+    private void mockInitCatalog(CatalogMgr catalogMgr, ConnectContext context, String initCatalog)
+            throws Exception {
+        Mockito.when(auth.getInitCatalog(Mockito.any())).thenReturn(initCatalog);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        Mockito.when(catalogMgr.getCatalog(Mockito.anyString())).thenReturn(catalog);
+        Mockito.doNothing().when(env).changeCatalog(Mockito.eq(context), Mockito.anyString());
     }
 
     @Test
@@ -245,10 +192,109 @@ public class MysqlProtoTest {
         mockChannel("user", true);
         mockPassword(true);
         mockAccess();
-        ConnectContext context = new ConnectContext(streamConnection);
+        ConnectContext context = createContext();
         context.setEnv(env);
         context.setThreadLocalInfo();
-        Assert.assertTrue(MysqlProto.negotiate(context));
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+    }
+
+    @Test
+    public void testNegotiateSetsClientMultiStatementsWhenTheClientAsksForIt() throws Exception {
+        // The client echoes the advertised capabilities, which carry CLIENT_MULTI_STATEMENTS: what
+        // Connector/J 8 and 9 with allowMultiQueries send, since they mask the flags they ask for
+        // with the advertised ones.
+        mockChannel("user", true);
+        mockPassword(true);
+        mockAccess();
+        ConnectContext context = createContext();
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+        Assertions.assertTrue(context.getCapability().isClientMultiStatements());
+        Mockito.verify(channel).setClientMultiStatements();
+    }
+
+    @Test
+    public void testNegotiateLeavesClientMultiStatementsWhenTheClientDoesNotAskForIt() throws Exception {
+        mockChannel("user", true);
+        ByteBuffer handshake = channel.fetchOnePacket();
+        int clientFlags = MysqlCapability.DEFAULT_CAPABILITY.getFlags()
+                & ~MysqlCapability.Flag.CLIENT_MULTI_STATEMENTS.getFlagBit();
+        handshake.putInt(0, Integer.reverseBytes(clientFlags));
+        mockPassword(true);
+        mockAccess();
+        ConnectContext context = createContext();
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+        Assertions.assertFalse(context.getCapability().isClientMultiStatements());
+        Mockito.verify(channel, Mockito.never()).setClientMultiStatements();
+    }
+
+    @Test
+    public void testNegotiateUsesClientServerCapabilityIntersection() throws Exception {
+        mockChannel("user", true);
+        ByteBuffer handshake = channel.fetchOnePacket();
+        int clientFlags = MysqlCapability.DEFAULT_CAPABILITY.getFlags()
+                & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
+        handshake.putInt(0, Integer.reverseBytes(clientFlags));
+        mockPassword(true);
+        mockAccess();
+        ConnectContext context = createContext();
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+        Assertions.assertEquals(clientFlags, context.getCapability().getFlags());
+        Assertions.assertEquals(clientFlags, channel.getSerializer().getCapability().getFlags());
+        Mockito.verify(channel, Mockito.never()).setClientDeprecatedEOF();
+        MysqlSerializer serializer = channel.getSerializer();
+        serializer.reset();
+        new MysqlOkPacket(context.getState()).writeTo(serializer);
+        Assertions.assertEquals(7, serializer.toByteBuffer().remaining());
+    }
+
+    @Test
+    public void testNegotiateInitCatalog() throws Exception {
+        CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+        mockChannel("user", true);
+        mockPassword(true);
+        mockAccess();
+        ConnectContext context = createContext();
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        String initCatalog = "external_catalog";
+        mockInitCatalog(catalogMgr, context, initCatalog);
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+
+        Mockito.verify(env, Mockito.times(1)).changeCatalog(context, initCatalog);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "database"})
+    public void testBootstrapHandshakeRequiresPasswordBeforeSelectingNamespace(String database)
+            throws Exception {
+        mockChannel("root", true, database);
+        ConnectContext context = createContext();
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        mockInitCatalog(Mockito.mock(CatalogMgr.class), context, "external_catalog");
+        Mockito.doAnswer(invocation -> {
+            ConnectContext authenticated = invocation.getArgument(0);
+            authenticated.setCurrentUserIdentity(UserIdentity.ROOT);
+            authenticated.setPasswordResetRequired(true);
+            return true;
+        }).when(authenticatorManager).authenticate(Mockito.eq(context), Mockito.eq("root"),
+                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
+                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class));
+
+        Assertions.assertEquals(database.isEmpty(), MysqlProto.negotiate(context));
+        if (!database.isEmpty()) {
+            Assertions.assertEquals(ErrorCode.ERR_MUST_CHANGE_PASSWORD, context.getState().getErrorCode());
+        }
+        Assertions.assertTrue(context.isPasswordResetRequired());
+        Mockito.verify(auth, Mockito.never()).getInitCatalog(Mockito.anyString());
+        Mockito.verify(env, Mockito.never()).changeCatalog(Mockito.any(), Mockito.anyString());
+        Mockito.verify(env, Mockito.never()).changeDb(Mockito.any(), Mockito.anyString());
     }
 
     @Test
@@ -256,18 +302,9 @@ public class MysqlProtoTest {
         mockChannel("user", false);
         mockPassword(true);
         mockAccess();
-        ConnectContext context = new ConnectContext(streamConnection);
+        ConnectContext context = createContext();
         MysqlProto.negotiate(context);
-        Assert.assertFalse(MysqlProto.negotiate(context));
-    }
-
-    @Test
-    public void testNegotiateInvalidPasswd() throws Exception {
-        mockChannel("user", true);
-        mockPassword(false);
-        mockAccess();
-        ConnectContext context = new ConnectContext(streamConnection);
-        Assert.assertTrue(MysqlProto.negotiate(context));
+        Assertions.assertFalse(MysqlProto.negotiate(context));
     }
 
     @Test
@@ -275,8 +312,77 @@ public class MysqlProtoTest {
         mockChannel("", true);
         mockPassword(true);
         mockAccess();
-        ConnectContext context = new ConnectContext(streamConnection);
-        Assert.assertFalse(MysqlProto.negotiate(context));
+        ConnectContext context = createContext();
+        Assertions.assertFalse(MysqlProto.negotiate(context));
+    }
+
+    @Test
+    public void testNegotiateClientClosedConnectionDuringHandshake() throws Exception {
+        Mockito.when(channel.fetchOnePacket()).thenReturn(null);
+
+        ConnectContext context = createContext();
+        Assertions.assertFalse(MysqlProto.negotiate(context));
+        Assertions.assertEquals(ErrorCode.ERR_UNKNOWN_ERROR, context.getState().getErrorCode());
+        Assertions.assertEquals("Client closed connection during handshake", context.getState().getErrorMessage());
+    }
+
+    @Test
+    public void testNegotiateRejectsSslRequestWhenServerSslDisabled() throws Exception {
+        MysqlSerializer serializer = MysqlSerializer.newInstance();
+        serializer.writeInt4(MysqlCapability.SSL_CAPABILITY.getFlags());
+
+        Mockito.when(channel.fetchOnePacket()).thenReturn(serializer.toByteBuffer());
+
+        ConnectContext context = createContext();
+        Assertions.assertFalse(MysqlProto.negotiate(context));
+        Assertions.assertEquals(ErrorCode.ERR_UNKNOWN_ERROR, context.getState().getErrorCode());
+        Assertions.assertEquals("Client requested TLS/SSL, but Doris FE MySQL SSL is disabled",
+                context.getState().getErrorMessage());
+    }
+
+    @Test
+    public void testNegotiateSendsAuthenticatorErrorWhenResponseNotSent() throws Exception {
+        mockChannel("user", true);
+        mockPassword(true);
+        mockAccess();
+
+        Mockito.doAnswer(inv -> {
+            ConnectContext ctx = inv.getArgument(0);
+            ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
+            return false;
+        }).when(authenticatorManager).authenticate(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
+                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
+                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class));
+
+        Mockito.when(channel.isSend()).thenReturn(false);
+
+        ConnectContext context = createContext();
+        Assertions.assertFalse(MysqlProto.negotiate(context));
+        Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, context.getState().getErrorCode());
+
+        Mockito.verify(channel, Mockito.times(2)).sendAndFlush(Mockito.any(ByteBuffer.class));
+    }
+
+    @Test
+    public void testNegotiateDoesNotResendAuthenticatorErrorWhenResponseAlreadySent() throws Exception {
+        mockChannel("user", true);
+        mockPassword(true);
+        mockAccess();
+
+        Mockito.doAnswer(inv -> {
+            ConnectContext ctx = inv.getArgument(0);
+            ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
+            return false;
+        }).when(authenticatorManager).authenticate(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
+                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
+                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class));
+
+        Mockito.when(channel.isSend()).thenReturn(true);
+
+        ConnectContext context = createContext();
+        Assertions.assertFalse(MysqlProto.negotiate(context));
+
+        Mockito.verify(channel, Mockito.times(1)).sendAndFlush(Mockito.any(ByteBuffer.class));
     }
 
     @Test
@@ -285,26 +391,12 @@ public class MysqlProtoTest {
         mockPassword(true);
         mockAccess();
         mockMysqlClearTextPacket(PASSWORD_CLEAR_TEXT);
-        mockLdap("user", true);
-        ConnectContext context = new ConnectContext(streamConnection);
+        mockLdap(true);
+        ConnectContext context = createContext();
         context.setEnv(env);
         context.setThreadLocalInfo();
-        Assert.assertTrue(MysqlProto.negotiate(context));
-        LdapConfig.ldap_authentication_enabled = false;
-    }
-
-    @Test
-    public void testNegotiateLdapInvalidPasswd() throws Exception {
-        mockChannel("user", true);
-        mockPassword(true);
-        mockAccess();
-        mockMysqlClearTextPacket("654321");
-        mockLdap("user", true);
-        ConnectContext context = new ConnectContext(streamConnection);
-        context.setEnv(env);
-        context.setThreadLocalInfo();
-        Assert.assertFalse(MysqlProto.negotiate(context));
-        LdapConfig.ldap_authentication_enabled = false;
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+        Config.authentication_type = "default";
     }
 
     @Test
@@ -312,13 +404,13 @@ public class MysqlProtoTest {
         mockChannel("root", true);
         mockPassword(true);
         mockAccess();
-        mockLdap("root", false);
+        mockLdap(false);
         mockMysqlClearTextPacket("654321");
-        ConnectContext context = new ConnectContext(streamConnection);
+        ConnectContext context = createContext();
         context.setEnv(env);
         context.setThreadLocalInfo();
-        Assert.assertTrue(MysqlProto.negotiate(context));
-        LdapConfig.ldap_authentication_enabled = false;
+        Assertions.assertTrue(MysqlProto.negotiate(context));
+        Config.authentication_type = "default";
     }
 
     @Test
@@ -338,18 +430,17 @@ public class MysqlProtoTest {
         serializer.writeEofString("you have dream too");
 
         ByteBuffer buffer = serializer.toByteBuffer();
-        Assert.assertEquals(200, MysqlProto.readInt1(buffer));
-        Assert.assertEquals(65535, MysqlProto.readInt2(buffer));
-        Assert.assertEquals(65537, MysqlProto.readInt3(buffer));
-        Assert.assertEquals(123456789, MysqlProto.readInt4(buffer));
-        Assert.assertEquals(1234567896, MysqlProto.readInt6(buffer));
-        Assert.assertEquals(1234567898, MysqlProto.readInt8(buffer));
-        Assert.assertEquals(1111123452, MysqlProto.readVInt(buffer));
+        Assertions.assertEquals(200, MysqlProto.readInt1(buffer));
+        Assertions.assertEquals(65535, MysqlProto.readInt2(buffer));
+        Assertions.assertEquals(65537, MysqlProto.readInt3(buffer));
+        Assertions.assertEquals(123456789, MysqlProto.readInt4(buffer));
+        Assertions.assertEquals(1234567896, MysqlProto.readInt6(buffer));
+        Assertions.assertEquals(1234567898, MysqlProto.readInt8(buffer));
+        Assertions.assertEquals(1111123452, MysqlProto.readVInt(buffer));
 
-        Assert.assertEquals("hello", new String(MysqlProto.readFixedString(buffer, 5)));
-        Assert.assertEquals("world", new String(MysqlProto.readLenEncodedString(buffer)));
-        Assert.assertEquals("i have dream", new String(MysqlProto.readNulTerminateString(buffer)));
-        Assert.assertEquals("you have dream too", new String(MysqlProto.readEofString(buffer)));
+        Assertions.assertEquals("hello", new String(MysqlProto.readFixedString(buffer, 5)));
+        Assertions.assertEquals("world", new String(MysqlProto.readLenEncodedString(buffer)));
+        Assertions.assertEquals("i have dream", new String(MysqlProto.readNulTerminateString(buffer)));
+        Assertions.assertEquals("you have dream too", new String(MysqlProto.readEofString(buffer)));
     }
-
 }

@@ -18,25 +18,27 @@
 package org.apache.doris.httpv2.restv2;
 
 import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
-import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
-import org.apache.doris.httpv2.exception.BadRequestException;
 import org.apache.doris.httpv2.rest.RestBaseController;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.system.SystemInfoService;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -48,8 +50,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
 
 /**
  * And meta info like databases, tables and schema
@@ -61,9 +61,41 @@ public class MetaInfoActionV2 extends RestBaseController {
     private static final String NAMESPACES = "namespaces";
     private static final String DATABASES = "databases";
     private static final String TABLES = "tables";
-    private static final String PARAM_LIMIT = "limit";
-    private static final String PARAM_OFFSET = "offset";
     private static final String PARAM_WITH_MV = "with_mv";
+
+    /**
+     * Get all catalogs
+     * {
+     * "msg": "success",
+     * "code": 0,
+     * "data": [
+     * "internal",
+     * "catalog1",
+     * "catalog2"
+     * ],
+     * "count": 0
+     * }
+     */
+    @RequestMapping(path = "/api/meta/" + NAMESPACES,
+            method = {RequestMethod.GET})
+    public Object getAllCatalogs(
+            HttpServletRequest request, HttpServletResponse response) {
+        // Authenticate; the per-object SHOW filters below authorize. See checkInstanceOverdueIfCloud.
+        ActionAuthorizationInfo authInfo = checkWithCookie(request, response, false);
+        checkInstanceOverdueIfCloud(authInfo.userIdentity);
+
+        // 1. get all catalogs with privilege
+        List<CatalogIf> ctls = Env.getCurrentEnv().getCatalogMgr()
+                .listCatalogsWithCheckPriv(ConnectContext.get().getCurrentUserIdentity());
+        List<String> ctlsNames = ctls.stream().map(CatalogIf::getName).collect(Collectors.toList());
+        // always set internal catalog at the first position
+        ctlsNames.remove(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Collections.sort(ctlsNames);
+        ctlsNames.add(0, InternalCatalog.INTERNAL_CATALOG_NAME);
+
+        // handle limit offset
+        return ResponseEntityBuilder.ok(paginate(request, ctlsNames));
+    }
 
     /**
      * Get all databases
@@ -83,29 +115,33 @@ public class MetaInfoActionV2 extends RestBaseController {
     public Object getAllDatabases(
             @PathVariable(value = NS_KEY) String ns,
             HttpServletRequest request, HttpServletResponse response) {
-        checkWithCookie(request, response, false);
+        // Authenticate; the per-object SHOW filters below authorize. See checkInstanceOverdueIfCloud.
+        ActionAuthorizationInfo authInfo = checkWithCookie(request, response, false);
+        checkInstanceOverdueIfCloud(authInfo.userIdentity);
 
-        if (!ns.equalsIgnoreCase(SystemInfoService.DEFAULT_CLUSTER)) {
-            return ResponseEntityBuilder.badRequest("Only support 'default_cluster' now");
+        String catalogName = ns.equalsIgnoreCase("default_cluster") ? InternalCatalog.INTERNAL_CATALOG_NAME : ns;
+        CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
+        if (catalog == null) {
+            return ResponseEntityBuilder.badRequest("Catalog '" + catalogName + "' not found");
         }
 
         // 1. get all database with privilege
-        List<String> dbNames = Env.getCurrentInternalCatalog().getDbNames();
-        List<String> dbNameSet = Lists.newArrayList();
+        List<String> dbNames = catalog.getDbNames();
+        List<String> filteredDbNames = Lists.newArrayList();
         for (String fullName : dbNames) {
-            final String db = ClusterNamespace.getNameFromFullName(fullName);
-            if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(), fullName,
-                    PrivPredicate.SHOW)) {
+            final String db = fullName;
+            if (!Env.getCurrentEnv().getAccessManager()
+                    .checkDbPriv(ConnectContext.get(), catalogName, fullName,
+                            PrivPredicate.SHOW)) {
                 continue;
             }
-            dbNameSet.add(db);
+            filteredDbNames.add(db);
         }
 
-        Collections.sort(dbNames);
+        Collections.sort(filteredDbNames);
 
         // handle limit offset
-        Pair<Integer, Integer> fromToIndex = getFromToIndex(request, dbNames.size());
-        return ResponseEntityBuilder.ok(dbNames.subList(fromToIndex.first, fromToIndex.second));
+        return ResponseEntityBuilder.ok(paginate(request, filteredDbNames));
     }
 
     /** Get all tables of a database
@@ -125,16 +161,19 @@ public class MetaInfoActionV2 extends RestBaseController {
     public Object getTables(
             @PathVariable(value = NS_KEY) String ns, @PathVariable(value = DB_KEY) String dbName,
             HttpServletRequest request, HttpServletResponse response) {
-        checkWithCookie(request, response, false);
+        // Authenticate; the per-object SHOW filters below authorize. See checkInstanceOverdueIfCloud.
+        ActionAuthorizationInfo authInfo = checkWithCookie(request, response, false);
+        checkInstanceOverdueIfCloud(authInfo.userIdentity);
 
-        if (!ns.equalsIgnoreCase(SystemInfoService.DEFAULT_CLUSTER)) {
-            return ResponseEntityBuilder.badRequest("Only support 'default_cluster' now");
+        String catalogName = ns.equalsIgnoreCase("default_cluster") ? InternalCatalog.INTERNAL_CATALOG_NAME : ns;
+        CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
+        if (catalog == null) {
+            return ResponseEntityBuilder.badRequest("Catalog '" + catalogName + "' not found");
         }
 
-        String fullDbName = getFullDbName(dbName);
-        Database db;
+        DatabaseIf<TableIf> db;
         try {
-            db = Env.getCurrentInternalCatalog().getDbOrMetaException(fullDbName);
+            db = catalog.getDbOrMetaException(dbName);
         } catch (MetaNotFoundException e) {
             return ResponseEntityBuilder.okWithCommonError(e.getMessage());
         }
@@ -142,9 +181,10 @@ public class MetaInfoActionV2 extends RestBaseController {
         List<String> tblNames = Lists.newArrayList();
         db.readLock();
         try {
-            for (Table tbl : db.getTables()) {
+            for (TableIf tbl : db.getTables()) {
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), fullDbName, tbl.getName(), PrivPredicate.SHOW)) {
+                        .checkTblPriv(ConnectContext.get(), catalogName, dbName,
+                                tbl.getName(), PrivPredicate.SHOW)) {
                     continue;
                 }
                 tblNames.add(tbl.getName());
@@ -156,11 +196,11 @@ public class MetaInfoActionV2 extends RestBaseController {
         Collections.sort(tblNames);
 
         // handle limit offset
-        Pair<Integer, Integer> fromToIndex = getFromToIndex(request, tblNames.size());
-        return ResponseEntityBuilder.ok(tblNames.subList(fromToIndex.first, fromToIndex.second));
+        return ResponseEntityBuilder.ok(paginate(request, tblNames));
     }
 
     /**
+     * Get schema of a table
      * {
      *     "msg": "success",
      *     "code": 0,
@@ -194,22 +234,26 @@ public class MetaInfoActionV2 extends RestBaseController {
             @PathVariable(value = NS_KEY) String ns, @PathVariable(value = DB_KEY) String dbName,
             @PathVariable(value = TABLE_KEY) String tblName,
             HttpServletRequest request, HttpServletResponse response) throws UserException {
-        checkWithCookie(request, response, false);
+        // Authenticate; the per-object SHOW filters below authorize. See checkInstanceOverdueIfCloud.
+        ActionAuthorizationInfo authInfo = checkWithCookie(request, response, false);
+        checkInstanceOverdueIfCloud(authInfo.userIdentity);
 
-        if (!ns.equalsIgnoreCase(SystemInfoService.DEFAULT_CLUSTER)) {
-            return ResponseEntityBuilder.badRequest("Only support 'default_cluster' now");
+        String catalogName = ns.equalsIgnoreCase("default_cluster") ? InternalCatalog.INTERNAL_CATALOG_NAME : ns;
+        CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
+        if (catalog == null) {
+            return ResponseEntityBuilder.badRequest("Catalog '" + catalogName + "' not found");
         }
 
-        String fullDbName = getFullDbName(dbName);
-        checkTblAuth(ConnectContext.get().getCurrentUserIdentity(), fullDbName, tblName, PrivPredicate.SHOW);
+        checkTblAuth(ConnectContext.get().getCurrentUserIdentity(), catalogName, dbName,
+                tblName, PrivPredicate.SHOW);
         String withMvPara = request.getParameter(PARAM_WITH_MV);
         boolean withMv = !Strings.isNullOrEmpty(withMvPara) && withMvPara.equals("1");
 
         try {
-            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException(fullDbName);
+            DatabaseIf db = catalog.getDbOrMetaException(dbName);
             db.readLock();
             try {
-                Table tbl = db.getTableOrMetaException(tblName, Table.TableType.OLAP);
+                TableIf tbl = db.getTableOrMetaException(tblName, Table.TableType.OLAP);
 
                 TableSchemaInfo tableSchemaInfo = new TableSchemaInfo();
                 tableSchemaInfo.setEngineType(tbl.getType().toString());
@@ -224,7 +268,7 @@ public class MetaInfoActionV2 extends RestBaseController {
         }
     }
 
-    private SchemaInfo generateSchemaInfo(Table tbl, boolean withMv) {
+    private SchemaInfo generateSchemaInfo(TableIf tbl, boolean withMv) {
         SchemaInfo schemaInfo = new SchemaInfo();
         Map<String, TableSchema> schemaMap = Maps.newHashMap();
         if (tbl.getType() == Table.TableType.OLAP) {
@@ -251,7 +295,9 @@ public class MetaInfoActionV2 extends RestBaseController {
         } else {
             TableSchema tableSchema = new TableSchema();
             tableSchema.setBaseIndex(false);
-            List<Schema> schema = generateSchame(tbl.getBaseSchema());
+            // The meta REST API reports table metadata, so it shows the nullability the source declares
+            // (same view as DESC / SHOW COLUMNS), not the read nullability execution uses.
+            List<Schema> schema = generateSchame(tbl.getBaseSchemaForDisplay());
             tableSchema.setSchema(schema);
             schemaMap.put(tbl.getName(), tableSchema);
             schemaInfo.setSchemaMap(schemaMap);
@@ -288,7 +334,8 @@ public class MetaInfoActionV2 extends RestBaseController {
         if (tbl.getType() == Table.TableType.OLAP) {
             propMap.put("keyType", ((OlapTable) tbl).getKeysType());
         }
-        propMap.put("schema", generateSchema(tbl.getBaseSchema()));
+        // Metadata endpoint: the display view, like the schema map above.
+        propMap.put("schema", generateSchema(tbl.getBaseSchemaForDisplay()));
     }
 
     List<Map<String, String>> generateSchema(List<Column> columns) throws UserException {
@@ -309,41 +356,6 @@ public class MetaInfoActionV2 extends RestBaseController {
 
     private String convertIfNull(String val) {
         return val.equals(FeConstants.null_string) ? null : val;
-    }
-
-    // get limit and offset from query parameter
-    // and return fromIndex and toIndex of a list
-    private Pair<Integer, Integer> getFromToIndex(HttpServletRequest request, int maxNum) {
-        String limitStr = request.getParameter(PARAM_LIMIT);
-        String offsetStr = request.getParameter(PARAM_OFFSET);
-
-        int offset = 0;
-        int limit = Integer.MAX_VALUE;
-        if (Strings.isNullOrEmpty(limitStr)) {
-            // limit not set
-            if (!Strings.isNullOrEmpty(offsetStr)) {
-                throw new BadRequestException("Param offset should be set with param limit");
-            }
-        } else {
-            // limit is set
-            limit = Integer.valueOf(limitStr);
-            if (limit < 0) {
-                throw new BadRequestException("Param limit should >= 0");
-            }
-
-            offset = 0;
-            if (!Strings.isNullOrEmpty(offsetStr)) {
-                offset = Integer.valueOf(offsetStr);
-                if (offset < 0) {
-                    throw new BadRequestException("Param offset should >= 0");
-                }
-            }
-        }
-
-        if (maxNum <= 0) {
-            return Pair.of(0, 0);
-        }
-        return Pair.of(Math.min(offset, maxNum - 1), Math.min(limit + offset, maxNum));
     }
 
     @Getter

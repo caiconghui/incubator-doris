@@ -17,13 +17,10 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.analysis.PartitionKeyDesc;
-import org.apache.doris.analysis.PartitionValue;
-import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.MaterializedIndex.IndexState;
-import org.apache.doris.catalog.Replica.ReplicaState;
-import org.apache.doris.common.DdlException;
+import org.apache.doris.cloud.catalog.CloudReplica;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.system.Backend;
@@ -31,14 +28,11 @@ import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 public class CatalogTestUtil {
 
@@ -90,8 +84,7 @@ public class CatalogTestUtil {
     public static String testTxnLabel10 = "testTxnLabel10";
     public static String testTxnLabel11 = "testTxnLabel11";
     public static String testTxnLabel12 = "testTxnLabel12";
-    public static String testEsTable1 = "partitionedEsTable1";
-    public static long testEsTableId1 = 14;
+
 
     public static Env createTestCatalog()
             throws InstantiationException, IllegalAccessException, IllegalArgumentException, InvocationTargetException,
@@ -155,7 +148,7 @@ public class CatalogTestUtil {
                         List<Replica> allReplicas = masterTablet.getReplicas();
                         for (Replica masterReplica : allReplicas) {
                             Replica slaveReplica = slaveTablet.getReplicaById(masterReplica.getId());
-                            if (slaveReplica.getBackendId() != masterReplica.getBackendId()
+                            if (slaveReplica.getBackendIdWithoutException() != masterReplica.getBackendIdWithoutException()
                                     || slaveReplica.getVersion() != masterReplica.getVersion()
                                     || slaveReplica.getLastFailedVersion() != masterReplica.getLastFailedVersion()
                                     || slaveReplica.getLastSuccessVersion() != masterReplica.getLastSuccessVersion()) {
@@ -175,20 +168,34 @@ public class CatalogTestUtil {
             long version) {
         Env.getCurrentInvertedIndex().clear();
 
-        // replica
-        Replica replica1 = new Replica(testReplicaId1, testBackendId1, version, 0, 0L, 0L, 0L,
-                ReplicaState.NORMAL, -1, 0);
-        Replica replica2 = new Replica(testReplicaId2, testBackendId2, version, 0, 0L, 0L, 0L,
-                ReplicaState.NORMAL, -1, 0);
-        Replica replica3 = new Replica(testReplicaId3, testBackendId3, version, 0, 0L, 0L, 0L,
-                ReplicaState.NORMAL, -1, 0);
+        Replica replica1;
+        Replica replica2;
+        Replica replica3;
+        if (Config.isCloudMode()) {
+            // In cloud mode we must create CloudReplica instances to avoid ClassCastException
+            replica1 = new CloudReplica(testReplicaId1, testBackendId1, Replica.ReplicaState.NORMAL, version,
+                    /*schemaHash*/ 0, dbId, tableId, partitionId, indexId, /*idx*/ 0);
+            replica2 = new CloudReplica(testReplicaId2, testBackendId2, Replica.ReplicaState.NORMAL, version,
+                    0, dbId, tableId, partitionId, indexId, 1);
+            replica3 = new CloudReplica(testReplicaId3, testBackendId3, Replica.ReplicaState.NORMAL, version,
+                    0, dbId, tableId, partitionId, indexId, 2);
+        } else {
+            replica1 = new LocalReplica(testReplicaId1, testBackendId1, version, 0, 0L, 0L, 0L,
+                    Replica.ReplicaState.NORMAL, -1, 0);
+            replica2 = new LocalReplica(testReplicaId2, testBackendId2, version, 0, 0L, 0L, 0L,
+                    Replica.ReplicaState.NORMAL, -1, 0);
+            replica3 = new LocalReplica(testReplicaId3, testBackendId3, version, 0, 0L, 0L, 0L,
+                    Replica.ReplicaState.NORMAL, -1, 0);
+        }
+
 
         // tablet
-        Tablet tablet = new Tablet(tabletId);
+        Tablet tablet = new LocalTablet(tabletId);
 
         // index
         MaterializedIndex index = new MaterializedIndex(indexId, IndexState.NORMAL);
-        TabletMeta tabletMeta = new TabletMeta(dbId, tableId, partitionId, indexId, 0, TStorageMedium.HDD);
+        TabletMeta tabletMeta = new TabletMeta(dbId, tableId, partitionId, indexId, 0, TStorageMedium.HDD,
+                false /* isChangelog */);
         index.addTablet(tablet, tabletMeta);
 
         tablet.addReplica(replica1);
@@ -230,32 +237,30 @@ public class CatalogTestUtil {
         table.setBaseIndexId(indexId);
         // db
         Database db = new Database(dbId, testDb1);
-        db.createTable(table);
+        db.registerTable(table);
 
-        // add a es table to catalog
-        try {
-            createEsTable(db);
-            createDupTable(db);
-        } catch (DdlException e) {
-            // TODO Auto-generated catch block
-            // e.printStackTrace();
-        }
+        // add dup table to catalog
+        createDupTable(db);
         return db;
     }
 
     public static void createDupTable(Database db) {
-
-        // replica
-        Replica replica = new Replica(testReplicaId4, testBackendId1, testStartVersion, 0, 0L, 0L, 0L,
-                ReplicaState.NORMAL, -1, 0);
+        Replica replica;
+        if (Config.isCloudMode()) {
+            replica = new CloudReplica(testReplicaId4, testBackendId1, Replica.ReplicaState.NORMAL, testStartVersion,
+                    0, db.getId(), testTableId2, testPartitionId2, testIndexId2, 0);
+        } else {
+            replica = new LocalReplica(testReplicaId4, testBackendId1, testStartVersion, 0, 0L, 0L, 0L,
+                    Replica.ReplicaState.NORMAL, -1, 0);
+        }
 
         // tablet
-        Tablet tablet = new Tablet(testTabletId2);
+        Tablet tablet = new LocalTablet(testTabletId2);
 
         // index
         MaterializedIndex index = new MaterializedIndex(testIndexId2, IndexState.NORMAL);
         TabletMeta tabletMeta = new TabletMeta(testDbId1, testTableId2, testPartitionId2, testIndexId2, 0,
-                TStorageMedium.HDD);
+                TStorageMedium.HDD, false /* isChangelog */);
         index.addTablet(tablet, tabletMeta);
 
         tablet.addReplica(replica);
@@ -288,39 +293,10 @@ public class CatalogTestUtil {
                 TStorageType.COLUMN, KeysType.DUP_KEYS);
         table.setBaseIndexId(testIndexId2);
         // db
-        db.createTable(table);
+        db.registerTable(table);
     }
 
-    public static void createEsTable(Database db) throws DdlException {
-        // columns
-        List<Column> columns = new ArrayList<>();
-        Column userId = new Column("userId", PrimitiveType.VARCHAR);
-        columns.add(userId);
-        columns.add(new Column("time", PrimitiveType.BIGINT));
-        columns.add(new Column("type", PrimitiveType.VARCHAR));
 
-        // table
-        List<Column> partitionColumns = Lists.newArrayList();
-        List<SinglePartitionDesc> singlePartitionDescs = Lists.newArrayList();
-        partitionColumns.add(userId);
-
-        singlePartitionDescs.add(new SinglePartitionDesc(false, "p1",
-                PartitionKeyDesc.createLessThan(Lists.newArrayList(new PartitionValue("100"))),
-                null));
-
-        RangePartitionInfo partitionInfo = new RangePartitionInfo(partitionColumns);
-        Map<String, String> properties = Maps.newHashMap();
-        properties.put(EsResource.HOSTS, "xxx");
-        properties.put(EsResource.INDEX, "doe");
-        properties.put(EsResource.TYPE, "doc");
-        properties.put(EsResource.PASSWORD, "");
-        properties.put(EsResource.USER, "root");
-        properties.put(EsResource.DOC_VALUE_SCAN, "true");
-        properties.put(EsResource.KEYWORD_SNIFF, "true");
-        EsTable esTable = new EsTable(testEsTableId1, testEsTable1,
-                columns, properties, partitionInfo);
-        db.createTable(esTable);
-    }
 
     public static Backend createBackend(long id, String host, int heartPort, int bePort, int httpPort) {
         Backend backend = new Backend(id, host, heartPort);
@@ -367,7 +343,7 @@ public class CatalogTestUtil {
             if (tablet == null) {
                 return -1L;
             }
-            return tablet.getDataSize(true);
+            return tablet.getDataSize(true, false);
         } finally {
             olapTable.readUnlock();
         }
@@ -409,7 +385,7 @@ public class CatalogTestUtil {
             }
             Tablet tablet = materializedIndex.getTablet(tabletId);
             for (Replica replica : tablet.getReplicas()) {
-                if (replica.getBackendId() == backendId) {
+                if (replica.getBackendIdWithoutException() == backendId) {
                     return replica.getPathHash();
                 }
             }

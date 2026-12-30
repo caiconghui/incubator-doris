@@ -17,19 +17,28 @@
 
 package org.apache.doris.nereids.trees.plans.commands.info;
 
-import org.apache.doris.analysis.IndexDef;
-import org.apache.doris.analysis.IndexDef.IndexType;
+import org.apache.doris.analysis.AnnIndexPropertiesChecker;
+import org.apache.doris.analysis.InvertedIndexProperties;
 import org.apache.doris.analysis.InvertedIndexUtil;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.catalog.info.PartitionNamesInfo;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.indexpolicy.IndexPolicy;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.Utils;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
 import java.util.HashMap;
@@ -41,6 +50,17 @@ import java.util.TreeSet;
  * index definition
  */
 public class IndexDefinition {
+    public static final int MIN_NGRAM_SIZE = 1;
+    public static final int MAX_NGRAM_SIZE = 255;
+    public static final int MIN_BF_SIZE = 64;
+    public static final int MAX_BF_SIZE = 65535;
+    public static final String NGRAM_SIZE_KEY = "gram_size";
+    public static final String NGRAM_BF_SIZE_KEY = "bf_size";
+    public static final String DEFAULT_NGRAM_SIZE = "2";
+    public static final String DEFAULT_NGRAM_BF_SIZE = "256";
+    private static final double MIN_BF_FPP = 0.0001;
+    private static final double MAX_BF_FPP = 0.05;
+
     private final String name;
     private final List<String> cols;
     private final String comment;
@@ -51,26 +71,35 @@ public class IndexDefinition {
     private Map<String, String> properties = new HashMap<>();
     private boolean isBuildDeferred = false;
 
+    private boolean ifNotExists = false;
+
+    private PartitionNamesInfo partitionNames;
+
     /**
      * constructor for IndexDefinition
      */
-    public IndexDefinition(String name, List<String> cols, String indexTypeName,
+    public IndexDefinition(String name, boolean ifNotExists, List<String> cols, String indexTypeName,
             Map<String, String> properties, String comment) {
         this.name = name;
+        this.ifNotExists = ifNotExists;
         this.cols = Utils.copyRequiredList(cols);
-        this.indexType = IndexType.BITMAP;
+        this.indexType = IndexType.INVERTED;
         if (indexTypeName != null) {
             switch (indexTypeName) {
-                case "BITMAP": {
-                    this.indexType = IndexType.BITMAP;
-                    break;
-                }
                 case "INVERTED": {
                     this.indexType = IndexType.INVERTED;
                     break;
                 }
+                case "BLOOMFILTER": {
+                    this.indexType = IndexType.BLOOMFILTER;
+                    break;
+                }
                 case "NGRAM_BF": {
                     this.indexType = IndexType.NGRAM_BF;
+                    break;
+                }
+                case "ANN": {
+                    this.indexType = IndexType.ANN;
                     break;
                 }
                 default:
@@ -83,80 +112,135 @@ public class IndexDefinition {
         }
 
         if (indexType == IndexType.NGRAM_BF) {
-            this.properties.putIfAbsent(IndexDef.NGRAM_SIZE_KEY, IndexDef.DEFAULT_NGRAM_SIZE);
-            this.properties.putIfAbsent(IndexDef.NGRAM_BF_SIZE_KEY, IndexDef.DEFAULT_NGRAM_BF_SIZE);
+            this.properties.putIfAbsent(NGRAM_SIZE_KEY, DEFAULT_NGRAM_SIZE);
+            this.properties.putIfAbsent(NGRAM_BF_SIZE_KEY, DEFAULT_NGRAM_BF_SIZE);
         }
 
         this.comment = comment;
     }
 
     /**
+     * constructor for build index
+     */
+    public IndexDefinition(String name, PartitionNamesInfo partitionNames, IndexType indexType) {
+        this.name = name;
+        this.indexType = indexType;
+        this.partitionNames = partitionNames;
+        this.isBuildDeferred = true;
+        this.cols = null;
+        this.comment = null;
+    }
+
+    /**
+     * Check if the column type is supported for inverted index
+     */
+    public static boolean isSupportIdxType(DataType columnType) {
+        if (columnType.isArrayType()) {
+            DataType itemType = ((ArrayType) columnType).getItemType();
+            if (itemType.isArrayType()) {
+                return false;
+            }
+            return isSupportIdxType(itemType);
+        }
+        return columnType.isDateLikeType() || columnType.isDecimalLikeType()
+                || columnType.isIntegralType() || columnType.isStringLikeType()
+                || columnType.isBooleanType() || columnType.isVariantType()
+                || columnType.isIPType() || columnType.isUuidType() || columnType.isFloatLikeType();
+    }
+
+    /**
+     * Scalar column types the SNII storage format can serve with its native BKD index.
+     *
+     * <p>This mirrors {@code field_is_numeric_type} on the BE side, which is what
+     * {@code IndexColumnWriter::create} and {@code ColumnReader::_load_index} route on. A one-level
+     * ARRAY of such a type is included: the BE adapter indexes each element as its own point under
+     * the row's id, so a row matches when any of its elements does. VARIANT subpaths and root
+     * values are handled by the VARIANT writer.
+     */
+    public static boolean isSupportSniiNumericIdxType(DataType columnType) {
+        if (columnType.isArrayType()) {
+            // One level only, matching isSupportIdxType: the BE adapter indexes an
+            // array row as several points under one row id, and a nested array has
+            // no such flattening.
+            DataType itemType = ((ArrayType) columnType).getItemType();
+            return !itemType.isArrayType() && isSupportSniiNumericIdxType(itemType);
+        }
+        if (columnType.isVariantType()) {
+            return false;
+        }
+        return columnType.isDateLikeType() || columnType.isDecimalLikeType()
+                || columnType.isIntegralType() || columnType.isBooleanType()
+                || columnType.isIPType() || columnType.isUuidType() || columnType.isFloatLikeType();
+    }
+
+    /**
      * checkColumn
      */
     public void checkColumn(ColumnDefinition column, KeysType keysType,
-            boolean enableUniqueKeyMergeOnWrite) throws AnalysisException {
+            boolean enableUniqueKeyMergeOnWrite,
+            TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat) throws AnalysisException {
+        if (indexType == IndexType.ANN) {
+            if (column.isNullable()) {
+                throw new AnalysisException("ANN index must be built on a column that is not nullable");
+            }
+            String indexColName = column.getName();
+            caseSensitivityCols.add(indexColName);
+            DataType colType = column.getType();
+            if (!colType.isArrayType()) {
+                throw new AnalysisException("ANN index column must be array type, invalid index: " + name);
+            }
+            DataType itemType = ((ArrayType) colType).getItemType();
+            if (!itemType.isFloatType()) {
+                throw new AnalysisException("ANN index column item type must be float type, invalid index: " + name);
+            }
+            if (keysType != KeysType.DUP_KEYS
+                    && !(keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite)) {
+                throw new AnalysisException(
+                        "ANN index can only be used in DUP_KEYS table or UNIQUE_KEYS table with"
+                                + " merge-on-write enabled");
+            }
+            if (invertedIndexFileStorageFormat == TInvertedIndexFileStorageFormat.V1) {
+                throw new AnalysisException("ANN index is not supported in index format "
+                        + invertedIndexFileStorageFormat);
+            }
+            return;
+        }
+
         if (indexType == IndexType.BITMAP || indexType == IndexType.INVERTED
                 || indexType == IndexType.BLOOMFILTER || indexType == IndexType.NGRAM_BF) {
             String indexColName = column.getName();
             caseSensitivityCols.add(indexColName);
             DataType colType = column.getType();
-            if (indexType == IndexType.INVERTED && colType.isArrayType()) {
-                colType = ((ArrayType) colType).getItemType();
-            }
-            if (!(colType.isDateLikeType() || colType.isDecimalLikeType()
-                    || colType.isIntegralType() || colType.isStringLikeType()
-                    || colType.isBooleanType())) {
-                // TODO add colType.isVariantType() and colType.isAggState()
+            if (!isSupportIdxType(colType)) {
+                // TODO add colType.isAggState()
                 throw new AnalysisException(colType + " is not supported in " + indexType.toString()
-                        + " index. " + "invalid column: " + indexColName);
-            } else if (indexType == IndexType.INVERTED && ((keysType == KeysType.AGG_KEYS
-                    && !column.isKey())
-                    || (keysType == KeysType.UNIQUE_KEYS && !enableUniqueKeyMergeOnWrite))) {
-                throw new AnalysisException(indexType.toString()
-                        + " index only used in columns of DUP_KEYS table"
-                        + " or UNIQUE_KEYS table with merge_on_write enabled"
-                        + " or key columns of AGG_KEYS table. invalid column: " + indexColName);
-            } else if (keysType == KeysType.AGG_KEYS && !column.isKey()
-                    && indexType != IndexType.INVERTED) {
-                throw new AnalysisException(indexType.toString()
-                        + " index only used in columns of DUP_KEYS/UNIQUE_KEYS table or key columns of"
-                        + " AGG_KEYS table. invalid column: " + indexColName);
+                        + " index. " + "invalid index: " + name);
             }
+            checkIndexColumnCompatibility(indexColName, colType, column.isKey(), keysType,
+                    enableUniqueKeyMergeOnWrite, invertedIndexFileStorageFormat);
 
-            if (indexType == IndexType.INVERTED) {
-                try {
-                    InvertedIndexUtil.checkInvertedIndexParser(indexColName,
-                            colType.toCatalogDataType().getPrimitiveType(), properties);
-                } catch (Exception ex) {
-                    throw new AnalysisException("invalid INVERTED index:" + ex.getMessage(), ex);
-                }
-            } else if (indexType == IndexType.NGRAM_BF) {
+            if (indexType == IndexType.NGRAM_BF) {
                 if (!colType.isStringLikeType()) {
                     throw new AnalysisException(colType + " is not supported in ngram_bf index. "
                             + "invalid column: " + indexColName);
-                } else if ((keysType == KeysType.AGG_KEYS && !column.isKey())) {
-                    throw new AnalysisException(
-                            "ngram_bf index only used in columns of DUP_KEYS/UNIQUE_KEYS table or key columns of"
-                                    + " AGG_KEYS table. invalid column: " + indexColName);
                 }
                 if (properties.size() != 2) {
                     throw new AnalysisException(
                             "ngram_bf index should have gram_size and bf_size properties");
                 }
                 try {
-                    int ngramSize = Integer.parseInt(properties.get(IndexDef.NGRAM_SIZE_KEY));
-                    int bfSize = Integer.parseInt(properties.get(IndexDef.NGRAM_BF_SIZE_KEY));
-                    if (ngramSize > 256 || ngramSize < 1) {
-                        throw new AnalysisException(
-                                "gram_size should be integer and less than 256");
-                    }
-                    if (bfSize > 65536 || bfSize < 64) {
-                        throw new AnalysisException(
-                                "bf_size should be integer and between 64 and 65536");
-                    }
-                } catch (NumberFormatException e) {
-                    throw new AnalysisException("invalid ngram properties:" + e.getMessage(), e);
+                    parseAndValidateProperty(properties, NGRAM_SIZE_KEY, MIN_NGRAM_SIZE, MAX_NGRAM_SIZE);
+                    parseAndValidateProperty(properties, NGRAM_BF_SIZE_KEY, MIN_BF_SIZE, MAX_BF_SIZE);
+                } catch (Exception ex) {
+                    throw new AnalysisException("invalid ngram bf index params:" + ex.getMessage(), ex);
                 }
+            } else if (indexType == IndexType.BLOOMFILTER) {
+                Column bfColumn = new Column(indexColName, column.getType().toCatalogDataType());
+                if (!bfColumn.isSupportBloomFilter()) {
+                    throw new AnalysisException(colType + " is not supported in bloom filter index. "
+                            + "invalid column: " + indexColName);
+                }
+                validateBloomFilterProperties();
             }
         } else {
             throw new AnalysisException("Unsupported index type: " + indexType);
@@ -164,10 +248,130 @@ public class IndexDefinition {
     }
 
     /**
+     * checkColumn
+     */
+    public void checkColumn(Column column, KeysType keysType, boolean enableUniqueKeyMergeOnWrite,
+                            TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat) throws AnalysisException {
+        if (indexType == IndexType.ANN) {
+            if (column.isAllowNull()) {
+                throw new AnalysisException("ANN index must be built on a column that is not nullable");
+            }
+
+            String indexColName = column.getName();
+            caseSensitivityCols.add(indexColName);
+            PrimitiveType primitiveType = column.getDataType();
+            if (!primitiveType.isArrayType()) {
+                throw new AnalysisException("ANN index column must be array type");
+            }
+            Type columnType = column.getType();
+            Type itemType = ((org.apache.doris.catalog.ArrayType) columnType).getItemType();
+            if (!itemType.isFloatingPointType()) {
+                throw new AnalysisException("ANN index column item type must be float type");
+            }
+            if (keysType != KeysType.DUP_KEYS
+                    && !(keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite)) {
+                throw new AnalysisException(
+                        "ANN index can only be used in DUP_KEYS table or UNIQUE_KEYS table with"
+                                + " merge-on-write enabled");
+            }
+            if (invertedIndexFileStorageFormat == TInvertedIndexFileStorageFormat.V1) {
+                throw new AnalysisException("ANN index is not supported in index format "
+                        + invertedIndexFileStorageFormat);
+            }
+            return;
+        }
+
+        if (indexType == IndexType.BITMAP || indexType == IndexType.INVERTED || indexType == IndexType.BLOOMFILTER
+                || indexType == IndexType.NGRAM_BF) {
+            String indexColName = column.getName();
+            caseSensitivityCols.add(indexColName);
+            PrimitiveType colType = column.getDataType();
+            DataType columnType = DataType.fromCatalogType(column.getType());
+            if (!isSupportIdxType(columnType)) {
+                throw new AnalysisException(colType + " is not supported in " + indexType.toString() + " index. "
+                    + "invalid index: " + name);
+            }
+            checkIndexColumnCompatibility(indexColName, columnType, column.isKey(), keysType,
+                    enableUniqueKeyMergeOnWrite, invertedIndexFileStorageFormat);
+
+            if (indexType == IndexType.NGRAM_BF) {
+                if (colType != PrimitiveType.CHAR && colType != PrimitiveType.VARCHAR
+                        && colType != PrimitiveType.STRING) {
+                    throw new AnalysisException(colType + " is not supported in ngram_bf index. "
+                        + "invalid column: " + indexColName);
+                }
+                if (properties.size() != 2) {
+                    throw new AnalysisException("ngram_bf index should have gram_size and bf_size properties");
+                }
+
+                parseAndValidateProperty(properties, NGRAM_SIZE_KEY, MIN_NGRAM_SIZE, MAX_NGRAM_SIZE);
+                parseAndValidateProperty(properties, NGRAM_BF_SIZE_KEY, MIN_BF_SIZE, MAX_BF_SIZE);
+            } else if (indexType == IndexType.BLOOMFILTER) {
+                if (!column.isSupportBloomFilter()) {
+                    throw new AnalysisException(colType + " is not supported in bloom filter index. "
+                            + "invalid column: " + indexColName);
+                }
+                validateBloomFilterProperties();
+            }
+        } else {
+            throw new AnalysisException("Unsupported index type: " + indexType);
+        }
+    }
+
+    private void checkIndexColumnCompatibility(String columnName, DataType columnType, boolean isKey,
+            KeysType keysType, boolean enableUniqueKeyMergeOnWrite,
+            TInvertedIndexFileStorageFormat storageFormat) {
+        if (indexType == IndexType.INVERTED && storageFormat == TInvertedIndexFileStorageFormat.SNII) {
+            boolean isStringIndex = columnType.isStringLikeType()
+                    || (columnType.isArrayType() && ((ArrayType) columnType).getItemType().isStringLikeType());
+            if (!isStringIndex && !columnType.isVariantType() && !isSupportSniiNumericIdxType(columnType)) {
+                throw new AnalysisException(
+                        "SNII inverted index storage format does not support index on column: " + columnName);
+            }
+        }
+
+        // V1 writes a separate index file per VARIANT subcolumn. Type changes can leave files
+        // unavailable to a later hard-link operation.
+        if (indexType != IndexType.BLOOMFILTER && columnType.isVariantType()
+                && (storageFormat == TInvertedIndexFileStorageFormat.V1
+                    || storageFormat == TInvertedIndexFileStorageFormat.DEFAULT)
+                && (Config.isCloudMode() || !Config.enable_inverted_index_v1_for_variant)) {
+            throw new AnalysisException(columnType + " is not supported in inverted index format V1,"
+                    + "Please set properties(\"inverted_index_storage_format\"= \"v2\"),"
+                    + "or upgrade to a newer version");
+        }
+        if (!isKey && keysType == KeysType.AGG_KEYS) {
+            throw new AnalysisException("index should only be used in columns of DUP_KEYS/UNIQUE_KEYS table"
+                    + " or key columns of AGG_KEYS table. invalid index: " + name);
+        }
+        if (indexType == IndexType.INVERTED) {
+            if (!isKey && keysType == KeysType.UNIQUE_KEYS && !enableUniqueKeyMergeOnWrite && properties != null
+                    && (properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_PARSER_KEY)
+                        || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_PARSER_KEY_ALIAS)
+                        || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_ANALYZER_NAME_KEY)
+                        || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_NORMALIZER_NAME_KEY))) {
+                throw new AnalysisException("INVERTED index with parser can NOT be used in value columns of"
+                        + " UNIQUE_KEYS table with merge_on_write disable. invalid index: " + name);
+            }
+            validateVariantValuesIndex(columnType, storageFormat);
+            try {
+                InvertedIndexUtil.checkInvertedIndexParser(columnName,
+                        columnType.toCatalogDataType().getPrimitiveType(), properties, storageFormat);
+            } catch (Exception ex) {
+                throw new AnalysisException("invalid INVERTED index:" + ex.getMessage(), ex);
+            }
+        }
+    }
+
+    /**
      * validate
      */
     public void validate() {
-        if (isBuildDeferred && indexType == IndexDef.IndexType.INVERTED) {
+        if (partitionNames != null) {
+            partitionNames.validate();
+        }
+        if (isBuildDeferred && (indexType == IndexType.INVERTED || indexType == IndexType.NGRAM_BF
+                || indexType == IndexType.BLOOMFILTER)) {
             if (Strings.isNullOrEmpty(name)) {
                 throw new AnalysisException("index name cannot be blank.");
             }
@@ -178,7 +382,12 @@ public class IndexDefinition {
             return;
         }
 
-        if (indexType == IndexDef.IndexType.BITMAP || indexType == IndexDef.IndexType.INVERTED) {
+        if (indexType == IndexType.ANN) {
+            AnnIndexPropertiesChecker.checkProperties(this.properties);
+        }
+
+        if (indexType == IndexType.BITMAP || indexType == IndexType.INVERTED
+                || indexType == IndexType.BLOOMFILTER || indexType == IndexType.NGRAM_BF) {
             if (cols == null || cols.size() != 1) {
                 throw new AnalysisException(
                         indexType.toString() + " index can only apply to a single column.");
@@ -200,10 +409,9 @@ public class IndexDefinition {
 
     public List<String> getColumnNames() {
         if (!caseSensitivityCols.isEmpty()) {
-            return ImmutableList.copyOf(caseSensitivityCols);
-        } else {
-            return ImmutableList.copyOf(cols);
+            return caseSensitivityCols;
         }
+        return cols;
     }
 
     public String getIndexName() {
@@ -215,7 +423,215 @@ public class IndexDefinition {
     }
 
     public Index translateToCatalogStyle() {
+        if (isVariantValuesIndex()) {
+            properties.putIfAbsent(InvertedIndexUtil.INVERTED_INDEX_SUPPORT_PHRASE_KEY, "false");
+        }
         return new Index(Env.getCurrentEnv().getNextId(), name, cols, indexType, properties,
                 comment);
+    }
+
+    /**
+     * Syncs the index properties (possibly completed with defaults by {@link #checkColumn}) back into
+     * an already materialized {@link Index}.
+     *
+     * <p>On the ADD INDEX / standalone CREATE INDEX path, {@code CreateIndexOp#validate}
+     * materializes the {@link Index} through {@link #translateToCatalogStyle()} before
+     * {@code checkColumn} runs, while gram-family defaults such as {@code support_phrase=false} are
+     * only written into the IndexDefinition properties by {@code checkColumn}
+     * ({@code InvertedIndexUtil#applyGramFamilyIndexDefaults}); without this write-back they would be
+     * lost from the index that is finally persisted. The CREATE TABLE path runs checkColumn before
+     * translate and is unaffected.
+     *
+     * <p>Merge rule: a key present on the IndexDefinition side overrides the Index side, and a key
+     * only the Index side has is kept -- the latter is a default filled in by the {@link Index}
+     * constructor's general rules (for example {@code lower_case=true} for a parser index) and must
+     * not be lost to this write-back. The passed instance is modified in place, because the caller
+     * may already hold the same Index reference.
+     */
+    public void applyPropertiesTo(Index index) {
+        if (index == null || properties == null || properties.isEmpty()) {
+            return;
+        }
+        Map<String, String> merged = index.getProperties() == null
+                ? new HashMap<>() : new HashMap<>(index.getProperties());
+        merged.putAll(properties);
+        index.setProperties(merged);
+    }
+
+    public List<String> getPartitionNames() {
+        return partitionNames == null ? Lists.newArrayList() : partitionNames.getPartitionNames();
+    }
+
+    public boolean isSetIfNotExists() {
+        return ifNotExists;
+    }
+
+    public String toSql() {
+        return toSql(null);
+    }
+
+    /**
+     * toSql
+     */
+    public String toSql(String tableName) {
+        StringBuilder sb = new StringBuilder("INDEX ");
+        sb.append(name);
+        if (tableName != null && !tableName.isEmpty()) {
+            sb.append(" ON ").append(tableName);
+        }
+        if (cols != null && cols.size() > 0) {
+            sb.append(" (");
+            boolean first = true;
+            for (String col : cols) {
+                if (first) {
+                    first = false;
+                } else {
+                    sb.append(",");
+                }
+                sb.append("`" + col + "`");
+            }
+            sb.append(")");
+        }
+        if (indexType != null) {
+            sb.append(" USING ").append(indexType.toString());
+        }
+        if (properties != null && properties.size() > 0) {
+            sb.append(" PROPERTIES(");
+            boolean first = true;
+            for (Map.Entry<String, String> e : properties.entrySet()) {
+                if (first) {
+                    first = false;
+                } else {
+                    sb.append(", ");
+                }
+                sb.append("\"").append(e.getKey()).append("\"=").append("\"").append(e.getValue()).append("\"");
+            }
+            sb.append(")");
+        }
+        if (comment != null) {
+            sb.append(" COMMENT '" + comment + "'");
+        }
+        return sb.toString();
+    }
+
+    public Map<String, String> getProperties() {
+        return properties;
+    }
+
+    public boolean isVariantValuesIndex() {
+        return indexType == IndexType.INVERTED && InvertedIndexProperties.isVariantValuesIndex(properties);
+    }
+
+    private void validateVariantValuesIndex(DataType columnType,
+            TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat) {
+        String scope = properties.get(InvertedIndexUtil.VARIANT_INDEX_SCOPE_KEY);
+        if (scope == null) {
+            return;
+        }
+        if (!isVariantValuesIndex()) {
+            throw new AnalysisException("variant_index_scope must be values, found: " + scope);
+        }
+        if (!columnType.isVariantType()) {
+            throw new AnalysisException(
+                    "variant_index_scope=values can only be used on VARIANT columns");
+        }
+        // Declared Decimal256 can be stored, but full-root assembly cannot decode it.
+        // Reject this combination before accepting a table whose legal inserts would fail.
+        VariantType variantType = (VariantType) columnType;
+        if (variantType.getEnableNestedGroup()) {
+            throw new AnalysisException("VARIANT values index does not support NestedGroup");
+        }
+        if (variantType.hasDecimal256Template()) {
+            throw new AnalysisException("VARIANT values index does not support declared Decimal256 paths");
+        }
+        if (invertedIndexFileStorageFormat != TInvertedIndexFileStorageFormat.SNII) {
+            throw new AnalysisException(
+                    "VARIANT values index requires inverted_index_storage_format=SNII");
+        }
+        if ("true".equals(properties.get(InvertedIndexUtil.INVERTED_INDEX_SUPPORT_PHRASE_KEY))) {
+            throw new AnalysisException("VARIANT values index does not support support_phrase=true");
+        }
+        if ("true".equals(properties.get(InvertedIndexUtil.INVERTED_INDEX_NORMS_KEY))) {
+            throw new AnalysisException("VARIANT values index does not support norms=true");
+        }
+        String analyzer = properties.getOrDefault(InvertedIndexUtil.INVERTED_INDEX_ANALYZER_NAME_KEY, "").trim();
+        if (InvertedIndexProperties.INVERTED_INDEX_PARSER_NONE.equalsIgnoreCase(
+                InvertedIndexProperties.getInvertedIndexParser(properties))
+                && (analyzer.isEmpty()
+                    || InvertedIndexProperties.INVERTED_INDEX_PARSER_NONE.equalsIgnoreCase(analyzer))) {
+            throw new AnalysisException("VARIANT values index requires a parser or analyzer with tokenization");
+        }
+        if (!analyzer.isEmpty()
+                && !IndexPolicy.BUILTIN_ANALYZERS.contains(InvertedIndexUtil.resolveAnalyzerName(analyzer))) {
+            throw new AnalysisException("VARIANT values index supports only built-in parsers and analyzers");
+        }
+        if (properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_PARSER_FIELD_PATTERN_KEY)) {
+            throw new AnalysisException("VARIANT values index does not support field_pattern");
+        }
+    }
+
+    private void validateBloomFilterProperties() {
+        if (properties.isEmpty()) {
+            return;
+        }
+
+        if (properties.size() != 1 || !properties.containsKey(PropertyAnalyzer.PROPERTIES_BF_FPP)) {
+            throw new AnalysisException("BLOOMFILTER index only supports property bloom_filter_fpp");
+        }
+
+        String fpp = properties.get(PropertyAnalyzer.PROPERTIES_BF_FPP);
+        try {
+            double fppValue = Double.parseDouble(fpp);
+            if (!Double.isFinite(fppValue) || fppValue < MIN_BF_FPP || fppValue > MAX_BF_FPP) {
+                throw new AnalysisException("Bloom filter fpp should in [" + MIN_BF_FPP + ", " + MAX_BF_FPP + "]");
+            }
+        } catch (NumberFormatException e) {
+            throw new AnalysisException("Bloom filter fpp is not Double", e);
+        }
+    }
+
+    public boolean isAnnIndex() {
+        return (this.indexType == IndexType.ANN);
+    }
+
+    public String getComment() {
+        return comment;
+    }
+
+    private void parseAndValidateProperty(Map<String, String> properties, String key, int minValue, int maxValue)
+            throws AnalysisException {
+        String valueStr = properties.get(key);
+        if (valueStr == null) {
+            throw new AnalysisException("Property '" + key + "' is missing.");
+        }
+        try {
+            int value = Integer.parseInt(valueStr);
+            if (value < minValue || value > maxValue) {
+                throw new AnalysisException("'" + key + "' should be an integer between "
+                    + minValue + " and " + maxValue + ".");
+            }
+        } catch (NumberFormatException e) {
+            throw new AnalysisException("Invalid value for '" + key + "': " + valueStr, e);
+        }
+    }
+
+    /**
+     * Returns whether this index is an analyzed inverted index,
+     * i.e. an inverted index with parser/analyzer/normalizer properties.
+     */
+    public boolean isAnalyzedInvertedIndex() {
+        return indexType == IndexType.INVERTED
+                && properties != null
+                && (properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_PARSER_KEY)
+                || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_PARSER_KEY_ALIAS)
+                || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_ANALYZER_NAME_KEY)
+                || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_NORMALIZER_NAME_KEY));
+    }
+
+    public String getAnalyzerIdentity() {
+        if (indexType != IndexType.INVERTED) {
+            return "";
+        }
+        return InvertedIndexUtil.buildAnalyzerIdentity(properties);
     }
 }

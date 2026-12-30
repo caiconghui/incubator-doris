@@ -17,7 +17,6 @@
 
 suite("test_load_with_map_nested_array", "p0") {
     def tableName = "test_load_with_map_nested_array"
-    sql """ ADMIN SET FRONTEND CONFIG ('disable_nested_complex_type' = 'false'); """
     sql """ DROP TABLE IF EXISTS ${tableName} """
 
     sql """
@@ -33,8 +32,7 @@ suite("test_load_with_map_nested_array", "p0") {
             "is_being_synced" = "false",
             "storage_format" = "V2",
             "light_schema_change" = "true",
-            "disable_auto_compaction" = "false",
-            "enable_single_replica_compaction" = "false"
+            "disable_auto_compaction" = "false"
         );
     """
 

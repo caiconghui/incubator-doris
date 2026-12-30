@@ -23,18 +23,19 @@
 #include <string>
 
 #include "common/status.h"
+#include "util/client_cache.h"
 
 namespace doris {
 class TConfirmUnusedRemoteFilesRequest;
 class TConfirmUnusedRemoteFilesResult;
 class TFinishTaskRequest;
-class TMasterInfo;
 class TMasterResult;
 class TReportRequest;
+class ClusterInfo;
 
 class MasterServerClient {
 public:
-    static MasterServerClient* create(const TMasterInfo& master_info);
+    static MasterServerClient* create(const ClusterInfo* cluster_info);
     static MasterServerClient* instance();
 
     ~MasterServerClient() = default;
@@ -61,12 +62,13 @@ public:
                                        TConfirmUnusedRemoteFilesResult* result);
 
 private:
-    MasterServerClient(const TMasterInfo& master_info);
+    MasterServerClient(const ClusterInfo* cluster_info);
 
     DISALLOW_COPY_AND_ASSIGN(MasterServerClient);
 
-    // Not owner. Reference to the ExecEnv::_master_info
-    const TMasterInfo& _master_info;
+    // Not owner. Reference to the ExecEnv::_cluster_info
+    const ClusterInfo* _cluster_info;
+    std::unique_ptr<FrontendServiceClientCache> _client_cache;
 };
 
 class AgentUtils {
@@ -74,7 +76,10 @@ public:
     AgentUtils() = default;
     virtual ~AgentUtils() = default;
 
-    // Execute shell cmd
+    // Quote one shell argument. For example, "a;pwd" must remain one file name.
+    static std::string shell_quote(const std::string& argument);
+
+    // Execute a shell command. Use shell_quote for each variable argument.
     virtual bool exec_cmd(const std::string& command, std::string* errmsg,
                           bool redirect_stderr = true);
 

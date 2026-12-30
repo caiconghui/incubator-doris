@@ -1,0 +1,95 @@
+name: Code Review Runner
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  review-inputs:
+    if: >-
+      github.repository == 'apache/doris' &&
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      (github.event.comment.body == '/review' ||
+       startsWith(github.event.comment.body, '/review ') ||
+       startsWith(github.event.comment.body, fromJSON('"/review\t"')) ||
+       startsWith(github.event.comment.body, fromJSON('"/review\n"')) ||
+       startsWith(github.event.comment.body, fromJSON('"/review\r"'))) &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.snapshot.outputs.head }}
+      base: ${{ steps.snapshot.outputs.base }}
+      focus_suffix: ${{ steps.snapshot.outputs.focus_suffix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Resolve open PR and authorize its review focus
+        id: snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -er 'select(.state == "open") | "head=\(.head.sha)\nbase=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/debug_review.py --focus-suffix >> "$GITHUB_OUTPUT"
+
+  authorize-review:
+    needs: review-inputs
+    name: fc-review/v1/${{ github.event.issue.number }}/${{ needs.review-inputs.outputs.head }}/${{ needs.review-inputs.outputs.base }}${{ needs.review-inputs.outputs.focus_suffix }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - run: echo 'Authorized cloud review for this PR snapshot.'
+
+  cloud-review:
+    needs: [review-inputs, authorize-review]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: code-review-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    timeout-minutes: 10
+    outputs:
+      superseded: ${{ steps.submit.outputs.superseded }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Submit the review to FC
+        id: submit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          HEAD_SHA: ${{ needs.review-inputs.outputs.head }}
+          BASE_SHA: ${{ needs.review-inputs.outputs.base }}
+        run: python3 .github/scripts/debug_review.py
+
+  aggregate-review:
+    needs: [review-inputs, cloud-review]
+    if: >-
+      always() && needs.review-inputs.outputs.head != '' &&
+      needs.cloud-review.result != 'skipped' && needs.cloud-review.outputs.superseded != 'true'
+    uses: ./.github/workflows/code-review-aggregate-status.yml
+    with:
+      head_sha: ${{ needs.review-inputs.outputs.head }}
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write

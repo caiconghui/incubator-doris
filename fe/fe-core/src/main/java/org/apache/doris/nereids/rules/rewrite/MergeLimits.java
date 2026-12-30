@@ -17,10 +17,12 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.util.Utils;
 
 /**
  * This rule aims to merge consecutive limits.
@@ -47,11 +49,30 @@ public class MergeLimits extends OneRewriteRuleFactory {
                 .then(upperLimit -> {
                     LogicalLimit<? extends Plan> bottomLimit = upperLimit.child();
                     return new LogicalLimit<>(
-                            Math.min(upperLimit.getLimit(),
-                                    Math.max(bottomLimit.getLimit() - upperLimit.getOffset(), 0)),
-                            bottomLimit.getOffset() + upperLimit.getOffset(),
-                            upperLimit.getPhase(), bottomLimit.child()
+                            mergeLimit(upperLimit.getLimit(), upperLimit.getOffset(), bottomLimit.getLimit()),
+                            mergeOffset(upperLimit.getOffset(), bottomLimit.getOffset()),
+                            upperLimit.child().getPhase(), bottomLimit.child()
                     );
                 }).toRule(RuleType.MERGE_LIMITS);
+    }
+
+    /**
+     * Merge two consecutive limits' offsets into a single offset. Consecutive limits must be merged,
+     * and an overflowing combined offset cannot be represented as a single offset, so fail fast
+     * instead of wrapping to a negative offset.
+     */
+    public static long mergeOffset(long upperOffset, long bottomOffset) {
+        if (Utils.addOverflows(upperOffset, bottomOffset)) {
+            throw new AnalysisException(
+                    "offset overflows long range when merging limits: " + upperOffset + " + " + bottomOffset);
+        }
+        return upperOffset + bottomOffset;
+    }
+
+    public static long mergeLimit(long upperLimit, long upperOffset, long bottomLimit) {
+        if (bottomLimit < 0) {
+            return upperLimit;
+        }
+        return Math.min(upperLimit, Math.max(bottomLimit - upperOffset, 0));
     }
 }

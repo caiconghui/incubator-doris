@@ -17,9 +17,8 @@
 
 package org.apache.doris.nereids.trees.plans.commands.info;
 
-import org.apache.doris.analysis.DropTableStmt;
-import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -45,11 +44,11 @@ public class DropMTMVInfo {
      * @param ctx ConnectContext
      */
     public void analyze(ConnectContext ctx) {
-        mvName.analyze(ctx);
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), mvName.getDb(),
+        mvName.analyze(ctx.getNameSpaceContext());
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, mvName.getCtl(), mvName.getDb(),
                 mvName.getTbl(), PrivPredicate.DROP)) {
             String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("DROP",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     mvName.getDb() + ": " + mvName.getTbl());
             throw new AnalysisException(message);
         }
@@ -64,13 +63,19 @@ public class DropMTMVInfo {
         return mvName;
     }
 
-    /**
-     * translate to catalog DropTableStmt
-     */
-    public DropTableStmt translateToLegacyStmt() {
-        TableName tableName = mvName.transferToTableName();
-        DropTableStmt dropTableStmt = new DropTableStmt(ifExists, tableName, false);
-        dropTableStmt.setMaterializedView(true);
-        return dropTableStmt;
+    public String getCatalogName() {
+        return mvName.getCtl();
+    }
+
+    public String getDbName() {
+        return mvName.getDb();
+    }
+
+    public String getTableName() {
+        return mvName.getTbl();
+    }
+
+    public boolean isIfExists() {
+        return ifExists;
     }
 }

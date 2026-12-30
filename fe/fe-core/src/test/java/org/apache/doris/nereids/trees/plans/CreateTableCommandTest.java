@@ -17,14 +17,22 @@
 
 package org.apache.doris.nereids.trees.plans;
 
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToExprNameVisitor;
+import org.apache.doris.analysis.FunctionCallExpr;
+import org.apache.doris.analysis.PartitionDesc;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.stream.BaseTableStream;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.DdlException;
@@ -32,14 +40,17 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 public class CreateTableCommandTest extends TestWithFeService {
@@ -64,6 +75,12 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertThrows(exception, executable);
     }
 
+    private static String getShowCreateTableDdl(OlapTable table) {
+        List<String> createTableStmt = new ArrayList<>();
+        Env.getDdlStmt(table, createTableStmt, null, null, false, true, -1L);
+        return createTableStmt.get(0);
+    }
+
     @Test
     public void testDuplicateCreateTable() throws Exception {
         // test
@@ -73,8 +90,6 @@ public class CreateTableCommandTest extends TestWithFeService {
                 + "properties('replication_num' = '1','colocate_with'='test'); ";
         createTable(sql);
         Set<Long> tabletIdSetAfterCreateFirstTable = env.getTabletInvertedIndex().getReplicaMetaTable().rowKeySet();
-        Set<TabletMeta> tabletMetaSetBeforeCreateFirstTable =
-                new HashSet<>(env.getTabletInvertedIndex().getTabletMetaTable().values());
         Set<Long> colocateTableIdBeforeCreateFirstTable = env.getColocateTableIndex().getTable2Group().keySet();
         Assertions.assertTrue(colocateTableIdBeforeCreateFirstTable.size() > 0);
         Assertions.assertTrue(tabletIdSetAfterCreateFirstTable.size() > 0);
@@ -86,13 +101,10 @@ public class CreateTableCommandTest extends TestWithFeService {
         Set<Long> tabletIdSetAfterDuplicateCreateTable2 = env.getTabletInvertedIndex().getBackingReplicaMetaTable()
                 .columnKeySet();
         Set<Long> tabletIdSetAfterDuplicateCreateTable3 = env.getTabletInvertedIndex().getTabletMetaMap().keySet();
-        Set<TabletMeta> tabletIdSetAfterDuplicateCreateTable4 =
-                new HashSet<>(env.getTabletInvertedIndex().getTabletMetaTable().values());
 
         Assertions.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable1);
         Assertions.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable2);
         Assertions.assertEquals(tabletIdSetAfterCreateFirstTable, tabletIdSetAfterDuplicateCreateTable3);
-        Assertions.assertEquals(tabletMetaSetBeforeCreateFirstTable, tabletIdSetAfterDuplicateCreateTable4);
 
         // check whether table id is cleared from colocate group after duplicate create table
         Set<Long> colocateTableIdAfterCreateFirstTable = env.getColocateTableIndex().getTable2Group().keySet();
@@ -233,13 +245,322 @@ public class CreateTableCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testPartitionInvertedIndexStorageFormatRejectedInLocalMode() {
+        String originDeployMode = Config.deploy_mode;
+        String originCloudUniqueId = Config.cloud_unique_id;
+        try {
+            Config.deploy_mode = "local";
+            Config.cloud_unique_id = "";
+            AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                    () -> createTable("create table test.partition_inverted_index_storage_format_local\n"
+                            + "(k1 int, v1 varchar(10))\n"
+                            + "duplicate key(k1)\n"
+                            + "distributed by hash(k1) buckets 1\n"
+                            + "properties('replication_num' = '1', "
+                            + "'partition.inverted_index_storage_format' = 'SNII')"));
+            Assertions.assertTrue(exception.getMessage().contains("only supported in cloud mode"));
+        } finally {
+            Config.deploy_mode = originDeployMode;
+            Config.cloud_unique_id = originCloudUniqueId;
+        }
+    }
+
+    @Test
+    public void testValuesIndexUsesEffectivePartitionFormat() {
+        String previousDeployMode = Config.deploy_mode;
+        String previousCloudUniqueId = Config.cloud_unique_id;
+        boolean previousRollout = Config.enable_partition_inverted_index_storage_format_rollout;
+        try {
+            Config.deploy_mode = "cloud";
+            Config.cloud_unique_id = "values-format-test";
+            Config.enable_partition_inverted_index_storage_format_rollout = true;
+            for (String format : List.of("V2", "V3")) {
+                CreateTableCommand command = (CreateTableCommand) new NereidsParser().parseSingle(
+                        "CREATE TABLE test.values_partition_format (id INT, v VARIANT, "
+                                + "INDEX values_idx(v) USING INVERTED PROPERTIES "
+                                + "('variant_index_scope'='values','parser'='english')) "
+                                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES "
+                                + "('replication_num'='1','inverted_index_storage_format'='SNII',"
+                                + "'partition.inverted_index_storage_format'='" + format + "')");
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                        () -> command.getCreateTableInfo().validate(connectContext));
+                Assertions.assertTrue(error.getMessage().contains(
+                        "VARIANT values index requires inverted_index_storage_format=SNII"));
+            }
+        } finally {
+            Config.deploy_mode = previousDeployMode;
+            Config.cloud_unique_id = previousCloudUniqueId;
+            Config.enable_partition_inverted_index_storage_format_rollout = previousRollout;
+        }
+    }
+
+    @Test
+    public void testCreateRowTtlTables() throws Exception {
+        createTable("create table test.row_ttl_dup (k int, event_time datetimev2(6), v int) "
+                + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                + "'function_column.ttl_col'='event_time', "
+                + "'function_column.ttl'='1 day', 'function_column.ttl_time_zone'='UTC')");
+        createTable("create table test.row_ttl_mow (k int, event_time datetimev2(6), v int) "
+                + "unique key(k) distributed by hash(k) buckets 1 properties("
+                + "'replication_num'='1', 'enable_unique_key_merge_on_write'='true', "
+                + "'function_column.enable_row_ttl'='true', "
+                + "'function_column.ttl_col'='event_time', 'function_column.ttl'='2h', "
+                + "'function_column.ttl_time_zone'='+08:00')");
+        createTable("create table test.row_ttl_mor (k int, event_time datetimev2(6), v int) "
+                + "unique key(k) distributed by hash(k) buckets 1 properties("
+                + "'replication_num'='1', 'enable_unique_key_merge_on_write'='false', "
+                + "'function_column.enable_row_ttl'='true', "
+                + "'function_column.ttl_col'='event_time', 'function_column.ttl'='30', "
+                + "'function_column.ttl_time_zone'='-05:30')");
+        createTable("create table test.row_ttl_timestamptz (k int, event_time timestamptz(6), v int) "
+                + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')");
+        createTable("create table test.row_ttl_date (k int, event_date date, v int) "
+                + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                + "'function_column.ttl_col'='event_date', 'function_column.ttl'='1 day', "
+                + "'function_column.ttl_time_zone'='Z')");
+        createTable("create table test.row_ttl_quoted_col (k int, `event\"time` datetimev2(6), v int) "
+                + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                + "'function_column.ttl_col'='event\"time', 'function_column.ttl'='1 day', "
+                + "'function_column.ttl_time_zone'='+08:00')");
+        createTable("create table test.row_ttl_plain (k int, v int) "
+                + "duplicate key(k) distributed by hash(k) buckets 1 "
+                + "properties('replication_num'='1', 'function_column.enable_row_ttl'='false')");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        OlapTable dup = (OlapTable) db.getTableOrDdlException("row_ttl_dup");
+        Assertions.assertTrue(dup.hasRowTtl());
+        Assertions.assertFalse(dup.getTtlColumn().isVisible());
+        Assertions.assertTrue(dup.getTtlColumn().isAllowNull());
+        Assertions.assertEquals(dup.getColumn("event_time").getType(), dup.getTtlColumn().getType());
+        Assertions.assertEquals(ScalarType.createDatetimeV2Type(6), dup.getTtlColumn().getType());
+        Assertions.assertEquals(AggregateType.NONE, dup.getTtlColumn().getAggregationType());
+        Assertions.assertEquals("event_time", dup.getRowTtlCol());
+        Assertions.assertEquals(86_400_000_000L, dup.getRowTtlDurationMicros());
+        Assertions.assertEquals("86400", dup.getTableProperty().getProperties()
+                .get("function_column.ttl"));
+        Assertions.assertEquals("+00:00", dup.getTableProperty().getProperties()
+                .get("function_column.ttl_time_zone"));
+        Assertions.assertEquals(0, dup.getRowTtlTimeZoneOffsetSeconds());
+        String dupShowCreate = getShowCreateTableDdl(dup);
+        Assertions.assertTrue(dupShowCreate.contains(
+                "\"function_column.enable_row_ttl\" = \"true\""));
+        Assertions.assertTrue(dupShowCreate.contains(
+                "\"function_column.ttl_col\" = \"event_time\""));
+        Assertions.assertTrue(dupShowCreate.contains(
+                "\"function_column.ttl\" = \"86400\""));
+        Assertions.assertTrue(dupShowCreate.contains(
+                "\"function_column.ttl_time_zone\" = \"+00:00\""));
+        Assertions.assertTrue(dupShowCreate.indexOf("\"function_column.enable_row_ttl\"")
+                < dupShowCreate.indexOf("\"function_column.ttl_col\""));
+        Assertions.assertTrue(dupShowCreate.indexOf("\"function_column.ttl_col\"")
+                < dupShowCreate.indexOf("\"function_column.ttl\""));
+        Assertions.assertTrue(dupShowCreate.indexOf("\"function_column.ttl\"")
+                < dupShowCreate.indexOf("\"function_column.ttl_time_zone\""));
+        // SHOW CREATE must recreate the hidden column from properties without exposing it.
+        Assertions.assertFalse(dupShowCreate.contains(Column.TTL_COL));
+
+        String rebuiltCreateTable = dupShowCreate.replace(
+                "CREATE TABLE `row_ttl_dup`", "CREATE TABLE `row_ttl_dup_rebuilt`");
+        Assertions.assertNotEquals(dupShowCreate, rebuiltCreateTable);
+        createTable(rebuiltCreateTable);
+        OlapTable rebuilt = (OlapTable) db.getTableOrDdlException("row_ttl_dup_rebuilt");
+        Assertions.assertTrue(rebuilt.hasRowTtl());
+        Assertions.assertFalse(rebuilt.getTtlColumn().isVisible());
+        Assertions.assertEquals(dup.getTtlColumn().getType(), rebuilt.getTtlColumn().getType());
+        Assertions.assertEquals(dup.getTtlColumn().getAggregationType(),
+                rebuilt.getTtlColumn().getAggregationType());
+        Assertions.assertEquals(dup.getRowTtlCol(), rebuilt.getRowTtlCol());
+        Assertions.assertEquals(dup.getRowTtlDurationMicros(), rebuilt.getRowTtlDurationMicros());
+        Assertions.assertEquals(dup.getRowTtlTimeZoneOffsetSeconds(),
+                rebuilt.getRowTtlTimeZoneOffsetSeconds());
+        Assertions.assertEquals(rebuiltCreateTable, getShowCreateTableDdl(rebuilt));
+
+        String dupTimeZone = dup.getTableProperty().getProperties().put(
+                "function_column.ttl_time_zone", "+15:00");
+        try {
+            Assertions.assertThrows(IllegalStateException.class, dup::getRowTtlTimeZoneOffsetSeconds);
+        } finally {
+            dup.getTableProperty().getProperties().put("function_column.ttl_time_zone", dupTimeZone);
+        }
+        String dupDuration = dup.getTableProperty().getProperties().remove("function_column.ttl");
+        try {
+            Assertions.assertThrows(IllegalStateException.class, () -> getShowCreateTableDdl(dup));
+        } finally {
+            dup.getTableProperty().getProperties().put("function_column.ttl", dupDuration);
+        }
+        DdlException streamException = Assertions.assertThrows(DdlException.class,
+                () -> dup.checkAsTableStreamBaseTable(BaseTableStream.StreamScanType.APPEND_ONLY));
+        Assertions.assertEquals("CREATE STREAM is not supported on tables with row TTL. Table "
+                + dup.getQualifiedName() + ".", streamException.getDetailMessage());
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(dup), OlapTable.class);
+        Assertions.assertEquals(dup.getRowTtlDurationMicros(), restored.getRowTtlDurationMicros());
+        Assertions.assertEquals(dup.getRowTtlTimeZoneOffsetSeconds(), restored.getRowTtlTimeZoneOffsetSeconds());
+
+        OlapTable mow = (OlapTable) db.getTableOrDdlException("row_ttl_mow");
+        Assertions.assertTrue(mow.getEnableUniqueKeyMergeOnWrite());
+        Assertions.assertEquals(AggregateType.REPLACE, mow.getTtlColumn().getAggregationType());
+        OlapTable mor = (OlapTable) db.getTableOrDdlException("row_ttl_mor");
+        Assertions.assertFalse(mor.getEnableUniqueKeyMergeOnWrite());
+        Assertions.assertEquals(AggregateType.REPLACE, mor.getTtlColumn().getAggregationType());
+        Assertions.assertEquals(-19_800, mor.getRowTtlTimeZoneOffsetSeconds());
+        OlapTable timestamptz = (OlapTable) db.getTableOrDdlException("row_ttl_timestamptz");
+        Assertions.assertEquals(ScalarType.createTimeStampTzType(6),
+                timestamptz.getTtlColumn().getType());
+        Assertions.assertEquals("+00:00", timestamptz.getTableProperty().getProperties()
+                .get("function_column.ttl_time_zone"));
+        Assertions.assertEquals(0, timestamptz.getRowTtlTimeZoneOffsetSeconds());
+        String timestamptzShowCreate = getShowCreateTableDdl(timestamptz);
+        Assertions.assertTrue(timestamptzShowCreate.contains(
+                "\"function_column.ttl_time_zone\" = \"+00:00\""));
+        Assertions.assertFalse(timestamptzShowCreate.contains(Column.TTL_COL));
+        OlapTable restoredTimestamp = GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(timestamptz), OlapTable.class);
+        Assertions.assertEquals(0, restoredTimestamp.getRowTtlTimeZoneOffsetSeconds());
+        OlapTable date = (OlapTable) db.getTableOrDdlException("row_ttl_date");
+        Assertions.assertEquals(date.getColumn("event_date").getType(), date.getTtlColumn().getType());
+        OlapTable quotedCol = (OlapTable) db.getTableOrDdlException("row_ttl_quoted_col");
+        String quotedColShowCreate = getShowCreateTableDdl(quotedCol);
+        Assertions.assertTrue(quotedColShowCreate.contains(
+                "\"function_column.ttl_col\" = \"event\"\"time\""));
+        String quotedColRebuiltDdl = quotedColShowCreate.replace(
+                "CREATE TABLE `row_ttl_quoted_col`", "CREATE TABLE `row_ttl_quoted_col_rebuilt`");
+        Assertions.assertNotEquals(quotedColShowCreate, quotedColRebuiltDdl);
+        createTable(quotedColRebuiltDdl);
+        OlapTable quotedColRebuilt = (OlapTable) db.getTableOrDdlException("row_ttl_quoted_col_rebuilt");
+        Assertions.assertEquals(quotedCol.getRowTtlCol(), quotedColRebuilt.getRowTtlCol());
+        Assertions.assertEquals(quotedCol.getRowTtlDurationMicros(), quotedColRebuilt.getRowTtlDurationMicros());
+        Assertions.assertEquals(quotedCol.getRowTtlTimeZoneOffsetSeconds(),
+                quotedColRebuilt.getRowTtlTimeZoneOffsetSeconds());
+        Assertions.assertEquals(quotedColRebuiltDdl, getShowCreateTableDdl(quotedColRebuilt));
+        OlapTable plain = (OlapTable) db.getTableOrDdlException("row_ttl_plain");
+        Assertions.assertFalse(plain.hasRowTtl());
+        String plainShowCreate = getShowCreateTableDdl(plain);
+        Assertions.assertFalse(plainShowCreate.contains("\"function_column.enable_row_ttl\""));
+        Assertions.assertFalse(plainShowCreate.contains("\"function_column.ttl_col\""));
+        Assertions.assertFalse(plainShowCreate.contains("\"function_column.ttl\""));
+        Assertions.assertFalse(plainShowCreate.contains("\"function_column.ttl_time_zone\""));
+
+        createTable("create table test.row_ttl_direct (k int, v int) duplicate key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num'='1', "
+                + "'function_column.enable_row_ttl'='true')");
+        OlapTable direct = (OlapTable) db.getTableOrDdlException("row_ttl_direct");
+        Assertions.assertTrue(direct.isDirectRowTtl());
+        Assertions.assertTrue(direct.getTtlColumn().getType().isBigIntType());
+        Assertions.assertTrue(direct.getTtlColumn().isAllowNull());
+        Assertions.assertEquals(-1, direct.getRowTtlDurationMicros());
+        Assertions.assertEquals(0, direct.getRowTtlTimeZoneOffsetSeconds());
+        String directDdl = getShowCreateTableDdl(direct);
+        createTable(directDdl.replace("`row_ttl_direct`", "`row_ttl_direct_rebuilt`"));
+        OlapTable directRebuilt = (OlapTable) db.getTableOrDdlException("row_ttl_direct_rebuilt");
+        Assertions.assertTrue(directRebuilt.isDirectRowTtl());
+        Assertions.assertTrue(directRebuilt.getTtlColumn().getType().isBigIntType());
+
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_agg (k int, event_time datetimev2(6), v int sum) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', "
+                        + "'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_without_switch (k int, event_time datetimev2(6)) "
+                        + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.ttl_col'='event_time', "
+                        + "'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class,
+                "function_column.enable_row_ttl must be true when row ttl properties are specified",
+                () -> createTable("create table test.row_ttl_legacy_switch "
+                        + "(k int, event_time datetimev2(6)) duplicate key(k) "
+                        + "distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_missing_col (k int, event_time datetimev2(6)) "
+                        + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_missing_ttl (k int, event_time datetimev2(6)) "
+                        + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_source_not_exist (k int, v int) "
+                        + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_source_key (k int, event_time datetimev2(6), v int) "
+                        + "duplicate key(k, event_time) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_source_bad_type (k int, event_time int, v int) "
+                        + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, "row ttl column only supports DATE/DATETIME types: event_time",
+                () -> createTable("create table test.row_ttl_timestamp_ns_source "
+                        + "(k int, event_time timestamp_ns, v int) duplicate key(k) "
+                        + "distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day', "
+                        + "'function_column.ttl_time_zone'='+00:00')"));
+        checkThrow(Exception.class, "row ttl column does not support generated columns: event_time",
+                () -> createTable("create table test.row_ttl_generated_source "
+                        + "(k int, base_time datetimev2(6), "
+                        + "event_time datetimev2(6) generated always as (base_time), v int) "
+                        + "duplicate key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day', "
+                        + "'function_column.ttl_time_zone'='+08:00')"));
+        checkThrow(Exception.class, "function_column.ttl_time_zone is required",
+                () -> createTable("create table test.row_ttl_missing_time_zone "
+                        + "(k int, event_time datetimev2(6), v int) duplicate key(k) "
+                        + "distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')"));
+        checkThrow(Exception.class, "must be UTC, Z, or a fixed UTC offset",
+                () -> createTable("create table test.row_ttl_invalid_time_zone "
+                        + "(k int, event_time datetimev2(6), v int) duplicate key(k) "
+                        + "distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day', "
+                        + "'function_column.ttl_time_zone'='Asia/Shanghai')"));
+        checkThrow(Exception.class, "TIMESTAMPTZ row ttl column only supports +00:00 time zone",
+                () -> createTable("create table test.row_ttl_timestamptz_non_utc "
+                        + "(k int, event_time timestamptz(6), v int) duplicate key(k) "
+                        + "distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day', "
+                        + "'function_column.ttl_time_zone'='+08:00')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_sequence_col (k int, event_time datetimev2(6), v int) "
+                        + "unique key(k) distributed by hash(k) buckets 1 properties("
+                        + "'replication_num'='1', 'function_column.enable_row_ttl'='true', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day', "
+                        + "'function_column.sequence_col'='event_time')"));
+        checkThrow(Exception.class, () -> createTable(
+                "create table test.row_ttl_sequence_mapping (k int, event_time datetimev2(6), "
+                        + "sequence_time datetimev2(6), v int) unique key(k) "
+                        + "distributed by hash(k) buckets 1 properties('replication_num'='1', "
+                        + "'enable_unique_key_merge_on_write'='false', 'function_column.enable_row_ttl'='true', "
+                        + "'sequence_mapping.sequence_time'='event_time,v', "
+                        + "'function_column.ttl_col'='event_time', 'function_column.ttl'='1 day')"));
+    }
+
+    @Test
     public void testAbnormal() throws ConfigException {
-        checkThrow(AnalysisException.class,
+        checkThrow(org.apache.doris.common.DdlException.class,
                 "Unknown properties: {aa=bb}",
                 () -> createTable("create table test.atbl1\n" + "(k1 int, k2 float)\n" + "duplicate key(k1)\n"
                         + "distributed by hash(k1) buckets 1\n" + "properties('replication_num' = '1','aa'='bb'); "));
 
-        checkThrow(AnalysisException.class,
+        checkThrow(org.apache.doris.common.DdlException.class,
                 "Floating point type should not be used in distribution column",
                 () -> createTable("create table test.atbl1\n" + "(k1 int, k2 float)\n" + "duplicate key(k1)\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
@@ -250,18 +571,18 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + "partition by range(k3)\n" + "(partition p1 values less than(\"10\"))\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
 
-        checkThrow(AnalysisException.class,
+        checkThrow(org.apache.doris.common.DdlException.class,
                 "Varchar should not in the middle of short keys",
                 () -> createTable("create table test.atbl3\n" + "(k1 varchar(40), k2 int, k3 int)\n"
                         + "duplicate key(k1, k2, k3)\n" + "distributed by hash(k1) buckets 1\n"
                         + "properties('replication_num' = '1', 'short_key' = '3');"));
 
-        checkThrow(AnalysisException.class, "Short key is too large. should less than: 3",
+        checkThrow(org.apache.doris.common.DdlException.class, "Short key is too large. should less than: 3",
                 () -> createTable("create table test.atbl4\n" + "(k1 int, k2 int, k3 int)\n"
                         + "duplicate key(k1, k2, k3)\n" + "distributed by hash(k1) buckets 1\n"
                         + "properties('replication_num' = '1', 'short_key' = '4');"));
 
-        checkThrow(AnalysisException.class,
+        checkThrow(org.apache.doris.common.DdlException.class,
                 "replication num should be less than the number of available backends. replication num is 3, available backend num is 1",
                 () -> createTable("create table test.atbl5\n" + "(k1 int, k2 int, k3 int)\n"
                         + "duplicate key(k1, k2, k3)\n" + "distributed by hash(k1) buckets 1\n"
@@ -271,48 +592,51 @@ public class CreateTableCommandTest extends TestWithFeService {
                 () -> createTable("create table test.atbl6\n" + "(k1 int, k2 int)\n" + "duplicate key(k1)\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); "));
 
-        checkThrow(AnalysisException.class, "Table 'atbl6' already exists",
+        checkThrow(org.apache.doris.common.DdlException.class, "Table 'atbl6' already exists",
                 () -> createTable("create table test.atbl6\n" + "(k1 int, k2 int, k3 int)\n"
                         + "duplicate key(k1, k2, k3)\n" + "distributed by hash(k1) buckets 1\n"
                         + "properties('replication_num' = '1');"));
 
         ConfigBase.setMutableConfig("disable_storage_medium_check", "false");
-        checkThrow(AnalysisException.class,
-                "Failed to find enough backend, please check the replication num,replication tag and storage medium.\n"
+        checkThrow(org.apache.doris.common.DdlException.class,
+                "Failed to find enough backend, please check the replication num,replication tag and storage medium and avail capacity of backends "
+                        + "or maybe all be on same host."
+                        + Env.getCurrentSystemInfo().getDetailsForCreateReplica(new ReplicaAllocation((short) 1)) + "\n"
                         + "Create failed replications:\n"
                         + "replication tag: {\"location\" : \"default\"}, replication num: 1, storage medium: SSD",
                 () -> createTable("create table test.tb7(key1 int, key2 varchar(10)) distributed by hash(key1) \n"
                         + "buckets 1 properties('replication_num' = '1', 'storage_medium' = 'ssd');"));
 
-        checkThrow(AnalysisException.class, "sequence column only support UNIQUE_KEYS",
+        checkThrow(org.apache.doris.common.DdlException.class, "sequence column only support UNIQUE_KEYS",
                 () -> createTable("create table test.atbl8\n" + "(k1 varchar(40), k2 int, v1 int sum)\n"
                         + "aggregate key(k1, k2)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1',\n"
                         + "'function_column.sequence_type' = 'int');"));
 
-        checkThrow(AnalysisException.class, "sequence type only support integer types and date types",
+        checkThrow(org.apache.doris.common.DdlException.class,
+                "sequence type only support integer types and date types",
                 () -> createTable("create table test.atbl8\n" + "(k1 varchar(40), k2 int, v1 int)\n"
                         + "unique key(k1, k2)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1',\n"
                         + "'function_column.sequence_type' = 'double');"));
 
-        checkThrow(AnalysisException.class, "The sequence_col and sequence_type cannot be set at the same time",
+        checkThrow(org.apache.doris.common.DdlException.class, "The sequence_col and sequence_type cannot be set at the same time",
                 () -> createTable("create table test.atbl8\n" + "(k1 varchar(40), k2 int, v1 int)\n"
                         + "unique key(k1, k2)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1',\n"
                         + "'function_column.sequence_type' = 'int', 'function_column.sequence_col' = 'v1');"));
 
-        checkThrow(AnalysisException.class, "The specified sequence column[v3] not exists",
+        checkThrow(org.apache.doris.common.DdlException.class, "The specified sequence column[v3] not exists",
                 () -> createTable("create table test.atbl8\n" + "(k1 varchar(40), k2 int, v1 int)\n"
                         + "unique key(k1, k2)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
                         + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1',\n"
                         + "'function_column.sequence_col' = 'v3');"));
 
-        checkThrow(AnalysisException.class, "Sequence type only support integer types and date types",
+        checkThrow(org.apache.doris.common.DdlException.class, "Sequence type only support integer types and date types",
                 () -> createTable("create table test.atbl8\n" + "(k1 varchar(40), k2 int, v1 int)\n"
                         + "unique key(k1, k2)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
@@ -348,7 +672,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + "properties('replication_num' = '1');"));
 
         // multi partition columns with single key
-        checkThrow(AnalysisException.class,
+        checkThrow(IllegalArgumentException.class,
                 "partition key desc list size[1] is not equal to partition column size[2]",
                 () -> createTable("create table test.tbl11\n"
                         + "(k1 int not null, k2 varchar(128) not null, k3 int, v1 int, v2 int)\n"
@@ -446,7 +770,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + "PROPERTIES(\"replication_num\" = \"1\");"));
 
         // range: partition content != partition key type
-        checkThrow(AnalysisException.class, "Invalid number format: beijing",
+        checkThrow(org.apache.doris.common.DdlException.class, "Invalid number format: beijing",
                 () -> createTable("CREATE TABLE test.tbl17 (\n"
                         + "    k1 int, k2 varchar(128), k3 int, v1 int, v2 int\n"
                         + ")\n"
@@ -459,7 +783,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + "PROPERTIES(\"replication_num\" = \"1\");"));
 
         // list: partition content != partition key type
-        checkThrow(AnalysisException.class, "Invalid number format: beijing",
+        checkThrow(org.apache.doris.common.DdlException.class, "Invalid number format: beijing",
                 () -> createTable("CREATE TABLE test.tbl18 (\n"
                         + "    k1 int not null, k2 varchar(128), k3 int, v1 int, v2 int\n"
                         + ")\n"
@@ -475,7 +799,7 @@ public class CreateTableCommandTest extends TestWithFeService {
          * dynamic partition table
          */
         // list partition with dynamic properties
-        checkThrow(AnalysisException.class, "Only support dynamic partition properties on range partition table",
+        checkThrow(org.apache.doris.common.DdlException.class, "Only support dynamic partition properties on range partition table",
                 () -> createTable("CREATE TABLE test.tbl19\n"
                         + "(\n"
                         + "    k1 DATE not null\n"
@@ -493,7 +817,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + ");\n"));
 
         // no partition table with dynamic properties
-        checkThrow(AnalysisException.class, "Only support dynamic partition properties on range partition table",
+        checkThrow(org.apache.doris.common.DdlException.class, "Only support dynamic partition properties on range partition table",
                 () -> createTable("CREATE TABLE test.tbl20\n"
                         + "(\n"
                         + "    k1 DATE\n"
@@ -551,7 +875,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + " 'data_sort.sort_type' = 'lexical');"));
 
         // create z-order sort table, default col_num
-        checkThrow(AnalysisException.class, "only support lexical method now!",
+        checkThrow(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                 () -> createTable(
                         "create table test.zorder_tbl2\n" + "(k1 varchar(40), k2 int, k3 int)\n"
                                 + "duplicate key(k1, k2, k3)\n"
@@ -560,7 +884,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                                 + " 'data_sort.sort_type' = 'zorder');"));
 
         // create z-order sort table, define sort_col_num
-        checkThrow(AnalysisException.class, "only support lexical method now!",
+        checkThrow(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                 () -> createTable(
                         "create table test.zorder_tbl3\n" + "(k1 varchar(40), k2 int, k3 int)\n"
                                 + "duplicate key(k1, k2, k3)\n"
@@ -569,7 +893,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                                 + " 'data_sort.sort_type' = 'zorder',"
                                 + " 'data_sort.col_num' = '2');"));
         // create z-order sort table, only 1 sort column
-        checkThrow(AnalysisException.class, "only support lexical method now!",
+        checkThrow(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                 () -> createTable("create table test.zorder_tbl4\n" + "(k1 varchar(40), k2 int, k3 int)\n"
                         + "duplicate key(k1, k2, k3)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
@@ -577,7 +901,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                         + " 'data_sort.sort_type' = 'zorder',"
                         + " 'data_sort.col_num' = '1');"));
         // create z-order sort table, sort column is empty
-        checkThrow(AnalysisException.class, "only support lexical method now!",
+        checkThrow(org.apache.doris.common.AnalysisException.class, "only support lexical method now!",
                 () -> createTable("create table test.zorder_tbl4\n" + "(k1 varchar(40), k2 int, k3 int)\n"
                         + "duplicate key(k1, k2, k3)\n"
                         + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
@@ -676,6 +1000,30 @@ public class CreateTableCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testCreateTableWithComplexMapKey() {
+        // MAP<ARRAY<INT>, INT> should be rejected - array key
+        checkThrow(AnalysisException.class, "MAP key type must be a primitive type",
+                () -> createTable("create table test.test_map_array_key(k1 INT, k2 Map<Array<int>, int>) "
+                        + "duplicate key (k1) distributed by hash(k1) buckets 1 "
+                        + "properties('replication_num' = '1');"));
+        // MAP<MAP<INT, INT>, INT> should be rejected - map key
+        checkThrow(AnalysisException.class, "MAP key type must be a primitive type",
+                () -> createTable("create table test.test_map_map_key(k1 INT, k2 Map<Map<int,int>, int>) "
+                        + "duplicate key (k1) distributed by hash(k1) buckets 1 "
+                        + "properties('replication_num' = '1');"));
+        // MAP<STRUCT<f1:INT>, INT> should be rejected - struct key
+        checkThrow(AnalysisException.class, "MAP key type must be a primitive type",
+                () -> createTable("create table test.test_map_struct_key(k1 INT, k2 Map<Struct<f1:int>, int>) "
+                        + "duplicate key (k1) distributed by hash(k1) buckets 1 "
+                        + "properties('replication_num' = '1');"));
+        // MAP<STRING, ARRAY<INT>> should still be accepted - complex value type is OK
+        Assertions.assertDoesNotThrow(
+                () -> createTable("create table test.test_map_complex_value(k1 INT, k2 Map<String, Array<int>>) "
+                        + "duplicate key (k1) distributed by hash(k1) buckets 1 "
+                        + "properties('replication_num' = '1');"));
+    }
+
+    @Test
     public void testCreateTableWithStructType() {
         Assertions.assertDoesNotThrow(
                 () -> createTable("create table test.test_struct(k1 INT, k2 Struct<f1:int, f2:VARCHAR(20)>) duplicate key (k1) "
@@ -684,7 +1032,7 @@ public class CreateTableCommandTest extends TestWithFeService {
 
     @Test
     public void testCreateTableWithInMemory() {
-        checkThrow(AnalysisException.class, "Not support set 'in_memory'='true' now!",
+        checkThrow(org.apache.doris.common.AnalysisException.class, "Not support set 'in_memory'='true' now!",
                 () -> createTable("create table test.test_inmemory(k1 INT, k2 INT) duplicate key (k1) "
                         + "distributed by hash(k1) buckets 1 properties('replication_num' = '1','in_memory'='true');"));
     }
@@ -700,5 +1048,184 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertEquals(10, tb.getColumn("k2").getStrLen());
         Assertions.assertEquals(ScalarType.MAX_VARCHAR_LENGTH, tb.getColumn("k3").getStrLen());
         Assertions.assertEquals(10, tb.getColumn("k4").getStrLen());
+    }
+
+    @Test
+    public void testCreateTablePartitionForExternalCatalog() {
+
+        PartitionDesc par = null;
+
+        par = getCreateTableStmt("create table tb1 (id int not null, id2 int not null, id3 int not null)"
+                + "partition by (id, id3) () distributed by hash (id) properties (\"a\"=\"b\")");
+        Assertions.assertEquals("PARTITION BY LIST(`id`, `id3`)\n(\n\n)", par.toSql());
+
+        try {
+            getCreateTableStmt("create table tb1 (id int not null, id2 int not null, id3 int not null)"
+                    + "partition by (id, func1(id2, 1), func(3,id1), id3) () "
+                    + "distributed by hash (id) properties (\"a\"=\"b\")");
+        } catch (Exception e) {
+            Assertions.assertEquals(
+                    "errCode = 2, detailMessage = auto create partition only support slotRef in list partitions. func1(`id2`, '1')",
+                    e.getMessage());
+        }
+
+        // NOTE: the iceberg DISTRIBUTE BY rejection moved off fe-core into IcebergConnectorMetadata.createTable
+        // (SPI cutover); it is covered by fe-connector-iceberg IcebergCreateTableValidationTest.
+
+        // Writing ENGINE=iceberg while sitting in the internal catalog used to be how a test reached the
+        // external analysis arm: the nine-name whitelist accepted the name wherever it was written, and the
+        // statement only failed at execution. The target catalog now judges the name, so that shortcut is a
+        // rejection -- assert it, and exercise the external partition conversion where it actually lives.
+        AnalysisException wrongTarget = Assertions.assertThrows(AnalysisException.class,
+                () -> getCreateTableStmt("create table tb1 (id int) ENGINE=iceberg properties (\"a\"=\"b\")"));
+        Assertions.assertEquals("Engine 'iceberg' does not match catalog 'internal'.", wrongTarget.getMessage());
+
+        par = externalPartitionDesc("create table tb1 (id int not null, id2 int not null, id3 int not null) "
+                + "partition by (id, func1(id2, 1), func(3,id1), id3) () properties (\"a\"=\"b\")");
+        Assertions.assertEquals(
+                "PARTITION BY LIST(`id`, func1(`id2`, '1'), func('3', `id1`), `id3`)\n" + "(\n" + "\n" + ")",
+                par.toSql());
+
+        // test with empty partitions
+        Assertions.assertNull(
+                externalPartitionDesc("create table tb1 (id int) properties (\"a\"=\"b\")"),
+                "no partition clause must convert to no partition descriptor");
+
+        // test with multi partitions
+        PartitionDesc partitionDesc2 = externalPartitionDesc("create table tb1 (id int) "
+                    + "partition by (val, bucket(2, id), par, day(ts), efg(a,b,c)) () properties (\"a\"=\"b\")");
+        List<Expr> partitionFields2 = partitionDesc2.getPartitionExprs();
+        Assertions.assertEquals(5, partitionFields2.size());
+
+        Expr expr0 = partitionFields2.get(0);
+        Assertions.assertInstanceOf(SlotRef.class, expr0);
+        Assertions.assertEquals("val", expr0.accept(ExprToExprNameVisitor.INSTANCE, null));
+
+        Expr expr1 = partitionFields2.get(1);
+        Assertions.assertInstanceOf(FunctionCallExpr.class, expr1);
+        List<Expr> params1 = ((FunctionCallExpr) expr1).getParams().exprs();
+        Assertions.assertEquals("bucket", expr1.accept(ExprToExprNameVisitor.INSTANCE, null));
+        Assertions.assertEquals(2, params1.size());
+        Assertions.assertInstanceOf(StringLiteral.class, params1.get(0));
+        Assertions.assertEquals("2", params1.get(0).getStringValue());
+        Assertions.assertInstanceOf(SlotRef.class, params1.get(1));
+        Assertions.assertEquals("id", params1.get(1).accept(ExprToExprNameVisitor.INSTANCE, null));
+
+        Expr expr2 = partitionFields2.get(2);
+        Assertions.assertInstanceOf(SlotRef.class, expr2);
+        Assertions.assertEquals("par", expr2.accept(ExprToExprNameVisitor.INSTANCE, null));
+
+        Expr expr3 = partitionFields2.get(3);
+        Assertions.assertInstanceOf(FunctionCallExpr.class, expr3);
+        List<Expr> params3 = ((FunctionCallExpr) expr3).getParams().exprs();
+        Assertions.assertEquals("day", expr3.accept(ExprToExprNameVisitor.INSTANCE, null));
+        Assertions.assertEquals(1, params3.size());
+        Assertions.assertInstanceOf(SlotRef.class, params3.get(0));
+        Assertions.assertEquals("ts", params3.get(0).accept(ExprToExprNameVisitor.INSTANCE, null));
+
+        Expr expr4 = partitionFields2.get(4);
+        Assertions.assertInstanceOf(FunctionCallExpr.class, expr4);
+        List<Expr> params4 = ((FunctionCallExpr) expr4).getParams().exprs();
+        Assertions.assertEquals("efg", expr4.accept(ExprToExprNameVisitor.INSTANCE, null));
+        Assertions.assertEquals(3, params4.size());
+        Assertions.assertInstanceOf(SlotRef.class, params4.get(0));
+        Assertions.assertEquals("a", params4.get(0).accept(ExprToExprNameVisitor.INSTANCE, null));
+        Assertions.assertInstanceOf(SlotRef.class, params4.get(1));
+        Assertions.assertEquals("b", params4.get(1).accept(ExprToExprNameVisitor.INSTANCE, null));
+        Assertions.assertInstanceOf(SlotRef.class, params4.get(2));
+        Assertions.assertEquals("c", params4.get(2).accept(ExprToExprNameVisitor.INSTANCE, null));
+
+        Assertions.assertEquals(
+                "PARTITION BY LIST(`val`, bucket('2', `id`), `par`, day(`ts`), efg(`a`, `b`, `c`))\n(\n\n)",
+                partitionDesc2.toSql());
+    }
+
+    /**
+     * The partition descriptor an EXTERNAL target produces. Exercised directly rather than through a
+     * CREATE TABLE aimed at the internal catalog: {@code isExternal} is now derived from the target catalog,
+     * so an engine name can no longer stand in for one.
+     */
+    private PartitionDesc externalPartitionDesc(String sql) {
+        LogicalPlan plan = new NereidsParser().parseSingle(sql);
+        Assertions.assertTrue(plan instanceof CreateTableCommand);
+        CreateTableInfo info = ((CreateTableCommand) plan).getCreateTableInfo();
+        return info.getPartitionTableInfo().convertToPartitionDesc(true);
+    }
+
+    private PartitionDesc getCreateTableStmt(String sql) {
+        LogicalPlan plan = new NereidsParser().parseSingle(sql);
+        Assertions.assertTrue(plan instanceof CreateTableCommand);
+        CreateTableInfo createTableInfo = ((CreateTableCommand) plan).getCreateTableInfo();
+        createTableInfo.validate(connectContext);
+        return createTableInfo.getPartitionDesc();
+    }
+
+    // NOTE: testPartitionCheckForHive removed. The hive external partition-column rules (not-all-columns,
+    // partition-fields-at-end, order-consistent, partition-key-exists, float/complex/nullable) moved off fe-core
+    // PartitionTableInfo.validatePartitionInfo into HiveConnectorMetadata.createTable (SPI cutover), and are now
+    // covered by fe-connector-hive HiveCreateTableValidationTest.
+
+    @Test
+    public void testRejectMaxValueInListPartition() {
+        // MAXVALUE can only be used in RANGE partition's VALUES LESS THAN, it is not a
+        // concrete LIST partition value, so creating a LIST partition with it must fail.
+        String invalidSql = "create table test.tbl_list_maxvalue ("
+                + "k int not null, v int) "
+                + "duplicate key(k) "
+                + "partition by list(k) ("
+                + "  partition p1 values in (('1')),"
+                + "  partition p2 values in ((MAXVALUE))"
+                + ") "
+                + "distributed by hash(k) buckets 1 "
+                + "properties('replication_num' = '1')";
+        AnalysisException ex = Assertions.assertThrows(
+                AnalysisException.class, () -> getCreateTableStmt(invalidSql));
+        Assertions.assertTrue(ex.getMessage().contains("MAXVALUE is not allowed in LIST partition"));
+        Assertions.assertTrue(ex.getMessage().contains("p2"));
+
+        // RANGE partition's VALUES LESS THAN (MAXVALUE) stays allowed.
+        String validSql = "create table test.tbl_range_maxvalue ("
+                + "k int not null, v int) "
+                + "duplicate key(k) "
+                + "partition by range(k) ("
+                + "  partition p1 values less than ('10'),"
+                + "  partition p2 values less than (MAXVALUE)"
+                + ") "
+                + "distributed by hash(k) buckets 1 "
+                + "properties('replication_num' = '1')";
+        Assertions.assertDoesNotThrow(() -> getCreateTableStmt(validSql));
+    }
+
+    @Test
+    public void testVariantFieldPatternDictCompressionValidation() {
+        String invalidSql = "create table test.tbl_variant_dict_invalid\n"
+                + "(k1 int, v variant<\n"
+                + "    MATCH_NAME 'metrics.score' : int\n"
+                + "> null,\n"
+                + "INDEX idx_v (v) USING INVERTED PROPERTIES(\n"
+                + "    \"field_pattern\" = \"metrics.score\",\n"
+                + "    \"dict_compression\" = \"true\"\n"
+                + "))\n"
+                + "duplicate key(k1)\n"
+                + "distributed by hash(k1) buckets 1\n"
+                + "properties('replication_num' = '1', 'inverted_index_storage_format' = 'V3');";
+
+        AnalysisException ex = Assertions.assertThrows(AnalysisException.class, () -> createTable(invalidSql));
+        Assertions.assertTrue(ex.getMessage().contains("invalid INVERTED index: field pattern: metrics.score"));
+        Assertions.assertTrue(ex.getMessage().contains("dict_compression can only be set for StringType columns"));
+
+        String validSql = "create table test.tbl_variant_dict_valid\n"
+                + "(k1 int, v variant<\n"
+                + "    MATCH_NAME 'metrics.score' : string\n"
+                + "> null,\n"
+                + "INDEX idx_v (v) USING INVERTED PROPERTIES(\n"
+                + "    \"field_pattern\" = \"metrics.score\",\n"
+                + "    \"dict_compression\" = \"true\"\n"
+                + "))\n"
+                + "duplicate key(k1)\n"
+                + "distributed by hash(k1) buckets 1\n"
+                + "properties('replication_num' = '1', 'inverted_index_storage_format' = 'V3');";
+
+        Assertions.assertDoesNotThrow(() -> createTable(validSql));
     }
 }

@@ -33,7 +33,7 @@ under the License.
     </module>
 
     <module name="SuppressionFilter">
-        <property name="file" value="check/checkstyle/suppressions.xml"/>
+        <property name="file" value="${config_loc}/suppressions.xml"/>
         <property name="optional" value="true"/>
     </module>
     <module name="SuppressWithPlainTextCommentFilter">
@@ -45,7 +45,7 @@ under the License.
         <property name="eachLine" value="true"/>
     </module>
     <module name="Header">
-        <property name="headerFile" value="check/checkstyle/checkstyle-apache-header.txt"/>
+        <property name="headerFile" value="${config_loc}/checkstyle-apache-header.txt"/>
         <property name="fileExtensions" value="java"/>
     </module>
     <module name="LineLength">
@@ -64,6 +64,46 @@ under the License.
     <module name="RegexpSingleline">
         <property name="format" value="\s+$"/>
         <property name="message" value="Trailing whitespace found."/>
+        <property name="fileExtensions" value=".java"/>
+    </module>
+    <!--
+      JUnit 4 is gone from this reactor and junit-vintage-engine with it, so nothing here runs
+      a JUnit 4 test. Note that the classpath does NOT enforce that: junit:junit is no longer
+      declared, but it still arrives transitively - through guava-testlib in fe-core, and through
+      hive-exec -> zookeeper -> jline in hive-udf - so a JUnit 4 test still compiles. What it no
+      longer does is run: with no vintage engine the jupiter engine silently IGNORES it, which
+      makes it disappear rather than fail. That is the failure this rule exists to catch, which
+      is why it is a gate here and not a note in review. checkstyle runs at the validate phase
+      with includeTestSourceDirectory, so this fires on a plain `mvn test` too, not only in CI.
+
+      The pattern deliberately matches anywhere on the line, not just an import: a fully
+      qualified `@org.junit.After` needs no import, and the jupiter engine silently IGNORES it
+      rather than failing, so a teardown written that way stops running and takes its cleanup
+      with it. That is exactly how one survived in this tree.
+    -->
+    <module name="RegexpSingleline">
+        <property name="id" value="banJUnit4"/>
+        <property name="format" value="(?&lt;![\w.])(?:junit\.framework|junit\.textui|org\.junit)\.(?!jupiter\.|platform\.)"/>
+        <property name="message" value="JUnit 3/4 is not allowed; write the test with JUnit 5. org.junit.Test -&gt; org.junit.jupiter.api.Test, org.junit.Assert -&gt; Assertions (the message argument moves to the END of the call), @Before/@After -&gt; @BeforeEach/@AfterEach, @BeforeClass/@AfterClass -&gt; @BeforeAll/@AfterAll, @Ignore -&gt; @Disabled, @Rule TemporaryFolder -&gt; @TempDir, and @Test(expected=) or the ExpectedException rule -&gt; Assertions.assertThrows."/>
+        <property name="fileExtensions" value=".java"/>
+    </module>
+    <!--
+      Best effort guard against writing credentials to the log: catches a value whose name says it
+      holds a token/password/secret/peer identity being passed straight to a log call, either as a
+      parameter or concatenated into the message. Logs are routinely shipped off the host, so a
+      credential in a log line has a far wider audience than the credential store itself.
+
+      Matching is multiline because the argument often sits on a continuation line, and [^;] bounds
+      each match to a single statement. It only recognizes the naming convention, so it is a
+      backstop and not a substitute for review: an alias that does not carry the noun (peerIdentity
+      needed to be added by hand once it turned out to be the Arrow Flight bearer token) is invisible
+      to it.
+    -->
+    <module name="RegexpMultiline">
+        <property name="format"
+                  value="LOG\.(?:info|warn|error|debug|trace)\([^;]*[,+]\s*(?![Mm]asked)(?:[A-Za-z0-9_]+\.)*(?:get)?[A-Za-z0-9_]*(?:[Tt]oken|[Pp]assword|[Ss]ecret|[Pp]eerIdentity)(?:Value|Str|String|Text)?(?:\(\))?\s*[,)+]"/>
+        <property name="message"
+                  value="Do not log credentials. Mask the value with org.apache.doris.common.util.TokenMasker (or log only a non-reversible id); if the value is not a secret, name it so."/>
         <property name="fileExtensions" value=".java"/>
     </module>
 
@@ -161,7 +201,7 @@ under the License.
             <property name="tokens" value="IMPORT, STATIC_IMPORT, PACKAGE_DEF"/>
         </module>
         <module name="ImportControl">
-            <property name="file" value="check/checkstyle/import-control.xml"/>
+            <property name="file" value="${config_loc}/import-control.xml"/>
         </module>
         <module name="RedundantImport"/>
         <module name="UnusedImports"/>
@@ -171,6 +211,12 @@ under the License.
             <property name="format" value="org\.apache\.commons\.lang\."/>
             <property name="illegalPattern" value="true"/>
             <property name="message" value="Use commons-lang3 instead of commons-lang."/>
+        </module>
+        <!-- Disallow the use of commons-collections -->
+        <module name="Regexp">
+            <property name="format" value="org\.apache\.commons\.collections\."/>
+            <property name="illegalPattern" value="true"/>
+            <property name="message" value="Use commons-collections4 instead of commons-collections."/>
         </module>
 
         <!-- Javadoc Comments -->
@@ -431,15 +477,16 @@ under the License.
                      value="WhitespaceAround: ''{0}'' is not preceded with whitespace."/>
         </module>
 
+        <module name="PackageDeclaration">
+            <property name="matchDirectoryStructure" value="true"/>
+        </module>
+
         <!-- filter -->
         <!-- https://checkstyle.org/config_filters.html#SuppressionXpathFilter -->
         <module name="SuppressionXpathFilter">
             <property name="file" value="${org.checkstyle.google.suppressionxpathfilter.config}"
                       default="checkstyle-xpath-suppressions.xml" />
             <property name="optional" value="true"/>
-        </module>
-        <module name="IllegalImport">
-            <property name="illegalPkgs" value="io.trino"/>
         </module>
     </module>
 </module>

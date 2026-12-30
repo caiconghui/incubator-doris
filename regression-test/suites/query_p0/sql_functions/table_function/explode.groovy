@@ -16,6 +16,8 @@
 // under the License.
 
 suite("explode") {
+    def enableVariantV2 = true
+    def variantV2Function = "parse_to_variant"
     qt_explode """ select e1 from (select 1 k1) as t lateral view explode([1,2,3]) tmp1 as e1; """
     qt_explode_outer """ select e1 from (select 1 k1) as t lateral view explode_outer([1,2,3]) tmp1 as e1; """
 
@@ -63,8 +65,7 @@ suite("explode") {
             "is_being_synced" = "false",
             "storage_format" = "V2",
             "light_schema_change" = "true",
-            "disable_auto_compaction" = "false",
-            "enable_single_replica_compaction" = "false"
+            "disable_auto_compaction" = "false"
             );
         """
     sql "insert into baseall_explode_numbers values(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15);"
@@ -89,8 +90,7 @@ suite("explode") {
         "is_being_synced" = "false",
         "storage_format" = "V2",
         "light_schema_change" = "true",
-        "disable_auto_compaction" = "false",
-        "enable_single_replica_compaction" = "false"
+        "disable_auto_compaction" = "false"
         );
     """
 
@@ -137,4 +137,101 @@ suite("explode") {
     for (int r = 0; r < res_origin_size_aa.size(); ++ r) {
         assertEquals(res_origin_size_aa[r][0], res_explode_aa[r][0])
     }
+
+    sql "DROP TABLE IF EXISTS array_test;"
+    sql """
+    CREATE TABLE `array_test` (
+      `id` INT NULL,
+      `array_int` ARRAY<INT> NOT NULL,
+      `array_string` ARRAY<String> NULL,
+      `v_int` VARIANT NULL,
+      `v_string` VARIANT NULL
+    ) ENGINE=OLAP
+    DUPLICATE KEY(`id`)
+    COMMENT 'OLAP'
+    DISTRIBUTED BY HASH(`id`) BUCKETS 1
+    PROPERTIES (
+    "replication_allocation" = "tag.location.default: 1",
+    "min_load_replica_num" = "-1",
+    "is_being_synced" = "false",
+    "storage_medium" = "hdd",
+    "storage_format" = "V2",
+    "light_schema_change" = "true",
+    "disable_auto_compaction" = "false",
+    "group_commit_interval_ms" = "10000",
+    "group_commit_data_bytes" = "134217728"
+    );
+    """
+
+    sql """insert into array_test values( 1, [4,5,6], ["2","3"], ${variantV2Function}('{"a": [4,5,6]}'), ${variantV2Function}('{"a": ["2","3"]}')),( 2, [14,15], ["2",null], ${variantV2Function}('{"a": [14,15]}'), ${variantV2Function}('{"a": ["2",null]}')),( 3, [114,115,116], null, ${variantV2Function}('{"a": [114,115,116]}'),${variantV2Function}('{"a": null}'));"""
+
+
+    qt_test6 "select id,e1 from array_test as a lateral view explode(a.array_string) tmp1 as e1;"
+    qt_test7 "select id,e1 from array_test as a lateral view explode(a.array_int) tmp1 as e1;"
+    qt_test8 "select id,e1,e2 from array_test as a lateral view explode(a.array_int,a.array_string) tmp1 as e1,e2;"
+    qt_test9 "select id,e1,e2 from array_test as a lateral view explode(a.array_string,a.array_int) tmp1 as e1,e2;"
+    qt_test10 "select id,e1,e2,e3 from array_test as a lateral view explode(a.array_string,a.array_int,a.array_int) tmp1 as e1,e2,e3;"
+    qt_test11 "select id,e1,e2,e11,e12 from array_test as a lateral view explode(a.array_int,a.array_string) tmp1 as e1,e2 lateral view explode(a.array_int,a.array_string) tmp2 as e11,e12;"
+
+    qt_test12 "select id,e1 from array_test as a lateral view explode_outer(a.array_string) tmp1 as e1;"
+    qt_test13 "select id,e1 from array_test as a lateral view explode_outer(a.array_int) tmp1 as e1;"
+    qt_test14 "select id,e1,e2 from array_test as a lateral view explode_outer(a.array_int,a.array_string) tmp1 as e1,e2;"
+    qt_test15 "select id,e1,e2 from array_test as a lateral view explode_outer(a.array_string,a.array_int) tmp1 as e1,e2;"
+    qt_test16 "select id,e1,e2,e3 from array_test as a lateral view explode_outer(a.array_string,a.array_int,a.array_int) tmp1 as e1,e2,e3;"
+    qt_test17 "select id,e1,e2,e11,e12 from array_test as a lateral view explode_outer(a.array_int,a.array_string) tmp1 as e1,e2 lateral view explode_outer(a.array_int,a.array_string) tmp2 as e11,e12;"
+
+    qt_test18 "select id, cast(e1 as string), e1 is null, variant_type(e1) from array_test as a lateral view explode_variant_array(a.v_string['a']) tmp1 as e1;"
+    qt_test19 "select id, cast(e1 as string), e1 is null, variant_type(e1) from array_test as a lateral view explode_variant_array(a.v_int['a']) tmp1 as e1;"
+    qt_test20 "select id, cast(e1 as string), e1 is null, variant_type(e1), cast(e2 as string), e2 is null, variant_type(e2) from array_test as a lateral view explode_variant_array(a.v_int['a'],a.v_string['a']) tmp1 as e1,e2;"
+    qt_test21 "select id, cast(e1 as string), e1 is null, variant_type(e1), cast(e2 as string), e2 is null, variant_type(e2) from array_test as a lateral view explode_variant_array(a.v_string['a'],a.v_int['a']) tmp1 as e1,e2;"
+    qt_test22 "select id, cast(e1 as string), e1 is null, variant_type(e1), cast(e2 as string), e2 is null, variant_type(e2), cast(e3 as string), e3 is null, variant_type(e3) from array_test as a lateral view explode_variant_array(a.v_string['a'],a.v_int['a'],a.v_int['a']) tmp1 as e1,e2,e3;"
+    qt_test23 "select id, cast(e1 as string), e1 is null, variant_type(e1), cast(e2 as string), e2 is null, variant_type(e2), cast(e11 as string), e11 is null, variant_type(e11), cast(e12 as string), e12 is null, variant_type(e12) from array_test as a lateral view explode_variant_array(a.v_int['a'],a.v_string['a']) tmp1 as e1,e2 lateral view explode_variant_array(a.v_int['a'],a.v_string['a']) tmp2 as e11,e12;"
+
+    sql "DROP TABLE IF EXISTS array_test2;"
+    sql """
+        CREATE TABLE `array_test2` (
+        `v` varchar(10)
+        ) DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES (
+        "replication_allocation" = "tag.location.default: 1"
+        );
+    """
+
+    sql """
+        insert into array_test2 values
+            ("a"), ("b"), ("c"), ("d"), ("e"),
+            ("f"), ("g"), ("h"), ("i"), ("j");
+    """
+
+    sql "set batch_size = 16"
+
+    qt_test24 """
+        select
+            *
+        from array_test2
+        lateral view explode([], [1, 2, null, 4, 5], ["ab", "cd", "ef"], [null, null, 1, 2, 3, 4, 5]) t2 as c0, c1, c2, c3
+        order by 1,2,3,4,5;
+    """
+
+    qt_select25 """
+        select * from (select 1) t1 lateral view explode(array(struct(1, "a"), struct(2, "b"))) t2 as c1 order by 1,2;
+    """
+    qt_select26 """
+        select * from (select 1) t1 lateral view explode(array(struct(1, "a"), struct(2, "b"))) t2 as c1, c2 order by 1,2,3;
+    """
+
+    qt_select27 """
+        select * from (select 1) t1
+            lateral view explode(
+                array(struct(1, "a"), struct(2, "b")),
+                array(struct(3, "c"), struct(4, "d"))
+            ) t2 as c1 order by 1,2;
+    """
+    qt_select28 """
+        select * from (select 1) t1
+            lateral view explode(
+                array(struct(1, "a"), struct(2, "b")),
+                array(struct(3, "c"), struct(4, "d"))
+            ) t2 as c1, c2 order by 1,2;
+    """
 }

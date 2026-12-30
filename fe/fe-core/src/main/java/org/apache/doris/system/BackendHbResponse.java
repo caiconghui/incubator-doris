@@ -22,9 +22,6 @@ import org.apache.doris.resource.Tag;
 
 import com.google.gson.annotations.SerializedName;
 
-import java.io.DataInput;
-import java.io.IOException;
-
 /**
  * Backend heartbeat response contains Backend's be port, http port and brpc port
  */
@@ -48,15 +45,30 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private long beStartTime = 0;
     private String host;
     private String version = "";
+    private long fragmentNum;
+    private long lastFragmentUpdateTime;
     @SerializedName(value = "isShutDown")
     private boolean isShutDown = false;
+    // The physical memory available for use by BE.
+    private long beMemory = 0;
+    @SerializedName("supportsPaimonRustReader")
+    private boolean supportsPaimonRustReader;
+    @SerializedName("supportsNativeFileEncryption")
+    private boolean supportsNativeFileEncryption;
+    @SerializedName("supportsLanceApproxMode")
+    private boolean supportsLanceApproxMode;
+    @SerializedName("nativeFileEncryptionVersion")
+    private int nativeFileEncryptionVersion;
+    @SerializedName("supportsNativeAvroReader")
+    private boolean supportsNativeAvroReader;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
     }
 
     public BackendHbResponse(long beId, int bePort, int httpPort, int brpcPort, long hbTime, long beStartTime,
-            String version, String nodeRole, boolean isShutDown, int arrowFlightSqlPort) {
+            String version, String nodeRole, long fragmentNum, long lastFragmentUpdateTime,
+            boolean isShutDown, int arrowFlightSqlPort) {
         super(HeartbeatResponse.Type.BACKEND);
         this.beId = beId;
         this.status = HbStatus.OK;
@@ -67,23 +79,47 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
         this.beStartTime = beStartTime;
         this.version = version;
         this.nodeRole = nodeRole;
+        this.fragmentNum = fragmentNum;
+        this.lastFragmentUpdateTime = lastFragmentUpdateTime;
         this.isShutDown = isShutDown;
         this.arrowFlightSqlPort = arrowFlightSqlPort;
     }
 
-    public BackendHbResponse(long beId, String errMsg) {
+    public BackendHbResponse(long beId, int bePort, int httpPort, int brpcPort, long hbTime, long beStartTime,
+            String version, String nodeRole, long fragmentNum, long lastFragmentUpdateTime,
+            boolean isShutDown, int arrowFlightSqlPort, long beMemory) {
         super(HeartbeatResponse.Type.BACKEND);
-        this.status = HbStatus.BAD;
         this.beId = beId;
-        this.msg = errMsg;
+        this.status = HbStatus.OK;
+        this.bePort = bePort;
+        this.httpPort = httpPort;
+        this.brpcPort = brpcPort;
+        this.hbTime = hbTime;
+        this.beStartTime = beStartTime;
+        this.version = version;
+        this.nodeRole = nodeRole;
+        this.fragmentNum = fragmentNum;
+        this.lastFragmentUpdateTime = lastFragmentUpdateTime;
+        this.isShutDown = isShutDown;
+        this.arrowFlightSqlPort = arrowFlightSqlPort;
+        this.beMemory = beMemory;
     }
 
-    public BackendHbResponse(long beId, String host, String errMsg) {
+    public BackendHbResponse(long beId, String host, long lastHbTime, String errMsg) {
         super(HeartbeatResponse.Type.BACKEND);
         this.status = HbStatus.BAD;
         this.beId = beId;
         this.host = host;
+        this.hbTime = lastHbTime;
         this.msg = errMsg;
+    }
+
+    public long getFragmentNum() {
+        return fragmentNum;
+    }
+
+    public long getLastFragmentUpdateTime() {
+        return lastFragmentUpdateTime;
     }
 
     public long getBeId() {
@@ -122,14 +158,48 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
         return isShutDown;
     }
 
-    @Override
-    protected void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        beId = in.readLong();
-        bePort = in.readInt();
-        httpPort = in.readInt();
-        brpcPort = in.readInt();
-        arrowFlightSqlPort = in.readInt();
+    public long getBeMemory() {
+        return beMemory;
+    }
+
+    public boolean isPaimonRustReaderSupported() {
+        return supportsPaimonRustReader;
+    }
+
+    public void setPaimonRustReaderSupported(boolean supported) {
+        this.supportsPaimonRustReader = supported;
+    }
+
+    public boolean isLanceApproxModeSupported() {
+        return supportsLanceApproxMode;
+    }
+
+    public void setLanceApproxModeSupported(boolean supported) {
+        this.supportsLanceApproxMode = supported;
+    }
+
+    public boolean isNativeFileEncryptionSupported() {
+        return supportsNativeFileEncryption;
+    }
+
+    public int getNativeFileEncryptionVersion() {
+        return nativeFileEncryptionVersion;
+    }
+
+    public void setNativeFileEncryptionVersion(int version) {
+        nativeFileEncryptionVersion = version;
+    }
+
+    public boolean isNativeAvroReaderSupported() {
+        return supportsNativeAvroReader;
+    }
+
+    public void setNativeAvroReaderSupported(boolean supported) {
+        supportsNativeAvroReader = supported;
+    }
+
+    public void setNativeFileEncryptionSupported(boolean supported) {
+        supportsNativeFileEncryption = supported;
     }
 
     @Override

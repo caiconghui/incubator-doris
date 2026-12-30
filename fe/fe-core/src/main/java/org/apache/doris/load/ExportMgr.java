@@ -17,23 +17,30 @@
 
 package org.apache.doris.load;
 
-import org.apache.doris.analysis.CancelExportStmt;
-import org.apache.doris.analysis.CompoundPredicate;
-import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.CaseSensibility;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.LabelAlreadyUsedException;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.OrderByPair;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.scheduler.exception.JobException;
 
@@ -48,6 +55,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
@@ -59,23 +67,26 @@ import java.util.stream.Collectors;
 
 public class ExportMgr {
     private static final Logger LOG = LogManager.getLogger(ExportJob.class);
-
-    // lock for export job
-    // lock is private and must use after db lock
-    private ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
-
     private Map<Long, ExportJob> exportIdToJob = Maps.newHashMap(); // exportJobId to exportJob
     // dbid -> <label -> job>
     private Map<Long, Map<String, Long>> dbTolabelToExportJobId = Maps.newHashMap();
 
+    // lock for protecting export jobs.
+    // need to be added when creating or cancelling export job.
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
+
     public ExportMgr() {
     }
 
-    public void readLock() {
+    public List<ExportJob> getJobs() {
+        return Lists.newArrayList(exportIdToJob.values());
+    }
+
+    private void readLock() {
         lock.readLock().lock();
     }
 
-    public void readUnlock() {
+    private void readUnlock() {
         lock.readLock().unlock();
     }
 
@@ -87,62 +98,55 @@ public class ExportMgr {
         lock.writeLock().unlock();
     }
 
-    public List<ExportJob> getJobs() {
-        return Lists.newArrayList(exportIdToJob.values());
-    }
-
     public void addExportJobAndRegisterTask(ExportJob job) throws Exception {
-        long jobId = Env.getCurrentEnv().getNextId();
-        job.setId(jobId);
         writeLock();
         try {
             if (dbTolabelToExportJobId.containsKey(job.getDbId())
                     && dbTolabelToExportJobId.get(job.getDbId()).containsKey(job.getLabel())) {
-                throw new LabelAlreadyUsedException(job.getLabel());
+                Long oldJobId = dbTolabelToExportJobId.get(job.getDbId()).get(job.getLabel());
+                ExportJob oldJob = exportIdToJob.get(oldJobId);
+                if (oldJob != null && oldJob.getState() != ExportJobState.CANCELLED) {
+                    throw new LabelAlreadyUsedException(job.getLabel());
+                }
             }
             unprotectAddJob(job);
-            job.getJobExecutorList().forEach(executor -> {
-                Long taskId = Env.getCurrentEnv().getExportTaskRegister().registerTask(executor);
-                executor.setTaskId(taskId);
-                job.getTaskIdToExecutor().put(taskId, executor);
-            });
             Env.getCurrentEnv().getEditLog().logExportCreate(job);
         } finally {
             writeUnlock();
         }
+        try {
+            // delete existing files
+            if (Boolean.parseBoolean(job.getDeleteExistingFiles())) {
+                // Concrete filesystems only accept their native schemes; normalize legacy
+                // compatibility schemes (e.g. cos:// with s3.* properties) before crossing
+                // the plugin boundary.
+                String exportPath = job.getBrokerDesc().getFileLocation(job.getExportPath());
+                try (org.apache.doris.filesystem.FileSystem fs =
+                        FileSystemFactory.getFileSystem(job.getBrokerDesc())) {
+                    fs.delete(Location.of(FileSystemUtil.extractParentDirectory(exportPath)), true);
+                } catch (java.io.IOException e) {
+                    throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
+                }
+            }
+            // ATTN: Must add task after edit log, otherwise the job may finish before adding job.
+            for (int i = 0; i < job.getCopiedTaskExecutors().size(); i++) {
+                Env.getCurrentEnv().getTransientTaskManager().addMemoryTask(job.getCopiedTaskExecutors().get(i));
+            }
+        } catch (Exception e) {
+            // If there happens exceptions in `addMemoryTask`
+            // we must update the state of export job to `CANCELLED`
+            // because we have added this export in `ExportMgr`
+            job.updateExportJobState(ExportJobState.CANCELLED, 0L, null,
+                    ExportFailMsg.CancelType.RUN_FAIL, e.getMessage());
+        }
         LOG.info("add export job. {}", job);
     }
 
-    public void cancelExportJob(CancelExportStmt stmt) throws DdlException, AnalysisException {
-        // List of export jobs waiting to be cancelled
-        List<ExportJob> matchExportJobs = getWaitingCancelJobs(stmt);
-        if (matchExportJobs.isEmpty()) {
-            throw new DdlException("Export job(s) do not exist");
-        }
-        matchExportJobs = matchExportJobs.stream()
-                .filter(job -> !job.isFinalState()).collect(Collectors.toList());
-        if (matchExportJobs.isEmpty()) {
-            throw new DdlException("All export job(s) are at final state (CANCELLED/FINISHED)");
-        }
-        try {
-            for (ExportJob exportJob : matchExportJobs) {
-                // exportJob.cancel(ExportFailMsg.CancelType.USER_CANCEL, "user cancel");
-                exportJob.updateExportJobState(ExportJobState.CANCELLED, 0L, null,
-                        ExportFailMsg.CancelType.USER_CANCEL, "user cancel");
-            }
-        } catch (JobException e) {
-            throw new AnalysisException(e.getMessage());
-        }
-    }
-
-    public void unprotectAddJob(ExportJob job) {
-        exportIdToJob.put(job.getId(), job);
-        dbTolabelToExportJobId.computeIfAbsent(job.getDbId(),
-                k -> Maps.newHashMap()).put(job.getLabel(), job.getId());
-    }
-
-    private List<ExportJob> getWaitingCancelJobs(CancelExportStmt stmt) throws AnalysisException {
-        Predicate<ExportJob> jobFilter = buildCancelJobFilter(stmt);
+    private List<ExportJob> getWaitingCancelJobs(
+            String label, String state,
+            Expression operator)
+            throws AnalysisException {
+        Predicate<ExportJob> jobFilter = buildCancelJobFilter(label, state, operator);
         readLock();
         try {
             return getJobs().stream().filter(jobFilter).collect(Collectors.toList());
@@ -152,9 +156,10 @@ public class ExportMgr {
     }
 
     @VisibleForTesting
-    public static Predicate<ExportJob> buildCancelJobFilter(CancelExportStmt stmt) throws AnalysisException {
-        String label = stmt.getLabel();
-        String state = stmt.getState();
+    public static Predicate<ExportJob> buildCancelJobFilter(
+            String label, String state,
+            Expression operator)
+            throws AnalysisException {
         PatternMatcher matcher = PatternMatcherWrapper.createMysqlPattern(label,
                 CaseSensibility.LABEL.getCaseSensibility());
 
@@ -163,18 +168,86 @@ public class ExportMgr {
             boolean stateFilter = true;
             if (StringUtils.isNotEmpty(label)) {
                 labelFilter = label.contains("%") ? matcher.match(job.getLabel()) :
-                        job.getLabel().equalsIgnoreCase(label);
+                    job.getLabel().equalsIgnoreCase(label);
             }
             if (StringUtils.isNotEmpty(state)) {
                 stateFilter = job.getState().name().equalsIgnoreCase(state);
             }
 
-            if (stmt.getOperator() != null && CompoundPredicate.Operator.OR.equals(stmt.getOperator())) {
+            if (operator != null && operator instanceof Or) {
                 return labelFilter || stateFilter;
             }
 
             return labelFilter && stateFilter;
         };
+    }
+
+    /**
+     * used for Nereids planner
+     */
+    public void cancelExportJob(
+            String label,
+            String state,
+            Expression operator, String dbName)
+            throws DdlException, AnalysisException {
+        // List of export jobs waiting to be cancelled
+        List<ExportJob> matchExportJobs = getWaitingCancelJobs(label, state, operator);
+        if (matchExportJobs.isEmpty()) {
+            throw new DdlException("Export job(s) do not exist");
+        }
+        matchExportJobs = matchExportJobs.stream()
+            .filter(job -> !job.isFinalState()).collect(Collectors.toList());
+        if (matchExportJobs.isEmpty()) {
+            throw new DdlException("All export job(s) are at final state (CANCELLED/FINISHED)");
+        }
+
+        // check auth
+        checkCancelExportJobAuth(InternalCatalog.INTERNAL_CATALOG_NAME, dbName, matchExportJobs);
+        // Must add lock to protect export job.
+        // Because job may be cancelled when generating task executors,
+        // the cancel process may clear the task executor list at same time,
+        // which will cause ConcurrentModificationException
+        writeLock();
+        try {
+            for (ExportJob exportJob : matchExportJobs) {
+                // exportJob.cancel(ExportFailMsg.CancelType.USER_CANCEL, "user cancel");
+                exportJob.updateExportJobState(ExportJobState.CANCELLED, 0L, null,
+                        ExportFailMsg.CancelType.USER_CANCEL, "user cancel");
+            }
+        } catch (JobException e) {
+            throw new AnalysisException(e.getMessage());
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    public void checkCancelExportJobAuth(String ctlName, String dbName, List<ExportJob> jobs) throws AnalysisException {
+        if (jobs.size() > 1) {
+            if (!Env.getCurrentEnv().getAccessManager()
+                    .checkDbPriv(ConnectContext.get(), ctlName, dbName,
+                            PrivPredicate.SELECT)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_DB_ACCESS_DENIED_ERROR,
+                        PrivPredicate.SELECT.getPrivs().toString(), dbName);
+            }
+        } else {
+            TableNameInfo tableName = jobs.get(0).getTableName();
+            if (tableName == null) {
+                return;
+            }
+            if (!Env.getCurrentEnv().getAccessManager()
+                    .checkTblPriv(ConnectContext.get(), ctlName, dbName,
+                            tableName.getTbl(),
+                            PrivPredicate.SELECT)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                        PrivPredicate.SELECT.getPrivs().toString(), tableName.getTbl());
+            }
+        }
+    }
+
+    public void unprotectAddJob(ExportJob job) {
+        exportIdToJob.put(job.getId(), job);
+        dbTolabelToExportJobId.computeIfAbsent(job.getDbId(),
+                k -> Maps.newHashMap()).put(job.getLabel(), job.getId());
     }
 
     public ExportJob getJob(long jobId) {
@@ -305,7 +378,7 @@ public class ExportMgr {
     }
 
     public boolean isJobShowable(ExportJob job) {
-        TableName tableName = job.getTableName();
+        TableNameInfo tableName = job.getTableName();
         if (tableName == null || tableName.getTbl().equals("DUMMY")) {
             // forward compatibility, no table name is saved before
             Database db = Env.getCurrentInternalCatalog().getDbNullable(job.getDbId());
@@ -313,11 +386,11 @@ public class ExportMgr {
                 return false;
             }
             if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
-                    db.getFullName(), PrivPredicate.SHOW)) {
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), PrivPredicate.SHOW)) {
                 return false;
             }
         } else {
-            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(),
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), tableName.getCtl(),
                     tableName.getDb(), tableName.getTbl(),
                     PrivPredicate.SHOW)) {
                 return false;
@@ -344,18 +417,21 @@ public class ExportMgr {
         }
         infoMap.put("db", job.getTableName().getDb());
         infoMap.put("tbl", job.getTableName().getTbl());
-        if (job.getWhereExpr() != null) {
-            infoMap.put("where expr", job.getWhereExpr().toSql());
+        if (!StringUtils.isEmpty(job.getWhereStr())) {
+            infoMap.put("where expr", job.getWhereStr());
         }
         infoMap.put("partitions", partitions);
         infoMap.put("broker", job.getBrokerDesc().getName());
         infoMap.put("column_separator", job.getColumnSeparator());
         infoMap.put("format", job.getFormat());
+        infoMap.put("with_bom", job.getWithBom());
         infoMap.put("line_delimiter", job.getLineDelimiter());
         infoMap.put("columns", job.getColumns());
         infoMap.put("tablet_num", job.getTabletsNum());
         infoMap.put("max_file_size", job.getMaxFileSize());
         infoMap.put("delete_existing_files", job.getDeleteExistingFiles());
+        infoMap.put("parallelism", job.getParallelism());
+        infoMap.put("data_consistency", job.getDataConsistency());
         jobInfo.add(new Gson().toJson(infoMap));
         // path
         jobInfo.add(job.getExportPath());
@@ -394,11 +470,32 @@ public class ExportMgr {
                 ExportJob job = entry.getValue();
                 if ((currentTimeMs - job.getCreateTimeMs()) / 1000 > Config.history_job_keep_max_second
                         && (job.getState() == ExportJobState.CANCELLED
-                            || job.getState() == ExportJobState.FINISHED)) {
+                        || job.getState() == ExportJobState.FINISHED)) {
                     iter.remove();
                     Map<String, Long> labelJobs = dbTolabelToExportJobId.get(job.getDbId());
                     if (labelJobs != null) {
-                        labelJobs.remove(job.getLabel());
+                        labelJobs.remove(job.getLabel(), job.getId());
+                        if (labelJobs.isEmpty()) {
+                            dbTolabelToExportJobId.remove(job.getDbId());
+                        }
+                    }
+                }
+            }
+
+            if (exportIdToJob.size() > Config.max_export_history_job_num) {
+                List<Map.Entry<Long, ExportJob>> jobList = new ArrayList<>(exportIdToJob.entrySet());
+                jobList.sort(Comparator.comparingLong(entry -> entry.getValue().getCreateTimeMs()));
+                Iterator<Map.Entry<Long, ExportJob>> jobIterator = jobList.iterator();
+                while (exportIdToJob.size() > Config.max_export_history_job_num && jobIterator.hasNext()) {
+                    Map.Entry<Long, ExportJob> oldestEntry = jobIterator.next();
+                    ExportJob job = oldestEntry.getValue();
+                    if (job.getState() != ExportJobState.CANCELLED && job.getState() != ExportJobState.FINISHED) {
+                        continue;
+                    }
+                    exportIdToJob.remove(oldestEntry.getKey());
+                    Map<String, Long> labelJobs = dbTolabelToExportJobId.get(job.getDbId());
+                    if (labelJobs != null) {
+                        labelJobs.remove(job.getLabel(), job.getId());
                         if (labelJobs.isEmpty()) {
                             dbTolabelToExportJobId.remove(job.getDbId());
                         }
@@ -420,16 +517,22 @@ public class ExportMgr {
     }
 
     public void replayUpdateJobState(ExportJobStateTransfer stateTransfer) {
-        readLock();
+        writeLock();
         try {
             ExportJob job = exportIdToJob.get(stateTransfer.getJobId());
+            if (job == null) {
+                LOG.warn("ignore replay update for missing export job: {}, {}",
+                        stateTransfer.getJobId(), stateTransfer.getState());
+                return;
+            }
+            LOG.info("replay update export job: {}, {}", stateTransfer.getJobId(), stateTransfer.getState());
             job.replayExportJobState(stateTransfer.getState());
             job.setStartTimeMs(stateTransfer.getStartTimeMs());
             job.setFinishTimeMs(stateTransfer.getFinishTimeMs());
             job.setFailMsg(stateTransfer.getFailMsg());
             job.setOutfileInfo(stateTransfer.getOutFileInfo());
         } finally {
-            readUnlock();
+            writeUnlock();
         }
     }
 
@@ -453,9 +556,10 @@ public class ExportMgr {
         readLock();
         try {
             for (ExportJob job : exportIdToJob.values()) {
-                if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
-                        Env.getCurrentEnv().getCatalogMgr().getDbNullable(job.getDbId()).getFullName(),
-                        PrivPredicate.LOAD)) {
+                if (!Env.getCurrentEnv().getAccessManager()
+                        .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME,
+                                Env.getCurrentEnv().getCatalogMgr().getDbNullable(job.getDbId()).getFullName(),
+                                PrivPredicate.LOAD)) {
                     continue;
                 }
 

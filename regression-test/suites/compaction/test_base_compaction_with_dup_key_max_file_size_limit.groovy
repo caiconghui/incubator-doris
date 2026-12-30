@@ -15,30 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
-
 suite("test_base_compaction_with_dup_key_max_file_size_limit", "p2") {
     def tableName = "test_base_compaction_with_dup_key_max_file_size_limit"
- 
-    // use customer table of tpch_sf100
-    def rows = 15000000
-    def load_tpch_sf100_customer = { 
-        def uniqueID = Math.abs(UUID.randomUUID().hashCode()).toString() 
-        def rowCount = sql "select count(*) from ${tableName}"
+    def originalDisableAutoCompaction = null
+    def originalBaseCompactionFileSizeLimit = null
+
+    // Use customer table of tpch_sf100. The table is recreated for every run, so each call must
+    // load one complete copy and advance the exact expected row count.
+    def rowsPerLoad = 15000000
+    def expectedRows = 0
+    def compactionTimeoutSeconds = 1200
+    def load_tpch_sf100_customer = {
+        def uniqueID = Math.abs(UUID.randomUUID().hashCode()).toString()
         def s3BucketName = getS3BucketName()
         def s3WithProperties = """WITH S3 (
             |"AWS_ACCESS_KEY" = "${getS3AK()}",
             |"AWS_SECRET_KEY" = "${getS3SK()}",
             |"AWS_ENDPOINT" = "${getS3Endpoint()}",
-            |"AWS_REGION" = "${getS3Region()}")
+            |"AWS_REGION" = "${getS3Region()}",
+            |"provider" = "${getS3Provider()}")
             |PROPERTIES(
             |"exec_mem_limit" = "8589934592",
             |"load_parallelism" = "3")""".stripMargin()
         sql "ADMIN SET FRONTEND CONFIG ('max_bytes_per_broker_scanner' = '161061273600')"
-        if (rowCount[0][0] != rows) {
-            def loadLabel = tableName + "_" + uniqueID
-            // load data from cos
-            def loadSql = """
+        def loadLabel = tableName + "_" + uniqueID
+        // load data from cos
+        def loadSql = """
             LOAD LABEL ${loadLabel}(
                 DATA INFILE("s3://${s3BucketName}/regression/tpch/sf100/customer.tbl")
                 INTO TABLE ${tableName}
@@ -46,90 +48,35 @@ suite("test_base_compaction_with_dup_key_max_file_size_limit", "p2") {
                 (c_custkey, c_name, c_address, c_nationkey, c_phone, c_acctbal, c_mktsegment, c_comment, temp)
             )
             """
-            loadSql = loadSql + s3WithProperties
-            sql loadSql
+        loadSql = loadSql + s3WithProperties
+        sql loadSql
 
-            // check load state
-            while (true) {
-                def stateResult = sql "show load where Label = '${loadLabel}'"
-                logger.info("load result is ${stateResult}")
-                def loadState = stateResult[stateResult.size() - 1][2].toString()
-                if ("CANCELLED".equalsIgnoreCase(loadState)) {
-                    throw new IllegalStateException("load ${loadLabel} failed.")
-                } else if ("FINISHED".equalsIgnoreCase(loadState)) {
-                    rows += 15000000
-                    break
-                }
-                sleep(5000)
+        // check load state
+        while (true) {
+            def stateResult = sql "show load where Label = '${loadLabel}'"
+            logger.info("load result is ${stateResult}")
+            def loadState = stateResult[stateResult.size() - 1][2].toString()
+            if ("CANCELLED".equalsIgnoreCase(loadState)) {
+                throw new IllegalStateException("load ${loadLabel} failed.")
+            } else if ("FINISHED".equalsIgnoreCase(loadState)) {
+                expectedRows += rowsPerLoad
+                break
             }
-        } 
+            sleep(5000)
+        }
     }
     try {
-        String backend_id;
         def backendId_to_backendIP = [:]
         def backendId_to_backendHttpPort = [:]
         getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
 
-        backend_id = backendId_to_backendIP.keySet()[0]
-        def (code, out, err) = show_be_config(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id))
-        
-        logger.info("Show config: code=" + code + ", out=" + out + ", err=" + err)
-        assertEquals(code, 0)
-        def configList = parseJson(out.trim())
-        assert configList instanceof List
-
-        boolean disableAutoCompaction = true
-        for (Object ele in (List) configList) {
-            assert ele instanceof List<String>
-            if (((List<String>) ele)[0] == "disable_auto_compaction") {
-                disableAutoCompaction = Boolean.parseBoolean(((List<String>) ele)[2])
-            }
-        }
-
-        def triggerCompaction = { be_host, be_http_port, compact_type, tablet_id ->
-            // trigger compactions for all tablets in ${tableName}
-            StringBuilder sb = new StringBuilder();
-            sb.append("curl -X POST http://${be_host}:${be_http_port}")
-            sb.append("/api/compaction/run?tablet_id=")
-            sb.append(tablet_id)
-            sb.append("&compact_type=${compact_type}")
-
-            String command = sb.toString()
-            logger.info(command)
-            process = command.execute()
-            code = process.waitFor()
-            err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-            out = process.getText()
-            logger.info("Run compaction: code=" + code + ", out=" + out + ", disableAutoCompaction " + disableAutoCompaction + ", err=" + err)
-            if (!disableAutoCompaction) {
-                return "Success, " + out
-            }
-            assertEquals(code, 0)
-            return out
-        } 
-
-        def waitForCompaction = { be_host, be_http_port, tablet_id ->
-            // wait for all compactions done
-            boolean running = true
-            do {
-                Thread.sleep(1000)
-                StringBuilder sb = new StringBuilder();
-                sb.append("curl -X GET http://${be_host}:${be_http_port}")
-                sb.append("/api/compaction/run_status?tablet_id=")
-                sb.append(tablet_id)
-
-                String command = sb.toString()
-                logger.info(command)
-                process = command.execute()
-                code = process.waitFor()
-                out = process.getText()
-                logger.info("Get compaction status: code=" + code + ", out=" + out)
-                assertEquals(code, 0)
-                def compactionStatus = parseJson(out.trim())
-                assertEquals("success", compactionStatus.status.toLowerCase())
-                running = compactionStatus.run_status
-            } while (running)
-        }
+        originalDisableAutoCompaction = get_be_param("disable_auto_compaction")
+        originalBaseCompactionFileSizeLimit = get_be_param("base_compaction_dup_key_max_file_size_mbytes")
+        set_be_param("disable_auto_compaction", "true")
+        // The first base compaction builds the large base rowset used by the assertion below.
+        // Keep the limit out of the way during setup; otherwise cloud base compaction filters the
+        // large input rowsets before it can build that base rowset.
+        set_be_param("base_compaction_dup_key_max_file_size_mbytes", "10240")
 
         sql """ DROP TABLE IF EXISTS ${tableName}; """
         sql """
@@ -148,11 +95,11 @@ suite("test_base_compaction_with_dup_key_max_file_size_limit", "p2") {
             PROPERTIES (
             "replication_num" = "1", "disable_auto_compaction" = "true"
             )
-        """ 
+        """
 
-        def tablet = (sql """ show tablets from ${tableName}; """)[0]
-        String tablet_id = tablet[0]
-        String trigger_backend_id = tablet[2]
+        def tablet = (sql_return_maparray """ show tablets from ${tableName}; """)[0]
+        String tablet_id = tablet.TabletId
+        String trigger_backend_id = tablet.BackendId
 
         // rowsets:
         //      [0-1] 0
@@ -164,10 +111,7 @@ suite("test_base_compaction_with_dup_key_max_file_size_limit", "p2") {
         //      [0-1] 0
         //      [2-2] 1G nooverlapping
         // cp: 3
-        assertTrue(triggerCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id],
-                    "cumulative", tablet_id).contains("Success"));
-        waitForCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id], tablet_id)
-
+        trigger_and_wait_compaction(tableName, "cumulative", compactionTimeoutSeconds)
 
         // rowsets:
         //      [0-1] 0
@@ -180,21 +124,14 @@ suite("test_base_compaction_with_dup_key_max_file_size_limit", "p2") {
         //      [0-1] 0
         //      [2-2] 1G nooverlapping
         //      [3-3] 1G nooverlapping
-        // cp: 4 
-        assertTrue(triggerCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id],
-                    "cumulative", tablet_id).contains("Success"));
-        waitForCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id], tablet_id)
+        // cp: 4
+        trigger_and_wait_compaction(tableName, "cumulative", compactionTimeoutSeconds)
 
-
-        // The conditions for base compaction have been satisfied.
-        // Since the size of first input rowset is 0, there is no file size limitation. (maybe fix it?)
+        // Build the large base rowset while the temporary 10GB limit keeps the size gate disabled.
         // rowsets:
         //      [0-3] 2G nooverlapping
-        // cp: 4 
-        assertTrue(triggerCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id],
-                    "base", tablet_id).contains("Success"));
-        waitForCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id], tablet_id) 
-
+        // cp: 4
+        trigger_and_wait_compaction(tableName, "base", compactionTimeoutSeconds)
 
         // rowsets:
         //      [0-3] 2G nooverlapping
@@ -206,22 +143,61 @@ suite("test_base_compaction_with_dup_key_max_file_size_limit", "p2") {
         //      [0-3] 2G nooverlapping
         //      [4-4] 1G nooverlapping
         // cp: 5
-        assertTrue(triggerCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id],
-                    "cumulative", tablet_id).contains("Success"));
-        waitForCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id], tablet_id)
+        trigger_and_wait_compaction(tableName, "cumulative", compactionTimeoutSeconds)
 
+        // The rowset layout is complete. Enable the limit only for the operation under test so it
+        // cannot interfere with construction of the large base rowset.
+        set_be_param("base_compaction_dup_key_max_file_size_mbytes", "512")
 
-        // Due to the limit of config::base_compaction_dup_key_max_file_size_mbytes(1G),
-        // can not do base compaction, return E-808
+        // The first input rowset is now larger than the 512MB limit, so the size gate filters it
+        // and manual base compaction must be rejected with E-808.
         // rowsets:
         //      [0-3] 2G nooverlapping
         //      [4-4] 1G nooverlapping
         // cp: 5
-        assertTrue(triggerCompaction(backendId_to_backendIP[trigger_backend_id], backendId_to_backendHttpPort[trigger_backend_id],
-                    "base", tablet_id).contains("E-808"));
+        def (beforeCode, beforeOut, beforeErr) = be_show_tablet_status(
+                backendId_to_backendIP[trigger_backend_id],
+                backendId_to_backendHttpPort[trigger_backend_id], tablet_id)
+        assertEquals(0, beforeCode,
+                "Get tablet status failed before base compaction: out=${beforeOut}, err=${beforeErr}")
+        def beforeBaseStatus = parseJson(beforeOut.trim())
+        def (compactionCode, compactionOut, compactionErr) = be_run_base_compaction(
+                backendId_to_backendIP[trigger_backend_id],
+                backendId_to_backendHttpPort[trigger_backend_id], tablet_id)
+        logger.info("Run expected-to-fail base compaction: code=${compactionCode}, out=${compactionOut}, err=${compactionErr}")
+        assertEquals(0, compactionCode)
+        String baseStatus = compactionOut
+        if (!baseStatus.contains("E-808")) {
+            // Cloud accepts the request before the compaction task reports the size-gate rejection.
+            // Poll the tablet status for this invocation instead of requiring E-808 in the POST response.
+            for (int retry = 0; retry < 60; retry++) {
+                def (statusCode, statusOut, statusErr) = be_show_tablet_status(
+                        backendId_to_backendIP[trigger_backend_id],
+                        backendId_to_backendHttpPort[trigger_backend_id], tablet_id, 5, 1)
+                assertEquals(0, statusCode,
+                        "Get tablet status failed after base compaction: out=${statusOut}, err=${statusErr}")
+                def currentStatus = parseJson(statusOut.trim())
+                baseStatus = currentStatus["last base status"].toString()
+                boolean statusChanged = ["last base schedule time", "last base failure time", "last base status"].any {
+                    beforeBaseStatus[it] != currentStatus[it]
+                }
+                if (statusChanged && baseStatus.contains("E-808")) {
+                    break
+                }
+                sleep(500)
+            }
+        }
+        assertTrue(baseStatus.contains("E-808"),
+                "Expected E-808 from base compaction, POST response=${compactionOut}, final status=${baseStatus}")
 
         def rowCount = sql "select count(*) from ${tableName}"
-        assertTrue(rowCount[0][0] != rows)
+        assertEquals(expectedRows as long, rowCount[0][0] as long)
     } finally {
+        if (originalBaseCompactionFileSizeLimit != null) {
+            set_original_be_param("base_compaction_dup_key_max_file_size_mbytes", originalBaseCompactionFileSizeLimit)
+        }
+        if (originalDisableAutoCompaction != null) {
+            set_original_be_param("disable_auto_compaction", originalDisableAutoCompaction)
+        }
     }
 }

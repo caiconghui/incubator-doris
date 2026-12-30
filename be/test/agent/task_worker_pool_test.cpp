@@ -25,7 +25,16 @@
 #include <chrono>
 #include <thread>
 
-#include "olap/storage_engine.h"
+#include "agent/agent_server.h"
+#include "cloud/cloud_storage_engine.h"
+#include "common/config.h"
+#include "runtime/cluster_info.h"
+#include "runtime/exec_env.h"
+#include "storage/options.h"
+#include "storage/storage_engine.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
+#include "util/threadpool.h"
 
 namespace doris {
 
@@ -40,16 +49,99 @@ TEST(TaskWorkerPoolTest, TaskWorkerPool) {
 
     TAgentTaskRequest task;
     task.__set_signature(-1);
-    workers.submit_task(task);
-    workers.submit_task(task);
-    workers.submit_task(task); // Pending and ignored when stop
+    auto _ = workers.submit_task(task);
+    _ = workers.submit_task(task);
+    _ = workers.submit_task(task); // Pending and ignored when stop
 
+    std::this_thread::sleep_for(200ms);
     workers.stop();
 
-    workers.submit_task(task); // Ignore
+    _ = workers.submit_task(task); // Ignore
 
     EXPECT_EQ(count.load(), 2);
 }
+
+TEST(TaskWorkerPoolTest, PreSubmitCallback) {
+    std::atomic_int callback_count {0};
+    std::atomic_int pre_submit_count {0};
+    TaskWorkerPool workers(
+            "test", 1,
+            [&](auto&& task) {
+                std::this_thread::sleep_for(200ms);
+                ++callback_count;
+            },
+            [&](auto&& task) { ++pre_submit_count; });
+
+    TAgentTaskRequest task;
+    task.__set_signature(-1);
+    auto _ = workers.submit_task(task);
+    _ = workers.submit_task(task);
+
+    // pre_submit_callback is called synchronously before enqueue
+    EXPECT_EQ(pre_submit_count.load(), 2);
+
+    std::this_thread::sleep_for(600ms);
+    workers.stop();
+    EXPECT_EQ(callback_count.load(), 2);
+    EXPECT_EQ(pre_submit_count.load(), 2);
+}
+
+TEST(TaskWorkerPoolTest, PreSubmitCallbackWithDedup) {
+    std::atomic_int pre_submit_count {0};
+    std::atomic_int callback_count {0};
+    TaskWorkerPool workers(
+            "test", 1,
+            [&](auto&& task) {
+                std::this_thread::sleep_for(500ms);
+                ++callback_count;
+            },
+            [&](auto&& task) { ++pre_submit_count; });
+
+    TAgentTaskRequest task;
+    task.__set_task_type(TTaskType::ALTER);
+    task.__set_signature(12345);
+    auto _ = workers.submit_task(task);
+    _ = workers.submit_task(task); // Should be deduped by register_task_info
+
+    EXPECT_EQ(pre_submit_count.load(), 1); // Only called once, second was deduped
+
+    std::this_thread::sleep_for(600ms);
+    workers.stop();
+    EXPECT_EQ(callback_count.load(), 1);
+}
+
+class CloudCommittedRowsetTaskTest : public testing::TestWithParam<bool> {};
+
+TEST_P(CloudCommittedRowsetTaskTest, ReleasesSignatureAfterCallback) {
+    test::set_config(config::enable_cloud_make_rs_visible_on_be, GetParam());
+
+    CloudStorageEngine engine(EngineOptions {});
+    std::atomic_int callback_count {0};
+    TaskWorkerPool workers("make_cloud_committed_rs_visible_test", 1, [&](const auto& task) {
+        make_cloud_committed_rs_visible_callback(engine, task);
+        ++callback_count;
+    });
+
+    TAgentTaskRequest task;
+    task.__set_task_type(TTaskType::MAKE_CLOUD_COMMITTED_RS_VISIBLE);
+    task.__set_signature(GetParam() ? 5975401 : 5975400);
+    task.make_cloud_tmp_rs_visible_req.__set_txn_id(task.signature);
+    // A tablet absent from the local cache is skipped without fetching metadata from MS.
+    task.make_cloud_tmp_rs_visible_req.__set_tablet_ids({59754});
+
+    ASSERT_TRUE(workers.submit_task(task).ok());
+    workers._thread_pool->wait();
+    ASSERT_EQ(callback_count.load(), 1);
+
+    // A completed notification must not suppress a later task with the same signature,
+    // including when the feature was disabled before the first callback ran.
+    ASSERT_TRUE(workers.submit_task(task).ok());
+    workers._thread_pool->wait();
+    EXPECT_EQ(callback_count.load(), 2);
+}
+
+INSTANTIATE_TEST_SUITE_P(EnabledAndDisabled, CloudCommittedRowsetTaskTest,
+                         testing::Values(true, false));
 
 TEST(TaskWorkerPoolTest, PriorTaskWorkerPool) {
     std::atomic_int normal_count {0};
@@ -67,13 +159,13 @@ TEST(TaskWorkerPoolTest, PriorTaskWorkerPool) {
     TAgentTaskRequest task;
     task.__set_signature(-1);
     task.__set_priority(TPriority::NORMAL);
-    workers.submit_task(task);
-    workers.submit_task(task);
+    auto _ = workers.submit_task(task);
+    _ = workers.submit_task(task);
     std::this_thread::sleep_for(200ms);
 
     task.__set_priority(TPriority::HIGH);
     // Normal pool is busy, but high prior pool should be idle
-    workers.submit_task(task);
+    _ = workers.submit_task(task);
     std::this_thread::sleep_for(500ms);
     EXPECT_EQ(normal_count.load(), 0);
     EXPECT_EQ(high_prior_count.load(), 1);
@@ -82,40 +174,36 @@ TEST(TaskWorkerPoolTest, PriorTaskWorkerPool) {
     EXPECT_EQ(normal_count.load(), 2);
     EXPECT_EQ(high_prior_count.load(), 1);
     // Both normal and high prior pool are idle
-    workers.submit_task(task);
-    workers.submit_task(task);
+    _ = workers.submit_task(task);
+    _ = workers.submit_task(task);
 
     std::this_thread::sleep_for(500ms);
     EXPECT_EQ(normal_count.load(), 2);
     EXPECT_EQ(high_prior_count.load(), 3);
 
-    workers.submit_task(task);
-    workers.submit_task(task);
-    workers.submit_task(task); // Pending and ignored when stop
     workers.stop();
 
     EXPECT_EQ(normal_count.load(), 2);
-    EXPECT_EQ(high_prior_count.load(), 5);
+    EXPECT_EQ(high_prior_count.load(), 3);
 
-    workers.submit_task(task); // Ignore
+    _ = workers.submit_task(task); // Ignore
 
     EXPECT_EQ(normal_count.load(), 2);
-    EXPECT_EQ(high_prior_count.load(), 5);
+    EXPECT_EQ(high_prior_count.load(), 3);
 }
 
 TEST(TaskWorkerPoolTest, ReportWorkerPool) {
-    StorageEngine engine({});
-    ExecEnv::GetInstance()->set_storage_engine(&engine);
+    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
     Defer defer {[] { ExecEnv::GetInstance()->set_storage_engine(nullptr); }};
 
-    TMasterInfo master_info;
+    ClusterInfo cluster_info;
     std::atomic_int count {0};
-    ReportWorker worker("test", master_info, 1, [&] { ++count; });
+    ReportWorker worker("test", &cluster_info, 1, [&] { ++count; });
 
-    worker.notify(); // Not received heartbeat yet, igonre
+    worker.notify(); // Not received heartbeat yet, ignore
     std::this_thread::sleep_for(100ms);
 
-    master_info.network_address.__set_port(9030);
+    cluster_info.master_fe_addr.__set_port(9030);
     worker.notify();
     std::this_thread::sleep_for(100ms);
     EXPECT_EQ(count.load(), 1);
@@ -123,7 +211,7 @@ TEST(TaskWorkerPoolTest, ReportWorkerPool) {
     std::this_thread::sleep_for(1s);
     EXPECT_EQ(count.load(), 2);
 
-    engine.notify_listener("test");
+    ExecEnv::GetInstance()->storage_engine().notify_listener("test");
     std::this_thread::sleep_for(100ms);
     EXPECT_EQ(count.load(), 3);
 
@@ -131,6 +219,21 @@ TEST(TaskWorkerPoolTest, ReportWorkerPool) {
     worker.notify(); // Ignore
     std::this_thread::sleep_for(100ms);
     EXPECT_EQ(count.load(), 3);
+}
+
+TEST(AgentServerTest, CloudRegistersCleanUdfCacheWorker) {
+    auto* exec_env = ExecEnv::GetInstance();
+    auto engine = std::make_unique<CloudStorageEngine>(EngineOptions {});
+    auto* cloud_engine = engine.get();
+    exec_env->set_storage_engine(std::move(engine));
+    Defer defer {[exec_env] { exec_env->set_storage_engine(nullptr); }};
+
+    ClusterInfo cluster_info;
+    AgentServer agent_server(exec_env, &cluster_info);
+
+    agent_server.cloud_start_workers(*cloud_engine, exec_env);
+
+    EXPECT_TRUE(agent_server._workers.contains(TTaskType::CLEAN_UDF_CACHE));
 }
 
 } // namespace doris

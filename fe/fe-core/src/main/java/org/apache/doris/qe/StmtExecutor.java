@@ -17,158 +17,133 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.analysis.AddPartitionLikeClause;
-import org.apache.doris.analysis.AlterClause;
-import org.apache.doris.analysis.AlterTableStmt;
-import org.apache.doris.analysis.AnalyzeDBStmt;
-import org.apache.doris.analysis.AnalyzeStmt;
-import org.apache.doris.analysis.AnalyzeTblStmt;
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.analysis.ArrayLiteral;
-import org.apache.doris.analysis.CreateRoutineLoadStmt;
-import org.apache.doris.analysis.CreateTableAsSelectStmt;
-import org.apache.doris.analysis.CreateTableLikeStmt;
-import org.apache.doris.analysis.DdlStmt;
-import org.apache.doris.analysis.DeleteStmt;
-import org.apache.doris.analysis.DropPartitionClause;
-import org.apache.doris.analysis.DropTableStmt;
-import org.apache.doris.analysis.ExecuteStmt;
-import org.apache.doris.analysis.ExplainOptions;
-import org.apache.doris.analysis.ExportStmt;
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.InsertOverwriteTableStmt;
-import org.apache.doris.analysis.InsertStmt;
-import org.apache.doris.analysis.KillStmt;
-import org.apache.doris.analysis.LabelName;
-import org.apache.doris.analysis.LoadStmt;
-import org.apache.doris.analysis.LoadType;
-import org.apache.doris.analysis.LockTablesStmt;
-import org.apache.doris.analysis.NativeInsertStmt;
-import org.apache.doris.analysis.NullLiteral;
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToStringValueVisitor;
 import org.apache.doris.analysis.OutFileClause;
-import org.apache.doris.analysis.PartitionNames;
-import org.apache.doris.analysis.PrepareStmt;
+import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.Queriable;
-import org.apache.doris.analysis.QueryStmt;
 import org.apache.doris.analysis.RedirectStatus;
-import org.apache.doris.analysis.ReplacePartitionClause;
-import org.apache.doris.analysis.ReplaceTableClause;
-import org.apache.doris.analysis.SelectStmt;
-import org.apache.doris.analysis.SetOperationStmt;
-import org.apache.doris.analysis.SetStmt;
-import org.apache.doris.analysis.SetVar;
-import org.apache.doris.analysis.SetVar.SetVarType;
-import org.apache.doris.analysis.ShowStmt;
-import org.apache.doris.analysis.SqlParser;
-import org.apache.doris.analysis.SqlScanner;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.StmtRewriter;
-import org.apache.doris.analysis.StringLiteral;
-import org.apache.doris.analysis.SwitchStmt;
-import org.apache.doris.analysis.TableName;
-import org.apache.doris.analysis.TransactionBeginStmt;
-import org.apache.doris.analysis.TransactionCommitStmt;
-import org.apache.doris.analysis.TransactionRollbackStmt;
-import org.apache.doris.analysis.TransactionStmt;
-import org.apache.doris.analysis.UnifiedLoadStmt;
-import org.apache.doris.analysis.UnlockTablesStmt;
-import org.apache.doris.analysis.UnsetVariableStmt;
-import org.apache.doris.analysis.UnsupportedStmt;
-import org.apache.doris.analysis.UpdateStmt;
-import org.apache.doris.analysis.UseStmt;
+import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.analysis.StringValueContext;
+import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
 import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
+import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.catalog.Table;
-import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.cloud.catalog.CloudEnv;
+import org.apache.doris.cloud.proto.Cloud.ClusterStatus;
+import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuditLog;
+import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
-import org.apache.doris.common.ErrorReport;
-import org.apache.doris.common.FeConstants;
-import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.IncrWindowNotReadyException;
 import org.apache.doris.common.NereidsException;
+import org.apache.doris.common.QueryTimeoutException;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.profile.Profile;
+import org.apache.doris.common.profile.ProfileManager.ProfileType;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.profile.SummaryProfile.SummaryBuilder;
+import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.common.util.DebugPointUtil.DebugPoint;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.common.util.MetaLockUtils;
-import org.apache.doris.common.util.ProfileManager.ProfileType;
-import org.apache.doris.common.util.SqlParserUtils;
+import org.apache.doris.common.util.ExceptionDiagnosticUtils;
+import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.common.util.UniqueIdUtils;
 import org.apache.doris.common.util.Util;
-import org.apache.doris.datasource.jdbc.client.JdbcClientException;
-import org.apache.doris.load.EtlJobType;
-import org.apache.doris.load.LoadJobRowResult;
-import org.apache.doris.load.loadv2.LoadManager;
-import org.apache.doris.load.loadv2.LoadManagerAdapter;
-import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.datasource.scan.FileScanNode;
+import org.apache.doris.datasource.split.SplitAssignment;
+import org.apache.doris.datasource.tvf.source.TVFScanNode;
+import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.foundation.format.FormatOptions;
+import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.mysql.MysqlEofPacket;
-import org.apache.doris.mysql.MysqlSerializer;
-import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.PlanProcess;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundBaseExternalTableSink;
+import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
-import org.apache.doris.nereids.minidump.MinidumpUtils;
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
-import org.apache.doris.nereids.trees.plans.commands.BatchInsertIntoTableCommand;
+import org.apache.doris.nereids.trees.expressions.Placeholder;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.PrepareCommandPlanner;
+import org.apache.doris.nereids.trees.plans.algebra.InlineTable;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.DeleteFromCommand;
+import org.apache.doris.nereids.trees.plans.commands.DeleteFromUsingCommand;
+import org.apache.doris.nereids.trees.plans.commands.EmptyCommand;
 import org.apache.doris.nereids.trees.plans.commands.Forward;
-import org.apache.doris.nereids.trees.plans.commands.InsertIntoTableCommand;
-import org.apache.doris.nereids.trees.plans.commands.NotAllowFallback;
+import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
+import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.commands.Redirect;
+import org.apache.doris.nereids.trees.plans.commands.SupportProfile;
+import org.apache.doris.nereids.trees.plans.commands.TransactionCommand;
+import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.BatchInsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.CancelableCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertOverwriteTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.OlapGroupCommitInsertExecutor;
+import org.apache.doris.nereids.trees.plans.commands.insert.OlapInsertExecutor;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeIntoCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
-import org.apache.doris.planner.GroupCommitPlanner;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalSqlCache;
+import org.apache.doris.planner.GroupCommitScanNode;
 import org.apache.doris.planner.OlapScanNode;
-import org.apache.doris.planner.OriginalPlanner;
+import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.PlanNode;
 import org.apache.doris.planner.Planner;
+import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.proto.Data;
 import org.apache.doris.proto.InternalService;
-import org.apache.doris.proto.InternalService.PGroupCommitInsertResponse;
-import org.apache.doris.proto.Types;
+import org.apache.doris.proto.InternalService.POutfileWriteSuccessRequest;
+import org.apache.doris.proto.InternalService.POutfileWriteSuccessResult;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
-import org.apache.doris.qe.ConnectContext.ConnectType;
+import org.apache.doris.qe.QeProcessorImpl.QueryInfo;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.cache.Cache;
 import org.apache.doris.qe.cache.CacheAnalyzer;
-import org.apache.doris.qe.cache.CacheAnalyzer.CacheMode;
-import org.apache.doris.rewrite.ExprRewriter;
-import org.apache.doris.rewrite.mvrewrite.MVSelectFailedException;
+import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.protocol.ResultSender;
+import org.apache.doris.resource.computegroup.ComputeGroupMgr;
+import org.apache.doris.resource.workloadgroup.WorkloadGroup;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
-import org.apache.doris.service.FrontendOptions;
-import org.apache.doris.statistics.ResultRow;
+import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.statistics.util.InternalQueryBuffer;
-import org.apache.doris.task.LoadEtlTask;
-import org.apache.doris.thrift.TFileFormatType;
-import org.apache.doris.thrift.TFileType;
-import org.apache.doris.thrift.TLoadTxnBeginRequest;
-import org.apache.doris.thrift.TLoadTxnBeginResult;
-import org.apache.doris.thrift.TMergeType;
-import org.apache.doris.thrift.TQueryOptions;
-import org.apache.doris.thrift.TQueryType;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.BackendService.Client;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TResultBatch;
+import org.apache.doris.thrift.TResultFileSink;
+import org.apache.doris.thrift.TResultFileSinkOptions;
 import org.apache.doris.thrift.TStatusCode;
-import org.apache.doris.thrift.TStreamLoadPutRequest;
-import org.apache.doris.thrift.TTxnParams;
+import org.apache.doris.thrift.TSyncLoadForTabletsRequest;
 import org.apache.doris.thrift.TUniqueId;
-import org.apache.doris.thrift.TWaitingTxnStatusRequest;
-import org.apache.doris.thrift.TWaitingTxnStatusResult;
-import org.apache.doris.transaction.TabletCommitInfo;
-import org.apache.doris.transaction.TransactionEntry;
-import org.apache.doris.transaction.TransactionState;
-import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
@@ -176,26 +151,30 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.protobuf.ByteString;
-import com.google.protobuf.ProtocolStringList;
-import lombok.Setter;
+import org.apache.commons.codec.digest.DigestUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.thrift.TException;
+import org.apache.thrift.TSerializer;
 
 import java.io.IOException;
-import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeoutException;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 // Do one COM_QUERY process.
@@ -205,33 +184,96 @@ public class StmtExecutor {
     private static final Logger LOG = LogManager.getLogger(StmtExecutor.class);
 
     private static final AtomicLong STMT_ID_GENERATOR = new AtomicLong(0);
+    private static final String MASKED_STMT_FALLBACK = "/* masked statement unavailable */";
     public static final int MAX_DATA_TO_SEND_FOR_TXN = 100;
-    public static final String NULL_VALUE_FOR_LOAD = "\\N";
-    private final Object writeProfileLock = new Object();
+    private static Set<String> blockSqlAstNames = Sets.newHashSet();
+
+    private static final Pattern beIpPattern = Pattern.compile("\\[(\\d+):");
     private ConnectContext context;
-    private final StatementContext statementContext;
-    private MysqlSerializer serializer;
+    private StatementContext statementContext;
     private OriginStatement originStmt;
     private StatementBase parsedStmt;
-    private Analyzer analyzer;
+    // Snapshot of changed session variables taken BEFORE per-query SET_VAR hint values are
+    // reverted, so the audit log (built after execute() returns) can reflect the values that
+    // were actually in effect for this statement. Null when no SET_VAR hint was used.
+    private List<List<String>> changedSessionVarsForAudit;
     private ProfileType profileType = ProfileType.QUERY;
+    // Whether this statement's profile is reported: decided once, the first time the profile is
+    // updated (see reportsProfile), and followed by every later update. Read again at the final
+    // update, the session variable may say otherwise -- a SET_VAR hint is reverted when execute()
+    // ends, before an Arrow Flight query is finalized, and a SetSessionOptions action may SET
+    // enable_profile while a deferred query waits -- and the profile published as RUNNING would
+    // never be finished. Null until decided.
+    private volatile Boolean profileEnabled;
 
-    @Setter
     private volatile Coordinator coord = null;
+    private volatile QueryScanTaskScope scanTaskScope = new QueryScanTaskScope();
+    // A statement can be cancelled while it is still planning and has no coordinator yet.
+    // Keep this state scoped to the coordinator publication handoff: other execution targets
+    // retain their existing cancellation contracts.
+    private final AtomicReference<Status> pendingCoordinatorCancelReason = new AtomicReference<>();
+    // The coordinator may be cleared after a post-dispatch exception or closed before audit.
+    // Pair the snapshot with its query id atomically so a retried attempt cannot inherit
+    // stale BEs even when audit and query retry run on different threads.
+    private volatile AuditBackendSnapshot dispatchedAuditBackends;
+
+    private static final class AuditBackendSnapshot {
+        private final TUniqueId queryId;
+        private final Set<Long> backendIds;
+
+        private AuditBackendSnapshot(TUniqueId queryId, Set<Long> backendIds) {
+            this.queryId = queryId;
+            this.backendIds = backendIds;
+        }
+    }
+
+    // Arrow Flight SQL: when true, this query's coordinator is kept alive past GetFlightInfo and
+    // is finalized later by ConnectContext (see #62259), so the eager close in executeAndSendResult
+    // is skipped. From that moment the executor is a closed object (see FlightProtocolAdapter): it
+    // is finalized after the session has moved on -- to a SET of the SetSessionOptions action, to a
+    // metadata request, to the next request -- and possibly from the timeout checker's thread, so
+    // everything finalizing it needs is captured below and nothing of the context is read later.
+    private volatile boolean deferredForArrowFlight = false;
+    // The execution timeout in effect when the coordinator was deferred. Captured at that moment
+    // because per-statement SET_VAR values are reverted at the end of execute(), so reading
+    // ConnectContext.getExecTimeoutS() later would report the session value instead.
+    private volatile int deferredExecTimeoutS = -1;
+    // The query id and the start time of the deferred query, captured for the same reason: a
+    // statement the session runs before the query is finalized gives the context a new query id
+    // and start time, while the query is unregistered and its profile reported under its own id,
+    // the idle reaper's bound and the profile's times counted from its own start.
+    private volatile TUniqueId deferredQueryId;
+    private volatile long deferredStartTimeMs = -1;
     private MasterOpExecutor masterOpExecutor = null;
+    // Optional forward target for cancellations issued on this executor: statements that
+    // spawn a nested internal executor with its own query id (e.g. IVM dry-run delta
+    // queries) register it here so Ctrl+C / KILL QUERY / statement timeout on the outer
+    // statement also cancel the inner work, which those paths cannot address directly.
+    private volatile Consumer<Status> cancelDelegate = null;
+    private final List<Runnable> queryCancelCallbacks = new CopyOnWriteArrayList<>();
     private RedirectStatus redirectStatus = null;
     private Planner planner;
     private boolean isProxy;
-    private ShowResultSet proxyResultSet = null;
+    private ShowResultSet proxyShowResultSet = null;
     private Data.PQueryStatistics.Builder statisticsForAuditLog;
     private boolean isCached;
     private String stmtName;
-    private PrepareStmt prepareStmt = null;
+    private String prepareStmtName; // for prox
     private String mysqlLoadId;
-    // Distinguish from prepare and execute command
-    private boolean isExecuteStmt = false;
+    // Handle selects that fe can do without be
+    private boolean isHandleQueryInFe = false;
     // The profile of this execution
     private final Profile profile;
+    // Direct execute() calls finish their own profiles.
+    private boolean isInQueryRetry;
+    // queryRetry must finish the profile.
+    private boolean finishProfileInQueryRetry;
+    private Boolean isForwardedToMaster = null;
+    // Flag for execute prepare statement, need to use binary protocol resultset
+    private boolean isComStmtExecute = false;
+    // Set to true if there are more stmt need to execute.
+    // Mainly for forward to master, so that master can set the mysql server status correctly.
+    private boolean moreStmtExists = false;
 
     // The result schema if "dry_run_query" is true.
     // Only one column to indicate the real return row numbers.
@@ -240,14 +282,18 @@ public class StmtExecutor {
 
     // this constructor is mainly for proxy
     public StmtExecutor(ConnectContext context, OriginStatement originStmt, boolean isProxy) {
-        Preconditions.checkState(context.getConnectType().equals(ConnectType.MYSQL));
         this.context = context;
+        if (context != null) {
+            context.setExecutor(this);
+        }
         this.originStmt = originStmt;
-        this.serializer = context.getMysqlChannel().getSerializer();
         this.isProxy = isProxy;
         this.statementContext = new StatementContext(context, originStmt);
         this.context.setStatementContext(statementContext);
-        this.profile = new Profile("Query", this.context.getSessionVariable().enableProfile);
+        this.profile = new Profile(
+                this.context.getSessionVariable().enableProfile(),
+                this.context.getSessionVariable().getProfileLevel(),
+                this.context.getSessionVariable().getAutoProfileThresholdMs());
     }
 
     // for test
@@ -258,14 +304,14 @@ public class StmtExecutor {
 
     // constructor for receiving parsed stmt from connect processor
     public StmtExecutor(ConnectContext ctx, StatementBase parsedStmt) {
+        this(ctx, parsedStmt, false);
+    }
+
+    public StmtExecutor(ConnectContext ctx, StatementBase parsedStmt, boolean isComStmtExecute) {
         this.context = ctx;
         this.parsedStmt = parsedStmt;
         this.originStmt = parsedStmt.getOrigStmt();
-        if (context.getConnectType() == ConnectType.MYSQL) {
-            this.serializer = context.getMysqlChannel().getSerializer();
-        } else {
-            this.serializer = null;
-        }
+        this.isComStmtExecute = isComStmtExecute;
         this.isProxy = false;
         if (parsedStmt instanceof LogicalPlanAdapter) {
             this.statementContext = ((LogicalPlanAdapter) parsedStmt).getStatementContext();
@@ -277,38 +323,42 @@ public class StmtExecutor {
             this.statementContext.setParsedStatement(parsedStmt);
         }
         this.context.setStatementContext(statementContext);
-        this.profile = new Profile("Query", context.getSessionVariable().enableProfile());
+        this.profile = new Profile(
+                context.getSessionVariable().enableProfile(),
+                context.getSessionVariable().getProfileLevel(),
+                context.getSessionVariable().getAutoProfileThresholdMs());
     }
 
-    public static InternalService.PDataRow getRowStringValue(List<Expr> cols) throws UserException {
+    public boolean isProxy() {
+        return isProxy;
+    }
+
+    public static InternalService.PDataRow getRowStringValue(List<Expr> cols,
+            FormatOptions options) throws UserException {
         if (cols.isEmpty()) {
             return null;
         }
         InternalService.PDataRow.Builder row = InternalService.PDataRow.newBuilder();
         for (Expr expr : cols) {
+            if (expr instanceof PlaceHolderExpr) {
+                expr = ((PlaceHolderExpr) expr).getLiteral();
+            }
             if (!expr.isLiteralOrCastExpr()) {
                 throw new UserException(
-                        "do not support non-literal expr in transactional insert operation: " + expr.toSql());
+                        "do not support non-literal expr in transactional insert operation: "
+                                + expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
             }
-            if (expr instanceof NullLiteral) {
-                row.addColBuilder().setValue(NULL_VALUE_FOR_LOAD);
-            } else if (expr instanceof ArrayLiteral) {
-                row.addColBuilder().setValue(String.format("\"%s\"", expr.getStringValueInFe()));
-            } else {
-                String stringValue = expr.getStringValueInFe();
-                if (stringValue.equals(NULL_VALUE_FOR_LOAD) || stringValue.startsWith("\"") || stringValue.endsWith(
-                        "\"")) {
-                    row.addColBuilder().setValue(String.format("\"%s\"", stringValue));
-                } else {
-                    row.addColBuilder().setValue(String.format("%s", stringValue));
-                }
-            }
+            row.addColBuilder().setValue(expr.accept(ExprToStringValueVisitor.INSTANCE,
+                    StringValueContext.forStreamLoad(options)));
         }
         return row.build();
     }
 
     private Map<String, String> getSummaryInfo(boolean isFinished) {
         long currentTimestamp = System.currentTimeMillis();
+        if (deferredForArrowFlight) {
+            return getDeferredQuerySummaryInfo(currentTimestamp, isFinished);
+        }
         SummaryBuilder builder = new SummaryBuilder();
         builder.profileId(DebugUtil.printId(context.queryId()));
         if (Version.DORIS_BUILD_VERSION_MAJOR == 0) {
@@ -318,16 +368,36 @@ public class StmtExecutor {
         }
         builder.taskType(profileType.name());
         builder.startTime(TimeUtils.longToTimeString(context.getStartTime()));
+        // TODO: Never use custom data format when deliverying information between two systems.
+        // UI can not order profile by TOTAL_TIME since its not a sortable string (2h1m3s > 2h1s?)
+        // to get decoded info, UI need to decode it first, it means others need to
+        // reference the implementation of DebugUtil.getPrettyStringMs to figure out the format
         if (isFinished) {
             builder.endTime(TimeUtils.longToTimeString(currentTimestamp));
-            builder.totalTime(DebugUtil.getPrettyStringMs(currentTimestamp - context.getStartTime()));
+            addTotalTime(builder, currentTimestamp - context.getStartTime());
         }
-        builder.taskState(!isFinished && context.getState().getStateType().equals(MysqlStateType.OK) ? "RUNNING"
-                : context.getState().toString());
+        String taskState = "RUNNING";
+        if (isFinished) {
+            if (coord != null) {
+                taskState = coord.getExecStatus().getErrorCode().name();
+            } else {
+                taskState = context.getState().toString();
+            }
+        }
+        builder.taskState(taskState);
         builder.user(context.getQualifiedUser());
+        builder.defaultCatalog(context.getCurrentCatalog().getName());
         builder.defaultDb(context.getDatabase());
         builder.workloadGroup(context.getWorkloadGroupName());
-        builder.sqlStatement(originStmt.originStmt);
+        String queryBackendSelection = context.getBackendSelectionProfile().getQuerySummary();
+        if (queryBackendSelection != null) {
+            builder.queryBackendSelection(queryBackendSelection);
+        }
+        String loadBackendSelection = context.getBackendSelectionProfile().getLoadSummary();
+        if (loadBackendSelection != null) {
+            builder.loadBackendSelection(loadBackendSelection);
+        }
+        builder.sqlStatement(originStmt == null ? "" : originStmt.originStmt);
         builder.isCached(isCached ? "Yes" : "No");
 
         Map<String, Integer> beToInstancesNum = coord == null ? Maps.newTreeMap() : coord.getBeToInstancesNum();
@@ -335,11 +405,111 @@ public class StmtExecutor {
         builder.instancesNumPerBe(
                 beToInstancesNum.entrySet().stream().map(entry -> entry.getKey() + ":" + entry.getValue())
                         .collect(Collectors.joining(",")));
-        builder.parallelFragmentExecInstance(String.valueOf(context.sessionVariable.getParallelExecInstanceNum()));
+        String clusterName = context.sessionVariable.resolveCloudClusterName(context);
+        builder.parallelFragmentExecInstance(
+                String.valueOf(context.sessionVariable.getParallelExecInstanceNum(clusterName)));
         builder.traceId(context.getSessionVariable().getTraceId());
-        builder.isNereids(context.getState().isNereids ? "Yes" : "No");
-        builder.isPipeline(context.getSessionVariable().getEnablePipelineEngine() ? "Yes" : "No");
+        builder.isNereids(context.getState().isNereids() ? "Yes" : "No");
+        try {
+            List<WorkloadGroup> list = Env.getCurrentEnv()
+                    .getWorkloadGroupMgr()
+                    .getWorkloadGroup(ConnectContext.get());
+
+            if (!list.isEmpty()) {
+                WorkloadGroup wg = list.get(0);
+                SummaryProfile summary = getSummaryProfile();
+                summary.setMaxConcurrency(
+                        Integer.parseInt(wg.getProperties().getOrDefault(WorkloadGroup.MAX_CONCURRENCY, "0")));
+                summary.setMaxQueueSize(Integer.parseInt(wg.getProperties()
+                        .getOrDefault(WorkloadGroup.MAX_QUEUE_SIZE, "0")));
+                summary.setScanThreadNum(Integer.parseInt(
+                        wg.getProperties().getOrDefault(WorkloadGroup.SCAN_THREAD_NUM, "-1")));
+                summary.setMemoryHighWatermark(Integer.parseInt(
+                        wg.getProperties().getOrDefault(WorkloadGroup.MEMORY_HIGH_WATERMARK,
+                                String.valueOf(WorkloadGroup.MEMORY_HIGH_WATERMARK_DEFAULT_VALUE))));
+                summary.setMemoryLowWatermark(
+                        Integer.parseInt(
+                                wg.getProperties().getOrDefault(
+                                        WorkloadGroup.MEMORY_LOW_WATERMARK,
+                                        String.valueOf(WorkloadGroup.MEMORY_LOW_WATERMARK_DEFAULT_VALUE)
+                                )
+                        )
+                );
+                summary.setMinRemoteScanThreadNum(
+                        Integer.parseInt(
+                                wg.getProperties().getOrDefault(
+                                        WorkloadGroup.MIN_REMOTE_SCAN_THREAD_NUM,
+                                        "-1"
+                                )
+                        )
+                );
+                summary.setMaxRemoteScanThreadNum(
+                        Integer.parseInt(
+                                wg.getProperties().getOrDefault(
+                                        WorkloadGroup.MAX_REMOTE_SCAN_THREAD_NUM,
+                                        "-1"
+                                )
+                        )
+                );
+                summary.setTag(
+                        wg.getProperties().getOrDefault(WorkloadGroup.TAG,
+                                ""));
+                summary.setReadBytesPerSecond(
+                        Integer.parseInt(
+                                wg.getProperties().getOrDefault(
+                                        WorkloadGroup.READ_BYTES_PER_SECOND,
+                                        "-1"
+                                )
+                        )
+                );
+                summary.setRemoteReadBytesPerSecond(
+                        Integer.parseInt(
+                                wg.getProperties().getOrDefault(
+                                        WorkloadGroup.REMOTE_READ_BYTES_PER_SECOND,
+                                        "-1"
+                                )
+                        )
+                );
+                summary.setQueueTimeout(Integer.parseInt(
+                        wg.getProperties().getOrDefault(WorkloadGroup.QUEUE_TIMEOUT, "0")));
+            }
+        } catch (UserException e) {
+            LOG.warn(e);
+        }
         return builder.build();
+    }
+
+    /**
+     * The summary of a deferred Arrow Flight query at its finalization. The query was recorded as
+     * RUNNING when it was deferred, from the session as it was then; finished later, it adds only
+     * what ends it. The session may have moved on in between -- to a SET or USE of the
+     * SetSessionOptions action, to a metadata request -- so its current catalog, database, state
+     * and variables are not this query's any more, and what was recorded stays: the summary is
+     * merged by key. The times count from the query's own start, which the context has moved on
+     * from as well.
+     */
+    private Map<String, String> getDeferredQuerySummaryInfo(long currentTimestamp, boolean isFinished) {
+        // A deferred query's profile is updated once more, at its finalization: its RUNNING summary
+        // was taken before it was deferred (updateProfile(false) in executeAndSendResult), and a
+        // deferred executor is never retried.
+        Preconditions.checkState(isFinished, "the summary of a deferred query is taken only when it finishes");
+        SummaryBuilder builder = new SummaryBuilder();
+        builder.endTime(TimeUtils.longToTimeString(currentTimestamp));
+        addTotalTime(builder, currentTimestamp - deferredStartTimeMs);
+        // A query is only deferred once its coordinator has run it (see deferForArrowFlight), and
+        // nothing drops the coordinator afterwards.
+        builder.taskState(coord.getExecStatus().getErrorCode().name());
+        return builder.build();
+    }
+
+    private void addTotalTime(SummaryBuilder builder, long executionCosts) {
+        // Execution of parser could happen before StmtExecutor is involved.
+        if (getSummaryProfile().parsedByConnectionProcess) {
+            builder.totalTime(DebugUtil.getPrettyStringMs(
+                    executionCosts + getSummaryProfile().getParseSqlTimeMs()));
+        } else {
+            builder.totalTime(DebugUtil.getPrettyStringMs(executionCosts));
+        }
     }
 
     public Planner planner() {
@@ -351,13 +521,29 @@ public class StmtExecutor {
     }
 
     public boolean isForwardToMaster() {
+        if (isForwardedToMaster == null) {
+            isForwardedToMaster = shouldForwardToMaster();
+        }
+        return isForwardedToMaster;
+    }
+
+    public void setMoreStmtExists(boolean moreStmtExists) {
+        this.moreStmtExists = moreStmtExists;
+    }
+
+    private boolean shouldForwardToMaster() {
         if (Env.getCurrentEnv().isMaster()) {
+            return false;
+        }
+
+        if (Config.enable_bdbje_debug_mode) {
             return false;
         }
 
         // this is a query stmt, but this non-master FE can not read, forward it to master
         if (isQuery() && !Env.getCurrentEnv().isMaster()
-                && !Env.getCurrentEnv().canRead()) {
+                && (!Env.getCurrentEnv().canRead() || debugForwardAllQueries() || Config.force_forward_all_queries
+                        || context.getSessionVariable().isForceForwardAllQueries())) {
             return true;
         }
 
@@ -368,6 +554,11 @@ public class StmtExecutor {
         }
     }
 
+    private boolean debugForwardAllQueries() {
+        DebugPoint debugPoint = DebugPointUtil.getDebugPoint("StmtExecutor.forward_all_queries");
+        return debugPoint != null && debugPoint.param("forwardAllQueries", false);
+    }
+
     public ByteBuffer getOutputPacket() {
         if (masterOpExecutor == null) {
             return null;
@@ -376,8 +567,42 @@ public class StmtExecutor {
         }
     }
 
-    public ShowResultSet getProxyResultSet() {
-        return proxyResultSet;
+    /**
+     * Whether this executor has actually forwarded to master and created a {@link MasterOpExecutor}.
+     *
+     * <p>Do not confuse with {@link #isForwardToMaster()} which is a decision (may be re-evaluated)
+     * based on current statement shape / redirect status.
+     */
+    public boolean hasForwardedToMaster() {
+        return masterOpExecutor != null;
+    }
+
+    public Set<Long> getAuditStatisticsBackendIds() {
+        if (masterOpExecutor != null) {
+            return masterOpExecutor.getAuditStatisticsBackendIds();
+        }
+        Set<Long> backendIds = Sets.newHashSet();
+        AuditBackendSnapshot snapshot = dispatchedAuditBackends;
+        if (snapshot != null && Objects.equals(snapshot.queryId, context.queryId())) {
+            backendIds.addAll(snapshot.backendIds);
+        }
+        Coordinator currentCoordinator = coord;
+        if (currentCoordinator != null) {
+            backendIds.addAll(currentCoordinator.getDispatchedBackendIds());
+        }
+        return backendIds;
+    }
+
+    private void rememberDispatchedAuditBackends(Coordinator executedCoordinator) {
+        Set<Long> backendIds = executedCoordinator.getDispatchedBackendIds();
+        if (!backendIds.isEmpty()) {
+            dispatchedAuditBackends = new AuditBackendSnapshot(context.queryId().deepCopy(),
+                    Set.copyOf(backendIds));
+        }
+    }
+
+    public ShowResultSet getProxyShowResultSet() {
+        return proxyShowResultSet;
     }
 
     public ShowResultSet getShowResultSet() {
@@ -395,6 +620,20 @@ public class StmtExecutor {
         return masterOpExecutor.getProxyStatus();
     }
 
+    public int getProxyStatusCode() {
+        if (masterOpExecutor == null) {
+            return MysqlStateType.UNKNOWN.ordinal();
+        }
+        return masterOpExecutor.getStatusCode();
+    }
+
+    public String getProxyErrMsg() {
+        if (masterOpExecutor == null) {
+            return MysqlStateType.UNKNOWN.name();
+        }
+        return masterOpExecutor.getErrMsg();
+    }
+
     public boolean isSyncLoadKindStmt() {
         if (parsedStmt == null) {
             return false;
@@ -402,17 +641,12 @@ public class StmtExecutor {
         if (parsedStmt instanceof LogicalPlanAdapter) {
             LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
             return logicalPlan instanceof InsertIntoTableCommand
+                    || logicalPlan instanceof InsertOverwriteTableCommand
                     || (logicalPlan instanceof CreateTableCommand
-                    && ((CreateTableCommand) logicalPlan).isCtasCommand());
+                    && ((CreateTableCommand) logicalPlan).isCtasCommand())
+                    || logicalPlan instanceof DeleteFromCommand;
         }
-        return parsedStmt instanceof InsertStmt || parsedStmt instanceof CreateTableAsSelectStmt;
-    }
-
-    public boolean isAnalyzeStmt() {
-        if (parsedStmt == null) {
-            return false;
-        }
-        return parsedStmt instanceof AnalyzeStmt;
+        return false;
     }
 
     /**
@@ -433,69 +667,258 @@ public class StmtExecutor {
         return parsedStmt;
     }
 
-    // query with a random sql
-    public void execute() throws Exception {
-        UUID uuid = UUID.randomUUID();
-        TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
-        execute(queryId);
+    public List<List<String>> getChangedSessionVarsForAudit() {
+        return changedSessionVarsForAudit;
     }
 
-    public boolean notAllowFallback() {
-        if (parsedStmt instanceof LogicalPlanAdapter) {
-            LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
-            return logicalPlan instanceof NotAllowFallback;
+    /**
+     * Replace the executor statement context and synchronize it to the owning ConnectContext.
+     */
+    public void setStatementContext(StatementContext statementContext) {
+        this.statementContext = statementContext;
+        this.statementContext.setConnectContext(context);
+        this.statementContext.setOriginStatement(originStmt);
+        this.context.setStatementContext(statementContext);
+    }
+
+    public boolean isHandleQueryInFe() {
+        return isHandleQueryInFe;
+    }
+
+    public boolean isCached() {
+        return isCached;
+    }
+
+    // query with a random sql
+    public void execute() throws Exception {
+        TUniqueId queryId = UniqueIdUtils.fastUniqueId();
+        if (Config.enable_print_request_before_execution) {
+            LOG.info("begin to execute query {} {}",
+                    DebugUtil.printId(queryId), getStmtForLoggingBeforeParse());
         }
-        return false;
+        queryRetry(queryId);
+    }
+
+    public void queryRetry(TUniqueId queryId) throws Exception {
+        isInQueryRetry = true;
+        try {
+            executeWithReplanRetries(queryId);
+        } finally {
+            isInQueryRetry = false;
+            // Finish after the last attempt, including planning failures.
+            if (finishProfileInQueryRetry && context.isReturnResultFromLocal()
+                    && profile.getQueryFinishTimestamp() == Long.MAX_VALUE) {
+                updateProfile(true);
+            }
+            finishProfileInQueryRetry = false;
+        }
+    }
+
+    private void executeWithReplanRetries(TUniqueId queryId) throws Exception {
+        TUniqueId firstQueryId = queryId;
+        int retryTime = Config.max_query_retry_time;
+        retryTime = retryTime <= 0 ? 1 : retryTime + 1;
+        boolean disableCloudVersionCacheOnRetry = false;
+        // If the query is an `outfile` statement,
+        // we execute it only once to avoid exporting redundant data.
+        if (parsedStmt instanceof Queriable) {
+            retryTime = ((Queriable) parsedStmt).hasOutFileClause() ? 1 : retryTime;
+        }
+        for (int i = 1; i <= retryTime; i++) {
+            profile.getSummaryProfile().startQueryAttempt(queryId, TimeUtils.getStartTimeMs());
+            try {
+                if (disableCloudVersionCacheOnRetry) {
+                    executeWithVersionCacheDisabled(queryId);
+                } else {
+                    execute(queryId);
+                }
+                return;
+            } catch (UserException e) {
+                profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+                if (!SystemInfoService.needRetryWithReplan(e.getMessage()) || i == retryTime) {
+                    // We have retried internally(in handleQueryWithRetry()) for other kinds of exceptions.
+                    // And for error in SystemInfoService.NEED_REPLAN_ERRORS, they are not handled internally but here
+                    // so we just handle these errors, and throw exception for other errors.
+                    throw e;
+                }
+                if (pendingCoordinatorCancelReason.get() != null
+                        || (this.coord != null && this.coord.isQueryCancelled())) {
+                    throw e;
+                }
+                disableCloudVersionCacheOnRetry = shouldDisableCloudVersionCacheOnRetry(e.getMessage());
+                TUniqueId lastQueryId = queryId;
+                queryId = UniqueIdUtils.fastUniqueId();
+                int randomMillis = 10 + (int) (Math.random() * 10);
+                if (i > retryTime / 2) {
+                    randomMillis = 20 + (int) (Math.random() * 10);
+                }
+                if (DebugPointUtil.isEnable("StmtExecutor.retry.longtime")) {
+                    randomMillis = 1000;
+                }
+                LOG.warn("receive '{}' tried={} first queryId={} last queryId={} new queryId={} sleep={}ms",
+                        e.getMessage(), i, DebugUtil.printId(firstQueryId), DebugUtil.printId(lastQueryId),
+                        DebugUtil.printId(queryId), randomMillis);
+                Thread.sleep(randomMillis);
+                context.getState().reset();
+                if (finishProfileInQueryRetry) {
+                    profile.clearExecutionProfiles();
+                }
+                // QueryFinishCleanup closed the failed attempt's scope. Replanning must not register
+                // fresh task groups in that closed scope, whose closeAll() is already complete.
+                if (context.getStatementContext() != null) {
+                    context.getStatementContext().resetConnectorStatementScope();
+                }
+                // Drop the old execution state before replanning.
+                planner = null;
+                setCoord(null);
+                // Replanning reuses StatementContext, but the failed attempt's cleanup closes its connector
+                // scope. Old producers retain that scope until termination; new sessions need a fresh one.
+                statementContext.resetConnectorStatementScope();
+                // The failed attempt's partition-policy proofs stay revoked, but this is a real replan: start
+                // the new attempt from fresh planning state instead of failing every later planning step.
+                statementContext.beginPartitionPolicyReplan();
+                profile.clearPlan();
+            } catch (Exception e) {
+                profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+                throw e;
+            }
+        }
+    }
+
+    // Temporarily disable the cloud version cache for this single attempt so that the retry
+    // re-fetches the visible version from meta-service, then restore the user-set TTLs.
+    private void executeWithVersionCacheDisabled(TUniqueId queryId) throws Exception {
+        SessionVariable sessionVariable = context.getSessionVariable();
+        long oldPartitionTtl = sessionVariable.cloudPartitionVersionCacheTtlMs;
+        long oldTableTtl = sessionVariable.cloudTableVersionCacheTtlMs;
+        try {
+            sessionVariable.cloudPartitionVersionCacheTtlMs = 0;
+            sessionVariable.cloudTableVersionCacheTtlMs = 0;
+            LOG.info("temporarily set {} from {} to 0 and {} from {} to 0 before retry. {}",
+                    SessionVariable.CLOUD_PARTITION_VERSION_CACHE_TTL_MS, oldPartitionTtl,
+                    SessionVariable.CLOUD_TABLE_VERSION_CACHE_TTL_MS, oldTableTtl,
+                    context.getQueryIdentifier());
+            execute(queryId);
+        } finally {
+            sessionVariable.cloudPartitionVersionCacheTtlMs = oldPartitionTtl;
+            sessionVariable.cloudTableVersionCacheTtlMs = oldTableTtl;
+        }
+    }
+
+    boolean shouldDisableCloudVersionCacheOnRetry(String errorMessage) {
+        return Config.isCloudMode()
+                && errorMessage != null
+                && errorMessage.contains(SystemInfoService.ERROR_E230)
+                && (context.getSessionVariable().cloudPartitionVersionCacheTtlMs != 0
+                || context.getSessionVariable().cloudTableVersionCacheTtlMs != 0);
     }
 
     public void execute(TUniqueId queryId) throws Exception {
+        scanTaskScope = new QueryScanTaskScope();
+        profile.getSummaryProfile().startQueryAttempt(queryId, TimeUtils.getStartTimeMs());
         SessionVariable sessionVariable = context.getSessionVariable();
-        if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL) {
-            context.setReturnResultFromLocal(true);
-        }
+        context.setEffectiveCloudCluster(null);
+        // Every attempt starts as the statement did. queryRetry() runs this again after a replan
+        // error without going back through the processor's beforeStatement, and the failed attempt
+        // may have moved the result to the backends (beforeQuery) and registered where.
+        context.getProtocolAdapter().beforeAttempt(context);
 
         try {
-            if (parsedStmt instanceof LogicalPlanAdapter
-                    || (parsedStmt == null && sessionVariable.isEnableNereidsPlanner())) {
-                try {
-                    executeByNereids(queryId);
-                } catch (NereidsException | ParseException e) {
-                    if (context.getMinidump() != null && context.getMinidump().toString(4) != null) {
-                        MinidumpUtils.saveMinidumpString(context.getMinidump(), DebugUtil.printId(context.queryId()));
-                    }
-                    // try to fall back to legacy planner
-                    LOG.debug("nereids cannot process statement\n" + originStmt.originStmt
-                            + "\n because of " + e.getMessage(), e);
-                    if (notAllowFallback()) {
-                        LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
-                        throw ((NereidsException) e).getException();
-                    }
-                    boolean isInsertIntoCommand = parsedStmt != null && parsedStmt instanceof LogicalPlanAdapter
-                            && ((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof InsertIntoTableCommand;
-                    if (e instanceof NereidsException
-                            && !context.getSessionVariable().enableFallbackToOriginalPlanner && !isInsertIntoCommand) {
-                        LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
-                        throw ((NereidsException) e).getException();
-                    }
-                    LOG.debug("fall back to legacy planner on statement:\n{}", originStmt.originStmt);
-                    parsedStmt = null;
-                    planner = null;
-                    context.getState().setNereids(false);
-                    executeByLegacy(queryId);
+            try {
+                executeByNereids(queryId);
+            } catch (NereidsException | ParseException e) {
+                // COMPUTE_GROUPS_NO_ALIVE_BE, planner can't get alive be, need retry
+                if (e instanceof NereidsException && Config.isCloudMode()
+                        && SystemInfoService.needRetryWithReplan(e.getMessage())) {
+                    profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+                    LOG.debug("planner failed with cloud compute group error, need retry. {}",
+                            context.getQueryIdentifier(), e);
+                    throw new UserException(e.getMessage());
                 }
-            } else {
-                executeByLegacy(queryId);
+                if (e instanceof ParseException) {
+                    // Parser diagnostics embed the original SQL, including any credentials.
+                    LOG.warn("Analyze failed. {} ({})", context.getQueryIdentifier(), e.getClass().getSimpleName());
+                } else {
+                    ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Analyze failed. {}",
+                            context.getQueryIdentifier(), e);
+                }
+                // Planning wraps the window rejection in NereidsException/AnalysisException.
+                // NereidsException(Exception) keeps its wrapped exception outside Throwable.cause.
+                Throwable cause = e instanceof NereidsException
+                        ? Util.getRootCause(((NereidsException) e).getException()) : e;
+                if (cause instanceof IncrWindowNotReadyException) {
+                    context.getState().setError(((IncrWindowNotReadyException) cause).getMysqlErrorCode(),
+                            e.getMessage());
+                } else {
+                    context.getState().setError(e.getMessage());
+                }
+                return;
+            } catch (Exception e) {
+                ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Nereids execute failed. {}",
+                        context.getQueryIdentifier(), e);
+                context.getState().setError(e.getMessage());
+                throw e;
             }
         } finally {
+            if (!deferredForArrowFlight) {
+                scanTaskScope.close();
+                // Planning failures and EXPLAIN never enter handleQueryWithRetry's unregister path.
+                QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+            }
+            if (context.getState().getStateType() == MysqlStateType.ERR) {
+                profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+            }
+            if (context.getSessionVariable().enableProfile() && !deferredForArrowFlight) {
+                profile.getSummaryProfile().recordQueryAttempt(context.queryId(),
+                        context.getState().getStateType() == MysqlStateType.ERR);
+            }
+            // Preserve the effective per-query compute group before SET_VAR values are reverted.
+            // Audit logging runs after this method returns and otherwise sees the session value.
+            if (Config.isCloudMode()) {
+                context.setEffectiveCloudCluster(sessionVariable.getCloudCluster());
+            }
+            // Snapshot changed session variables (including SET_VAR hint values) BEFORE revert,
+            // so the audit log (logged after execute() returns, i.e. after the revert below) can
+            // reflect what was actually in effect for this statement instead of the reverted values.
+            if (sessionVariable.getIsSingleSetVar()) {
+                try {
+                    changedSessionVarsForAudit = VariableMgr.dumpChangedVars(sessionVariable);
+                } catch (Throwable t) {
+                    LOG.warn("failed to snapshot changed session variables for audit. {}",
+                            context.getQueryIdentifier(), t);
+                }
+            }
+            // Record this attempt before restoring SET_VAR.
+            if (finishProfileInQueryRetry && parsedStmt instanceof LogicalPlanAdapter
+                    && ((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Command
+                    && !DebugUtil.printId(context.queryId()).equals(profile.getId())) {
+                updateProfile(false);
+            }
             // revert Session Value
             try {
                 VariableMgr.revertSessionValue(sessionVariable);
-                // origin value init
-                sessionVariable.setIsSingleSetVar(false);
-                sessionVariable.clearSessionOriginValue();
             } catch (DdlException e) {
                 LOG.warn("failed to revert Session value. {}", context.getQueryIdentifier(), e);
                 context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            } finally {
+                sessionVariable.setIsSingleSetVar(false);
+                sessionVariable.clearSessionOriginValue();
+                // Planning can register scan cleanup before a coordinator exists. EXPLAIN and
+                // planning errors never reach unregisterQuery(), but still finish this attempt.
+                // A deferred Flight query owns its resources until its later finalization.
+                if (!deferredForArrowFlight) {
+                    try {
+                        QeProcessorImpl.INSTANCE.finishQueryCallbacks(queryId);
+                    } finally {
+                        try {
+                            if (context.getStatementContext() != null) {
+                                context.getStatementContext().closeConnectorStatementScope();
+                            }
+                        } finally {
+                            queryCancelCallbacks.clear();
+                        }
+                    }
+                }
             }
         }
     }
@@ -513,46 +936,101 @@ public class StmtExecutor {
                 originStmt.originStmt, context.getSqlHash(), context.getQualifiedUser());
     }
 
+    // Whether a scan node of the current plan has ranges the BE could not read again if
+    // handleQueryWithRetry dispatched the same plan once more: released when the failed attempt was
+    // cancelled, or consumed by its reading them (ScanNode.cannotBeRedispatched).
+    private boolean planCannotBeRedispatched() {
+        if (planner == null) {
+            return false;
+        }
+        for (ScanNode scanNode : planner.getScanNodes()) {
+            if (scanNode.cannotBeRedispatched()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void checkBlockRulesByScan(Planner planner) throws AnalysisException {
         if (planner == null) {
             return;
         }
         List<ScanNode> scanNodeList = planner.getScanNodes();
         for (ScanNode scanNode : scanNodeList) {
-            if (scanNode instanceof OlapScanNode) {
-                OlapScanNode olapScanNode = (OlapScanNode) scanNode;
+            if (scanNode instanceof OlapScanNode || scanNode instanceof FileScanNode) {
+                long cardinality = scanNode.getCardinality();
+                if (scanNode instanceof FileScanNode && scanNode.hasLimit()) {
+                    // File scans keep their uncapped estimate, even when the scan itself enforces a limit.
+                    cardinality = Math.min(cardinality, scanNode.getLimit());
+                }
                 Env.getCurrentEnv().getSqlBlockRuleMgr().checkLimitations(
-                        olapScanNode.getSelectedPartitionNum().longValue(),
-                        olapScanNode.getSelectedTabletsNum(),
-                        olapScanNode.getCardinality(),
+                        scanNode.getSelectedPartitionNum(),
+                        scanNode.getSelectedSplitNum(),
+                        cardinality,
+                        scanNode.isPartitionedTable(),
+                        scanNode.hasPartitionPredicate(),
                         context.getQualifiedUser());
+
             }
         }
     }
 
     private void executeByNereids(TUniqueId queryId) throws Exception {
-        LOG.debug("Nereids start to execute query:\n {}", originStmt.originStmt);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Nereids start to execute query:\n {}", getStmtForLoggingBeforeParse());
+        }
         context.setQueryId(queryId);
         context.setStartTime();
-        profile.getSummaryProfile().setQueryBeginTime();
+
+        profile.getSummaryProfile().setQueryBeginTime(TimeUtils.getStartTimeMs());
+        // short circuit query should not dump changed session var since it will impact the performance.
+        if (context.getSessionVariable().enableProfile && !statementContext.isShortCircuitQuery()) {
+            List<List<String>> changedSessionVar = VariableMgr.dumpChangedVars(context.getSessionVariable());
+            profile.setChangedSessionVar(DebugUtil.prettyPrintChangedSessionVar(changedSessionVar));
+        }
         context.setStmtId(STMT_ID_GENERATOR.incrementAndGet());
 
         parseByNereids();
         Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
                 "Nereids only process LogicalPlanAdapter, but parsedStmt is " + parsedStmt.getClass().getName());
         context.getState().setNereids(true);
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+        LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
+        LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
+        BootstrapPasswordGuard.check(context, logicalPlan);
+        checkSqlBlocked(logicalPlan.getClass());
+        if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
+            if (isForwardToMaster()) {
+                throw new UserException("Forward master command is not supported for prepare statement");
+            }
+            long stmtId = Config.prepared_stmt_start_id > 0
+                    ? Config.prepared_stmt_start_id : context.getPreparedStmtId();
+            this.prepareStmtName = String.valueOf(stmtId);
+            // When proxy executing, this.statementContext is created in constructor.
+            // But context.statementContext is created in LogicalPlanBuilder.
+            List<Placeholder> placeholders = context == null
+                    ? statementContext.getPlaceholders() : context.getStatementContext().getPlaceholders();
+            long sqlMode = parsedPlan.getParsingSqlMode(context.getSessionVariable().getSqlMode());
+            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt, sqlMode);
+        }
         // when we in transaction mode, we only support insert into command and transaction command
         if (context.isTxnModel()) {
-            if (!(logicalPlan instanceof BatchInsertIntoTableCommand)) {
-                String errMsg = "This is in a transaction, only insert, commit, rollback is acceptable.";
+            if (!(logicalPlan instanceof BatchInsertIntoTableCommand || logicalPlan instanceof InsertIntoTableCommand
+                    || logicalPlan instanceof UpdateCommand || logicalPlan instanceof DeleteFromUsingCommand
+                    || logicalPlan instanceof DeleteFromCommand || logicalPlan instanceof TransactionCommand)) {
+                String errMsg = "This is in a transaction, only insert, update, delete, "
+                        + "commit, rollback is acceptable.";
                 throw new NereidsException(errMsg, new AnalysisException(errMsg));
             }
         }
         if (logicalPlan instanceof Command) {
-            if (logicalPlan instanceof Forward) {
-                redirectStatus = ((Forward) logicalPlan).toRedirectStatus();
+            if (logicalPlan instanceof Redirect) {
+                OlapGroupCommitInsertExecutor.analyzeGroupCommit(context, logicalPlan);
+                redirectStatus = ((Redirect) logicalPlan).toRedirectStatus();
                 if (isForwardToMaster()) {
+                    // before forward to master, we also need to set profileType in this node
+                    if (logicalPlan instanceof InsertIntoTableCommand) {
+                        profileType = ProfileType.LOAD;
+                    }
                     if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
                         throw new UserException("Forward master command is not supported for prepare statement");
                     }
@@ -571,42 +1049,187 @@ public class StmtExecutor {
                     return;
                 }
             }
+
+            // Query following createting table would throw table not exist error.
+            // For example.
+            // t1: client issues create table to master fe
+            // t2: client issues query sql to observer fe, the query would fail due to not exist table in plan phase.
+            // t3: observer fe receive editlog creating the table from the master fe
+            syncJournalIfNeeded(context);
             try {
+                ((Command) logicalPlan).verifyCommandSupported(context);
                 ((Command) logicalPlan).run(context, this);
             } catch (QueryStateException e) {
-                LOG.debug("Command(" + originStmt.originStmt + ") process failed.", e);
+                if (LOG.isDebugEnabled()) {
+                    ExceptionDiagnosticUtils.log(LOG, Level.DEBUG, "Command({}) process failed.",
+                            getStmtForLogging(originStmt.originStmt), e);
+                }
                 context.setState(e.getQueryState());
-                throw new NereidsException("Command(" + originStmt.originStmt + ") process failed",
+                throw new NereidsException("Command(" + getStmtForLogging(originStmt.originStmt)
+                        + ") process failed",
                         new AnalysisException(e.getMessage(), e));
             } catch (UserException e) {
                 // Return message to info client what happened.
-                LOG.debug("Command(" + originStmt.originStmt + ") process failed.", e);
+                if (LOG.isDebugEnabled()) {
+                    ExceptionDiagnosticUtils.log(LOG, Level.DEBUG, "Command({}) process failed.",
+                            getStmtForLogging(originStmt.originStmt), e);
+                }
+                if (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(e.getDetailMessage())) {
+                    // For errors in SystemInfoService.NEED_REPLAN_ERRORS,
+                    // throw exception directly to trigger a replan retry outside(in StmtExecutor.queryRetry())
+                    throw e;
+                }
                 context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-                throw new NereidsException("Command (" + originStmt.originStmt + ") process failed",
+                throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt)
+                        + ") process failed",
                         new AnalysisException(e.getMessage(), e));
-            } catch (Exception e) {
+            } catch (Exception | Error e) {
                 // Maybe our bug
-                LOG.debug("Command (" + originStmt.originStmt + ") process failed.", e);
+                ExceptionDiagnosticUtils.log(LOG, Level.INFO, "Command({}) process failed.",
+                        getStmtForLogging(originStmt.originStmt), e);
                 context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
-                throw new NereidsException("Command (" + originStmt.originStmt + ") process failed.",
-                        new AnalysisException(e.getMessage(), e));
+                throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt)
+                        + ") process failed.",
+                        new AnalysisException(e.getMessage() == null ? e.toString() : e.getMessage(), e));
             }
         } else {
             context.getState().setIsQuery(true);
-            // create plan
-            planner = new NereidsPlanner(statementContext);
-            if (context.getSessionVariable().isEnableMaterializedViewRewrite()) {
-                planner.addHook(InitMaterializationContextHook.INSTANCE);
+            if (isForwardToMaster()) {
+                // some times the follower's meta data is out of date.
+                // so we need forward the query to master until the meta data is sync with master
+                if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
+                    throw new UserException("Forward master command is not supported for prepare statement");
+                }
+                if (!context.getProtocolAdapter().canReplayForwardedQueryResult()) {
+                    // The master returns a query result as MySQL wire packets in
+                    // TMasterOpResult.queryResultBufList, which only a MySQL connection can replay to
+                    // its client (MysqlProtocolAdapter.finishCommand). Refuse here, before the RPC,
+                    // rather than let the master build a result set this FE would discard and answer
+                    // the client with a synthesized empty success.
+                    throw new UserException("Forwarding a query to the master FE is not supported on an"
+                            + " Arrow Flight SQL connection. Connect to the master FE to run this query.");
+                }
+                if (isProxy) {
+                    // This is already a stmt forwarded from other FE.
+                    // If we goes here, means we can't find a valid Master FE(some error happens).
+                    // To avoid endless forward, throw exception here.
+                    throw new NereidsException(new UserException("The statement has been forwarded to master FE("
+                            + Env.getCurrentEnv().getSelfNode().getHost() + ") and failed to execute"
+                            + " because Master FE is not ready. You may need to check FE's status"));
+                }
+                redirectStatus = RedirectStatus.NO_FORWARD;
+                forwardToMaster();
+                if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
+                    context.setQueryId(masterOpExecutor.getQueryId());
+                }
+                return;
             }
+            // create plan
+            // Query following createting table would throw table not exist error.
+            // For example.
+            // t1: client issues create table to master fe
+            // t2: client issues query sql to observer fe, the query would fail due to not exist table in
+            //     plan phase.
+            // t3: observer fe receive editlog creating the table from the master fe
+            syncJournalIfNeeded(context);
+            planner = new NereidsPlanner(statementContext);
             try {
+                checkBlockRulesByRegex(originStmt);
                 planner.plan(parsedStmt, context.getSessionVariable().toThrift());
-                checkBlockRules();
+                checkBlockRulesByScan(planner);
             } catch (Exception e) {
-                LOG.debug("Nereids plan query failed:\n{}", originStmt.originStmt);
+                ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Nereids plan query failed:\n{}",
+                        getStmtForLogging(originStmt.originStmt), e);
                 throw new NereidsException(new AnalysisException(e.getMessage(), e));
             }
-            profile.getSummaryProfile().setQueryPlanFinishTime();
+            profile.getSummaryProfile().setQueryPlanFinishTime(TimeUtils.getStartTimeMs());
+            if (MetricRepo.isInit) {
+                SummaryProfile summaryProfile = profile.getSummaryProfile();
+                int nereidsAnalysisTimeMs = summaryProfile.getNereidsAnalysisTimeMs();
+                // init is -1, so need record when >= 0
+                if (nereidsAnalysisTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_ANALYZE_DURATION.update(nereidsAnalysisTimeMs);
+                }
+                int nereidsRewriteTimeMs = summaryProfile.getNereidsRewriteTimeMs();
+                if (nereidsRewriteTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_REWRITE_DURATION.update(nereidsRewriteTimeMs);
+                }
+                // init is 0, so need record when > 0
+                int nereidsBeFoldConstTimeMs = summaryProfile.getNereidsBeFoldConstTimeMs();
+                if (nereidsBeFoldConstTimeMs > 0) {
+                    MetricRepo.HISTO_PLAN_FOLD_CONST_BY_BE_DURATION.update(nereidsBeFoldConstTimeMs);
+                }
+                int nereidsOptimizeTimeMs = summaryProfile.getNereidsOptimizeTimeMs();
+                if (nereidsOptimizeTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_OPTIMIZE_DURATION.update(nereidsOptimizeTimeMs);
+                }
+                int nereidsTranslateTimeMs = summaryProfile.getNereidsTranslateTimeMs();
+                if (nereidsTranslateTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_TRANSLATE_DURATION.update(nereidsTranslateTimeMs);
+                }
+                long initScanNodeTimeMs = summaryProfile.getInitScanNodeTimeMs();
+                if (initScanNodeTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_INIT_SCAN_NODE_DURATION.update(initScanNodeTimeMs);
+                }
+                long finalizeScanNodeTimeMs = summaryProfile.getFinalizeScanNodeTimeMs();
+                if (finalizeScanNodeTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_FINALIZE_SCAN_NODE_DURATION.update(finalizeScanNodeTimeMs);
+                }
+                int createScanRangeTimeMs = summaryProfile.getCreateScanRangeTimeMs();
+                if (createScanRangeTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_CREATE_SCAN_RANGE_DURATION.update(createScanRangeTimeMs);
+                }
+                int nereidsDistributeTimeMs = summaryProfile.getNereidsDistributeTimeMs();
+                if (nereidsDistributeTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_DISTRIBUTE_DURATION.update(nereidsDistributeTimeMs);
+                }
+                int planTimeMs = summaryProfile.getPlanTimeMs();
+                if (planTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_DURATION.update(planTimeMs);
+                }
+                long externalCatalogMetaTimeMs = summaryProfile.getExternalCatalogMetaTimeMs();
+                if (externalCatalogMetaTimeMs > 0) {
+                    MetricRepo.HISTO_PLAN_EXTERNAL_CATALOG_META_DURATION.update(externalCatalogMetaTimeMs);
+                }
+                long externalTvfInitTimeMs = summaryProfile.getExternalTvfInitTimeMs();
+                if (externalTvfInitTimeMs > 0) {
+                    MetricRepo.HISTO_PLAN_EXTERNAL_TVF_INIT_DURATION.update(externalTvfInitTimeMs);
+                }
+                int nereidsLockTableTimeMs = summaryProfile.getNereidsLockTableTimeMs();
+                if (nereidsLockTableTimeMs >= 0) {
+                    MetricRepo.HISTO_PLAN_LOCK_TABLES_DURATION.update(nereidsLockTableTimeMs);
+                }
+                long nereidsPartitiionPruneTimeMs = summaryProfile.getNereidsPartitiionPruneTimeMs();
+                if (nereidsPartitiionPruneTimeMs > 0) {
+                    MetricRepo.HISTO_PLAN_PARTITION_PRUNE_DURATION.update(nereidsPartitiionPruneTimeMs);
+                }
+                long cloudMetaTimeMs = summaryProfile.getCloudMetaTimeMs();
+                if (cloudMetaTimeMs > 0) {
+                    MetricRepo.HISTO_PLAN_CLOUD_META_DURATION.update(cloudMetaTimeMs);
+                }
+                long nereidsMvRewriteTimeMs = summaryProfile.getNereidsMvRewriteTimeMs();
+                if (nereidsMvRewriteTimeMs > 0) {
+                    MetricRepo.HISTO_PLAN_MATERIALIZED_VIEW_REWRITE_DURATION.update(nereidsMvRewriteTimeMs);
+                }
+            }
             handleQueryWithRetry(queryId);
+        }
+    }
+
+    public static void initBlockSqlAstNames() {
+        blockSqlAstNames.clear();
+        blockSqlAstNames = Pattern.compile(",")
+                .splitAsStream(Config.block_sql_ast_names)
+                .map(String::trim)
+                .collect(Collectors.toSet());
+        if (blockSqlAstNames.isEmpty() && !Config.block_sql_ast_names.isEmpty()) {
+            blockSqlAstNames.add(Config.block_sql_ast_names);
+        }
+    }
+
+    public void checkSqlBlocked(Class<?> clazz) throws UserException {
+        if (blockSqlAstNames.contains(clazz.getSimpleName())) {
+            throw new UserException("SQL is blocked with AST name: " + clazz.getSimpleName());
         }
     }
 
@@ -616,238 +1239,237 @@ public class StmtExecutor {
         }
         List<StatementBase> statements;
         try {
+            getProfile().getSummaryProfile().setParseSqlStartTime(System.currentTimeMillis());
             statements = new NereidsParser().parseSQL(originStmt.originStmt, context.getSessionVariable());
+            getProfile().getSummaryProfile().setParseSqlFinishTime(System.currentTimeMillis());
+            getProfile().getSummaryProfile().parsedByConnectionProcess = false;
+            if (MetricRepo.isInit) {
+                MetricRepo.HISTO_PLAN_PARSE_DURATION.update(getProfile().getSummaryProfile().getParseSqlTimeMs());
+            }
         } catch (Exception e) {
             throw new ParseException("Nereids parse failed. " + e.getMessage());
         }
-        if (statements.size() <= originStmt.idx) {
-            throw new ParseException("Nereids parse failed. Parser get " + statements.size() + " statements,"
-                    + " but we need at least " + originStmt.idx + " statements.");
+        if (statements.isEmpty()) {
+            // for test only
+            parsedStmt = new LogicalPlanAdapter(new EmptyCommand(), new StatementContext());
+        } else {
+            if (statements.size() <= originStmt.idx) {
+                throw new ParseException("Nereids parse failed. Parser get " + statements.size() + " statements,"
+                        + " but we need at least " + originStmt.idx + " statements.");
+            }
+            parsedStmt = statements.get(originStmt.idx);
         }
-        parsedStmt = statements.get(originStmt.idx);
+        // Forwarded statements use a fresh StatementContext; retain the parsed statement for later consumers.
+        if (isProxy) {
+            this.context.getStatementContext().setParsedStatement(parsedStmt);
+        }
     }
 
     public void finalizeQuery() {
-        // The final profile report occurs after be returns the query data, and the profile cannot be
-        // received after unregisterQuery(), causing the instance profile to be lost, so we should wait
-        // for the profile before unregisterQuery().
-        updateProfile(true);
-        QeProcessorImpl.INSTANCE.unregisterQuery(context.queryId());
+        finalizeQuery(false);
+    }
+
+    void finalizeQuery(boolean willRetry) {
+        if (willRetry) {
+            // Discard the failed attempt; keep the statement open.
+            profile.clearExecutionProfiles();
+        } else {
+            // Update before unregistering to keep the final BE reports.
+            updateProfile(true);
+        }
+        scanTaskScope.close();
+        QeProcessorImpl.INSTANCE.unregisterQuery(queryId());
+        queryCancelCallbacks.clear();
+    }
+
+    // The id this query runs under: the context's, until the query is deferred for Arrow Flight and
+    // the context may move on to another statement before the query is finalized.
+    private TUniqueId queryId() {
+        return deferredForArrowFlight ? deferredQueryId : context.queryId();
+    }
+
+    public boolean isDeferredForArrowFlight() {
+        return deferredForArrowFlight;
+    }
+
+    // Execution timeout (seconds) the deferred query was run with; -1 when the query is not deferred.
+    public int getDeferredExecTimeoutS() {
+        return deferredExecTimeoutS;
+    }
+
+    // The query id the deferred query runs under; null when the query is not deferred.
+    public TUniqueId getDeferredQueryId() {
+        return deferredQueryId;
+    }
+
+    // When the deferred query started, in epoch milliseconds; -1 when the query is not deferred.
+    public long getDeferredStartTimeMs() {
+        return deferredStartTimeMs;
+    }
+
+    // Keep this query's coordinator alive past GetFlightInfo (see the gate in executeAndSendResult)
+    // and hand it to the ConnectContext, which finalizes it later. Records the execution timeout in
+    // effect right now: it floors the idle reaper's bound and must be the value the query actually
+    // ran with, not the session value left behind after SET_VAR hints are reverted. Records the
+    // query id and the start time for the same reason: a statement the session runs in the meantime
+    // replaces both on the context, and the query is finalized under its own. And settles whether
+    // the profile is reported, decided by now in any case (the RUNNING summary was published just
+    // before) and pinned here so that nothing of finalizing the query is left to be read from the
+    // session later: see the comment on deferredForArrowFlight.
+    void deferForArrowFlight() {
+        deferredForArrowFlight = true;
+        deferredExecTimeoutS = context.getExecTimeoutS();
+        deferredQueryId = context.queryId();
+        deferredStartTimeMs = context.getStartTime();
+        reportsProfile();
+        context.addFlightSqlDeferredExecutor(this);
+    }
+
+    // Finalize an Arrow Flight query whose coordinator was kept alive across the
+    // GetFlightInfo -> DoGet phases: close the coordinator (releasing what its scan nodes held for
+    // the BE - external-table batch SplitSources, a remote Doris scan's Flight SQL session - and
+    // the query queue slot) and then unregister the query. See #62259.
+    public void finalizeArrowFlightQuery() {
+        try {
+            if (coord != null) {
+                coord.close();
+            }
+        } finally {
+            finalizeQuery();
+        }
     }
 
     private void handleQueryWithRetry(TUniqueId queryId) throws Exception {
         // queue query here
-        syncJournalIfNeeded();
-
         int retryTime = Config.max_query_retry_time;
+        retryTime = retryTime <= 0 ? 1 : retryTime + 1;
         for (int i = 0; i < retryTime; i++) {
+            boolean willRetry = false;
+            boolean letQueryRetryFinishProfile = false;
             try {
                 // reset query id for each retry
                 if (i > 0) {
-                    UUID uuid = UUID.randomUUID();
-                    TUniqueId newQueryId = new TUniqueId(uuid.getMostSignificantBits(),
-                            uuid.getLeastSignificantBits());
+                    TUniqueId newQueryId = UniqueIdUtils.fastUniqueId();
                     AuditLog.getQueryAudit().log("Query {} {} times with new query id: {}",
                             DebugUtil.printId(queryId), i, DebugUtil.printId(newQueryId));
                     context.setQueryId(newQueryId);
-                }
-                if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL) {
-                    context.setReturnResultFromLocal(false);
-                }
-                handleQueryStmt();
-                break;
-            } catch (RpcException e) {
-                if (i == retryTime - 1) {
-                    throw e;
-                }
-                if (context.getConnectType().equals(ConnectType.MYSQL) && !context.getMysqlChannel().isSend()) {
-                    LOG.warn("retry {} times. stmt: {}", (i + 1), parsedStmt.getOrigStmt().originStmt);
-                } else {
-                    throw e;
-                }
-            } finally {
-                if (context.isReturnResultFromLocal()) {
-                    finalizeQuery();
-                }
-            }
-        }
-    }
-
-    // Execute one statement with queryId
-    // The queryId will be set in ConnectContext
-    // This queryId will also be sent to master FE for exec master only query.
-    // query id in ConnectContext will be changed when retry exec a query or master FE return a different one.
-    // Exception:
-    // IOException: talk with client failed.
-    public void executeByLegacy(TUniqueId queryId) throws Exception {
-        context.setStartTime();
-
-        profile.getSummaryProfile().setQueryBeginTime();
-        context.setStmtId(STMT_ID_GENERATOR.incrementAndGet());
-        context.setQueryId(queryId);
-
-        // set isQuery first otherwise this state will be lost if some error occurs
-        if (parsedStmt instanceof QueryStmt) {
-            context.getState().setIsQuery(true);
-        }
-
-        try {
-            // parsedStmt maybe null here, we parse it. Or the predicate will not work.
-            parseByLegacy();
-            if (context.isTxnModel() && !(parsedStmt instanceof InsertStmt)
-                    && !(parsedStmt instanceof TransactionStmt)) {
-                throw new TException("This is in a transaction, only insert, commit, rollback is acceptable.");
-            }
-            // support select hint e.g. select /*+ SET_VAR(query_timeout=1) */ sleep(3);
-            analyzeVariablesInStmt();
-
-            if (!context.isTxnModel()) {
-                // analyze this query
-                analyze(context.getSessionVariable().toThrift());
-
-                if (isForwardToMaster()) {
-                    if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
-                        throw new UserException("Forward master command is not supported for prepare statement");
+                    context.setNeedRegenerateInstanceId(newQueryId);
+                    // Each retry attempt gets a fresh per-statement connector scope. The previous attempt's scope
+                    // was closed by its own query-finish callback (registered under the previous query id), so
+                    // reusing it would memoize into an already-closed scope whose values then never close. Reset
+                    // closes (idempotent) and drops it; this attempt builds a fresh one under the new query id.
+                    if (context.getStatementContext() != null) {
+                        context.getStatementContext().resetConnectorStatementScope();
                     }
-                    if (isProxy) {
-                        // This is already a stmt forwarded from other FE.
-                        // If goes here, which means we can't find a valid Master FE(some error happens).
-                        // To avoid endless forward, throw exception here.
-                        throw new UserException("The statement has been forwarded to master FE("
-                                + Env.getCurrentEnv().getSelfNode().getHost() + ") and failed to execute"
-                                + " because Master FE is not ready. You may need to check FE's status");
-                    }
-                    forwardToMaster();
-                    if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
-                        context.setQueryId(masterOpExecutor.getQueryId());
-                    }
-                    return;
-                } else {
-                    LOG.debug("no need to transfer to Master. stmt: {}", context.getStmtId());
-                }
-            } else {
-                analyzer = new Analyzer(context.getEnv(), context);
-                parsedStmt.analyze(analyzer);
-            }
-
-            if (prepareStmt instanceof PrepareStmt && !isExecuteStmt) {
-                handlePrepareStmt();
-                return;
-            }
-
-            // sql/sqlHash block
-            checkBlockRules();
-            if (parsedStmt instanceof QueryStmt) {
-                handleQueryWithRetry(queryId);
-            } else if (parsedStmt instanceof SetStmt) {
-                handleSetStmt();
-            } else if (parsedStmt instanceof UnsetVariableStmt) {
-                handleUnsetVariableStmt();
-            } else if (parsedStmt instanceof SwitchStmt) {
-                handleSwitchStmt();
-            } else if (parsedStmt instanceof UseStmt) {
-                handleUseStmt();
-            } else if (parsedStmt instanceof TransactionStmt) {
-                handleTransactionStmt();
-            } else if (parsedStmt instanceof CreateTableAsSelectStmt) {
-                handleCtasStmt();
-            } else if (parsedStmt instanceof InsertOverwriteTableStmt) {
-                handleIotStmt();
-            } else if (parsedStmt instanceof InsertStmt) { // Must ahead of DdlStmt because InsertStmt is its subclass
-                InsertStmt insertStmt = (InsertStmt) parsedStmt;
-                if (insertStmt.needLoadManager()) {
-                    // TODO(tsy): will eventually try to handle native insert and external insert together
-                    // add a branch for external load
-                    handleExternalInsertStmt();
-                } else {
-                    try {
-                        if (!insertStmt.getQueryStmt().isExplain()) {
-                            profileType = ProfileType.LOAD;
+                    if (Config.isCloudMode()) {
+                        // sleep random millis [1000, 1500] ms
+                        // in the begining of retryTime/2
+                        int randomMillis = 1000 + (int) (Math.random() * (1000 - 500));
+                        LOG.debug("stmt executor retry times {}, wait randomMillis:{}, stmt:{}",
+                                i, randomMillis, getStmtForLogging(originStmt.originStmt));
+                        try {
+                            if (i > retryTime / 2) {
+                                // sleep random millis [2000, 2500] ms
+                                // in the ending of retryTime/2
+                                randomMillis = 2000 + (int) (Math.random() * (1000 - 500));
+                            }
+                            Thread.sleep(randomMillis);
+                        } catch (InterruptedException e) {
+                            LOG.info("stmt executor sleep wait InterruptedException: ", e);
                         }
-                        handleInsertStmt();
-                    } catch (Throwable t) {
-                        LOG.warn("handle insert stmt fail: {}", t.getMessage());
-                        // the transaction of this insert may already begin, we will abort it at outer finally block.
-                        throw t;
                     }
                 }
-            } else if (parsedStmt instanceof LoadStmt) {
-                handleLoadStmt();
-            } else if (parsedStmt instanceof UpdateStmt) {
-                handleUpdateStmt();
-            } else if (parsedStmt instanceof DdlStmt) {
-                if (parsedStmt instanceof DeleteStmt) {
-                    if (((DeleteStmt) parsedStmt).getInsertStmt() != null) {
-                        handleDeleteStmt();
-                    } else {
-                        Env.getCurrentEnv()
-                                .getDeleteHandler()
-                                .process((DeleteStmt) parsedStmt, context.getState());
+                if (i > 0) {
+                    profile.getSummaryProfile().setQueryScheduleStartTime(TimeUtils.getStartTimeMs());
+                }
+                profile.getSummaryProfile().startQueryAttempt(context.queryId(), TimeUtils.getStartTimeMs());
+                handleQueryStmt();
+                LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
+                break;
+            } catch (RpcException | UserException e) {
+                profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+                if (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(e.getMessage())) {
+                    // For errors in SystemInfoService.NEED_REPLAN_ERRORS,
+                    // throw exception directly to trigger a replan retry outside(in StmtExecutor.queryRetry())
+                    letQueryRetryFinishProfile = isInQueryRetry && e instanceof UserException;
+                    throw e;
+                }
+                // If the previous try is timeout or cancelled, then do not need try again.
+                if (pendingCoordinatorCancelReason.get() != null
+                        || (this.coord != null && (this.coord.isQueryCancelled() || this.coord.isTimeout()))) {
+                    throw e;
+                }
+                LOG.warn("retry due to exception {}. retried {} times. is rpc error: {}, is user error: {}.",
+                        e.getMessage(), i, e instanceof RpcException, e instanceof UserException);
+
+                boolean isNeedRetry = e instanceof RpcException;
+                if (Config.isCloudMode()) {
+                    // cloud mode retry
+                    // errCode = 2, detailMessage = No backend available as scan node,
+                    // please check the status of your backends. [10003: not alive]
+                    List<String> bes = Env.getCurrentSystemInfo().getAllBackendIds().stream()
+                            .map(id -> Long.toString(id)).collect(Collectors.toList());
+                    String msg = e.getMessage();
+                    if (e instanceof UserException
+                            && msg.contains(SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG)) {
+                        Matcher matcher = beIpPattern.matcher(msg);
+                        // here retry planner not be recreated, so
+                        // in cloud mode drop node, be id invalid, so need not retry
+                        // such as be ids [11000, 11001] -> after drop node 11001
+                        // don't need to retry 11001's request
+                        if (matcher.find()) {
+                            String notAliveBe = matcher.group(1);
+                            isNeedRetry = bes.contains(notAliveBe);
+                            if (isNeedRetry) {
+                                Backend abnormalBe = Env.getCurrentSystemInfo().getBackend(Long.parseLong(notAliveBe));
+                                String deadCloudClusterStatus = abnormalBe.getCloudClusterStatus();
+                                String deadCloudClusterClusterName = abnormalBe.getCloudClusterName();
+                                LOG.info("need retry cluster {} status {}", deadCloudClusterClusterName,
+                                        deadCloudClusterStatus);
+                                if (Strings.isNullOrEmpty(deadCloudClusterStatus)
+                                        || ClusterStatus.valueOf(deadCloudClusterStatus) != ClusterStatus.NORMAL) {
+                                    ((CloudSystemInfoService) Env.getCurrentSystemInfo())
+                                            .waitForAutoStart(deadCloudClusterClusterName);
+                                }
+                            }
+                        }
                     }
+                }
+                if (isNeedRetry && planCannotBeRedispatched()) {
+                    // A scan node's ranges cannot be read again: the failed attempt's cancel() released
+                    // what they point at (a remote Doris scan's session on the other frontend, whose
+                    // query the ranges are the endpoints of), or reading them consumed it (an ADBC
+                    // partition, a result stream the failed attempt may have drained). Dispatched again,
+                    // the plan would read nothing, or only what the failed attempt left, and succeed.
+                    LOG.warn("not retrying query {} with the same plan: a scan node's ranges cannot be read"
+                            + " again by the backend. stmt: {}",
+                            DebugUtil.printId(context.queryId()), getStmtForLogging(originStmt.originStmt));
+                    throw e;
+                }
+                if (i != retryTime - 1 && isNeedRetry && context.getProtocolAdapter().canRetryQuery(context)) {
+                    LOG.warn("retry {} times. stmt: {}", (i + 1), getStmtForLogging(originStmt.originStmt));
+                    willRetry = true;
                 } else {
-                    handleDdlStmt();
+                    throw e;
                 }
-            } else if (parsedStmt instanceof ShowStmt) {
-                handleShow();
-            } else if (parsedStmt instanceof KillStmt) {
-                handleKill();
-            } else if (parsedStmt instanceof ExportStmt) {
-                handleExportStmt();
-            } else if (parsedStmt instanceof UnlockTablesStmt) {
-                handleUnlockTablesStmt();
-            } else if (parsedStmt instanceof LockTablesStmt) {
-                handleLockTablesStmt();
-            } else if (parsedStmt instanceof UnsupportedStmt) {
-                handleUnsupportedStmt();
-            } else if (parsedStmt instanceof AnalyzeStmt) {
-                handleAnalyzeStmt();
-            } else {
-                context.getState().setError(ErrorCode.ERR_NOT_SUPPORTED_YET, "Do not support this query.");
-            }
-        } catch (IOException e) {
-            LOG.warn("execute IOException. {}", context.getQueryIdentifier(), e);
-            // the exception happens when interact with client
-            // this exception shows the connection is gone
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
-            throw e;
-        } catch (UserException e) {
-            // analysis exception only print message, not print the stack
-            LOG.warn("execute Exception. {}", context.getQueryIdentifier(), e);
-            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-            context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
-        } catch (JdbcClientException e) {
-            LOG.warn("execute Exception. {}", context.getQueryIdentifier(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR,
-                    e.getMessage());
-        } catch (Exception e) {
-            LOG.warn("execute Exception. {}", context.getQueryIdentifier(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR,
-                    e.getClass().getSimpleName() + ", msg: " + Util.getRootCauseMessage(e));
-            if (parsedStmt instanceof KillStmt) {
-                // ignore kill stmt execute err(not monitor it)
-                context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
-            }
-        } finally {
-            if (!context.isTxnModel() && parsedStmt instanceof InsertStmt) {
-                InsertStmt insertStmt = (InsertStmt) parsedStmt;
-                // The transaction of an insert operation begin at analyze phase.
-                // So we should abort the transaction at this finally block if it encounters exception.
-                if (!insertStmt.needLoadManager() && insertStmt.isTransactionBegin()
-                        && context.getState().getStateType() == MysqlStateType.ERR) {
-                    try {
-                        String errMsg = Strings.emptyToNull(context.getState().getErrorMessage());
-                        Env.getCurrentGlobalTransactionMgr().abortTransaction(
-                                insertStmt.getDbObj().getId(), insertStmt.getTransactionId(),
-                                (errMsg == null ? "unknown reason" : errMsg));
-                    } catch (Exception abortTxnException) {
-                        LOG.warn("errors when abort txn. {}", context.getQueryIdentifier(), abortTxnException);
-                    }
+            } catch (Exception e) {
+                profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+                throw e;
+            } finally {
+                if (letQueryRetryFinishProfile) {
+                    // Unregister now; the outer retry loop will finish the profile.
+                    finishProfileInQueryRetry = true;
+                    QeProcessorImpl.INSTANCE.unregisterQuery(queryId());
+                } else if (context.isReturnResultFromLocal()) {
+                    finalizeQuery(willRetry);
                 }
+                LOG.debug("Finalize query {}", DebugUtil.printId(context.queryId()));
             }
         }
     }
 
-    private void syncJournalIfNeeded() throws Exception {
+    /** syncJournalIfNeeded */
+    public static void syncJournalIfNeeded(ConnectContext context) throws Exception {
         final Env env = context.getEnv();
         if (env.isMaster() || !context.getSessionVariable().enableStrongConsistencyRead) {
             return;
@@ -855,469 +1477,263 @@ public class StmtExecutor {
         new MasterOpExecutor(context).syncJournal();
     }
 
-    /**
-     * get variables in stmt.
-     *
-     * @throws DdlException
-     */
-    private void analyzeVariablesInStmt() throws DdlException {
-        analyzeVariablesInStmt(parsedStmt);
+    private boolean isQuery() {
+        return parsedStmt instanceof LogicalPlanAdapter
+                && !(((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Command);
     }
 
-    private void analyzeVariablesInStmt(StatementBase statement) throws DdlException {
-        SessionVariable sessionVariable = context.getSessionVariable();
-        if (statement instanceof SelectStmt) {
-            SelectStmt selectStmt = (SelectStmt) statement;
-            Map<String, String> optHints = selectStmt.getSelectList().getOptHints();
-            if (optHints != null) {
-                sessionVariable.setIsSingleSetVar(true);
-                for (String key : optHints.keySet()) {
-                    VariableMgr.setVar(sessionVariable, new SetVar(key, new StringLiteral(optHints.get(key))));
+    public boolean isProfileSafeStmt() {
+        // fe/fe-core/src/main/java/org/apache/doris/nereids/NereidsPlanner.java:131
+        // Only generate profile for NereidsPlanner.
+        if (!(parsedStmt instanceof LogicalPlanAdapter)) {
+            return false;
+        }
+
+        // If the query is short circuit, we should not update the profile,
+        // which will impact the performance of the short circuit query.
+        if (statementContext.isShortCircuitQuery()) {
+            return false;
+        }
+
+        LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+
+        if (plan instanceof InsertIntoTableCommand) {
+            LogicalPlan logicalPlan = ((InsertIntoTableCommand) plan).getLogicalQuery();
+            // Do not generate profile for insert into t values xxx.
+            // t could be an olap-table or an external-table.
+            if ((logicalPlan instanceof UnboundTableSink) || (logicalPlan instanceof UnboundBaseExternalTableSink)) {
+                if (logicalPlan.children() == null || logicalPlan.children().isEmpty()) {
+                    return false;
+                }
+
+                for (Plan child : logicalPlan.children()) {
+                    // InlineTable means insert into t VALUES xxx.
+                    if (child instanceof InlineTable) {
+                        return false;
+                    }
                 }
             }
+            return true;
         }
-    }
 
-    private boolean isQuery() {
-        return parsedStmt instanceof QueryStmt
-                || (parsedStmt instanceof LogicalPlanAdapter
-                && !(((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Command));
+        // Computed DML profiles are currently only supported for OLAP target tables.
+        if (plan instanceof SupportProfile && ((SupportProfile) plan).isTargetTableOlap(context)) {
+            return true;
+        }
+
+        // Generate profile for:
+        // 1. CreateTableCommand(mainly for create as select).
+        // 2. LoadCommand.
+        // 3. InsertOverwriteTableCommand.
+        // 4. MergeIntoCommand (merge into ... using ...).
+        if ((plan instanceof Command) && !(plan instanceof LoadCommand)
+                && !(plan instanceof CreateTableCommand) && !(plan instanceof InsertOverwriteTableCommand)
+                && !(plan instanceof MergeIntoCommand)) {
+            // Commands like SHOW QUERY PROFILE will not have profile.
+            return false;
+        } else {
+            // 4. For all the other statements.
+            return true;
+        }
     }
 
     private void forwardToMaster() throws Exception {
         masterOpExecutor = new MasterOpExecutor(originStmt, context, redirectStatus, isQuery());
-        LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
+        }
+        masterOpExecutor.setMoreStmtExists(moreStmtExists);
         masterOpExecutor.execute();
-        if (parsedStmt instanceof SetStmt) {
-            SetStmt setStmt = (SetStmt) parsedStmt;
-            setStmt.modifySetVarsForExecute();
-            for (SetVar var : setStmt.getSetVars()) {
-                VariableMgr.setVarForNonMasterFE(context.getSessionVariable(), var);
+        // A successful RPC can still carry a failed statement. Do not apply its local changes.
+        if (MysqlStateType.ERR.name().equalsIgnoreCase(masterOpExecutor.getProxyStatus())) {
+            return;
+        }
+        if (parsedStmt instanceof LogicalPlanAdapter) {
+            // for nereids command
+            if (((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Forward) {
+                Forward forward = (Forward) ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+                forward.afterForwardToMaster(context);
             }
         }
+    }
+
+    /**
+     * Whether this statement's profile is reported, decided the first time it is asked and the
+     * same ever after (see {@link #profileEnabled}): the update that publishes the profile as
+     * RUNNING and the one that finishes it must agree, whatever the session variable says by then.
+     */
+    private boolean reportsProfile() {
+        Boolean decided = profileEnabled;
+        if (decided == null) {
+            decided = context.getSessionVariable().enableProfile() && isProfileSafeStmt();
+            profileEnabled = decided;
+        }
+        return decided;
     }
 
     public void updateProfile(boolean isFinished) {
-        if (!context.getSessionVariable().enableProfile()) {
+        if (!reportsProfile()) {
             return;
         }
-        // If any error happends in update profile, we should ignore this error
+        // If any error happened in update profile, we should ignore this error
         // and ensure the sql is finished normally. For example, if update profile
         // failed, the insert stmt should be success
         try {
-            profile.update(context.startTime, getSummaryInfo(isFinished), isFinished,
-                    context.getSessionVariable().profileLevel, this.planner,
-                    context.getSessionVariable().getEnablePipelineXEngine());
-        } catch (Throwable t) {
-            LOG.warn("failed to update profile, ingore this error", t);
-        }
-    }
-
-    // Analyze one statement to structure in memory.
-    public void analyze(TQueryOptions tQueryOptions) throws UserException, InterruptedException {
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("begin to analyze stmt: {}, forwarded stmt id: {}", context.getStmtId(),
-                    context.getForwardedStmtId());
-        }
-
-        parseByLegacy();
-
-        boolean preparedStmtReanalyzed = false;
-        PrepareStmtContext preparedStmtCtx = null;
-        if (parsedStmt instanceof ExecuteStmt) {
-            ExecuteStmt execStmt = (ExecuteStmt) parsedStmt;
-            preparedStmtCtx = context.getPreparedStmt(execStmt.getName());
-            if (preparedStmtCtx == null) {
-                throw new UserException("Could not execute, since `" + execStmt.getName() + "` not exist");
+            if (isFinished && ((coord != null && !coord.getExecStatus().ok())
+                    || (!deferredForArrowFlight && context.getState().getStateType() == MysqlStateType.ERR))) {
+                profile.getSummaryProfile().recordFailedAttempt(queryId());
             }
-            // parsedStmt may already by set when constructing this StmtExecutor();
-            preparedStmtCtx.stmt.asignValues(execStmt.getArgs());
-            parsedStmt = preparedStmtCtx.stmt.getInnerStmt();
-            planner = preparedStmtCtx.planner;
-            analyzer = preparedStmtCtx.analyzer;
-            prepareStmt = preparedStmtCtx.stmt;
-            LOG.debug("already prepared stmt: {}", preparedStmtCtx.stmtString);
-            isExecuteStmt = true;
-            if (!preparedStmtCtx.stmt.needReAnalyze()) {
-                // Return directly to bypass analyze and plan
-                return;
+            if (isFinished) {
+                profile.getSummaryProfile().recordQueryAttempt(queryId(), false);
             }
-            // continue analyze
-            preparedStmtReanalyzed = true;
-            preparedStmtCtx.stmt.analyze(analyzer);
-        }
-
-        // yiguolei: insert stmt's grammar analysis will write editlog,
-        // so that we check if the stmt should be forward to master here
-        // if the stmt should be forward to master, then just return here and the master will do analysis again
-        if (isForwardToMaster()) {
-            return;
-        }
-
-        analyzer = new Analyzer(context.getEnv(), context);
-
-        if (parsedStmt instanceof PrepareStmt || context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
-            if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
-                prepareStmt = new PrepareStmt(parsedStmt,
-                        String.valueOf(context.getEnv().getNextStmtId()), true /*binary protocol*/);
+            boolean isCommand = parsedStmt instanceof LogicalPlanAdapter
+                    && ((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Command;
+            // Finish command profiles after the outer retry loop.
+            if (isFinished && isInQueryRetry && isCommand) {
+                finishProfileInQueryRetry = true;
+                isFinished = false;
+            }
+            Map<String, String> summaryInfo;
+            if (isFinished && finishProfileInQueryRetry && isCommand
+                    && DebugUtil.printId(context.queryId()).equals(profile.getId())) {
+                // Keep this attempt's settings after SET_VAR is restored.
+                long now = System.currentTimeMillis();
+                SummaryBuilder completion = new SummaryBuilder().endTime(TimeUtils.longToTimeString(now))
+                        .taskState(coord == null ? context.getState().toString()
+                                : coord.getExecStatus().getErrorCode().name());
+                addTotalTime(completion, now - context.getStartTime());
+                summaryInfo = completion.build();
             } else {
-                prepareStmt = (PrepareStmt) parsedStmt;
+                summaryInfo = getSummaryInfo(isFinished);
             }
-            prepareStmt.setContext(context);
-            prepareStmt.analyze(analyzer);
-            // Need analyze inner statement
-            parsedStmt = prepareStmt.getInnerStmt();
-            if (prepareStmt.getPreparedType() == PrepareStmt.PreparedType.STATEMENT) {
-                // Skip analyze, do it lazy
-                return;
-            }
-        }
-
-        // Convert show statement to select statement here
-        if (parsedStmt instanceof ShowStmt) {
-            SelectStmt selectStmt = ((ShowStmt) parsedStmt).toSelectStmt(analyzer);
-            if (selectStmt != null) {
-                setParsedStmt(selectStmt);
-            }
-        }
-
-        // convert unified load stmt here
-        if (parsedStmt instanceof UnifiedLoadStmt) {
-            // glue code for unified load
-            final UnifiedLoadStmt unifiedLoadStmt = (UnifiedLoadStmt) parsedStmt;
-            unifiedLoadStmt.init();
-            final StatementBase proxyStmt = unifiedLoadStmt.getProxyStmt();
-            parsedStmt = proxyStmt;
-            if (!(proxyStmt instanceof LoadStmt) && !(proxyStmt instanceof CreateRoutineLoadStmt)) {
-                Preconditions.checkState(
-                        parsedStmt instanceof InsertStmt,
-                        "enable_unified_load=true, should be insert stmt");
-            }
-        }
-
-        if (parsedStmt instanceof QueryStmt
-                || (parsedStmt instanceof InsertStmt && !((InsertStmt) parsedStmt).needLoadManager())
-                || parsedStmt instanceof CreateTableAsSelectStmt
-                || parsedStmt instanceof InsertOverwriteTableStmt) {
-            Map<Long, TableIf> tableMap = Maps.newTreeMap();
-            QueryStmt queryStmt;
-            Set<String> parentViewNameSet = Sets.newHashSet();
-            if (parsedStmt instanceof QueryStmt) {
-                queryStmt = (QueryStmt) parsedStmt;
-                queryStmt.getTables(analyzer, false, tableMap, parentViewNameSet);
-            } else if (parsedStmt instanceof InsertOverwriteTableStmt) {
-                InsertOverwriteTableStmt parsedStmt = (InsertOverwriteTableStmt) this.parsedStmt;
-                parsedStmt.analyze(analyzer);
-                queryStmt = parsedStmt.getQueryStmt();
-                queryStmt.getTables(analyzer, false, tableMap, parentViewNameSet);
-            } else if (parsedStmt instanceof CreateTableAsSelectStmt) {
-                CreateTableAsSelectStmt parsedStmt = (CreateTableAsSelectStmt) this.parsedStmt;
-                queryStmt = parsedStmt.getQueryStmt();
-                queryStmt.getTables(analyzer, false, tableMap, parentViewNameSet);
-            } else if (parsedStmt instanceof InsertStmt) {
-                InsertStmt insertStmt = (InsertStmt) parsedStmt;
-                insertStmt.getTables(analyzer, tableMap, parentViewNameSet);
-            }
-            // table id in tableList is in ascending order because that table map is a sorted map
-            List<TableIf> tables = Lists.newArrayList(tableMap.values());
-            int analyzeTimes = 2;
-            for (int i = 1; i <= analyzeTimes; i++) {
-                MetaLockUtils.readLockTables(tables);
-                try {
-                    analyzeAndGenerateQueryPlan(tQueryOptions);
-                    break;
-                } catch (MVSelectFailedException e) {
-                    /*
-                     * If there is MVSelectFailedException after the first planner,
-                     * there will be error mv rewritten in query.
-                     * So, the query should be reanalyzed without mv rewritten and planner again.
-                     * Attention: Only error rewritten tuple is forbidden to mv rewrite in the second time.
-                     */
-                    if (i == analyzeTimes) {
-                        throw e;
-                    } else {
-                        resetAnalyzerAndStmt();
-                    }
-                } catch (UserException e) {
-                    throw e;
-                } catch (Exception e) {
-                    LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
-                    throw new AnalysisException("Unexpected exception: " + e.getMessage());
-                } finally {
-                    MetaLockUtils.readUnlockTables(tables);
-                }
-            }
-        } else {
-            try {
-                parsedStmt.analyze(analyzer);
-            } catch (UserException e) {
-                throw e;
-            } catch (Exception e) {
-                LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
-                throw new AnalysisException("Unexpected exception: " + e.getMessage());
-            }
-        }
-        if (preparedStmtReanalyzed) {
-            LOG.debug("update planner and analyzer after prepared statement reanalyzed");
-            preparedStmtCtx.planner = planner;
-            preparedStmtCtx.analyzer = analyzer;
-            Preconditions.checkNotNull(preparedStmtCtx.stmt);
-            preparedStmtCtx.analyzer.setPrepareStmt(preparedStmtCtx.stmt);
-        }
-    }
-
-    private void parseByLegacy() throws AnalysisException, DdlException {
-        // parsedStmt may already by set when constructing this StmtExecutor();
-        if (parsedStmt == null) {
-            // Parse statement with parser generated by CUP&FLEX
-            SqlScanner input = new SqlScanner(new StringReader(originStmt.originStmt),
-                    context.getSessionVariable().getSqlMode());
-            SqlParser parser = new SqlParser(input);
-            try {
-                StatementBase parsedStmt = setParsedStmt(SqlParserUtils.getStmt(parser, originStmt.idx));
-                parsedStmt.setOrigStmt(originStmt);
-                parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            } catch (Error e) {
-                LOG.info("error happened when parsing stmt {}, id: {}", originStmt, context.getStmtId(), e);
-                throw new AnalysisException("sql parsing error, please check your sql");
-            } catch (AnalysisException e) {
-                String syntaxError = parser.getErrorMsg(originStmt.originStmt);
-                LOG.info("analysis exception happened when parsing stmt {}, id: {}, error: {}",
-                        originStmt, context.getStmtId(), syntaxError, e);
-                if (syntaxError == null) {
-                    throw e;
-                } else {
-                    throw new AnalysisException(syntaxError, e);
-                }
-            } catch (Exception e) {
-                // TODO(lingbin): we catch 'Exception' to prevent unexpected error,
-                // should be removed this try-catch clause future.
-                LOG.info("unexpected exception happened when parsing stmt {}, id: {}, error: {}",
-                        originStmt, context.getStmtId(), parser.getErrorMsg(originStmt.originStmt), e);
-                throw new AnalysisException("Unexpected exception: " + e.getMessage());
-            }
-
-            analyzeVariablesInStmt();
-        }
-        if (context.getSessionVariable().isEnableInsertGroupCommit() && parsedStmt instanceof NativeInsertStmt) {
-            NativeInsertStmt nativeInsertStmt = (NativeInsertStmt) parsedStmt;
-            nativeInsertStmt.analyzeGroupCommit(new Analyzer(context.getEnv(), context));
-        }
-        redirectStatus = parsedStmt.getRedirectStatus();
-    }
-
-    private void analyzeAndGenerateQueryPlan(TQueryOptions tQueryOptions) throws UserException {
-        if (parsedStmt instanceof QueryStmt || parsedStmt instanceof InsertStmt) {
-            QueryStmt queryStmt = null;
-            if (parsedStmt instanceof QueryStmt) {
-                queryStmt = (QueryStmt) parsedStmt;
-            }
-            if (parsedStmt instanceof InsertStmt) {
-                queryStmt = (QueryStmt) ((InsertStmt) parsedStmt).getQueryStmt();
-            }
-            if (queryStmt.getOrderByElements() != null && queryStmt.getOrderByElements().isEmpty()) {
-                queryStmt.removeOrderByElements();
-            }
-        }
-        parsedStmt.analyze(analyzer);
-        if (parsedStmt instanceof QueryStmt || parsedStmt instanceof InsertStmt) {
-            if (parsedStmt instanceof NativeInsertStmt && ((NativeInsertStmt) parsedStmt).isGroupCommit()) {
-                LOG.debug("skip generate query plan for group commit insert");
-                return;
-            }
-            ExprRewriter rewriter = analyzer.getExprRewriter();
-            rewriter.reset();
-            if (context.getSessionVariable().isEnableFoldConstantByBe()) {
-                // fold constant expr
-                parsedStmt.foldConstant(rewriter, tQueryOptions);
-
-            }
-            // Apply expr and subquery rewrites.
-            ExplainOptions explainOptions = parsedStmt.getExplainOptions();
-            boolean reAnalyze = false;
-
-            parsedStmt.rewriteExprs(rewriter);
-            reAnalyze = rewriter.changed();
-            if (analyzer.containSubquery()) {
-                parsedStmt = setParsedStmt(StmtRewriter.rewrite(analyzer, parsedStmt));
-                reAnalyze = true;
-            }
-            if (parsedStmt instanceof SelectStmt) {
-                if (StmtRewriter.rewriteByPolicy(parsedStmt, analyzer)) {
-                    reAnalyze = true;
-                }
-            }
-            if (parsedStmt instanceof SetOperationStmt) {
-                List<SetOperationStmt.SetOperand> operands = ((SetOperationStmt) parsedStmt).getOperands();
-                for (SetOperationStmt.SetOperand operand : operands) {
-                    if (StmtRewriter.rewriteByPolicy(operand.getQueryStmt(), analyzer)) {
-                        reAnalyze = true;
-                    }
-                }
-            }
-            if (parsedStmt instanceof InsertStmt) {
-                QueryStmt queryStmt = ((InsertStmt) parsedStmt).getQueryStmt();
-                if (queryStmt != null && StmtRewriter.rewriteByPolicy(queryStmt, analyzer)) {
-                    reAnalyze = true;
-                }
-            }
-            if (reAnalyze) {
-                // The rewrites should have no user-visible effect. Remember the original result
-                // types and column labels to restore them after the rewritten stmt has been
-                // reset() and re-analyzed.
-                List<Type> origResultTypes = Lists.newArrayList();
-                for (Expr e : parsedStmt.getResultExprs()) {
-                    origResultTypes.add(e.getType());
-                }
-                List<String> origColLabels =
-                        Lists.newArrayList(parsedStmt.getColLabels());
-                // Re-analyze the stmt with a new analyzer.
-                analyzer = new Analyzer(context.getEnv(), context);
-
-                if (prepareStmt != null) {
-                    // Re-analyze prepareStmt with a new analyzer
-                    prepareStmt.reset();
-                    prepareStmt.analyze(analyzer);
-                }
-                // query re-analyze
-                parsedStmt.reset();
-                analyzer.setReAnalyze(true);
-                parsedStmt.analyze(analyzer);
-
-                // Restore the original result types and column labels.
-                parsedStmt.castResultExprs(origResultTypes);
-                parsedStmt.setColLabels(origColLabels);
-                if (LOG.isTraceEnabled()) {
-                    LOG.trace("rewrittenStmt: " + parsedStmt.toSql());
-                }
-                if (explainOptions != null) {
-                    parsedStmt.setIsExplain(explainOptions);
-                }
-            }
-        }
-        profile.getSummaryProfile().setQueryAnalysisFinishTime();
-        planner = new OriginalPlanner(analyzer);
-        if (parsedStmt instanceof QueryStmt || parsedStmt instanceof InsertStmt) {
-            planner.plan(parsedStmt, tQueryOptions);
-        }
-        profile.getSummaryProfile().setQueryPlanFinishTime();
-    }
-
-    private void resetAnalyzerAndStmt() {
-        analyzer = new Analyzer(context.getEnv(), context);
-
-        parsedStmt.reset();
-
-        // DORIS-7361
-        // Need to reset selectList before second-round analyze,
-        // because exprs in selectList could be rewritten by mvExprRewriter
-        // in first-round analyze, which could cause analyze failure.
-        if (parsedStmt instanceof QueryStmt) {
-            ((QueryStmt) parsedStmt).resetSelectList();
-        }
-
-        if (parsedStmt instanceof InsertStmt) {
-            ((InsertStmt) parsedStmt).getQueryStmt().resetSelectList();
-        }
-
-        if (parsedStmt instanceof CreateTableAsSelectStmt) {
-            ((CreateTableAsSelectStmt) parsedStmt).getQueryStmt().resetSelectList();
+            profile.updateSummary(summaryInfo, isFinished, this.planner);
+        } catch (Throwable t) {
+            LOG.warn("failed to update profile, ignore this error", t);
         }
     }
 
     // Because this is called by other thread
-    public void cancel() {
+    /**
+     * Routes cancellation of this (outer) executor to a nested internal executor, e.g. the
+     * delta query executor of an IVM dry-run refresh. The delegate receives the same cancel
+     * reason and must be cleared once the nested work is done.
+     */
+    public void setCancelDelegate(Consumer<Status> cancelDelegate) {
+        this.cancelDelegate = cancelDelegate;
+        Status pendingReason = pendingCoordinatorCancelReason.get();
+        if (pendingReason != null && cancelDelegate != null) {
+            cancelDelegate.accept(pendingReason);
+        }
+    }
+
+    public void clearCancelDelegate() {
+        this.cancelDelegate = null;
+    }
+
+    /** Register before starting asynchronous query work. A concurrent or earlier cancellation runs it once. */
+    public void registerQueryCancellationCallback(Runnable callback) {
+        queryCancelCallbacks.add(callback);
+        if (pendingCoordinatorCancelReason.get() != null && queryCancelCallbacks.remove(callback)) {
+            runQueryCancellationCallback(callback);
+        }
+    }
+
+    private void runQueryCancellationCallback(Runnable callback) {
+        try {
+            callback.run();
+        } catch (Exception e) {
+            LOG.warn("Query cancellation callback failed", e);
+        }
+    }
+
+    public void cancel(Status cancelReason, boolean needWaitCancelComplete) {
+        pendingCoordinatorCancelReason.compareAndSet(null, cancelReason);
+        // Query-owned work may already exist during planning, before there is a coordinator to cancel.
+        // Remove before invoking: registration and repeated cancellation must not run it twice.
+        for (Runnable callback : queryCancelCallbacks) {
+            if (queryCancelCallbacks.remove(callback)) {
+                runQueryCancellationCallback(callback);
+            }
+        }
+        Status coordinatorCancelReason = pendingCoordinatorCancelReason.get();
+        scanTaskScope.cancel(coordinatorCancelReason);
+        Consumer<Status> delegate = cancelDelegate;
+        if (delegate != null) {
+            delegate.accept(cancelReason);
+        }
+        if (masterOpExecutor != null) {
+            try {
+                masterOpExecutor.cancel();
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return;
+        }
+        Optional<CancelableCommand> cancelableCommand = getCancelableCommand();
+        if (cancelableCommand.isPresent()) {
+            // If the be scheduling has not been triggered yet, cancel the scheduling first
+            cancelableCommand.get().cancel();
+        }
         Coordinator coordRef = coord;
         if (coordRef != null) {
-            coordRef.cancel();
+            coordRef.cancel(coordinatorCancelReason);
         }
         if (mysqlLoadId != null) {
             Env.getCurrentEnv().getLoadManager().getMysqlLoadManager().cancelMySqlLoad(mysqlLoadId);
         }
-        if (parsedStmt instanceof AnalyzeTblStmt || parsedStmt instanceof AnalyzeDBStmt) {
-            Env.getCurrentEnv().getAnalysisManager().cancelSyncTask(context);
+        if (cancelableCommand.isPresent() && needWaitCancelComplete) {
+            // Wait for the command to run or cancel completion
+            cancelableCommand.get().waitNotRunning();
         }
     }
 
-    // Handle kill statement.
-    private void handleKill() throws DdlException {
-        KillStmt killStmt = (KillStmt) parsedStmt;
-        ConnectContext killCtx = null;
-        int id = killStmt.getConnectionId();
-        String queryId = killStmt.getQueryId();
-        if (id == -1) {
-            killCtx = context.getConnectScheduler().getContextWithQueryId(queryId);
-            if (killCtx == null) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_NO_SUCH_QUERY, queryId);
-            }
-        } else {
-            killCtx = context.getConnectScheduler().getContext(id);
-            if (killCtx == null) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_NO_SUCH_THREAD, id);
-            }
+    public void registerSplitAssignment(SplitAssignment assignment,
+            Runnable unregister) {
+        QueryScanTaskScope scope = scanTaskScope;
+        scope.register(assignment, unregister);
+        Status reason = pendingCoordinatorCancelReason.get();
+        if (reason != null) {
+            scope.cancel(reason);
         }
-
-        if (context == killCtx) {
-            // Suicide
-            context.setKilled();
-        } else {
-            // Check auth
-            // Only user itself and user with admin priv can kill connection
-            if (!killCtx.getQualifiedUser().equals(ConnectContext.get().getQualifiedUser())
-                    && !Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(),
-                    PrivPredicate.ADMIN)) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_KILL_DENIED_ERROR, id);
-            }
-
-            killCtx.kill(killStmt.isConnectionKill());
-        }
-        context.getState().setOk();
     }
 
-    // Process set statement.
-    private void handleSetStmt() {
-        try {
-            SetStmt setStmt = (SetStmt) parsedStmt;
-            SetExecutor executor = new SetExecutor(context, setStmt);
-            executor.execute();
-        } catch (DdlException e) {
-            LOG.warn("", e);
-            // Return error message to client.
-            context.getState().setError(ErrorCode.ERR_LOCAL_VARIABLE, e.getMessage());
-            return;
+    public void setCoord(Coordinator coordinator) {
+        coord = coordinator;
+        Status cancelReason = pendingCoordinatorCancelReason.get();
+        if (coordinator != null && cancelReason != null) {
+            coordinator.cancel(cancelReason);
         }
-        context.getState().setOk();
     }
 
-    // Process unset variable statement.
-    private void handleUnsetVariableStmt() {
-        try {
-            UnsetVariableStmt unsetStmt = (UnsetVariableStmt) parsedStmt;
-            if (unsetStmt.isApplyToAll()) {
-                VariableMgr.setAllVarsToDefaultValue(context.getSessionVariable(), unsetStmt.getSetType());
-            } else {
-                String defaultValue = VariableMgr.getDefaultValue(unsetStmt.getVariable());
-                if (defaultValue == null) {
-                    ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_SYSTEM_VARIABLE, unsetStmt.getVariable());
-                }
-                SetVar var = new SetVar(unsetStmt.getSetType(), unsetStmt.getVariable(),
-                        new StringLiteral(defaultValue), SetVarType.SET_SESSION_VAR);
-                VariableMgr.setVar(context.getSessionVariable(), var);
+    /**
+     * The first terminal status delivered to this executor, or null when it has not been cancelled. Sticky:
+     * a later cancellation never replaces the first one. Used by owners (such as the distributed rewrite
+     * driver) that execute outside the coordinator publication handoff.
+     */
+    public Status getPendingCancelReason() {
+        return pendingCoordinatorCancelReason.get();
+    }
+
+    public void cancel(Status cancelReason) {
+        cancel(cancelReason, true);
+    }
+
+    private Optional<CancelableCommand> getCancelableCommand() {
+        if (parsedStmt instanceof LogicalPlanAdapter) {
+            LogicalPlanAdapter logicalPlanAdapter = (LogicalPlanAdapter) parsedStmt;
+            LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
+            if (logicalPlan instanceof CancelableCommand) {
+                return Optional.of((CancelableCommand) logicalPlan);
             }
-        } catch (DdlException e) {
-            LOG.warn("", e);
-            // Return error message to client.
-            context.getState().setError(ErrorCode.ERR_LOCAL_VARIABLE, e.getMessage());
-            return;
         }
-        context.getState().setOk();
+        return Optional.empty();
     }
 
     // send values from cache.
     // return true if the meta fields has been sent, otherwise, return false.
     // the meta fields must be sent right before the first batch of data(or eos flag).
     // so if it has data(or eos is true), this method must return true.
-    private boolean sendCachedValues(MysqlChannel channel, List<InternalService.PCacheValue> cacheValues,
+    private boolean sendCachedValues(ResultSender sender, List<InternalService.PCacheValue> cacheValues,
             Queriable selectStmt, boolean isSendFields, boolean isEos)
             throws Exception {
         RowBatch batch = null;
@@ -1336,11 +1752,12 @@ public class StmtExecutor {
             batch.setEos(true);
             if (!isSend) {
                 // send meta fields before sending first data batch.
-                sendFields(selectStmt.getColLabels(), exprToType(selectStmt.getResultExprs()));
+                sender.sendFields(selectStmt.getColLabels(), selectStmt.getFieldInfos(),
+                        exprToType(selectStmt.getResultExprs()));
                 isSend = true;
             }
             for (ByteBuffer row : batch.getBatch().getRows()) {
-                channel.sendOnePacket(row);
+                sender.sendRow(row);
             }
             context.updateReturnRows(batch.getBatch().getRows().size());
         }
@@ -1351,7 +1768,8 @@ public class StmtExecutor {
                         ? null : batch.getQueryStatistics().toBuilder();
             }
             if (!isSend) {
-                sendFields(selectStmt.getColLabels(), exprToType(selectStmt.getResultExprs()));
+                sender.sendFields(selectStmt.getColLabels(), selectStmt.getFieldInfos(),
+                        exprToType(selectStmt.getResultExprs()));
                 isSend = true;
             }
             context.getState().setEof();
@@ -1362,128 +1780,101 @@ public class StmtExecutor {
     /**
      * Handle the SelectStmt via Cache.
      */
-    private void handleCacheStmt(CacheAnalyzer cacheAnalyzer, MysqlChannel channel)
-            throws Exception {
-        InternalService.PFetchCacheResult cacheResult = cacheAnalyzer.getCacheData();
-        if (cacheResult == null) {
-            if (ConnectContext.get() != null
-                    && !ConnectContext.get().getSessionVariable().testQueryCacheHit.equals("none")) {
-                throw new UserException("The variable test_query_cache_hit is set to "
-                        + ConnectContext.get().getSessionVariable().testQueryCacheHit
-                        + ", but the query cache is not hit.");
-            }
-        }
-        CacheMode mode = cacheAnalyzer.getCacheMode();
-        Queriable queryStmt = (Queriable) parsedStmt;
-        boolean isSendFields = false;
-        if (cacheResult != null) {
-            isCached = true;
-            if (cacheAnalyzer.getHitRange() == Cache.HitRange.Full) {
-                sendCachedValues(channel, cacheResult.getValuesList(), queryStmt, isSendFields, true);
-                return;
-            }
-            // rewrite sql
-            if (mode == CacheMode.Partition) {
-                if (cacheAnalyzer.getHitRange() == Cache.HitRange.Left) {
-                    isSendFields = sendCachedValues(channel, cacheResult.getValuesList(),
-                            queryStmt, isSendFields, false);
-                }
-                StatementBase newSelectStmt = cacheAnalyzer.getRewriteStmt();
-                newSelectStmt.reset();
-                analyzer = new Analyzer(context.getEnv(), context);
-                newSelectStmt.analyze(analyzer);
-                if (parsedStmt instanceof LogicalPlanAdapter) {
-                    planner = new NereidsPlanner(statementContext);
-                } else {
-                    planner = new OriginalPlanner(analyzer);
-                }
-                planner.plan(newSelectStmt, context.getSessionVariable().toThrift());
-            }
-        }
-        sendResult(false, isSendFields, queryStmt, channel, cacheAnalyzer, cacheResult);
+    private void handleCacheStmt(CacheAnalyzer cacheAnalyzer) throws Exception {
+        // only compute CacheTable, but not get cache from be, because there has a case in nereids planner:
+        // `select * from tbl`. the tbl has 2 columns and create cache in be, use the **original sql** as the cache key,
+        // and then we add another column to the table, and the cache in be will not remove. if we use the result in be,
+        // it will return 2 columns result, but the correct result is 3 columns. so we will not trust the cache in be.
+        cacheAnalyzer.getCacheData(false);
+        executeAndSendResult(false, false, (Queriable) parsedStmt, context.getResultSender(), cacheAnalyzer, null);
     }
 
     // Process a select statement.
     private void handleQueryStmt() throws Exception {
+        statementContext.validateOrRevalidatePartitionPoliciesForExecution(planner);
         if (LOG.isDebugEnabled()) {
             LOG.debug("Handling query {} with query id {}",
-                          originStmt.originStmt, DebugUtil.printId(context.queryId));
+                    getStmtForLogging(originStmt.originStmt), DebugUtil.printId(context.queryId));
         }
 
-        if (context.getConnectType() == ConnectType.MYSQL) {
-            // Every time set no send flag and clean all data in buffer
-            context.getMysqlChannel().reset();
-        }
+        ResultSender sender = context.getResultSender();
+        // Each attempt of the query starts from a clean sender: a failed attempt may have left
+        // packets behind that never reached the client (or it would not be retried, see
+        // ProtocolAdapter.canRetryQuery).
+        sender.reset();
 
         Queriable queryStmt = (Queriable) parsedStmt;
-
-        QueryDetail queryDetail = new QueryDetail(context.getStartTime(),
-                DebugUtil.printId(context.queryId()),
-                context.getStartTime(), -1, -1,
-                QueryDetail.QueryMemState.RUNNING,
-                context.getDatabase(),
-                originStmt.originStmt);
-        context.setQueryDetail(queryDetail);
-        QueryDetailQueue.addOrUpdateQueryDetail(queryDetail);
 
         if (queryStmt.isExplain()) {
             String explainString = planner.getExplainString(queryStmt.getExplainOptions());
             handleExplainStmt(explainString, false);
-            LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
             return;
+        }
+
+        if (parsedStmt instanceof LogicalPlanAdapter) {
+            LogicalPlanAdapter logicalPlanAdapter = (LogicalPlanAdapter) parsedStmt;
+            LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
+            if (logicalPlan instanceof org.apache.doris.nereids.trees.plans.algebra.SqlCache) {
+                isCached = true;
+            }
         }
 
         // handle selects that fe can do without be, so we can make sql tools happy, especially the setup step.
         // TODO FE not support doris field type conversion to arrow field type.
-        if (!context.getConnectType().equals(ConnectType.ARROW_FLIGHT_SQL)) {
+        if (context.supportHandleByFe()) {
             Optional<ResultSet> resultSet = planner.handleQueryInFe(parsedStmt);
             if (resultSet.isPresent()) {
-                sendResultSet(resultSet.get());
-                LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
+                sendResultSet(resultSet.get(), ((Queriable) parsedStmt).getFieldInfos());
+                isHandleQueryInFe = true;
+                if (context.getSessionVariable().enableProfile()) {
+                    if (profile != null) {
+                        this.profile.getSummaryProfile().setExecutedByFrontend(true);
+                    }
+                }
                 return;
             }
         }
 
-        MysqlChannel channel = null;
-        if (context.getConnectType().equals(ConnectType.MYSQL)) {
-            channel = context.getMysqlChannel();
-        }
+        boolean sqlCacheReplayable = context.getProtocolAdapter().supportsSqlCacheReplay();
         boolean isOutfileQuery = queryStmt.hasOutFileClause();
+        if (parsedStmt instanceof LogicalPlanAdapter) {
+            LogicalPlanAdapter logicalPlanAdapter = (LogicalPlanAdapter) parsedStmt;
+            LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
+            if (logicalPlan instanceof org.apache.doris.nereids.trees.plans.algebra.SqlCache) {
+                // ConnectProcessor.executeQuery only looks the sql cache up for a connection that
+                // can replay it, so a cached plan must never reach another protocol here.
+                Preconditions.checkState(sqlCacheReplayable,
+                        "sql cache can only be replayed on a MySQL connection, but connect type is %s",
+                        context.getConnectType());
+                NereidsPlanner nereidsPlanner = (NereidsPlanner) planner;
+                PhysicalSqlCache physicalSqlCache = (PhysicalSqlCache) nereidsPlanner.getPhysicalPlan();
+                sendCachedValues(sender, physicalSqlCache.getCacheValues(), logicalPlanAdapter, false, true);
+                return;
+            }
+        }
 
         // Sql and PartitionCache
         CacheAnalyzer cacheAnalyzer = new CacheAnalyzer(context, parsedStmt, planner);
         // TODO support arrow flight sql
-        if (channel != null && cacheAnalyzer.enableCache() && !isOutfileQuery
-                && context.getSessionVariable().getSqlSelectLimit() < 0
-                && context.getSessionVariable().getDefaultOrderByLimit() < 0) {
-            if (queryStmt instanceof QueryStmt || queryStmt instanceof LogicalPlanAdapter) {
-                handleCacheStmt(cacheAnalyzer, channel);
-                LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
+        // NOTE: If you want to add another condition about SessionVariable, please consider whether
+        // add to CacheAnalyzer.commonCacheCondition
+        if (sqlCacheReplayable && !isOutfileQuery && CacheAnalyzer.canUseCache(context.getSessionVariable())
+                && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().originStmt != null) {
+            if (queryStmt instanceof LogicalPlanAdapter) {
+                handleCacheStmt(cacheAnalyzer);
                 return;
             }
         }
 
-        // handle select .. from xx  limit 0
-        // TODO support arrow flight sql
-        if (channel != null && parsedStmt instanceof SelectStmt) {
-            SelectStmt parsedSelectStmt = (SelectStmt) parsedStmt;
-            if (parsedSelectStmt.getLimit() == 0) {
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("ignore handle limit 0 ,sql:{}", parsedSelectStmt.toSql());
-                }
-
-                sendFields(queryStmt.getColLabels(), exprToType(queryStmt.getResultExprs()));
-                context.getState().setEof();
-                LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
-                return;
-            }
-        }
-
-        sendResult(isOutfileQuery, false, queryStmt, channel, null, null);
-        LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
+        executeAndSendResult(isOutfileQuery, false, queryStmt, sender, null, null);
     }
 
-    private void sendResult(boolean isOutfileQuery, boolean isSendFields, Queriable queryStmt, MysqlChannel channel,
+    /**
+     * Runs the planned query and delivers its result through {@code sender}: normally the
+     * session's own, or the caller's when an internal executor streams to another session.
+     */
+    public void executeAndSendResult(boolean isOutfileQuery, boolean isSendFields,
+            Queriable queryStmt, ResultSender sender,
             CacheAnalyzer cacheAnalyzer, InternalService.PFetchCacheResult cacheResult) throws Exception {
         // 1. If this is a query with OUTFILE clause, eg: select * from tbl1 into outfile xxx,
         //    We will not send real query result to client. Instead, we only send OK to client with
@@ -1492,53 +1883,79 @@ public class StmtExecutor {
         //          Query OK, 10 rows affected (0.01 sec)
         //
         // 2. If this is a query, send the result expr fields first, and send result data back to client.
+        //
+        // Where the result goes is the protocol's decision, made now, before the coordinator is
+        // built: relayed by this frontend through the sender, or left on the backends for the
+        // client to pull (context.isReturnResultFromLocal() is false then).
+        context.getProtocolAdapter().beforeQuery(context);
         RowBatch batch;
         CoordInterface coordBase = null;
-        if (queryStmt instanceof SelectStmt && ((SelectStmt) parsedStmt).isPointQueryShortCircuit()) {
-            coordBase = new PointQueryExec(planner, analyzer);
-        } else {
-            coord = new Coordinator(context, analyzer, planner, context.getStatsErrorEstimator());
-            if (Config.enable_workload_group && context.sessionVariable.getEnablePipelineEngine()) {
-                coord.setTWorkloadGroups(context.getEnv().getWorkloadGroupMgr().getWorkloadGroup(context));
-            } else {
-                context.setWorkloadGroupName("");
+        if (statementContext.isShortCircuitQuery()) {
+            ShortCircuitQueryContext shortCircuitQueryContext = statementContext.getShortCircuitQueryContext();
+            if (shortCircuitQueryContext == null) {
+                shortCircuitQueryContext = new ShortCircuitQueryContext(
+                        planner, (Queriable) parsedStmt, context.getSessionVariable().getLcTimeNames());
+                // ExecuteCommand publishes this same context after a successful first prepared execution.
+                statementContext.setShortCircuitQueryContext(shortCircuitQueryContext);
             }
+            coordBase = new PointQueryExecutor(shortCircuitQueryContext,
+                    context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
+            context.getState().setIsQuery(true);
+        } else {
+            setCoord(EnvFactory.getInstance().createCoordinator(
+                    context, planner, context.getStatsErrorEstimator()));
+            profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
-                    new QeProcessorImpl.QueryInfo(context, originStmt.originStmt, coord));
-            profile.setExecutionProfile(coord.getExecutionProfile());
+                    new QueryInfo(context, originStmt.originStmt, coord));
             coordBase = coord;
         }
 
+        coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
         try {
-            coordBase.exec();
-            profile.getSummaryProfile().setQueryScheduleFinishTime();
-            updateProfile(false);
-            if (coordBase.getInstanceTotalNum() > 1 && LOG.isDebugEnabled()) {
-                try {
-                    LOG.debug("Start to execute fragment. user: {}, db: {}, sql: {}, fragment instance num: {}",
-                            context.getQualifiedUser(), context.getDatabase(),
-                            parsedStmt.getOrigStmt().originStmt.replace("\n", " "),
-                            coordBase.getInstanceTotalNum());
-                } catch (Exception e) {
-                    LOG.warn("Fail to print fragment concurrency for Query.", e);
-                }
+            // Cleanup, writers and the success marker must use the same resource snapshot,
+            // even if ALTER RESOURCE runs after planning.
+            ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
+            if (fileSink != null) {
+                prepareOutfile(fileSink);
             }
+            coordBase.exec();
+            profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
+            updateProfile(false);
 
-            if (context.getConnectType().equals(ConnectType.ARROW_FLIGHT_SQL)) {
-                Preconditions.checkState(!context.isReturnResultFromLocal());
+            if (!context.isReturnResultFromLocal()) {
                 profile.getSummaryProfile().setTempStartTime();
-                if (coordBase.getInstanceTotalNum() > 1 && LOG.isDebugEnabled()) {
-                    try {
-                        LOG.debug("Finish to execute fragment. user: {}, db: {}, sql: {}, fragment instance num: {}",
-                                context.getQualifiedUser(), context.getDatabase(),
-                                parsedStmt.getOrigStmt().originStmt.replace("\n", " "),
-                                coordBase.getInstanceTotalNum());
-                    } catch (Exception e) {
-                        LOG.warn("Fail to print fragment concurrency for Query.", e);
-                    }
+                if (coordBase == coord) {
+                    // A BE whose DoGet stream the client aborts reports it through cancelFlightQuery;
+                    // keep the query's backends so that call can cancel the query on every one of
+                    // them after the coordinator below is closed.
+                    FlightSqlQueryCancellation.INSTANCE.register(context, coord);
+                }
+                // The client pulls the results from the BE later (Arrow Flight SQL's DoGet). Only a
+                // scan the BE keeps depending on the FE for still needs the coordinator after this
+                // point: an external-table scan in batch mode fetches its splits lazily from the
+                // split source the coordinator holds (#62259), and a remote Doris scan keeps the
+                // Flight SQL session open on the other frontend whose query the BE reads
+                // (RemoteDorisScanNode); closing the coordinator here would release either too early
+                // and break DoGet. Such a coordinator is closed later by ConnectContext: on the
+                // session's next query, on teardown, or by the idle reaper in checkTimeout. The
+                // trade-off is that its query queue slot and query registration stay held until
+                // then. Every other query closes its coordinator in the finally block below and
+                // releases both right away, the BE buffering its results independently of the
+                // coordinator (#67503). A short-circuit point query is the one case with a different
+                // coordBase, and it cannot reach here: it has no Arrow result on either side, so
+                // LogicalResultSinkToShortCircuitPointQuery keeps a Flight session on the normal
+                // execution path (ProtocolAdapter.supportsShortCircuitPointQuery, #67368).
+                if (coordBase == coord && coord.mustOutliveDispatch()) {
+                    // The coordinator outlives this statement, and with it what its scan nodes hold
+                    // for the BE: the statement's own end must not stop them (StatementContext.close
+                    // is the fallback for a plan no coordinator owns), the coordinator's close does.
+                    statementContext.handOverScanNodesToDeferredCoordinator(planner.getScanNodes());
+                    deferForArrowFlight();
                 }
                 return;
             }
+
+            boolean isDryRun = ConnectContext.get() != null && ConnectContext.get().getSessionVariable().dryRunQuery;
             while (true) {
                 // register the fetch result time.
                 profile.getSummaryProfile().setTempStartTime();
@@ -1547,7 +1964,7 @@ public class StmtExecutor {
 
                 // for outfile query, there will be only one empty batch send back with eos flag
                 // call `copyRowBatch()` first, because batch.getBatch() may be null, if result set is empty
-                if (cacheAnalyzer != null && !isOutfileQuery) {
+                if (cacheAnalyzer != null && !isOutfileQuery && !isDryRun) {
                     cacheAnalyzer.copyRowBatch(batch);
                 }
                 if (batch.getBatch() != null) {
@@ -1558,771 +1975,271 @@ public class StmtExecutor {
                     // so We need to send fields after first batch arrived
                     if (!isSendFields) {
                         if (!isOutfileQuery) {
-                            sendFields(queryStmt.getColLabels(), exprToType(queryStmt.getResultExprs()));
+                            sender.sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
+                                    getReturnTypes(queryStmt));
                         } else {
-                            sendFields(OutFileClause.RESULT_COL_NAMES, OutFileClause.RESULT_COL_TYPES);
+                            if (!Strings.isNullOrEmpty(fileSink.getOutFileClause().getSuccessFileName())) {
+                                outfileWriteSuccess(fileSink);
+                            }
+                            sender.sendFields(OutFileClause.RESULT_COL_NAMES, null, OutFileClause.RESULT_COL_TYPES);
                         }
                         isSendFields = true;
                     }
                     for (ByteBuffer row : batch.getBatch().getRows()) {
-                        channel.sendOnePacket(row);
+                        Status cancelReason = getPendingCancelReason();
+                        if (cancelReason != null) {
+                            throw new UserException(cancelReason.getErrorMsg());
+                        }
+                        sender.sendRow(row);
                     }
                     profile.getSummaryProfile().freshWriteResultConsumeTime();
                     context.updateReturnRows(batch.getBatch().getRows().size());
-                    context.setResultAttachedInfo(batch.getBatch().getAttachedInfos());
+                    context.addResultAttachedInfo(batch.getBatch().getAttachedInfos());
                 }
                 if (batch.isEos()) {
                     break;
                 }
             }
-            if (cacheAnalyzer != null) {
+            if (cacheAnalyzer != null && !isDryRun) {
                 if (cacheResult != null && cacheAnalyzer.getHitRange() == Cache.HitRange.Right) {
                     isSendFields =
-                            sendCachedValues(channel, cacheResult.getValuesList(), (Queriable) queryStmt, isSendFields,
+                            sendCachedValues(sender, cacheResult.getValuesList(), queryStmt, isSendFields,
                                     false);
                 }
 
                 cacheAnalyzer.updateCache();
+
+                Cache cache = cacheAnalyzer.getCache();
+                if (cache instanceof SqlCache && !cache.isDisableCache() && planner instanceof NereidsPlanner) {
+                    String originStmt = parsedStmt.getOrigStmt().originStmt;
+                    context.getEnv().getSqlCacheManager().tryAddBeCache(context, originStmt, cacheAnalyzer);
+                }
             }
             if (!isSendFields) {
                 if (!isOutfileQuery) {
-                    if (ConnectContext.get() != null && ConnectContext.get().getSessionVariable().dryRunQuery) {
+                    if (ConnectContext.get() != null && isDryRun) {
                         // Return a one row one column result set, with the real result number
-                        List<String> data = Lists.newArrayList(batch.getQueryStatistics() == null ? "0"
-                                : batch.getQueryStatistics().getReturnedRows() + "");
+                        long rows = 0;
+                        if (coordBase instanceof Coordinator) {
+                            rows = ((Coordinator) coordBase).getNumReceivedRows();
+                        } else if (batch.getQueryStatistics() != null) {
+                            rows = batch.getQueryStatistics().getReturnedRows();
+                        }
+                        List<String> data = Lists.newArrayList(String.valueOf(rows));
                         ResultSet resultSet = new CommonResultSet(DRY_RUN_QUERY_METADATA,
                                 Collections.singletonList(data));
-                        sendResultSet(resultSet);
+                        sendResultSet(resultSet, null, sender);
                         return;
                     } else {
-                        sendFields(queryStmt.getColLabels(), exprToType(queryStmt.getResultExprs()));
+                        sender.sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
+                                getReturnTypes(queryStmt));
                     }
                 } else {
-                    sendFields(OutFileClause.RESULT_COL_NAMES, OutFileClause.RESULT_COL_TYPES);
+                    sender.sendFields(OutFileClause.RESULT_COL_NAMES, null, OutFileClause.RESULT_COL_TYPES);
                 }
             }
 
             statisticsForAuditLog = batch.getQueryStatistics() == null ? null : batch.getQueryStatistics().toBuilder();
             context.getState().setEof();
-            profile.getSummaryProfile().setQueryFetchResultFinishTime();
-        } catch (Exception e) {
-            // notify all be cancel runing fragment
+            profile.getSummaryProfile().setQueryFetchResultFinishTime(TimeUtils.getStartTimeMs());
+        } catch (QueryTimeoutException e) {
+            // notify all be cancel running fragment
             // in some case may block all fragment handle threads
             // details see issue https://github.com/apache/doris/issues/16203
-            LOG.warn("cancel fragment query_id:{} cause {}", DebugUtil.printId(context.queryId()), e.getMessage());
-            coordBase.cancel(Types.PPlanFragmentCancelReason.INTERNAL_ERROR);
+            Status internalErrorSt = new Status(TStatusCode.TIMEOUT,
+                    "cancel fragment query_id:{} cause query timeout",
+                    DebugUtil.printId(context.queryId()));
+            LOG.warn(internalErrorSt.getErrorMsg());
+            coordBase.cancel(internalErrorSt);
+            throw e;
+        } catch (Exception e) {
+            // notify all be cancel running fragment
+            // in some case may block all fragment handle threads
+            // details see issue https://github.com/apache/doris/issues/16203
+            Status internalErrorSt = new Status(TStatusCode.INTERNAL_ERROR,
+                    "cancel fragment query_id:{} cause {}",
+                    DebugUtil.printId(context.queryId()), e.getMessage());
+            LOG.warn(internalErrorSt.getErrorMsg());
+            coordBase.cancel(internalErrorSt);
+            // set to null so that the retry logic will generate a new coordinator
+            setCoord(null);
             throw e;
         } finally {
-            coordBase.close();
-            if (coordBase.getInstanceTotalNum() > 1 && LOG.isDebugEnabled()) {
-                try {
-                    LOG.debug("Finish to execute fragment. user: {}, db: {}, sql: {}, fragment instance num: {}",
-                            context.getQualifiedUser(), context.getDatabase(),
-                            parsedStmt.getOrigStmt().originStmt.replace("\n", " "),
-                            coordBase.getInstanceTotalNum());
-                } catch (Exception e) {
-                    LOG.warn("Fail to print fragment concurrency for Query.", e);
-                }
+            if (coordBase instanceof Coordinator) {
+                rememberDispatchedAuditBackends((Coordinator) coordBase);
+            }
+            // For deferred Arrow Flight queries the coordinator is closed later by ConnectContext
+            // (next query / connection teardown), so the BE can still fetch splits during DoGet.
+            // See #62259.
+            if (!deferredForArrowFlight) {
+                coordBase.close();
             }
         }
     }
 
-    private TWaitingTxnStatusResult getWaitingTxnStatus(TWaitingTxnStatusRequest request) throws Exception {
-        TWaitingTxnStatusResult statusResult = null;
-        if (Env.getCurrentEnv().isMaster()) {
-            statusResult = Env.getCurrentGlobalTransactionMgr()
-                    .getWaitingTxnStatus(request);
-        } else {
-            MasterTxnExecutor masterTxnExecutor = new MasterTxnExecutor(context);
-            statusResult = masterTxnExecutor.getWaitingTxnStatus(request);
-        }
-        return statusResult;
-    }
+    private void outfileWriteSuccess(ResultFileSink fileSink) throws Exception {
+        // 1. set TResultFileSinkOptions
+        TResultFileSinkOptions sinkOptions = fileSink.getSuccessFileOptions();
 
-    private void handleTransactionStmt() throws Exception {
-        if (context.getConnectType() == ConnectType.MYSQL) {
-            // Every time set no send flag and clean all data in buffer
-            context.getMysqlChannel().reset();
-        }
-        context.getState().setOk(0, 0, "");
-        // create plan
-        if (context.getTxnEntry() != null && context.getTxnEntry().getRowsInTransaction() == 0
-                && (parsedStmt instanceof TransactionCommitStmt || parsedStmt instanceof TransactionRollbackStmt)) {
-            context.setTxnEntry(null);
-        } else if (parsedStmt instanceof TransactionBeginStmt) {
-            if (context.isTxnModel()) {
-                LOG.info("A transaction has already begin");
-                return;
-            }
-            TTxnParams txnParams = new TTxnParams();
-            txnParams.setNeedTxn(true).setEnablePipelineTxnLoad(Config.enable_pipeline_load)
-                    .setThriftRpcTimeoutMs(5000).setTxnId(-1).setDb("").setTbl("");
-            if (context.getSessionVariable().getEnableInsertStrict()) {
-                txnParams.setMaxFilterRatio(0);
-            } else {
-                txnParams.setMaxFilterRatio(1.0);
-            }
-            if (context.getTxnEntry() == null) {
-                context.setTxnEntry(new TransactionEntry());
-            }
-            context.getTxnEntry().setTxnConf(txnParams);
-            StringBuilder sb = new StringBuilder();
-            sb.append("{'label':'").append(context.getTxnEntry().getLabel()).append("', 'status':'")
-                    .append(TransactionStatus.PREPARE.name());
-            sb.append("', 'txnId':'").append("'").append("}");
-            context.getState().setOk(0, 0, sb.toString());
-        } else if (parsedStmt instanceof TransactionCommitStmt) {
-            if (!context.isTxnModel()) {
-                LOG.info("No transaction to commit");
-                return;
-            }
-
-            TTxnParams txnConf = context.getTxnEntry().getTxnConf();
-            try {
-                InsertStreamTxnExecutor executor = new InsertStreamTxnExecutor(context.getTxnEntry());
-                if (context.getTxnEntry().getDataToSend().size() > 0) {
-                    // send rest data
-                    executor.sendData();
-                }
-                // commit txn
-                executor.commitTransaction();
-
-                // wait txn visible
-                TWaitingTxnStatusRequest request = new TWaitingTxnStatusRequest();
-                request.setDbId(txnConf.getDbId()).setTxnId(txnConf.getTxnId());
-                request.setLabelIsSet(false);
-                request.setTxnIdIsSet(true);
-
-                TWaitingTxnStatusResult statusResult = getWaitingTxnStatus(request);
-                TransactionStatus txnStatus = TransactionStatus.valueOf(statusResult.getTxnStatusId());
-                if (txnStatus == TransactionStatus.COMMITTED) {
-                    throw new AnalysisException("transaction commit successfully, BUT data will be visible later.");
-                } else if (txnStatus != TransactionStatus.VISIBLE) {
-                    String errMsg = "commit failed, rollback.";
-                    if (statusResult.getStatus().isSetErrorMsgs()
-                            && statusResult.getStatus().getErrorMsgs().size() > 0) {
-                        errMsg = String.join(". ", statusResult.getStatus().getErrorMsgs());
-                    }
-                    throw new AnalysisException(errMsg);
-                }
-                StringBuilder sb = new StringBuilder();
-                sb.append("{'label':'").append(context.getTxnEntry().getLabel()).append("', 'status':'")
-                        .append(txnStatus.name()).append("', 'txnId':'")
-                        .append(context.getTxnEntry().getTxnConf().getTxnId()).append("'").append("}");
-                context.getState().setOk(0, 0, sb.toString());
-            } catch (Exception e) {
-                LOG.warn("Txn commit failed", e);
-                throw new AnalysisException(e.getMessage());
-            } finally {
-                context.setTxnEntry(null);
-            }
-        } else if (parsedStmt instanceof TransactionRollbackStmt) {
-            if (!context.isTxnModel()) {
-                LOG.info("No transaction to rollback");
-                return;
-            }
-            try {
-                // abort txn
-                InsertStreamTxnExecutor executor = new InsertStreamTxnExecutor(context.getTxnEntry());
-                executor.abortTransaction();
-
-                StringBuilder sb = new StringBuilder();
-                sb.append("{'label':'").append(context.getTxnEntry().getLabel()).append("', 'status':'")
-                        .append(TransactionStatus.ABORTED.name()).append("', 'txnId':'")
-                        .append(context.getTxnEntry().getTxnConf().getTxnId()).append("'").append("}");
-                context.getState().setOk(0, 0, sb.toString());
-            } catch (Exception e) {
-                throw new AnalysisException(e.getMessage());
-            } finally {
-                context.setTxnEntry(null);
-            }
-        } else {
-            throw new TException("parsedStmt type is not TransactionStmt");
-        }
-    }
-
-    private int executeForTxn(InsertStmt insertStmt)
-            throws UserException, TException, InterruptedException, ExecutionException, TimeoutException {
-        if (context.isTxnIniting()) { // first time, begin txn
-            beginTxn(insertStmt.getDbName(),
-                    insertStmt.getTbl());
-        }
-        if (!context.getTxnEntry().getTxnConf().getDb().equals(insertStmt.getDbName())
-                || !context.getTxnEntry().getTxnConf().getTbl().equals(insertStmt.getTbl())) {
-            throw new TException("Only one table can be inserted in one transaction.");
+        // 2. set brokerNetAddress
+        StorageType storageType = fileSink.getStorageType();
+        if (storageType == StorageType.BROKER) {
+            // set the broker address for OUTFILE sink
+            String brokerName = fileSink.getBrokerName();
+            FsBroker broker = Env.getCurrentEnv().getBrokerMgr().getAnyBroker(brokerName);
+            sinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(broker.host, broker.port)));
         }
 
-        QueryStmt queryStmt = insertStmt.getQueryStmt();
-        if (!(queryStmt instanceof SelectStmt)) {
-            throw new TException("queryStmt is not SelectStmt, insert command error");
-        }
-        TransactionEntry txnEntry = context.getTxnEntry();
-        SelectStmt selectStmt = (SelectStmt) queryStmt;
-        int effectRows = 0;
-        if (selectStmt.getValueList() != null) {
-            Table tbl = txnEntry.getTable();
-            int schemaSize = tbl.getBaseSchema(false).size();
-            if (parsedStmt instanceof NativeInsertStmt
-                    && ((NativeInsertStmt) parsedStmt).getTargetColumnNames() != null) {
+        // 3. set TResultFileSink properties
+        TResultFileSink sink = new TResultFileSink();
+        sink.setFileOptions(sinkOptions);
+        sink.setStorageBackendType(storageType.toThrift());
 
-                if (((NativeInsertStmt) parsedStmt).getTargetColumnNames()
-                        .contains(Column.SEQUENCE_COL)) {
-                    schemaSize++;
-                }
-                if (((NativeInsertStmt) parsedStmt).getTargetColumnNames()
-                        .contains(Column.DELETE_SIGN)) {
-                    schemaSize++;
-                }
-            }
-            for (List<Expr> row : selectStmt.getValueList().getRows()) {
-                // the value columns are columns which are visible to user, so here we use
-                // getBaseSchema(), not getFullSchema()
-                if (schemaSize != row.size()) {
-                    throw new TException("Column count doesn't match value count");
-                }
-            }
-            for (List<Expr> row : selectStmt.getValueList().getRows()) {
-                ++effectRows;
-                InternalService.PDataRow data = StmtExecutor.getRowStringValue(row);
-                if (data == null) {
-                    continue;
-                }
-                List<InternalService.PDataRow> dataToSend = txnEntry.getDataToSend();
-                dataToSend.add(data);
-                if (dataToSend.size() >= MAX_DATA_TO_SEND_FOR_TXN) {
-                    // send data
-                    InsertStreamTxnExecutor executor = new InsertStreamTxnExecutor(txnEntry);
-                    executor.sendData();
-                }
-            }
-        }
-        txnEntry.setRowsInTransaction(txnEntry.getRowsInTransaction() + effectRows);
-        return effectRows;
-    }
-
-    private void beginTxn(String dbName, String tblName) throws UserException, TException,
-            InterruptedException, ExecutionException, TimeoutException {
-        TransactionEntry txnEntry = context.getTxnEntry();
-        TTxnParams txnConf = txnEntry.getTxnConf();
-        SessionVariable sessionVariable = context.getSessionVariable();
-        long timeoutSecond = context.getExecTimeout();
-
-        TransactionState.LoadJobSourceType sourceType = TransactionState.LoadJobSourceType.INSERT_STREAMING;
-        Database dbObj = Env.getCurrentInternalCatalog()
-                .getDbOrException(dbName, s -> new TException("database is invalid for dbName: " + s));
-        Table tblObj = dbObj.getTableOrException(tblName, s -> new TException("table is invalid: " + s));
-        txnConf.setDbId(dbObj.getId()).setTbl(tblName).setDb(dbName);
-        txnEntry.setTable(tblObj);
-        txnEntry.setDb(dbObj);
-        String label = txnEntry.getLabel();
-        if (Env.getCurrentEnv().isMaster()) {
-            long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                    txnConf.getDbId(), Lists.newArrayList(tblObj.getId()),
-                    label, new TransactionState.TxnCoordinator(
-                            TransactionState.TxnSourceType.FE, FrontendOptions.getLocalHostAddress()),
-                    sourceType, timeoutSecond);
-            txnConf.setTxnId(txnId);
-            String token = Env.getCurrentEnv().getLoadManager().getTokenManager().acquireToken();
-            txnConf.setToken(token);
-        } else {
-            String token = Env.getCurrentEnv().getLoadManager().getTokenManager().acquireToken();
-            MasterTxnExecutor masterTxnExecutor = new MasterTxnExecutor(context);
-            TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
-            request.setDb(txnConf.getDb()).setTbl(txnConf.getTbl()).setToken(token)
-                    .setLabel(label).setUser("").setUserIp("").setPasswd("");
-            TLoadTxnBeginResult result = masterTxnExecutor.beginTxn(request);
-            txnConf.setTxnId(result.getTxnId());
-            txnConf.setToken(token);
-        }
-
-        TStreamLoadPutRequest request = new TStreamLoadPutRequest();
-
-        long maxExecMemByte = sessionVariable.getMaxExecMemByte();
-        String timeZone = sessionVariable.getTimeZone();
-        int sendBatchParallelism = sessionVariable.getSendBatchParallelism();
-
-        request.setTxnId(txnConf.getTxnId()).setDb(txnConf.getDb())
-                .setTbl(txnConf.getTbl())
-                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN)
-                .setMergeType(TMergeType.APPEND).setThriftRpcTimeoutMs(5000).setLoadId(context.queryId())
-                .setExecMemLimit(maxExecMemByte).setTimeout((int) timeoutSecond)
-                .setTimezone(timeZone).setSendBatchParallelism(sendBatchParallelism).setTrimDoubleQuotes(true);
-        if (parsedStmt instanceof NativeInsertStmt && ((NativeInsertStmt) parsedStmt).getTargetColumnNames() != null) {
-            List<String> targetColumnNames = ((NativeInsertStmt) parsedStmt).getTargetColumnNames();
-            if (targetColumnNames.contains(Column.SEQUENCE_COL) || targetColumnNames.contains(Column.DELETE_SIGN)) {
-                if (targetColumnNames.contains(Column.SEQUENCE_COL)) {
-                    request.setSequenceCol(Column.SEQUENCE_COL);
-                }
-                StringBuilder allCols = new StringBuilder();
-                for (String col : ((NativeInsertStmt) parsedStmt).getTargetColumnNames()) {
-                    allCols.append(col);
-                    allCols.append(",");
-                }
-                allCols.deleteCharAt(allCols.length() - 1);
-                request.setColumns(String.valueOf(allCols));
-                request.setColumnSeparator(",");
-            }
-        }
-
-        // execute begin txn
-        InsertStreamTxnExecutor executor = new InsertStreamTxnExecutor(txnEntry);
-        executor.beginTransaction(request);
-    }
-
-    // Process an insert statement.
-    private void handleInsertStmt() throws Exception {
-        if (context.getConnectType() == ConnectType.MYSQL) {
-            // Every time set no send flag and clean all data in buffer
-            context.getMysqlChannel().reset();
-        }
-        InsertStmt insertStmt = (InsertStmt) parsedStmt;
-        // create plan
-        if (insertStmt.getQueryStmt().hasOutFileClause()) {
-            throw new DdlException("Not support OUTFILE clause in INSERT statement");
-        }
-
-        if (insertStmt.getQueryStmt().isExplain()) {
-            ExplainOptions explainOptions = insertStmt.getQueryStmt().getExplainOptions();
-            insertStmt.setIsExplain(explainOptions);
-            String explainString = planner.getExplainString(explainOptions);
-            handleExplainStmt(explainString, false);
-            return;
-        }
-
-        analyzeVariablesInStmt(insertStmt.getQueryStmt());
-        long createTime = System.currentTimeMillis();
-        Throwable throwable = null;
-        long txnId = -1;
-        String label = "";
-        long loadedRows = 0;
-        int filteredRows = 0;
-        TransactionStatus txnStatus = TransactionStatus.ABORTED;
-        String errMsg = "";
-        TableType tblType = insertStmt.getTargetTable().getType();
-        boolean isGroupCommit = false;
-        if (context.isTxnModel()) {
-            if (insertStmt.getQueryStmt() instanceof SelectStmt) {
-                if (((SelectStmt) insertStmt.getQueryStmt()).getTableRefs().size() > 0) {
-                    throw new TException("Insert into ** select is not supported in a transaction");
-                }
-            }
-            txnStatus = TransactionStatus.PREPARE;
-            loadedRows = executeForTxn(insertStmt);
-            label = context.getTxnEntry().getLabel();
-            txnId = context.getTxnEntry().getTxnConf().getTxnId();
-        } else if (insertStmt instanceof NativeInsertStmt && ((NativeInsertStmt) insertStmt).isGroupCommit()) {
-            isGroupCommit = true;
-            NativeInsertStmt nativeInsertStmt = (NativeInsertStmt) insertStmt;
-            int maxRetry = 3;
-            for (int i = 0; i < maxRetry; i++) {
-                GroupCommitPlanner groupCommitPlanner = nativeInsertStmt.planForGroupCommit(context.queryId);
-                List<InternalService.PDataRow> rows = groupCommitPlanner.getRows(nativeInsertStmt);
-                PGroupCommitInsertResponse response = groupCommitPlanner.executeGroupCommitInsert(context, rows);
-                TStatusCode code = TStatusCode.findByValue(response.getStatus().getStatusCode());
-                ProtocolStringList errorMsgsList = response.getStatus().getErrorMsgsList();
-                if (code == TStatusCode.DATA_QUALITY_ERROR && !errorMsgsList.isEmpty() && errorMsgsList.get(0)
-                        .contains("schema version not match")) {
-                    LOG.info("group commit insert failed. stmt: {}, backend id: {}, status: {}, "
-                                    + "schema version: {}, retry: {}", insertStmt.getOrigStmt().originStmt,
-                            groupCommitPlanner.getBackend().getId(),
-                            response.getStatus(), nativeInsertStmt.getBaseSchemaVersion(), i);
-                    if (i < maxRetry) {
-                        List<TableIf> tables = Lists.newArrayList(insertStmt.getTargetTable());
-                        MetaLockUtils.readLockTables(tables);
-                        try {
-                            insertStmt.reset();
-                            analyzer = new Analyzer(context.getEnv(), context);
-                            analyzeAndGenerateQueryPlan(context.getSessionVariable().toThrift());
-                        } finally {
-                            MetaLockUtils.readUnlockTables(tables);
-                        }
-                        continue;
-                    } else {
-                        errMsg = "group commit insert failed. backend id: "
-                                + groupCommitPlanner.getBackend().getId() + ", status: " + response.getStatus();
-                    }
-                } else if (code != TStatusCode.OK) {
-                    errMsg = "group commit insert failed. backend id: " + groupCommitPlanner.getBackend().getId()
-                            + ", status: " + response.getStatus();
-                    ErrorReport.reportDdlException(errMsg, ErrorCode.ERR_FAILED_WHEN_INSERT);
-                }
-                label = response.getLabel();
-                txnStatus = TransactionStatus.PREPARE;
-                txnId = response.getTxnId();
-                loadedRows = response.getLoadedRows();
-                filteredRows = (int) response.getFilteredRows();
+        // 4. get BE
+        TNetworkAddress address = null;
+        for (Backend be : Env.getCurrentSystemInfo().getBackendsByCurrentCluster().values()) {
+            if (be.isAlive()) {
+                address = new TNetworkAddress(be.getHost(), be.getBrpcPort());
                 break;
             }
-        } else {
-            label = insertStmt.getLabel();
-            LOG.info("Do insert [{}] with query id: {}", label, DebugUtil.printId(context.queryId()));
-
-            try {
-                coord = new Coordinator(context, analyzer, planner, context.getStatsErrorEstimator());
-                coord.setLoadZeroTolerance(context.getSessionVariable().getEnableInsertStrict());
-                coord.setQueryType(TQueryType.LOAD);
-                profile.setExecutionProfile(coord.getExecutionProfile());
-
-                QeProcessorImpl.INSTANCE.registerQuery(context.queryId(), coord);
-
-                coord.exec();
-                int execTimeout = context.getExecTimeout();
-                LOG.debug("Insert {} execution timeout:{}", DebugUtil.printId(context.queryId()), execTimeout);
-                boolean notTimeout = coord.join(execTimeout);
-                if (!coord.isDone()) {
-                    coord.cancel(Types.PPlanFragmentCancelReason.TIMEOUT);
-                    if (notTimeout) {
-                        errMsg = coord.getExecStatus().getErrorMsg();
-                        ErrorReport.reportDdlException("There exists unhealthy backend. "
-                                + errMsg, ErrorCode.ERR_FAILED_WHEN_INSERT);
-                    } else {
-                        ErrorReport.reportDdlException(ErrorCode.ERR_EXECUTE_TIMEOUT);
-                    }
-                }
-
-                if (!coord.getExecStatus().ok()) {
-                    errMsg = coord.getExecStatus().getErrorMsg();
-                    LOG.warn("insert failed: {}", errMsg);
-                    ErrorReport.reportDdlException(errMsg, ErrorCode.ERR_FAILED_WHEN_INSERT);
-                }
-
-                LOG.debug("delta files is {}", coord.getDeltaUrls());
-
-                if (coord.getLoadCounters().get(LoadEtlTask.DPP_NORMAL_ALL) != null) {
-                    loadedRows = Long.parseLong(coord.getLoadCounters().get(LoadEtlTask.DPP_NORMAL_ALL));
-                }
-                if (coord.getLoadCounters().get(LoadEtlTask.DPP_ABNORMAL_ALL) != null) {
-                    filteredRows = Integer.parseInt(coord.getLoadCounters().get(LoadEtlTask.DPP_ABNORMAL_ALL));
-                }
-
-                // if in strict mode, insert will fail if there are filtered rows
-                if (context.getSessionVariable().getEnableInsertStrict()) {
-                    if (filteredRows > 0) {
-                        context.getState().setError(ErrorCode.ERR_FAILED_WHEN_INSERT,
-                                "Insert has filtered data in strict mode, tracking_url=" + coord.getTrackingUrl());
-                        return;
-                    }
-                }
-
-                if (tblType != TableType.OLAP && tblType != TableType.MATERIALIZED_VIEW) {
-                    // no need to add load job.
-                    // MySQL table is already being inserted.
-                    context.getState().setOk(loadedRows, filteredRows, null);
-                    return;
-                }
-
-                if (Env.getCurrentGlobalTransactionMgr().commitAndPublishTransaction(
-                        insertStmt.getDbObj(), Lists.newArrayList(insertStmt.getTargetTable()),
-                        insertStmt.getTransactionId(),
-                        TabletCommitInfo.fromThrift(coord.getCommitInfos()),
-                        context.getSessionVariable().getInsertVisibleTimeoutMs())) {
-                    txnStatus = TransactionStatus.VISIBLE;
-                } else {
-                    txnStatus = TransactionStatus.COMMITTED;
-                }
-
-            } catch (Throwable t) {
-                // if any throwable being thrown during insert operation, first we should abort this txn
-                LOG.warn("handle insert stmt fail: {}", label, t);
-                try {
-                    Env.getCurrentGlobalTransactionMgr().abortTransaction(
-                            insertStmt.getDbObj().getId(), insertStmt.getTransactionId(),
-                            t.getMessage() == null ? "unknown reason" : t.getMessage());
-                } catch (Exception abortTxnException) {
-                    // just print a log if abort txn failed. This failure do not need to pass to user.
-                    // user only concern abort how txn failed.
-                    LOG.warn("errors when abort txn", abortTxnException);
-                }
-
-                if (!Config.using_old_load_usage_pattern) {
-                    // if not using old load usage pattern, error will be returned directly to user
-                    StringBuilder sb = new StringBuilder(t.getMessage());
-                    if (!Strings.isNullOrEmpty(coord.getTrackingUrl())) {
-                        sb.append(". url: " + coord.getTrackingUrl());
-                    }
-                    context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, sb.toString());
-                    return;
-                }
-
-                /*
-                 * If config 'using_old_load_usage_pattern' is true.
-                 * Doris will return a label to user, and user can use this label to check load job's status,
-                 * which exactly like the old insert stmt usage pattern.
-                 */
-                throwable = t;
-            } finally {
-                if (coord != null) {
-                    coord.close();
-                }
-                finalizeQuery();
+        }
+        if (address == null) {
+            String computeGroupHints = "";
+            if (Config.isCloudMode()) {
+                // null: computeGroupNotFoundPromptMsg select cluster for hint msg
+                computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(null);
             }
-
-            // Go here, which means:
-            // 1. transaction is finished successfully (COMMITTED or VISIBLE), or
-            // 2. transaction failed but Config.using_old_load_usage_pattern is true.
-            // we will record the load job info for these 2 cases
-            txnId = insertStmt.getTransactionId();
-            try {
-                context.getEnv().getLoadManager()
-                        .recordFinishedLoadJob(label, txnId, insertStmt.getDbName(),
-                                insertStmt.getTargetTable().getId(),
-                                EtlJobType.INSERT, createTime, throwable == null ? "" : throwable.getMessage(),
-                                coord.getTrackingUrl(), insertStmt.getUserInfo(), 0L);
-            } catch (MetaNotFoundException e) {
-                LOG.warn("Record info of insert load with error {}", e.getMessage(), e);
-                errMsg = "Record info of insert load with error " + e.getMessage();
-            }
+            throw new AnalysisException("No Alive backends" + computeGroupHints);
         }
 
-        // {'label':'my_label1', 'status':'visible', 'txnId':'123'}
-        // {'label':'my_label1', 'status':'visible', 'txnId':'123' 'err':'error messages'}
-        StringBuilder sb = new StringBuilder();
-        sb.append("{'label':'").append(label).append("', 'status':'").append(txnStatus.name());
-        sb.append("', 'txnId':'").append(txnId).append("'");
-        if (tblType == TableType.MATERIALIZED_VIEW) {
-            sb.append("', 'rows':'").append(loadedRows).append("'");
-        }
-        if (!Strings.isNullOrEmpty(errMsg)) {
-            sb.append(", 'err':'").append(errMsg).append("'");
-        }
-        if (isGroupCommit) {
-            sb.append(", 'query_id':'").append(DebugUtil.printId(context.queryId)).append("'");
-        }
-        sb.append("}");
-
-        context.getState().setOk(loadedRows, filteredRows, sb.toString());
-
-        // set insert result in connection context,
-        // so that user can use `show insert result` to get info of the last insert operation.
-        context.setOrUpdateInsertResult(txnId, label, insertStmt.getDbName(), insertStmt.getTbl(),
-                txnStatus, loadedRows, filteredRows);
-        // update it, so that user can get loaded rows in fe.audit.log
-        context.updateReturnRows((int) loadedRows);
-    }
-
-    private void handleExternalInsertStmt() {
-        // TODO(tsy): load refactor, handle external load here
-        try {
-            InsertStmt insertStmt = (InsertStmt) parsedStmt;
-            LoadType loadType = insertStmt.getLoadType();
-            if (loadType == LoadType.UNKNOWN) {
-                throw new DdlException("Unknown load job type");
-            }
-            LoadManagerAdapter loadManagerAdapter = context.getEnv().getLoadManagerAdapter();
-            loadManagerAdapter.submitLoadFromInsertStmt(context, insertStmt);
-            // when complete
-            if (loadManagerAdapter.getMysqlLoadId() != null) {
-                this.mysqlLoadId = loadManagerAdapter.getMysqlLoadId();
-            }
-        } catch (UserException e) {
-            // Return message to info client what happened.
-            LOG.debug("DDL statement({}) process failed.", originStmt.originStmt, e);
-            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("DDL statement(" + originStmt.originStmt + ") process failed.", e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-        }
-    }
-
-    private void handleUnsupportedStmt() {
-        if (context.getConnectType() == ConnectType.MYSQL) {
-            context.getMysqlChannel().reset();
-        }
-        // do nothing
-        context.getState().setOk();
-    }
-
-    private void handleAnalyzeStmt() throws DdlException, AnalysisException {
-        context.env.getAnalysisManager().createAnalyze((AnalyzeStmt) parsedStmt, isProxy);
-    }
-
-    // Process switch catalog
-    private void handleSwitchStmt() throws AnalysisException {
-        SwitchStmt switchStmt = (SwitchStmt) parsedStmt;
-        try {
-            context.getEnv().changeCatalog(context, switchStmt.getCatalogName());
-        } catch (DdlException e) {
-            LOG.warn("", e);
-            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-            return;
-        }
-        context.getState().setOk();
-    }
-
-    private void handlePrepareStmt() throws Exception {
-        // register prepareStmt
-        LOG.debug("add prepared statement {}, isBinaryProtocol {}",
-                prepareStmt.getName(), prepareStmt.isBinaryProtocol());
-        context.addPreparedStmt(prepareStmt.getName(),
-                new PrepareStmtContext(prepareStmt,
-                        context, planner, analyzer, prepareStmt.getName()));
-        if (prepareStmt.isBinaryProtocol()) {
-            sendStmtPrepareOK();
-        }
-    }
-
-
-    // Process use statement.
-    private void handleUseStmt() throws AnalysisException {
-        UseStmt useStmt = (UseStmt) parsedStmt;
-        try {
-            if (useStmt.getCatalogName() != null) {
-                context.getEnv().changeCatalog(context, useStmt.getCatalogName());
-            }
-            context.getEnv().changeDb(context, useStmt.getDatabase());
-        } catch (DdlException e) {
-            LOG.warn("", e);
-            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-            return;
-        }
-        context.getState().setOk();
-    }
-
-    private void sendMetaData(ResultSetMetaData metaData) throws IOException {
-        Preconditions.checkState(context.getConnectType() == ConnectType.MYSQL);
-        // sends how many columns
-        serializer.reset();
-        serializer.writeVInt(metaData.getColumnCount());
-        context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-        // send field one by one
-        for (Column col : metaData.getColumns()) {
-            serializer.reset();
-            // TODO(zhaochun): only support varchar type
-            serializer.writeField(col.getName(), col.getType());
-            context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-        }
-        // send EOF
-        serializer.reset();
-        MysqlEofPacket eofPacket = new MysqlEofPacket(context.getState());
-        eofPacket.writeTo(serializer);
-        context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-    }
-
-    private List<PrimitiveType> exprToStringType(List<Expr> exprs) {
-        return exprs.stream().map(e -> PrimitiveType.STRING).collect(Collectors.toList());
-    }
-
-    private void sendStmtPrepareOK() throws IOException {
-        Preconditions.checkState(context.getConnectType() == ConnectType.MYSQL);
-        // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_stmt_prepare.html#sect_protocol_com_stmt_prepare_response
-        serializer.reset();
-        // 0x00 OK
-        serializer.writeInt1(0);
-        // statement_id
-        serializer.writeInt4(Integer.valueOf(prepareStmt.getName()));
-        // num_columns
-        int numColumns = 0;
-        serializer.writeInt2(numColumns);
-        // num_params
-        int numParams = prepareStmt.getColLabelsOfPlaceHolders().size();
-        serializer.writeInt2(numParams);
-        // reserved_1
-        serializer.writeInt1(0);
-        context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-        if (numParams > 0) {
-            // send field one by one
-            // TODO use real type instead of string, for JDBC client it's ok
-            // but for other client, type should be correct
-            List<PrimitiveType> types = exprToStringType(prepareStmt.getPlaceHolderExprList());
-            List<String> colNames = prepareStmt.getColLabelsOfPlaceHolders();
-            LOG.debug("sendFields {}, {}", colNames, types);
-            for (int i = 0; i < colNames.size(); ++i) {
-                serializer.reset();
-                serializer.writeField(colNames.get(i), Type.fromPrimitiveType(types.get(i)));
-                context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-            }
-        }
-        // send EOF if nessessary
-        if (!context.getMysqlChannel().clientDeprecatedEOF()) {
-            context.getState().setEof();
-        } else {
-            context.getState().setOk();
-        }
-    }
-
-    private void sendFields(List<String> colNames, List<Type> types) throws IOException {
-        Preconditions.checkState(context.getConnectType() == ConnectType.MYSQL);
-        // sends how many columns
-        serializer.reset();
-        serializer.writeVInt(colNames.size());
-        LOG.debug("sendFields {}", colNames);
-        context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-        // send field one by one
-        for (int i = 0; i < colNames.size(); ++i) {
-            serializer.reset();
-            if (prepareStmt != null && isExecuteStmt) {
-                // Using PreparedStatment pre serializedField to avoid serialize each time
-                // we send a field
-                byte[] serializedField = prepareStmt.getSerializedField(colNames.get(i));
-                if (serializedField == null) {
-                    serializer.writeField(colNames.get(i), types.get(i));
-                    serializedField = serializer.toArray();
-                    prepareStmt.setSerializedField(colNames.get(i), serializedField);
-                }
-                context.getMysqlChannel().sendOnePacket(ByteBuffer.wrap(serializedField));
+        // 5. send rpc to BE
+        POutfileWriteSuccessRequest request = POutfileWriteSuccessRequest.newBuilder()
+                .setResultFileSink(ByteString.copyFrom(new TSerializer().serialize(sink))).build();
+        Future<POutfileWriteSuccessResult> future = BackendServiceProxy.getInstance()
+                .outfileWriteSuccessAsync(address, request);
+        POutfileWriteSuccessResult result = future.get();
+        TStatusCode code = TStatusCode.findByValue(result.getStatus().getStatusCode());
+        String errMsg;
+        if (code != TStatusCode.OK) {
+            if (!result.getStatus().getErrorMsgsList().isEmpty()) {
+                errMsg = result.getStatus().getErrorMsgsList().get(0);
             } else {
-                serializer.writeField(colNames.get(i), types.get(i));
-                context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
+                errMsg = "Outfile write success file failed. backend address: "
+                        + NetUtils
+                        .getHostPortInAccessibleFormat(address.getHostname(), address.getPort());
+            }
+            throw new AnalysisException(errMsg);
+        }
+    }
+
+    void prepareOutfile(ResultFileSink fileSink) throws UserException {
+        OutFileClause outFileClause = fileSink.getOutFileClause();
+        BrokerDesc execution = outFileClause.getBrokerDesc();
+        // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
+        if (!outFileClause.shouldDeleteExistingFiles()) {
+            return;
+        }
+        Preconditions.checkState(execution != null,
+                "delete_existing_files requires a remote outfile sink");
+        Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
+                "delete_existing_files is not supported for local outfile sinks");
+        // Concrete filesystems only accept their native schemes; normalize legacy compatibility
+        // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
+        String filePath = execution.getFileLocation(outFileClause.getFilePath());
+        try (org.apache.doris.filesystem.FileSystem fs =
+                FileSystemFactory.getFileSystem(execution)) {
+            // Recheck cancellation before deleting output that the query can no longer replace.
+            Status cancelReason = getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
+            fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
+        } catch (java.io.IOException e) {
+            throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
+        }
+        fileSink.setDeleteExistingFiles(false);
+    }
+
+    private ResultFileSink getResultFileSink() {
+        ResultFileSink resultFileSink = null;
+        for (PlanFragment fragment : planner.getFragments()) {
+            if (fragment.getSink() instanceof ResultFileSink) {
+                Preconditions.checkState(resultFileSink == null, "OUTFILE query should have only one ResultFileSink");
+                resultFileSink = (ResultFileSink) fragment.getSink();
             }
         }
-        // send EOF
-        serializer.reset();
-        MysqlEofPacket eofPacket = new MysqlEofPacket(context.getState());
-        eofPacket.writeTo(serializer);
-        context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
+        Preconditions.checkState(resultFileSink != null, "OUTFILE query must have ResultFileSink");
+        return resultFileSink;
+    }
+
+    public static void syncLoadForTablets(List<List<Backend>> backendsList, List<Long> allTabletIds) {
+        backendsList.forEach(backends -> backends.forEach(backend -> {
+            if (backend.isAlive()) {
+                List<Long> tabletIdList = new ArrayList<Long>();
+                Set<Long> beTabletIds = ((CloudEnv) Env.getCurrentEnv())
+                        .getCloudTabletRebalancer()
+                        .getSnapshotTabletsInPrimaryByBeId(backend.getId());
+                allTabletIds.forEach(tabletId -> {
+                    if (beTabletIds.contains(tabletId)) {
+                        tabletIdList.add(tabletId);
+                    }
+                });
+                boolean ok = false;
+                TNetworkAddress address = null;
+                Client client = null;
+                try {
+                    address = new TNetworkAddress(backend.getHost(), backend.getBePort());
+                    client = ClientPool.backendPool.borrowObject(address);
+                    client.syncLoadForTablets(new TSyncLoadForTabletsRequest(allTabletIds));
+                    ok = true;
+                } catch (Exception e) {
+                    LOG.warn(e.getMessage());
+                } finally {
+                    if (!ok) {
+                        ClientPool.backendPool.invalidateObject(address, client);
+                    } else {
+                        ClientPool.backendPool.returnObject(address, client);
+                    }
+                }
+            }
+        }));
+    }
+
+    public void sendStmtPrepareOK(int stmtId, List<String> labels, List<Slot> output) throws IOException {
+        MysqlProtocolAdapter.of(context).resultSender(context).sendStmtPrepareOK(stmtId, labels, output);
+        context.getState().setNoop();
     }
 
     public void sendResultSet(ResultSet resultSet) throws IOException {
-        if (context.getConnectType().equals(ConnectType.MYSQL)) {
-            context.updateReturnRows(resultSet.getResultRows().size());
-            // Send meta data.
-            sendMetaData(resultSet.getMetaData());
-
-            // Send result set.
-            for (List<String> row : resultSet.getResultRows()) {
-                serializer.reset();
-                for (String item : row) {
-                    if (item == null || item.equals(FeConstants.null_string)) {
-                        serializer.writeNull();
-                    } else {
-                        serializer.writeLenEncodedString(item);
-                    }
-                }
-                context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-            }
-
-            context.getState().setEof();
-        } else if (context.getConnectType().equals(ConnectType.ARROW_FLIGHT_SQL)) {
-            context.updateReturnRows(resultSet.getResultRows().size());
-            context.getFlightSqlChannel()
-                    .addResult(DebugUtil.printId(context.queryId()), context.getRunningQuery(), resultSet);
-            context.getState().setEof();
-        } else {
-            LOG.error("sendResultSet error connect type");
-        }
+        sendResultSet(resultSet, null);
     }
 
-    // Process show statement
-    private void handleShow() throws IOException, AnalysisException, DdlException {
-        ShowExecutor executor = new ShowExecutor(context, (ShowStmt) parsedStmt);
-        ShowResultSet resultSet = executor.execute();
-        if (resultSet == null) {
-            // state changed in execute
-            return;
-        }
-        if (isProxy) {
-            proxyResultSet = resultSet;
-            return;
-        }
-
-        sendResultSet(resultSet);
+    public void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos) throws IOException {
+        sendResultSet(resultSet, fieldInfos, context.getResultSender());
     }
 
-    private void handleUnlockTablesStmt() {
+    /**
+     * Delivers a result set the frontend computed through {@code sender}. Regular statements use
+     * the session's own sender; an internal executor streams to the sender of the session that
+     * issued it, because its own session is not connected to that client.
+     */
+    private void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos, ResultSender sender)
+            throws IOException {
+        context.updateReturnRows(resultSet.getResultRows().size());
+        sender.sendResultSet(resultSet, fieldInfos, isComStmtExecute);
+        context.getState().setEof();
     }
 
-    private void handleLockTablesStmt() {
+    public void handleExplainPlanProcessStmt(List<PlanProcess> result) throws IOException {
+        ShowResultSetMetaData metaData = ShowResultSetMetaData.builder()
+                .addColumn(new Column("Rule", ScalarType.createVarchar(-1)))
+                .addColumn(new Column("Before", ScalarType.createVarchar(-1)))
+                .addColumn(new Column("After", ScalarType.createVarchar(-1)))
+                .build();
+        List<List<String>> rows = result.stream()
+                .map(row -> Lists.newArrayList(row.ruleName, row.beforeShape, row.afterShape))
+                .collect(Collectors.toList());
+        sendResultSet(new ShowResultSet(metaData, rows));
     }
 
     public void handleExplainStmt(String result, boolean isNereids) throws IOException {
@@ -2330,335 +2247,13 @@ public class StmtExecutor {
                 .addColumn(new Column("Explain String" + (isNereids ? "(Nereids Planner)" : "(Old Planner)"),
                         ScalarType.createVarchar(20)))
                 .build();
-        if (context.getConnectType() == ConnectType.MYSQL) {
-            sendMetaData(metaData);
-
-            // Send result set.
-            for (String item : result.split("\n")) {
-                serializer.reset();
-                serializer.writeLenEncodedString(item);
-                context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-            }
-        } else if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL) {
-            context.getFlightSqlChannel()
-                    .addResult(DebugUtil.printId(context.queryId()), context.getRunningQuery(), metaData, result);
-            context.setReturnResultFromLocal(true);
-        }
-        context.getState().setEof();
+        sendResultSet(new ShowResultSet(metaData, oneColumnPerLine(result)));
     }
 
-    private void handleLoadStmt() {
-        try {
-            LoadStmt loadStmt = (LoadStmt) parsedStmt;
-            EtlJobType jobType = loadStmt.getEtlJobType();
-            if (jobType == EtlJobType.UNKNOWN) {
-                throw new DdlException("Unknown load job type");
-            }
-            if (jobType == EtlJobType.HADOOP) {
-                throw new DdlException("Load job by hadoop cluster is disabled."
-                        + " Try using broker load. See 'help broker load;'");
-            }
-            LoadManager loadManager = context.getEnv().getLoadManager();
-            if (jobType == EtlJobType.LOCAL_FILE) {
-                if (!context.getCapability().supportClientLocalFile()) {
-                    context.getState().setError(ErrorCode.ERR_NOT_ALLOWED_COMMAND, "This client is not support"
-                            + " to load client local file.");
-                    return;
-                }
-                String loadId = UUID.randomUUID().toString();
-                mysqlLoadId = loadId;
-                LoadJobRowResult submitResult = loadManager.getMysqlLoadManager()
-                        .executeMySqlLoadJobFromStmt(context, loadStmt, loadId);
-                context.getState().setOk(submitResult.getRecords(), submitResult.getWarnings(),
-                        submitResult.toString());
-            } else {
-                loadManager.createLoadJobFromStmt(loadStmt);
-                context.getState().setOk();
-            }
-        } catch (UserException e) {
-            // Return message to info client what happened.
-            LOG.debug("DDL statement({}) process failed.", originStmt.originStmt, e);
-            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("DDL statement(" + originStmt.originStmt + ") process failed.", e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-        }
-    }
-
-    private void handleUpdateStmt() {
-        try {
-            UpdateStmt updateStmt = (UpdateStmt) parsedStmt;
-            parsedStmt = updateStmt.getInsertStmt();
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("update data error, stmt={}", updateStmt.toSql());
-            }
-        } catch (Exception e) {
-            LOG.warn("update data error, stmt={}", parsedStmt.toSql(), e);
-        }
-    }
-
-    private void handleDeleteStmt() {
-        try {
-            DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
-            parsedStmt = deleteStmt.getInsertStmt();
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("delete data error, stmt={}", deleteStmt.toSql());
-            }
-        } catch (Exception e) {
-            LOG.warn("delete data error, stmt={}", parsedStmt.toSql(), e);
-        }
-    }
-
-    private void handleDdlStmt() {
-        try {
-            DdlExecutor.execute(context.getEnv(), (DdlStmt) parsedStmt);
-            if (!(parsedStmt instanceof AnalyzeStmt)) {
-                context.getState().setOk();
-            }
-        } catch (QueryStateException e) {
-            LOG.warn("", e);
-            context.setState(e.getQueryState());
-        } catch (UserException e) {
-            // Return message to info client what happened.
-            LOG.warn("DDL statement({}) process failed.", originStmt.originStmt, e);
-            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("DDL statement(" + originStmt.originStmt + ") process failed.", e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-        }
-    }
-
-    private void handleExportStmt() throws Exception {
-        ExportStmt exportStmt = (ExportStmt) parsedStmt;
-        context.getEnv().getExportMgr().addExportJobAndRegisterTask(exportStmt.getExportJob());
-    }
-
-    private void handleCtasStmt() {
-        CreateTableAsSelectStmt ctasStmt = (CreateTableAsSelectStmt) this.parsedStmt;
-        try {
-            // create table
-            DdlExecutor.execute(context.getEnv(), ctasStmt);
-            context.getState().setOk();
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("CTAS create table error, stmt={}", originStmt.originStmt, e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            return;
-        }
-        // after success create table insert data
-        try {
-            parsedStmt = ctasStmt.getInsertStmt();
-            parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("CTAS insert data error, stmt={}", ctasStmt.toSql());
-                handleCtasRollback(ctasStmt.getCreateTableStmt().getDbTbl());
-            }
-        } catch (Exception e) {
-            LOG.warn("CTAS insert data error, stmt={}", ctasStmt.toSql(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            handleCtasRollback(ctasStmt.getCreateTableStmt().getDbTbl());
-        }
-    }
-
-    private void handleCtasRollback(TableName table) {
-        if (context.getSessionVariable().isDropTableIfCtasFailed()) {
-            // insert error drop table
-            DropTableStmt dropTableStmt = new DropTableStmt(true, table, true);
-            try {
-                DdlExecutor.execute(context.getEnv(), dropTableStmt);
-            } catch (Exception ex) {
-                LOG.warn("CTAS drop table error, stmt={}", parsedStmt.toSql(), ex);
-                context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + ex.getMessage());
-            }
-        }
-    }
-
-    private void handleIotStmt() {
-        ConnectContext.get().setSkipAuth(true);
-        try {
-            InsertOverwriteTableStmt iotStmt = (InsertOverwriteTableStmt) this.parsedStmt;
-            if (iotStmt.getPartitionNames().size() == 0) {
-                // insert overwrite table
-                handleOverwriteTable(iotStmt);
-            } else {
-                // insert overwrite table with partition
-                handleOverwritePartition(iotStmt);
-            }
-        } finally {
-            ConnectContext.get().setSkipAuth(false);
-        }
-    }
-
-    private void handleOverwriteTable(InsertOverwriteTableStmt iotStmt) {
-        UUID uuid = UUID.randomUUID();
-        // to comply with naming rules
-        TableName tmpTableName = new TableName(null, iotStmt.getDb(), "tmp_table_" + uuid.toString().replace('-', '_'));
-        TableName targetTableName = new TableName(null, iotStmt.getDb(), iotStmt.getTbl());
-        try {
-            // create a tmp table with uuid
-            parsedStmt = new CreateTableLikeStmt(false, tmpTableName, targetTableName, null, false);
-            parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            execute();
-            // if create tmp table err, return
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                // There is already an error message in the execute() function, so there is no need to set it here
-                LOG.warn("IOT create table error, stmt={}", originStmt.originStmt);
-                return;
-            }
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("IOT create a tmp table error, stmt={}", originStmt.originStmt, e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            return;
-        }
-        // after success create table insert data
-        try {
-            parsedStmt = new NativeInsertStmt(tmpTableName, null, new LabelName(iotStmt.getDb(), iotStmt.getLabel()),
-                    iotStmt.getQueryStmt(), iotStmt.getHints(), iotStmt.getCols());
-            parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("IOT insert data error, stmt={}", parsedStmt.toSql());
-                handleIotRollback(tmpTableName);
-                return;
-            }
-        } catch (Exception e) {
-            LOG.warn("IOT insert data error, stmt={}", parsedStmt.toSql(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            handleIotRollback(tmpTableName);
-            return;
-        }
-
-        // overwrite old table with tmp table
-        try {
-            List<AlterClause> ops = new ArrayList<>();
-            Map<String, String> properties = new HashMap<>();
-            properties.put("swap", "false");
-            ops.add(new ReplaceTableClause(tmpTableName.getTbl(), properties));
-            parsedStmt = new AlterTableStmt(targetTableName, ops);
-            parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("IOT overwrite table error, stmt={}", parsedStmt.toSql());
-                handleIotRollback(tmpTableName);
-                return;
-            }
-            context.getState().setOk();
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("IOT overwrite table error, stmt={}", parsedStmt.toSql(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            handleIotRollback(tmpTableName);
-        }
-
-    }
-
-    private void handleOverwritePartition(InsertOverwriteTableStmt iotStmt) {
-        TableName targetTableName = new TableName(null, iotStmt.getDb(), iotStmt.getTbl());
-        List<String> partitionNames = iotStmt.getPartitionNames();
-        List<String> tempPartitionName = new ArrayList<>();
-        try {
-            // create tmp partitions with uuid
-            for (String partitionName : partitionNames) {
-                UUID uuid = UUID.randomUUID();
-                // to comply with naming rules
-                String tempPartName = "tmp_partition_" + uuid.toString().replace('-', '_');
-                List<AlterClause> ops = new ArrayList<>();
-                ops.add(new AddPartitionLikeClause(tempPartName, partitionName, true));
-                parsedStmt = new AlterTableStmt(targetTableName, ops);
-                parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-                execute();
-                if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                    LOG.warn("IOT create tmp partitions error, stmt={}", originStmt.originStmt);
-                    handleIotPartitionRollback(targetTableName, tempPartitionName);
-                    return;
-                }
-                // only when execution succeeded, put the temp partition name into list
-                tempPartitionName.add(tempPartName);
-            }
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("IOT create tmp table partitions error, stmt={}", originStmt.originStmt, e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            handleIotPartitionRollback(targetTableName, tempPartitionName);
-            return;
-        }
-        // after success add tmp partitions
-        try {
-            parsedStmt = new NativeInsertStmt(targetTableName, new PartitionNames(true, tempPartitionName),
-                    new LabelName(iotStmt.getDb(), iotStmt.getLabel()), iotStmt.getQueryStmt(),
-                    iotStmt.getHints(), iotStmt.getCols());
-            parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("IOT insert data error, stmt={}", parsedStmt.toSql());
-                handleIotPartitionRollback(targetTableName, tempPartitionName);
-                return;
-            }
-        } catch (Exception e) {
-            LOG.warn("IOT insert data error, stmt={}", parsedStmt.toSql(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            handleIotPartitionRollback(targetTableName, tempPartitionName);
-            return;
-        }
-
-        // overwrite old partition with tmp partition
-        try {
-            List<AlterClause> ops = new ArrayList<>();
-            Map<String, String> properties = new HashMap<>();
-            properties.put("use_temp_partition_name", "false");
-            ops.add(new ReplacePartitionClause(new PartitionNames(false, partitionNames),
-                    new PartitionNames(true, tempPartitionName), properties));
-            parsedStmt = new AlterTableStmt(targetTableName, ops);
-            parsedStmt.setUserInfo(context.getCurrentUserIdentity());
-            execute();
-            if (MysqlStateType.ERR.equals(context.getState().getStateType())) {
-                LOG.warn("IOT overwrite table partitions error, stmt={}", parsedStmt.toSql());
-                handleIotPartitionRollback(targetTableName, tempPartitionName);
-                return;
-            }
-            context.getState().setOk();
-        } catch (Exception e) {
-            // Maybe our bug
-            LOG.warn("IOT overwrite table partitions error, stmt={}", parsedStmt.toSql(), e);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + e.getMessage());
-            handleIotPartitionRollback(targetTableName, tempPartitionName);
-        }
-    }
-
-    private void handleIotRollback(TableName table) {
-        // insert error drop the tmp table
-        DropTableStmt dropTableStmt = new DropTableStmt(true, table, true);
-        try {
-            Analyzer tempAnalyzer = new Analyzer(Env.getCurrentEnv(), context);
-            dropTableStmt.analyze(tempAnalyzer);
-            DdlExecutor.execute(context.getEnv(), dropTableStmt);
-        } catch (Exception ex) {
-            LOG.warn("IOT drop table error, stmt={}", parsedStmt.toSql(), ex);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + ex.getMessage());
-        }
-    }
-
-    private void handleIotPartitionRollback(TableName targetTableName, List<String> tempPartitionNames) {
-        // insert error drop the tmp partitions
-        try {
-            for (String partitionName : tempPartitionNames) {
-                List<AlterClause> ops = new ArrayList<>();
-                ops.add(new DropPartitionClause(true, partitionName, true, true));
-                AlterTableStmt dropTablePartitionStmt = new AlterTableStmt(targetTableName, ops);
-                Analyzer tempAnalyzer = new Analyzer(Env.getCurrentEnv(), context);
-                dropTablePartitionStmt.analyze(tempAnalyzer);
-                DdlExecutor.execute(context.getEnv(), dropTablePartitionStmt);
-            }
-        } catch (Exception ex) {
-            LOG.warn("IOT drop partitions error, stmt={}", parsedStmt.toSql(), ex);
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "Unexpected exception: " + ex.getMessage());
-        }
+    private static List<List<String>> oneColumnPerLine(String text) {
+        return Arrays.stream(text.split("\n"))
+                .map(line -> Lists.newArrayList(line))
+                .collect(Collectors.toList());
     }
 
     public Data.PQueryStatistics getQueryStatisticsForAuditLog() {
@@ -2680,6 +2275,11 @@ public class StmtExecutor {
         return statisticsForAuditLog.build();
     }
 
+    private boolean isShortCircuitedWithCtx() {
+        return statementContext.isShortCircuitQuery()
+                && statementContext.getShortCircuitQueryContext() != null;
+    }
+
     private List<Type> exprToType(List<Expr> exprs) {
         return exprs.stream().map(e -> e.getType()).collect(Collectors.toList());
     }
@@ -2690,76 +2290,156 @@ public class StmtExecutor {
         return parsedStmt;
     }
 
+    public List<Slot> planPrepareStatementSlots() throws Exception {
+        parseByNereids();
+        Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
+                "Nereids only process LogicalPlanAdapter,"
+                        + " but parsedStmt is " + parsedStmt.getClass().getName());
+        // Proxy parsing creates a new context. Use the context marked as the prepare stage
+        // by PrepareCommand, rather than the one allocated before parsing in the constructor.
+        NereidsPlanner nereidsPlanner = new PrepareCommandPlanner(context.getStatementContext());
+        nereidsPlanner.plan(parsedStmt, context.getSessionVariable().toThrift());
+        return nereidsPlanner.getCascadesContext().getRewritePlan().getOutput();
+    }
+
     public List<ResultRow> executeInternalQuery() {
-        LOG.debug("INTERNAL QUERY: " + originStmt.toString());
-        UUID uuid = UUID.randomUUID();
-        TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
-        context.setQueryId(queryId);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("INTERNAL QUERY: {}", getStmtForLoggingBeforeParse());
+        }
         try {
-            List<ResultRow> resultRows = new ArrayList<>();
-            try {
-                if (ConnectContext.get() != null
-                        && ConnectContext.get().getSessionVariable().isEnableNereidsPlanner()) {
-                    try {
-                        parseByNereids();
-                        Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
-                                "Nereids only process LogicalPlanAdapter,"
-                                        + " but parsedStmt is " + parsedStmt.getClass().getName());
-                        context.getState().setNereids(true);
-                        context.getState().setIsQuery(true);
-                        planner = new NereidsPlanner(statementContext);
-                        planner.plan(parsedStmt, context.getSessionVariable().toThrift());
-                    } catch (Exception e) {
-                        LOG.warn("Fall back to legacy planner, because: {}", e.getMessage(), e);
-                        parsedStmt = null;
-                        planner = null;
-                        context.getState().setNereids(false);
-                        analyzer = new Analyzer(context.getEnv(), context);
-                        analyze(context.getSessionVariable().toThrift());
-                    }
-                } else {
-                    analyzer = new Analyzer(context.getEnv(), context);
-                    analyze(context.getSessionVariable().toThrift());
-                }
-            } catch (Exception e) {
-                LOG.warn("Failed to run internal SQL: {}", originStmt, e);
-                throw new RuntimeException("Failed to execute internal SQL. " + Util.getRootCauseMessage(e), e);
+            return executeInternalQueryCommon(null, null);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to execute internal SQL. "
+                    + Util.getRootCauseMessage(e), e);
+        }
+    }
+
+    /**
+     * Execute a pre-built logical plan adapter as a read-only query and stream each result
+     * batch through the given sender, without collecting them in FE memory. The sender is the
+     * calling session's: this executor's own session is not connected to any client.
+     */
+    public void executeInternalQueryAndSend(LogicalPlanAdapter adapter, ResultSender sender) throws Exception {
+        executeInternalQueryCommon(adapter, sender);
+    }
+
+    /**
+     * Common internal query lifecycle. When {@code prebuilt} is non-null the plan is already
+     * constructed (e.g. IVM dry-run delta) and the usual parse step is skipped. When
+     * {@code sendTo} is non-null, rows are streamed through that sender via
+     * {@link #executeAndSendResult}; otherwise they are collected into a {@code List<ResultRow>}.
+     */
+    private List<ResultRow> executeInternalQueryCommon(LogicalPlanAdapter prebuilt,
+            ResultSender sendTo) throws Exception {
+        TUniqueId queryId = UniqueIdUtils.fastUniqueId();
+        context.setQueryId(queryId);
+        if (originStmt != null && originStmt.originStmt != null) {
+            context.setSqlHash(DigestUtils.md5Hex(originStmt.originStmt));
+        }
+        context.getState().setNereids(true);
+        context.getState().setIsQuery(true);
+        context.getState().setInternal(true);
+
+        LogicalPlanAdapter adapter;
+        boolean collectMode = (sendTo == null);
+        try {
+            if (prebuilt != null) {
+                setParsedStmt(prebuilt);
+                adapter = prebuilt;
+            } else {
+                parseByNereids();
+                Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
+                        "Nereids only process LogicalPlanAdapter, but parsedStmt is "
+                                + parsedStmt.getClass().getName());
+                adapter = (LogicalPlanAdapter) parsedStmt;
             }
-            RowBatch batch;
-            coord = new Coordinator(context, analyzer, planner, context.getStatsErrorEstimator());
-            profile.setExecutionProfile(coord.getExecutionProfile());
-            try {
-                QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
-                        new QeProcessorImpl.QueryInfo(context, originStmt.originStmt, coord));
-            } catch (UserException e) {
-                throw new RuntimeException("Failed to execute internal SQL. " + Util.getRootCauseMessage(e), e);
+            planner = new NereidsPlanner(statementContext);
+            planner.plan(adapter, context.getSessionVariable().toThrift());
+
+            // A plan that FE can compute on its own (e.g. the empty delta of a dry run) must be
+            // answered by the frontend, like a regular query does. Otherwise the coordinator
+            // would send fragments to the placeholder backend registered when no backend is
+            // needed (see NereidsPlanner#notNeedBackend), which cannot resolve. Results go through
+            // the caller's sender: the executor's own session is not connected to that client.
+            if (context.supportHandleByFe()) {
+                Optional<ResultSet> resultSet = planner.handleQueryInFe(adapter);
+                if (resultSet.isPresent()) {
+                    boolean sendToChannel = !collectMode;
+                    if (sendToChannel) {
+                        sendResultSet(resultSet.get(), adapter.getFieldInfos(), sendTo);
+                    }
+                    isHandleQueryInFe = true;
+                    if (context.getSessionVariable().enableProfile() && profile != null) {
+                        profile.getSummaryProfile().setExecutedByFrontend(true);
+                    }
+                    if (sendToChannel) {
+                        return new ArrayList<>();
+                    }
+                    return resultSet.get().getResultRows().stream()
+                            .map(ResultRow::new)
+                            .collect(Collectors.toList());
+                }
             }
 
+            if (!collectMode) {
+                executeAndSendResult(false, false, adapter, sendTo, null, null);
+                return new ArrayList<>();
+            }
+
+            List<ResultRow> resultRows = new ArrayList<>();
+            if (Config.enable_collect_internal_query_profile) {
+                context.getSessionVariable().enableProfile = true;
+            }
+            setCoord(EnvFactory.getInstance().createCoordinator(context,
+                    planner, context.getStatsErrorEstimator()));
+            profile.addExecutionProfile(coord.getExecutionProfile());
+            try {
+                QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
+                        new QueryInfo(context, originStmt.originStmt, coord));
+            } catch (UserException e) {
+                throw new RuntimeException("Failed to execute internal SQL. "
+                        + Util.getRootCauseMessage(e), e);
+            }
+            updateProfile(false);
             try {
                 coord.exec();
             } catch (Exception e) {
-                throw new InternalQueryExecutionException(e.getMessage() + Util.getRootCauseMessage(e), e);
+                throw new InternalQueryExecutionException(
+                        e.getMessage() + Util.getRootCauseMessage(e), e);
             }
-
-            try {
-                while (true) {
-                    batch = coord.getNext();
-                    if (batch == null || batch.isEos()) {
-                        return resultRows;
-                    } else {
-                        resultRows.addAll(convertResultBatchToResultRows(batch.getBatch()));
-                    }
+            RowBatch batch;
+            while (true) {
+                batch = coord.getNext();
+                Preconditions.checkNotNull(batch, "Batch is Null.");
+                if (batch.isEos()) {
+                    break;
                 }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to fetch internal SQL result. " + Util.getRootCauseMessage(e), e);
+                if (batch.getBatch() == null) {
+                    continue;
+                }
+                context.updateReturnRows(batch.getBatch().getRows().size());
+                resultRows.addAll(convertResultBatchToResultRows(batch.getBatch()));
             }
+            LOG.info("Result rows for query {} is {}", DebugUtil.printId(queryId), resultRows.size());
+            return resultRows;
+        } catch (Exception e) {
+            if (context.getState().getStateType() != MysqlStateType.ERR) {
+                String msg = e.getMessage();
+                if (Strings.isNullOrEmpty(msg)) {
+                    msg = Util.getRootCauseMessage(e);
+                }
+                context.getState().setError(ErrorCode.ERR_INTERNAL_ERROR, msg);
+            }
+            throw e;
         } finally {
-            if (coord != null) {
+            if (collectMode && coord != null) {
                 coord.close();
             }
-            AuditLogHelper.logAuditLog(context, originStmt.toString(), parsedStmt, getQueryStatisticsForAuditLog(),
-                    true);
+            AuditLogHelper.logAuditLog(context, originStmt == null ? null : originStmt.originStmt,
+                    parsedStmt, getQueryStatisticsForAuditLog(), true);
+            scanTaskScope.close();
             QeProcessorImpl.INSTANCE.unregisterQuery(context.queryId());
+            updateProfile(true);
         }
     }
 
@@ -2781,6 +2461,116 @@ public class StmtExecutor {
         return resultRows;
     }
 
+    public Coordinator getCoord() {
+        return coord;
+    }
+
+    public List<Type> getReturnTypes(Queriable stmt) {
+        if (isShortCircuitedWithCtx()) {
+            return statementContext.getShortCircuitQueryContext().getReturnTypes();
+        }
+        return exprToType(stmt.getResultExprs());
+    }
+
+    private HttpStreamParams generateHttpStreamNereidsPlan(TUniqueId queryId) {
+        LOG.info("TUniqueId: {} generate stream load plan", DebugUtil.printId(queryId));
+        context.setQueryId(queryId);
+        context.setStmtId(STMT_ID_GENERATOR.incrementAndGet());
+
+        parseByNereids();
+        Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
+                "Nereids only process LogicalPlanAdapter, but parsedStmt is " + parsedStmt.getClass().getName());
+        context.getState().setNereids(true);
+        InsertIntoTableCommand insert = (InsertIntoTableCommand) ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+
+        try {
+            if (!StringUtils.isEmpty(context.getSessionVariable().groupCommit)) {
+                if (!Config.wait_internal_group_commit_finish && insert.getLabelName().isPresent()) {
+                    throw new AnalysisException("label and group_commit can't be set at the same time");
+                }
+                context.setGroupCommit(true);
+            }
+            OlapInsertExecutor insertExecutor = (OlapInsertExecutor) insert.initPlan(context, this);
+            HttpStreamParams httpStreamParams = new HttpStreamParams();
+            httpStreamParams.setTxnId(insertExecutor.getTxnId());
+            httpStreamParams.setDb(insertExecutor.getDatabase());
+            httpStreamParams.setTable(insertExecutor.getTable());
+            httpStreamParams.setLabel(insertExecutor.getLabelName());
+
+            PlanNode planRoot = planner.getFragments().get(0).getPlanRoot();
+            boolean isValidPlan = !planner.getScanNodes().isEmpty();
+            for (ScanNode scanNode : planner.getScanNodes()) {
+                if (!(scanNode instanceof TVFScanNode || planRoot instanceof GroupCommitScanNode)) {
+                    isValidPlan = false;
+                    break;
+                }
+            }
+            if (!isValidPlan) {
+                throw new AnalysisException("plan is invalid: " + planRoot.getExplainString());
+            }
+            return httpStreamParams;
+        } catch (QueryStateException e) {
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
+            context.setState(e.getQueryState());
+            throw new NereidsException("Command(" + getStmtForLogging(originStmt.originStmt) + ") process failed",
+                    new AnalysisException(e.getMessage(), e));
+        } catch (UserException e) {
+            // Return message to info client what happened.
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
+            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed",
+                    new AnalysisException(e.getMessage(), e));
+        } catch (Exception e) {
+            // Maybe our bug
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
+            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
+            throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed.",
+                    new AnalysisException(e.getMessage(), e));
+        }
+    }
+
+    public HttpStreamParams generateHttpStreamPlan(TUniqueId queryId) throws Exception {
+        SessionVariable sessionVariable = context.getSessionVariable();
+        try {
+            try {
+                // disable shuffle for http stream (only 1 sink)
+                sessionVariable.setVarOnce(SessionVariable.ENABLE_STRICT_CONSISTENCY_DML, "false");
+                return generateHttpStreamNereidsPlan(queryId);
+            } catch (NereidsException | ParseException e) {
+                // try to fall back to legacy planner
+                if (LOG.isDebugEnabled()) {
+                    if (e instanceof ParseException) {
+                        LOG.debug("nereids cannot parse statement\n{} ({})",
+                                getStmtForLoggingBeforeParse(), e.getClass().getSimpleName());
+                    } else {
+                        LOG.debug("nereids cannot process statement\n{} ({})",
+                                getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
+                    }
+                }
+                if (e instanceof NereidsException) {
+                    LOG.warn("Analyze failed. {} ({})", context.getQueryIdentifier(), e.getClass().getSimpleName());
+                }
+                throw e;
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        } finally {
+            // revert Session Value
+            try {
+                VariableMgr.revertSessionValue(sessionVariable);
+            } catch (DdlException e) {
+                LOG.warn("failed to revert Session value. {}", context.getQueryIdentifier(), e);
+                context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            } finally {
+                sessionVariable.setIsSingleSetVar(false);
+                sessionVariable.clearSessionOriginValue();
+            }
+        }
+    }
+
     public SummaryProfile getSummaryProfile() {
         return profile.getSummaryProfile();
     }
@@ -2794,8 +2584,8 @@ public class StmtExecutor {
     }
 
 
-    public void setProxyResultSet(ShowResultSet proxyResultSet) {
-        this.proxyResultSet = proxyResultSet;
+    public void setProxyShowResultSet(ShowResultSet proxyShowResultSet) {
+        this.proxyShowResultSet = proxyShowResultSet;
     }
 
     public ConnectContext getContext() {
@@ -2812,6 +2602,42 @@ public class StmtExecutor {
         }
         return "";
     }
+
+    private String getStmtForLogging(String stmt) {
+        if (stmt == null) {
+            return stmt;
+        }
+        // Internal export outfile tasks use an empty origin SQL, so audit masking must skip reparsing here.
+        if (stmt.isEmpty()) {
+            return stmt;
+        }
+        try {
+            long sqlMode = statementContext.getParsedSqlMode(SqlModeHelper.readingMode());
+            return SqlModeHelper.withSqlMode(sqlMode, () -> NeedAuditEncryption.maskSql(stmt, true));
+        } catch (Exception e) {
+            // Logging must not leak plaintext or change command behavior when masking fails.
+            LOG.warn("failed to mask statement for FE logging ({})", e.getClass().getSimpleName());
+            return MASKED_STMT_FALLBACK;
+        }
+    }
+
+    private String getStmtForLoggingBeforeParse() {
+        return getStmtForLogging(originStmt == null ? null : originStmt.originStmt);
+    }
+
+    public void sendProxyQueryResult() throws IOException {
+        if (masterOpExecutor == null) {
+            return;
+        }
+        masterOpExecutor.prepareQueryResultForClient();
+        List<ByteBuffer> queryResultBufList = masterOpExecutor.getQueryResultBufList();
+        ResultSender sender = context.getResultSender();
+        for (ByteBuffer byteBuffer : queryResultBufList) {
+            sender.sendRow(byteBuffer);
+        }
+    }
+
+    public String getPrepareStmtName() {
+        return this.prepareStmtName;
+    }
 }
-
-

@@ -17,18 +17,20 @@
 
 package org.apache.doris.load;
 
-import org.apache.doris.analysis.DeleteStmt;
 import org.apache.doris.analysis.Predicate;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
-import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -53,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class DeleteHandler implements Writable {
@@ -63,7 +66,7 @@ public class DeleteHandler implements Writable {
 
     // Db -> DeleteInfo list
     @SerializedName(value = "dbToDeleteInfos")
-    private final Map<Long, List<DeleteInfo>> dbToDeleteInfos;
+    private final ConcurrentMap<Long, List<DeleteInfo>> dbToDeleteInfos;
 
     private final ReentrantReadWriteLock lock;
 
@@ -102,21 +105,27 @@ public class DeleteHandler implements Writable {
     /**
      * used for Nereids planner
      */
-    public void process(Database targetDb, OlapTable targetTbl, List<String> partitionNames,
-            List<Predicate> deleteConditions, QueryState execState) {
+    public void process(Database targetDb, OlapTable targetTbl, List<Partition> selectedPartitions,
+            List<Predicate> deleteConditions, QueryState execState, List<String> partitionNames) {
         DeleteJob deleteJob = null;
         try {
             targetTbl.readLock();
             try {
+                if (targetTbl.hasChangelog()) {
+                    throw new AnalysisException(
+                            "DELETE with predicates is not supported when changelog is enabled because it cannot "
+                                    + "produce row-level DELETE events.");
+                }
                 if (targetTbl.getState() != OlapTable.OlapTableState.NORMAL) {
                     // table under alter operation can also do delete.
                     // just add a comment here to notice.
                 }
                 deleteJob = DeleteJob.newBuilder()
-                        .buildWith(new DeleteJob.BuildParams(
+                        .buildWithNereids(new DeleteJob.BuildParams(
                                 targetDb,
                                 targetTbl,
                                 partitionNames,
+                                selectedPartitions,
                                 deleteConditions));
 
                 long txnId = deleteJob.beginTxn();
@@ -125,55 +134,7 @@ public class DeleteHandler implements Writable {
                 // must call this to make sure we only handle the tablet in the mIndex we saw here.
                 // table may be under schema change or rollup, and the newly created tablets will not be checked later,
                 // to make sure that the delete transaction can be done successfully.
-                txnState.addTableIndexes(targetTbl);
-                idToDeleteJob.put(txnId, deleteJob);
-                deleteJob.dispatch();
-            } finally {
-                targetTbl.readUnlock();
-            }
-            deleteJob.await();
-            String commitMsg = deleteJob.commit();
-            execState.setOk(0, 0, commitMsg);
-        } catch (Exception ex) {
-            if (deleteJob != null) {
-                deleteJob.cancel(ex.getMessage());
-            }
-            execState.setError(ex.getMessage());
-        } finally {
-            if (!FeConstants.runningUnitTest) {
-                clearJob(deleteJob);
-            }
-        }
-    }
-
-    /**
-     * used for legacy planner
-     */
-    public void process(DeleteStmt stmt, QueryState execState) throws DdlException {
-        Database targetDb = Env.getCurrentInternalCatalog().getDbOrDdlException(stmt.getDbName());
-        OlapTable targetTbl = targetDb.getOlapTableOrDdlException(stmt.getTableName());
-        DeleteJob deleteJob = null;
-        try {
-            targetTbl.readLock();
-            try {
-                if (targetTbl.getState() != OlapTable.OlapTableState.NORMAL) {
-                    // table under alter operation can also do delete.
-                    // just add a comment here to notice.
-                }
-                deleteJob = DeleteJob.newBuilder()
-                        .buildWith(new DeleteJob.BuildParams(
-                                targetDb,
-                                targetTbl,
-                                stmt.getPartitionNames(),
-                                stmt.getDeleteConditions()));
-
-                long txnId = deleteJob.beginTxn();
-                TransactionState txnState = Env.getCurrentGlobalTransactionMgr()
-                        .getTransactionState(targetDb.getId(), txnId);
-                // must call this to make sure we only handle the tablet in the mIndex we saw here.
-                // table may be under schema change or rollup, and the newly created tablets will not be checked later,
-                // to make sure that the delete transaction can be done successfully.
-                txnState.addTableIndexes(targetTbl);
+                deleteJob.addTableIndexes(txnState);
                 idToDeleteJob.put(txnId, deleteJob);
                 deleteJob.dispatch();
             } finally {
@@ -244,6 +205,7 @@ public class DeleteHandler implements Writable {
         if (dbId == -1) {
             for (Long tempDbId : dbToDeleteInfos.keySet()) {
                 if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+                        InternalCatalog.INTERNAL_CATALOG_NAME,
                         Env.getCurrentEnv().getCatalogMgr().getDbNullable(tempDbId).getFullName(),
                         PrivPredicate.LOAD)) {
                     continue;
@@ -262,14 +224,23 @@ public class DeleteHandler implements Writable {
             }
 
             for (DeleteInfo deleteInfo : deleteInfoList) {
-                if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), dbName,
-                        deleteInfo.getTableName(),
-                        PrivPredicate.LOAD)) {
+                String tableName = deleteInfo.getTableName();
+                if (!Env.getCurrentEnv().getAccessManager()
+                        .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                            tableName, PrivPredicate.LOAD)) {
                     continue;
                 }
 
                 List<Comparable> info = Lists.newArrayList();
-                info.add(deleteInfo.getTableName());
+                if (Util.isTempTable(tableName)) {
+                    if (!Util.isTempTableInCurrentSession(tableName)) {
+                        continue;
+                    }
+                    info.add(Util.getTempTableDisplayName(tableName));
+                } else {
+                    info.add(deleteInfo.getTableName());
+                }
+
                 if (deleteInfo.isNoPartitionSpecified()) {
                     info.add("*");
                 } else {
@@ -346,6 +317,8 @@ public class DeleteHandler implements Writable {
                 iter1.remove();
             }
         }
-        LOG.debug("remove expired delete job info num: {}", counter);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("remove expired delete job info num: {}", counter);
+        }
     }
 }

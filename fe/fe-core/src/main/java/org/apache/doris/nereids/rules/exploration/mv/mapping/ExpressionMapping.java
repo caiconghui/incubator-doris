@@ -19,10 +19,11 @@ package org.apache.doris.nereids.rules.exploration.mv.mapping;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.Utils;
 
 import com.google.common.collect.ArrayListMultimap;
-import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 
@@ -31,7 +32,6 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 
 /**
  * Expression mapping, maybe one expression map to multi expression
@@ -83,7 +83,14 @@ public class ExpressionMapping extends Mapping {
                 this.getExpressionMapping().asMap();
         for (Map.Entry<? extends Expression, ? extends Collection<? extends Expression>> entry :
                 expressionMap.entrySet()) {
-            Expression replacedExpr = ExpressionUtils.replace(entry.getKey(), slotMapping.toSlotReferenceMap());
+            // permute by slot mapping, if entry expression is not in slot mapping should discard,
+            // because in view partial rewrite, mv plan output is more than query output, so should discard
+            // the expression not in slot mapping
+            Map<SlotReference, SlotReference> slotReferenceMap = slotMapping.toSlotReferenceMap();
+            Expression replacedExpr = ExpressionUtils.replaceNullAware(entry.getKey(), slotReferenceMap);
+            if (replacedExpr == null) {
+                continue;
+            }
             permutedExpressionMapping.putAll(replacedExpr, entry.getValue());
         }
         return new ExpressionMapping(permutedExpressionMapping);
@@ -104,23 +111,7 @@ public class ExpressionMapping extends Mapping {
     }
 
     @Override
-    public Mapping chainedFold(Mapping target) {
-
-        ImmutableMultimap.Builder<Expression, Expression> foldedMappingBuilder =
-                ImmutableMultimap.builder();
-
-        Multimap<Expression, Expression> targetMapping
-                = ((ExpressionMapping) target).getExpressionMapping();
-        for (Entry<Expression, ? extends Collection<Expression>> exprMapping :
-                this.getExpressionMapping().asMap().entrySet()) {
-            Collection<? extends Expression> valueExpressions = exprMapping.getValue();
-            valueExpressions.forEach(valueExpr -> {
-                if (targetMapping.containsKey(valueExpr)) {
-                    targetMapping.get(valueExpr).forEach(
-                            targetValue -> foldedMappingBuilder.put(exprMapping.getKey(), targetValue));
-                }
-            });
-        }
-        return new ExpressionMapping(foldedMappingBuilder.build());
+    public String toString() {
+        return Utils.toSqlString("ExpressionMapping", "expressionMapping", expressionMapping);
     }
 }

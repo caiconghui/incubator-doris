@@ -18,23 +18,31 @@
 package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.types.coercion.IntegralType;
 
 import java.math.BigInteger;
+import java.util.Optional;
 
 /**
  * LargeInt type in Nereids.
  */
 public class LargeIntType extends IntegralType {
-    public static final LargeIntType INSTANCE = new LargeIntType();
+
+    public static final LargeIntType INSTANCE = new LargeIntType("largeint");
+    public static final LargeIntType UNSIGNED = new LargeIntType("unsigned");
 
     public static final BigInteger MAX_VALUE = new BigInteger("170141183460469231731687303715884105727");
-
     public static final BigInteger MIN_VALUE = new BigInteger("-170141183460469231731687303715884105728");
+    public static final int RANGE = 39; // The maximum number of digits that LargeInteger can represent.
 
     private static final int WIDTH = 16;
 
-    private LargeIntType() {
+    private final String simpleName;
+
+    private LargeIntType(String simpleName) {
+        this.simpleName = simpleName;
     }
 
     @Override
@@ -49,7 +57,7 @@ public class LargeIntType extends IntegralType {
 
     @Override
     public String simpleString() {
-        return "largeint";
+        return simpleName;
     }
 
     @Override
@@ -65,5 +73,15 @@ public class LargeIntType extends IntegralType {
     @Override
     public int width() {
         return WIDTH;
+    }
+
+    @Override
+    public int range() {
+        return RANGE;
+    }
+
+    @Override
+    public Optional<Expression> zeroValue() {
+        return Optional.of(new LargeIntLiteral(BigInteger.ZERO));
     }
 }

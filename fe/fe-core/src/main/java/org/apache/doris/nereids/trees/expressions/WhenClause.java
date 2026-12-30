@@ -56,8 +56,13 @@ public class WhenClause extends Expression implements BinaryExpression, ExpectsI
     }
 
     @Override
-    public String toSql() {
+    public String computeToSql() {
         return " WHEN " + left().toSql() + " THEN " + right().toSql();
+    }
+
+    @Override
+    public String shapeInfo() {
+        return " WHEN " + left().shapeInfo() + " THEN " + right().shapeInfo();
     }
 
     @Override
@@ -90,27 +95,19 @@ public class WhenClause extends Expression implements BinaryExpression, ExpectsI
     }
 
     @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (o == null || getClass() != o.getClass()) {
-            return false;
-        }
-        if (!super.equals(o)) {
-            return false;
-        }
-        WhenClause other = (WhenClause) o;
-        return Objects.equals(left(), other.left()) && Objects.equals(right(), other.right());
-    }
-
-    @Override
-    public int hashCode() {
+    public int computeHashCode() {
         return Objects.hash(left(), right());
     }
 
     @Override
     public String toString() {
         return " WHEN " + left().toString() + " THEN " + right().toString();
+    }
+
+    @Override
+    public String toDigest() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(" WHEN ").append(left().toDigest()).append(" THEN ").append(right().toDigest());
+        return sb.toString();
     }
 }

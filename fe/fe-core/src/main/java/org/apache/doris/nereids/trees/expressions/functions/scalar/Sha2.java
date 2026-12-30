@@ -18,17 +18,25 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -39,7 +47,11 @@ public class Sha2 extends ScalarFunction
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT).args(VarcharType.SYSTEM_DEFAULT, IntegerType.INSTANCE),
-            FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT).args(StringType.INSTANCE, IntegerType.INSTANCE));
+            FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT).args(StringType.INSTANCE, IntegerType.INSTANCE),
+            FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT).args(VarBinaryType.INSTANCE, IntegerType.INSTANCE)
+    );
+
+    private static final List<Integer> validDigest = Lists.newArrayList(224, 256, 384, 512);
 
     /**
      * constructor with 2 arguments.
@@ -48,13 +60,55 @@ public class Sha2 extends ScalarFunction
         super("sha2", arg0, arg1);
     }
 
+    /** constructor for withChildren and reuse signature */
+    private Sha2(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        // validate the value FE can evaluate here, because constant folding, e.g. of sha2(null, 1 + 2), may remove
+        // this function before checkLegalityAfterRewrite
+        checkDigestLength(ExpressionUtils.foldConstantArgument(getArgument(1)));
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        checkDigestLength(getArgument(1));
+    }
+
+    private void checkDigestLength(Expression digestLength) {
+        if (!digestLength.isConstant()) {
+            throw new AnalysisException("the second parameter of sha2 must be a constant but got: "
+                    + digestLength.toSql());
+        }
+        // the type is checked before the type coercion casts the argument to the INT signature, so a decimal
+        // constant is rejected like a decimal literal
+        if (!digestLength.getDataType().isIntegralType()) {
+            throw new AnalysisException("the second parameter of sha2 must be an integer but got: "
+                    + digestLength.toSql());
+        }
+        // the value of a constant FE cannot fold is validated by BE when it is evaluated
+        if (!(digestLength instanceof Literal)) {
+            return;
+        }
+        if (digestLength instanceof NullLiteral) {
+            throw new AnalysisException("sha2 functions only support digest length of " + validDigest.toString());
+        }
+        // compare the full value: narrowing a wide literal to int would wrap it, e.g. 4294967552 into 256
+        BigDecimal digest = ((IntegerLikeLiteral) digestLength).getBigDecimalValue();
+        if (validDigest.stream().noneMatch(valid -> digest.compareTo(BigDecimal.valueOf(valid)) == 0)) {
+            throw new AnalysisException("sha2 functions only support digest length of " + validDigest.toString());
+        }
+    }
+
     /**
      * withChildren.
      */
     @Override
     public Sha2 withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2);
-        return new Sha2(children.get(0), children.get(1));
+        return new Sha2(getFunctionParams(children));
     }
 
     @Override

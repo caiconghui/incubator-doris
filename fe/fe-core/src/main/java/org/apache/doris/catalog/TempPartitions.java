@@ -17,20 +17,15 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonPostProcessable;
-import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -41,7 +36,7 @@ import java.util.Set;
 // user can load data into some of the temp partitions,
 // and then replace the formal partitions with these temp partitions
 // to make a overwrite load.
-public class TempPartitions implements Writable, GsonPostProcessable {
+public class TempPartitions implements GsonPostProcessable {
     @SerializedName(value = "idToPartition")
     private Map<Long, Partition> idToPartition = Maps.newHashMap();
     private Map<String, Partition> nameToPartition = Maps.newHashMap();
@@ -51,6 +46,12 @@ public class TempPartitions implements Writable, GsonPostProcessable {
     private RangePartitionInfo partitionInfo = null;
 
     public TempPartitions() {
+    }
+
+    // used by remote doris catalog
+    public TempPartitions(Map<Long, Partition> idToPartition, Map<String, Partition> nameToPartition) {
+        this.idToPartition = idToPartition;
+        this.nameToPartition = nameToPartition;
     }
 
     public void addPartition(Partition partition) {
@@ -78,12 +79,7 @@ public class TempPartitions implements Writable, GsonPostProcessable {
             idToPartition.remove(partition.getId());
             nameToPartition.remove(partitionName);
             if (needDropTablet) {
-                TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
-                for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.ALL)) {
-                    for (Tablet tablet : index.getTablets()) {
-                        invertedIndex.deleteTablet(tablet.getId());
-                    }
-                }
+                Env.getCurrentEnv().onErasePartition(partition);
             }
         }
     }
@@ -102,6 +98,10 @@ public class TempPartitions implements Writable, GsonPostProcessable {
 
     public boolean hasPartition(String partName) {
         return nameToPartition.containsKey(partName);
+    }
+
+    public boolean hasPartition(long partitionId) {
+        return idToPartition.containsKey(partitionId);
     }
 
     public boolean isEmpty() {
@@ -123,30 +123,6 @@ public class TempPartitions implements Writable, GsonPostProcessable {
         Set<String> partNames = Sets.newHashSet(nameToPartition.keySet());
         for (String partName : partNames) {
             dropPartition(partName, true);
-        }
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        String json = GsonUtils.GSON.toJson(this);
-        Text.writeString(out, json);
-    }
-
-    public static TempPartitions read(DataInput in) throws IOException {
-        String json = Text.readString(in);
-        return GsonUtils.GSON.fromJson(json, TempPartitions.class);
-    }
-
-    @Deprecated
-    private void readFields(DataInput in) throws IOException {
-        int size = in.readInt();
-        for (int i = 0; i < size; i++) {
-            Partition partition = Partition.read(in);
-            idToPartition.put(partition.getId(), partition);
-            nameToPartition.put(partition.getName(), partition);
-        }
-        if (in.readBoolean()) {
-            partitionInfo = (RangePartitionInfo) RangePartitionInfo.read(in);
         }
     }
 
@@ -173,5 +149,13 @@ public class TempPartitions implements Writable, GsonPostProcessable {
     @Override
     public int hashCode() {
         return Objects.hash(idToPartition, nameToPartition, partitionInfo);
+    }
+
+    public List<Long> getPartitionIds() {
+        return new ArrayList<>(idToPartition.keySet());
+    }
+
+    public Collection<Partition> getPartitions() {
+        return idToPartition.values();
     }
 }

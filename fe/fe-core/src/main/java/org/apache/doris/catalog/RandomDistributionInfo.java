@@ -20,9 +20,6 @@ package org.apache.doris.catalog;
 import org.apache.doris.analysis.DistributionDesc;
 import org.apache.doris.analysis.RandomDistributionDesc;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.Objects;
 
 /**
@@ -48,8 +45,8 @@ public class RandomDistributionInfo extends DistributionInfo {
     }
 
     @Override
-    public int getBucketNum() {
-        return bucketNum;
+    public String getColumnsName() {
+        return "";
     }
 
     @Override
@@ -61,24 +58,6 @@ public class RandomDistributionInfo extends DistributionInfo {
             builder.append("DISTRIBUTED BY RANDOM BUCKETS ").append(bucketNum);
         }
         return builder.toString();
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-        out.writeInt(bucketNum);
-    }
-
-    @Override
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        bucketNum = in.readInt();
-    }
-
-    public static DistributionInfo read(DataInput in) throws IOException {
-        DistributionInfo distributionInfo = new RandomDistributionInfo();
-        distributionInfo.readFields(in);
-        return distributionInfo;
     }
 
     @Override

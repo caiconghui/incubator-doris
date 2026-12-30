@@ -17,14 +17,28 @@
 
 package org.apache.doris.catalog.constraint;
 
+import com.google.gson.annotations.SerializedName;
+
 public abstract class Constraint {
     public enum ConstraintType {
-        FOREIGN_KEY,
-        PRIMARY_KEY,
-        UNIQUE
+        FOREIGN_KEY("FOREIGN KEY"),
+        PRIMARY_KEY("PRIMARY KEY"),
+        UNIQUE("UNIQUE");
+        @SerializedName(value = "tn")
+        private final String name;
+
+        ConstraintType(String stringValue) {
+            this.name = stringValue;
+        }
+
+        public String getName() {
+            return name;
+        }
     }
 
+    @SerializedName(value = "n")
     private final String name;
+    @SerializedName(value = "ty")
     private final ConstraintType type;
 
 
@@ -35,5 +49,9 @@ public abstract class Constraint {
 
     public String getName() {
         return name;
+    }
+
+    public ConstraintType getType() {
+        return type;
     }
 }

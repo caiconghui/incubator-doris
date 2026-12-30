@@ -16,7 +16,8 @@
 // under the License.
 
 suite("test_backup_restore_reserve_dynamic_partition_false", "backup_restore") {
-    String repoName = "test_backup_restore_dynamic_partition_reserve_false_repo"
+    String suiteName = "test_backup_restore_reserve_dynamic_partition_false"
+    String repoName = "${suiteName}_repo_" + UUID.randomUUID().toString().replace("-", "")
     String dbName = "backup_restore_dynamic_partition_reserve_false_db"
     String tableName = "dynamic_partition_reserve_false_table"
 
@@ -78,9 +79,7 @@ suite("test_backup_restore_reserve_dynamic_partition_false", "backup_restore") {
         ON (${tableName})
     """    
 
-    while (!syncer.checkSnapshotFinish(dbName)) {
-        Thread.sleep(3000)
-    }
+    syncer.waitSnapshotFinish(dbName)
     def snapshot = syncer.getSnapshotTimestamp(repoName, snapshotName)
     assertTrue(snapshot != null)
 
@@ -97,10 +96,8 @@ suite("test_backup_restore_reserve_dynamic_partition_false", "backup_restore") {
             "reserve_replica" = "true"
         )
     """
-    while (!syncer.checkAllRestoreFinish(dbName)) {
-        Thread.sleep(3000)
-    }
-    
+    syncer.waitAllRestoreFinish(dbName)
+
     def restore_properties = sql "SHOW CREATE TABLE ${dbName}.${tableName}"
 
     assertTrue(restore_properties[0][1].contains("\"dynamic_partition.enable\" = \"false\""))

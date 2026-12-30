@@ -21,6 +21,7 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.BlockFuncDepsPropagation;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -41,7 +42,7 @@ import java.util.Optional;
  * select * from tbl limit 0
  */
 public class LogicalEmptyRelation extends LogicalRelation
-        implements EmptyRelation, OutputPrunable, BlockFuncDepsPropagation {
+        implements EmptyRelation, OutputPrunable, BlockFuncDepsPropagation, ProjectMergeable {
 
     private final List<NamedExpression> projects;
 
@@ -51,8 +52,8 @@ public class LogicalEmptyRelation extends LogicalRelation
 
     public LogicalEmptyRelation(RelationId relationId, List<? extends NamedExpression> projects,
             Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties) {
-        super(relationId, PlanType.LOGICAL_ONE_ROW_RELATION, groupExpression, logicalProperties);
-        this.projects = ImmutableList.copyOf(Objects.requireNonNull(projects, "projects can not be null"));
+        super(relationId, PlanType.LOGICAL_EMPTY_RELATION, groupExpression, logicalProperties);
+        this.projects = Utils.fastToImmutableList(Objects.requireNonNull(projects, "projects can not be null"));
     }
 
     @Override
@@ -61,24 +62,42 @@ public class LogicalEmptyRelation extends LogicalRelation
     }
 
     @Override
+    public boolean canProcessProject(List<NamedExpression> parentProjects) {
+        return true;
+    }
+
+    @Override
     public List<NamedExpression> getProjects() {
         return projects;
     }
 
-    public LogicalEmptyRelation withProjects(List<? extends NamedExpression> projects) {
-        return new LogicalEmptyRelation(relationId, projects, Optional.empty(), Optional.empty());
-    }
-
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
-        return new LogicalEmptyRelation(relationId, projects,
-                groupExpression, Optional.of(logicalPropertiesSupplier.get()));
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalEmptyRelation(relationId, projects,
+                groupExpression, Optional.of(logicalPropertiesSupplier.get())));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new LogicalEmptyRelation(relationId, projects, groupExpression, logicalProperties);
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalEmptyRelation(relationId, projects, groupExpression, logicalProperties));
+    }
+
+    @Override
+    public LogicalEmptyRelation withRelationId(RelationId relationId) {
+        throw new RuntimeException("should not call LogicalEmptyRelation's withRelationId method");
+    }
+
+    public LogicalEmptyRelation withProjects(List<NamedExpression> projects) {
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalEmptyRelation(relationId, projects));
+    }
+
+    public LogicalEmptyRelation withRelationIdAndProjects(RelationId relationId, List<NamedExpression> projects) {
+        return AbstractPlan.copyWithSameId(this, () ->
+                new LogicalEmptyRelation(relationId, projects));
     }
 
     @Override

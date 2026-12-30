@@ -47,7 +47,9 @@ public class PushDownFilterThroughJoin extends OneRewriteRuleFactory {
             JoinType.LEFT_SEMI_JOIN,
             JoinType.LEFT_ANTI_JOIN,
             JoinType.NULL_AWARE_LEFT_ANTI_JOIN,
-            JoinType.CROSS_JOIN
+            JoinType.CROSS_JOIN,
+            JoinType.ASOF_LEFT_INNER_JOIN,
+            JoinType.ASOF_LEFT_OUTER_JOIN
     );
 
     public static final ImmutableList<JoinType> COULD_PUSH_THROUGH_RIGHT = ImmutableList.of(
@@ -55,7 +57,9 @@ public class PushDownFilterThroughJoin extends OneRewriteRuleFactory {
             JoinType.RIGHT_OUTER_JOIN,
             JoinType.RIGHT_SEMI_JOIN,
             JoinType.RIGHT_ANTI_JOIN,
-            JoinType.CROSS_JOIN
+            JoinType.CROSS_JOIN,
+            JoinType.ASOF_RIGHT_INNER_JOIN,
+            JoinType.ASOF_RIGHT_OUTER_JOIN
     );
 
     private static final ImmutableList<JoinType> COULD_PUSH_INSIDE = ImmutableList.of(
@@ -116,6 +120,10 @@ public class PushDownFilterThroughJoin extends OneRewriteRuleFactory {
             Set<Expression> rightPredicates = Sets.newLinkedHashSet();
             Set<Expression> remainingPredicates = Sets.newLinkedHashSet();
             for (Expression p : filterPredicates) {
+                if (p.containsVolatileOrNoneMovableExpression()) {
+                    remainingPredicates.add(p);
+                    continue;
+                }
                 Set<Slot> slots = p.collect(SlotReference.class::isInstance);
                 if (slots.isEmpty()) {
                     leftPredicates.add(p);
@@ -137,10 +145,12 @@ public class PushDownFilterThroughJoin extends OneRewriteRuleFactory {
                     new LogicalJoin<>(join.getJoinType(),
                             join.getHashJoinConjuncts(),
                             joinConditions,
-                            join.getHint(),
+                            join.getMarkJoinConjuncts(),
+                            join.getDistributeHint(),
                             join.getMarkJoinSlotReference(),
                             PlanUtils.filterOrSelf(leftPredicates, join.left()),
-                            PlanUtils.filterOrSelf(rightPredicates, join.right())));
+                            PlanUtils.filterOrSelf(rightPredicates, join.right()),
+                            join.getJoinReorderContext()));
         }).toRule(RuleType.PUSH_DOWN_FILTER_THROUGH_JOIN);
     }
 
@@ -150,6 +160,9 @@ public class PushDownFilterThroughJoin extends OneRewriteRuleFactory {
             return false;
         }
         if (!(predicate instanceof EqualTo)) {
+            return false;
+        }
+        if (predicate.containsVolatileOrNoneMovableExpression()) {
             return false;
         }
 

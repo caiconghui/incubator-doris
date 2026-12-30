@@ -29,11 +29,14 @@ namespace doris {
 class ExecEnv;
 class EvHttpServer;
 class WebPageHandler;
+class StorageEngine;
+class CloudStorageEngine;
 
 // HTTP service for Doris BE
 class HttpService {
 public:
     HttpService(ExecEnv* env, int port, int num_threads);
+    HttpService(ExecEnv* env, std::unique_ptr<EvHttpServer> http_server);
     ~HttpService();
 
     Status start();
@@ -43,6 +46,10 @@ public:
     int get_real_port() const;
 
 private:
+    void register_debug_point_handler();
+    void register_local_handler(StorageEngine& engine);
+    void register_cloud_handler(CloudStorageEngine& engine);
+
     ExecEnv* _env = nullptr;
     ObjectPool _pool;
 

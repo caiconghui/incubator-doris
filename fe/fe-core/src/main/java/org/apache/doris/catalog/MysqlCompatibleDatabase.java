@@ -17,12 +17,9 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.alter.Alter;
-import org.apache.doris.analysis.AlterTableStmt;
-import org.apache.doris.analysis.CreateViewStmt;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.trees.plans.commands.CreateViewCommand;
 
-import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 
@@ -44,22 +41,6 @@ public abstract class MysqlCompatibleDatabase extends Database {
     protected abstract void initTables();
 
     /**
-     * Currently, rename a table of InfoSchemaDb will throw exception
-     * {@link Alter#processAlterTable(AlterTableStmt)}
-     * so we follow this design.
-     * @note: Rename a table of mysql database in MYSQL ls allowed.
-     */
-    @Override
-    public boolean createTable(Table table) {
-        return super.createTable(table);
-    }
-
-    @Override
-    public void dropTable(String name) {
-        // Do nothing
-    }
-
-    /**
      * MysqlCompatibleDatabase will not be persisted to bdb.
      * It will be constructed everytime the fe starts. See
      * {@link org.apache.doris.datasource.InternalCatalog#InternalCatalog()}
@@ -70,20 +51,7 @@ public abstract class MysqlCompatibleDatabase extends Database {
     }
 
     /**
-     * MysqlCompatibleDatabase should not be read from bdb.
-     */
-    @Override
-    public void readFields(DataInput in) throws IOException {
-        throw new IOException("Not support.");
-    }
-
-    @Override
-    public boolean isMysqlCompatibleDatabase() {
-        return true;
-    }
-
-    /**
-     * This method must be re-implemented since {@link Env#createView(CreateViewStmt)}
+     * This method must be re-implemented since {@link Env#createView(CreateViewCommand)}
      * will call this method. And create view should not succeed under this database.
      */
     @Override

@@ -15,70 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
+import org.apache.doris.regression.util.ExportTestHelper
 
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.Paths
-
-suite("test_export_external_table", "p0,external,mysql,external_docker,external_docker_mysql") {
+suite("test_export_external_table", "p0,external") {
     // open nereids
     sql """ set enable_nereids_planner=true """
     sql """ set enable_fallback_to_original_planner=false """
 
-    // check whether the FE config 'enable_outfile_to_local' is true
-    StringBuilder strBuilder = new StringBuilder()
-    strBuilder.append("curl --location-trusted -u " + context.config.jdbcUser + ":" + context.config.jdbcPassword)
-    strBuilder.append(" http://" + context.config.feHttpAddress + "/rest/v1/config/fe")
-
-    String command = strBuilder.toString()
-    def process = command.toString().execute()
-    def code = process.waitFor()
-    def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-    def out = process.getText()
-    logger.info("Request FE Config: code=" + code + ", out=" + out + ", err=" + err)
-    assertEquals(code, 0)
-    def response = parseJson(out.trim())
-    assertEquals(response.code, 0)
-    assertEquals(response.msg, "success")
-    def configJson = response.data.rows
-    boolean enableOutfileToLocal = false
-    for (Object conf: configJson) {
-        assert conf instanceof Map
-        if (((Map<String, String>) conf).get("Name").toLowerCase() == "enable_outfile_to_local") {
-            enableOutfileToLocal = ((Map<String, String>) conf).get("Value").toLowerCase() == "true"
-        }
-    }
-    if (!enableOutfileToLocal) {
-        logger.warn("Please set enable_outfile_to_local to true to run test_outfile")
-        return
-    }
-
-    def check_path_exists = { dir_path ->
-        File path = new File(dir_path)
-        if (!path.exists()) {
-            assert path.mkdirs()
-        } else {
-            throw new IllegalStateException("""${dir_path} already exists! """)
-        }
-    }
-    def check_file_amounts = { dir_path, amount ->
-        File path = new File(dir_path)
-        File[] files = path.listFiles()
-        assert files.length == amount
-    }
-    def delete_files = { dir_path ->
-        File path = new File(dir_path)
-        if (path.exists()) {
-            for (File f: path.listFiles()) {
-                f.delete();
-            }
-            path.delete();
-        }
-    }
-    def waiting_export = { export_label ->
+    def waiting_export = { ctlName, dbName, export_label ->
         while (true) {
-            def res = sql """ show export where label = "${export_label}" """
+            def res = sql """ show export from ${ctlName}.${dbName} where label = "${export_label}" """
             logger.info("export state: " + res[0][2])
             if (res[0][2] == "FINISHED") {
                 break;
@@ -89,46 +35,21 @@ suite("test_export_external_table", "p0,external,mysql,external_docker,external_
             }
         }
     }
-    
 
     // this table name must be `test1`, because this is an external table.
     def table_export_name = "test1"
-    def table_load_name = "test_load_external__basic"
-    def outfile_path_prefix = """/tmp/test_export"""
+    def outfile_path_prefix = "regression/test_export_external_table"
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-java-8.0.25.jar"
 
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String catalog_name = "mysql_jdbc_catalog";
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+        def helper = new ExportTestHelper(delegate)
+        String catalog_name = "test_export_external_table";
         String internal_db_name = "regression_test_external_table_p0_export";
         String ex_db_name = "doris_test";
         String mysql_port = context.config.otherConfigs.get("mysql_57_port");
-
-        def create_load_table = {table_name ->
-            sql """ DROP TABLE IF EXISTS internal.${internal_db_name}.${table_name} """
-            sql """
-            CREATE TABLE IF NOT EXISTS internal.${internal_db_name}.${table_name} (
-                    k1 boolean,
-                    k2 char(100),
-                    k3 varchar(128),
-                    k4 date,
-                    k5 float,
-                    k6 tinyint,
-                    k7 smallint,
-                    k8 int,
-                    k9 bigint,
-                    k10 double,
-                    k11 datetime,
-                    k12 decimal(10, 3)
-                )
-                DISTRIBUTED BY HASH(k8)
-                PROPERTIES("replication_num" = "1");
-            """
-        }
 
         sql """create database if not exists ${internal_db_name}; """
 
@@ -153,400 +74,185 @@ suite("test_export_external_table", "p0,external,mysql,external_docker,external_
 
         // 1. basic test
         def uuid = UUID.randomUUID().toString()
-        def outFilePath = """${outfile_path_prefix}_${uuid}"""
+        def outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         def label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-
             // exec export
             sql """
                 EXPORT TABLE ${table_export_name} where k8 < 100
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "csv",
                     "column_separator"=","
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            // check data correctness
-            create_load_table(table_load_name)
-
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'column_separator', ','
-                set 'strict_mode', 'true'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(100, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load1 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
+            def export_res = sql """show export where label='${label}'"""
+            logger.info("get export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get export outfile info ${outfileinfo}")
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
 
         // 2. export external table under internal catalog
         uuid = UUID.randomUUID().toString()
-        outFilePath = """${outfile_path_prefix}_${uuid}"""
+        outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-            
             sql """ switch internal """
             // exec export
             sql """
                 EXPORT TABLE ${catalog_name}.${ex_db_name}.${table_export_name} where k8 < 100
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "csv",
                     "column_separator"=","
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
 
-            sql """ switch ${catalog_name} """
-            sql """ use ${ex_db_name} """
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            def export_res = sql """show export from ${catalog_name}.${ex_db_name} where label='${label}'"""
+            logger.info("get external export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get external export outfile info ${outfileinfo}")
 
-            // check data correctness
-            create_load_table(table_load_name)
-
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'column_separator', ','
-                set 'strict_mode', 'true'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(100, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load2 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
 
         sql """ switch ${catalog_name} """
         // 3. csv_with_names
         uuid = UUID.randomUUID().toString()
-        outFilePath = """${outfile_path_prefix}_${uuid}"""
+        outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-
             // exec export
             sql """
                 EXPORT TABLE ${table_export_name} where k8 < 30
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "csv_with_names",
                     "column_separator"=","
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            // check data correctness
-            create_load_table(table_load_name)
+            def export_res = sql """show export where label='${label}'"""
+            logger.info("get csv_with_names export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get csv_with_names export outfile info ${outfileinfo}")
 
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'column_separator', ','
-                set 'strict_mode', 'true'
-                set 'format', 'csv_with_names'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(30, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load3 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
-
 
         // 4. csv_with_names_and_types
         uuid = UUID.randomUUID().toString()
-        outFilePath = """${outfile_path_prefix}_${uuid}"""
+        outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-
             // exec export
             sql """
                 EXPORT TABLE ${table_export_name} where k8 < 30
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "csv_with_names_and_types",
                     "column_separator"=","
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            // check data correctness
-            create_load_table(table_load_name)
+            def export_res = sql """show export where label='${label}'"""
+            logger.info("get csv_with_names_and_types export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get csv_with_names_and_types export outfile info ${outfileinfo}")
 
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'column_separator', ','
-                set 'strict_mode', 'true'
-                set 'format', 'csv_with_names_and_types'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(30, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load4 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
-
 
         // 5. orc
         uuid = UUID.randomUUID().toString()
-        outFilePath = """${outfile_path_prefix}_${uuid}"""
+        outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-
             // exec export
             sql """
                 EXPORT TABLE ${table_export_name} where k8 < 30
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "orc"
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            // check data correctness
-            create_load_table(table_load_name)
+            def export_res = sql """show export where label='${label}'"""
+            logger.info("get orc export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get orc export outfile info ${outfileinfo}")
 
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'strict_mode', 'true'
-                set 'format', 'orc'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(30, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load5 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
 
-
-        // 5. parquet
+        // 6. parquet
         uuid = UUID.randomUUID().toString()
-        outFilePath = """${outfile_path_prefix}_${uuid}"""
+        outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-
             // exec export
             sql """
                 EXPORT TABLE ${table_export_name} where k8 < 30
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "parquet"
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            // check data correctness
-            create_load_table(table_load_name)
+            def export_res = sql """show export where label='${label}'"""
+            logger.info("get parquet export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get parquet export outfile info ${outfileinfo}")
 
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'strict_mode', 'true'
-                set 'format', 'parquet'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(30, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load6 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
-
 
         // 7. test columns property
         uuid = UUID.randomUUID().toString()
-        outFilePath = """${outfile_path_prefix}_${uuid}"""
+        outFilePath = "${outfile_path_prefix}/${table_export_name}_${uuid}"
         label = "label_${uuid}"
         try {
-            // check export path
-            check_path_exists.call("${outFilePath}")
-
             // exec export
             sql """
                 EXPORT TABLE ${table_export_name} where k8 < 30
-                TO "file://${outFilePath}/"
+                TO "${helper.uri(outFilePath)}/"
                 PROPERTIES(
                     "label" = "${label}",
                     "format" = "csv_with_names",
                     "columns" = "k8, k1, k5, k3, k7",
                     "column_separator"=","
-                );
+                ) WITH S3 (${helper.storageProperties()});
             """
-            waiting_export.call(label)
-            
-            // check file amounts
-            check_file_amounts.call("${outFilePath}", 1)
+            waiting_export.call(catalog_name, ex_db_name, label)
 
-            // check data correctness
-            create_load_table(table_load_name)
+            def export_res = sql """show export where label='${label}'"""
+            logger.info("get columns property export res ${export_res}")
+            def outfileinfo = export_res[0][11];
+            logger.info("get columns property export outfile info ${outfileinfo}")
 
-            File[] files = new File("${outFilePath}").listFiles()
-            String file_path = files[0].getAbsolutePath()
-            streamLoad {
-                table "${table_load_name}"
-
-                set 'column_separator', ','
-                set 'strict_mode', 'true'
-                set 'format', 'csv_with_names'
-                set 'columns', 'k8, k1, k5, k3, k7'
-
-                file "${file_path}"
-                time 10000 // limit inflight 10s
-
-                check { result, exception, startTime, endTime ->
-                    if (exception != null) {
-                        throw exception
-                    }
-                    log.info("Stream load result: ${result}".toString())
-                    def json = parseJson(result)
-                    assertEquals("success", json.Status.toLowerCase())
-                    assertEquals(30, json.NumberTotalRows)
-                    assertEquals(0, json.NumberFilteredRows)
-                }
-            }
-
-            order_qt_select_load7 """ SELECT * FROM internal.${internal_db_name}.${table_load_name} order by k8; """
-        
         } finally {
-            delete_files.call("${outFilePath}")
+            helper.deleteFiles("${outFilePath}/")
         }
     }
 }

@@ -21,6 +21,7 @@ import org.apache.doris.catalog.CatalogTestUtil;
 import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.DiskInfo.DiskState;
 import org.apache.doris.common.ClientPool;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.proto.Data;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
@@ -34,18 +35,19 @@ import org.apache.doris.thrift.TAgentResult;
 import org.apache.doris.thrift.TAgentTaskRequest;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TBackendInfo;
-import org.apache.doris.thrift.TCancelPlanFragmentParams;
-import org.apache.doris.thrift.TCancelPlanFragmentResult;
 import org.apache.doris.thrift.TCheckStorageFormatResult;
+import org.apache.doris.thrift.TCheckWarmUpCacheAsyncRequest;
+import org.apache.doris.thrift.TCheckWarmUpCacheAsyncResponse;
 import org.apache.doris.thrift.TCloneReq;
+import org.apache.doris.thrift.TCreateTabletReq;
+import org.apache.doris.thrift.TDictionaryStatusList;
 import org.apache.doris.thrift.TDiskTrashInfo;
 import org.apache.doris.thrift.TDropTabletReq;
-import org.apache.doris.thrift.TExecPlanFragmentParams;
-import org.apache.doris.thrift.TExecPlanFragmentResult;
-import org.apache.doris.thrift.TExportState;
-import org.apache.doris.thrift.TExportStatusResult;
-import org.apache.doris.thrift.TExportTaskRequest;
 import org.apache.doris.thrift.TFinishTaskRequest;
+import org.apache.doris.thrift.TGetRealtimeExecStatusRequest;
+import org.apache.doris.thrift.TGetRealtimeExecStatusResponse;
+import org.apache.doris.thrift.TGetTopNHotPartitionsRequest;
+import org.apache.doris.thrift.TGetTopNHotPartitionsResponse;
 import org.apache.doris.thrift.THeartbeatResult;
 import org.apache.doris.thrift.TIngestBinlogRequest;
 import org.apache.doris.thrift.TIngestBinlogResult;
@@ -53,26 +55,25 @@ import org.apache.doris.thrift.TMasterInfo;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPublishTopicRequest;
 import org.apache.doris.thrift.TPublishTopicResult;
+import org.apache.doris.thrift.TPythonEnvInfo;
+import org.apache.doris.thrift.TPythonPackageInfo;
 import org.apache.doris.thrift.TQueryIngestBinlogRequest;
 import org.apache.doris.thrift.TQueryIngestBinlogResult;
 import org.apache.doris.thrift.TRoutineLoadTask;
-import org.apache.doris.thrift.TScanBatchResult;
-import org.apache.doris.thrift.TScanCloseParams;
-import org.apache.doris.thrift.TScanCloseResult;
-import org.apache.doris.thrift.TScanNextBatchParams;
-import org.apache.doris.thrift.TScanOpenParams;
-import org.apache.doris.thrift.TScanOpenResult;
 import org.apache.doris.thrift.TSnapshotRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMediumMigrateReq;
 import org.apache.doris.thrift.TStreamLoadRecordResult;
+import org.apache.doris.thrift.TSyncLoadForTabletsRequest;
+import org.apache.doris.thrift.TSyncLoadForTabletsResponse;
 import org.apache.doris.thrift.TTabletInfo;
 import org.apache.doris.thrift.TTabletStatResult;
 import org.apache.doris.thrift.TTaskType;
-import org.apache.doris.thrift.TTransmitDataParams;
-import org.apache.doris.thrift.TTransmitDataResult;
-import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.thrift.TWarmUpCacheAsyncRequest;
+import org.apache.doris.thrift.TWarmUpCacheAsyncResponse;
+import org.apache.doris.thrift.TWarmUpTabletsRequest;
+import org.apache.doris.thrift.TWarmUpTabletsResponse;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -81,8 +82,12 @@ import io.grpc.stub.StreamObserver;
 import org.apache.thrift.TException;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 /*
  * This class is used to create mock backends.
@@ -97,7 +102,7 @@ public class MockedBackendFactory {
     public static final int BE_DEFAULT_THRIFT_PORT = 9060;
     public static final int BE_DEFAULT_BRPC_PORT = 8060;
     public static final int BE_DEFAULT_HTTP_PORT = 8040;
-    public static final int BE_DEFAULT_ARROW_FLIGHT_SQL_PORT = 8070;
+    public static final int BE_DEFAULT_ARROW_FLIGHT_SQL_PORT = 8050;
 
     // create a mocked backend with customize parameters
     public static MockedBackend createBackend(String host, int heartbeatPort, int thriftPort, int brpcPort,
@@ -182,14 +187,17 @@ public class MockedBackendFactory {
                             if (address == null) {
                                 System.out.println("fe addr thread race, please check it");
                             }
-                            System.out.println(
-                                    "get agent task request. type: " + request.getTaskType() + ", signature: "
+                            System.out.println(backend.getHost() + ":" + backend.getHeartbeatPort() + " "
+                                    + "get agent task request. type: " + request.getTaskType() + ", signature: "
                                     + request.getSignature() + ", fe addr: " + address);
                             TFinishTaskRequest finishTaskRequest = new TFinishTaskRequest(tBackend,
                                     request.getTaskType(), request.getSignature(), new TStatus(TStatusCode.OK));
                             TTaskType taskType = request.getTaskType();
                             switch (taskType) {
                                 case CREATE:
+                                    ++reportVersion;
+                                    handleCreateTablet(request, finishTaskRequest);
+                                    break;
                                 case ALTER:
                                     ++reportVersion;
                                     break;
@@ -197,6 +205,7 @@ public class MockedBackendFactory {
                                     handleDropTablet(request, finishTaskRequest);
                                     break;
                                 case CLONE:
+                                    ++reportVersion;
                                     handleCloneTablet(request, finishTaskRequest);
                                     break;
                                 case STORAGE_MEDIUM_MIGRATE:
@@ -222,6 +231,30 @@ public class MockedBackendFactory {
                     }
                 }
 
+                private void handleCreateTablet(TAgentTaskRequest request, TFinishTaskRequest finishTaskRequest) {
+                    TCreateTabletReq req = request.getCreateTabletReq();
+                    List<DiskInfo> candDisks = backendInFe.getDisks().values().stream()
+                            .filter(disk -> req.storage_medium == disk.getStorageMedium() && disk.isAlive())
+                            .collect(Collectors.toList());
+                    if (candDisks.isEmpty()) {
+                        candDisks = backendInFe.getDisks().values().stream()
+                                .filter(DiskInfo::isAlive)
+                                .collect(Collectors.toList());
+                    }
+                    DiskInfo choseDisk = candDisks.isEmpty() ? null
+                            : candDisks.get(new Random().nextInt(candDisks.size()));
+
+                    List<TTabletInfo> tabletInfos = Lists.newArrayList();
+                    TTabletInfo tabletInfo = new TTabletInfo();
+                    tabletInfo.setTabletId(req.tablet_id);
+                    tabletInfo.setVersion(req.version);
+                    tabletInfo.setPathHash(choseDisk == null ? -1L : choseDisk.getPathHash());
+                    tabletInfo.setReplicaId(req.replica_id);
+                    tabletInfo.setUsed(true);
+                    tabletInfos.add(tabletInfo);
+                    finishTaskRequest.setFinishTabletInfos(tabletInfos);
+                }
+
                 private void handleDropTablet(TAgentTaskRequest request, TFinishTaskRequest finishTaskRequest) {
                     TDropTabletReq req = request.getDropTabletReq();
                     long dataSize = Math.max(1, CatalogTestUtil.getTabletDataSize(req.tablet_id));
@@ -235,6 +268,13 @@ public class MockedBackendFactory {
                 }
 
                 private void handleCloneTablet(TAgentTaskRequest request, TFinishTaskRequest finishTaskRequest) {
+                    while (DebugPointUtil.isEnable("MockedBackendFactory.handleCloneTablet.block")) {
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException e) {
+                            // ignore
+                        }
+                    }
                     TCloneReq req = request.getCloneReq();
                     long dataSize = Math.max(1, CatalogTestUtil.getTabletDataSize(req.tablet_id));
                     long pathHash = req.dest_path_hash;
@@ -254,6 +294,10 @@ public class MockedBackendFactory {
                     tabletInfo.setPathHash(pathHash);
                     tabletInfo.setUsed(true);
                     tabletInfos.add(tabletInfo);
+                    if (DebugPointUtil.isEnable("MockedBackendFactory.handleCloneTablet.failed")) {
+                        finishTaskRequest.setTaskStatus(new TStatus(TStatusCode.CANCELLED));
+                        finishTaskRequest.getTaskStatus().setErrorMsgs(Collections.singletonList("debug point set"));
+                    }
                     finishTaskRequest.setFinishTabletInfos(tabletInfos);
                 }
 
@@ -301,25 +345,11 @@ public class MockedBackendFactory {
         }
 
         @Override
-        public TExecPlanFragmentResult execPlanFragment(TExecPlanFragmentParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TCancelPlanFragmentResult cancelPlanFragment(TCancelPlanFragmentParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TTransmitDataResult transmitData(TTransmitDataParams params) throws TException {
-            return null;
-        }
-
-        @Override
         public TAgentResult submitTasks(List<TAgentTaskRequest> tasks) throws TException {
             for (TAgentTaskRequest request : tasks) {
                 taskQueue.add(request);
-                System.out.println("receive agent task request. type: " + request.getTaskType() + ", signature: "
+                System.out.println(backend.getHost() + ":" + backend.getHeartbeatPort() + " "
+                        + "receive agent task request. type: " + request.getTaskType() + ", signature: "
                         + request.getSignature());
             }
             return new TAgentResult(new TStatus(TStatusCode.OK));
@@ -346,21 +376,6 @@ public class MockedBackendFactory {
         }
 
         @Override
-        public TStatus submitExportTask(TExportTaskRequest request) throws TException {
-            return new TStatus(TStatusCode.OK);
-        }
-
-        @Override
-        public TExportStatusResult getExportStatus(TUniqueId taskId) throws TException {
-            return new TExportStatusResult(new TStatus(TStatusCode.OK), TExportState.FINISHED);
-        }
-
-        @Override
-        public TStatus eraseExportTask(TUniqueId taskId) throws TException {
-            return new TStatus(TStatusCode.OK);
-        }
-
-        @Override
         public long getTrashUsedCapacity() throws TException {
             return 0L;
         }
@@ -381,28 +396,8 @@ public class MockedBackendFactory {
         }
 
         @Override
-        public TScanOpenResult openScanner(TScanOpenParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TScanBatchResult getNext(TScanNextBatchParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TScanCloseResult closeScanner(TScanCloseParams params) throws TException {
-            return null;
-        }
-
-        @Override
         public TStreamLoadRecordResult getStreamLoadRecord(long lastStreamRecordTime) throws TException {
             return new TStreamLoadRecordResult(Maps.newHashMap());
-        }
-
-        @Override
-        public void cleanTrash() throws TException {
-            return;
         }
 
         @Override
@@ -411,8 +406,33 @@ public class MockedBackendFactory {
         }
 
         @Override
+        public TWarmUpCacheAsyncResponse warmUpCacheAsync(TWarmUpCacheAsyncRequest request) throws TException {
+            return new TWarmUpCacheAsyncResponse();
+        }
+
+        @Override
+        public TCheckWarmUpCacheAsyncResponse checkWarmUpCacheAsync(TCheckWarmUpCacheAsyncRequest request) throws TException {
+            return new TCheckWarmUpCacheAsyncResponse();
+        }
+
+        @Override
         public TIngestBinlogResult ingestBinlog(TIngestBinlogRequest ingestBinlogRequest) throws TException {
             return null;
+        }
+
+        @Override
+        public TSyncLoadForTabletsResponse syncLoadForTablets(TSyncLoadForTabletsRequest request) throws TException {
+            return new TSyncLoadForTabletsResponse();
+        }
+
+        @Override
+        public TGetTopNHotPartitionsResponse getTopNHotPartitions(TGetTopNHotPartitionsRequest request) throws TException {
+            return new TGetTopNHotPartitionsResponse();
+        }
+
+        @Override
+        public TWarmUpTabletsResponse warmUpTablets(TWarmUpTabletsRequest request) throws TException {
+            return new TWarmUpTabletsResponse();
         }
 
         @Override
@@ -420,24 +440,95 @@ public class MockedBackendFactory {
                 throws TException {
             return null;
         }
+
+        @Override
+        public TGetRealtimeExecStatusResponse getRealtimeExecStatus(TGetRealtimeExecStatusRequest request)
+                throws TException {
+            return null;
+        }
+
+        @Override
+        public TDictionaryStatusList getDictionaryStatus(List<Long> dictionaryIds) throws TException {
+            return null;
+        }
+
+        @Override
+        public org.apache.doris.thrift.TTestStorageConnectivityResponse testStorageConnectivity(
+                org.apache.doris.thrift.TTestStorageConnectivityRequest request) throws TException {
+            org.apache.doris.thrift.TTestStorageConnectivityResponse response =
+                    new org.apache.doris.thrift.TTestStorageConnectivityResponse();
+            response.setStatus(new TStatus(TStatusCode.OK));
+            return response;
+        }
+
+        @Override
+        public java.util.List<TPythonEnvInfo> getPythonEnvs() throws TException {
+            return java.util.Collections.emptyList();
+        }
+
+        @Override
+        public java.util.List<TPythonPackageInfo> getPythonPackages(String pythonVersion) throws TException {
+            return java.util.Collections.emptyList();
+        }
     }
 
     // The default Brpc service.
     public static class DefaultPBackendServiceImpl extends PBackendServiceGrpc.PBackendServiceImplBase {
-        @Override
-        public void transmitData(InternalService.PTransmitDataParams request,
-                                 StreamObserver<InternalService.PTransmitDataResult> responseObserver) {
-            responseObserver.onNext(InternalService.PTransmitDataResult.newBuilder()
-                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).build());
-            responseObserver.onCompleted();
+        // How many of the next exec_plan_fragment rpcs answer with a failed status, without
+        // blacklisting this backend. Every exec_plan_fragment rpc counts. By default the status is
+        // a TIMEOUT, which the coordinator reports as an RpcException (the kind of failure
+        // StmtExecutor retries a query on); with an error message it is an INTERNAL_ERROR carrying
+        // that message, which the coordinator reports as a UserException.
+        private static final AtomicInteger execPlanFragmentTimeouts = new AtomicInteger();
+        private static volatile String execPlanFragmentErrorMsg = null;
+        private static final AtomicInteger execPlanFragmentCalls = new AtomicInteger();
+
+        /** Makes the next {@code times} exec_plan_fragment rpcs of every mocked backend time out. */
+        public static void failNextExecPlanFragments(int times) {
+            failNextExecPlanFragments(times, null);
+        }
+
+        /**
+         * Makes the next {@code times} exec_plan_fragment rpcs of every mocked backend fail with
+         * {@code errorMsg} (a TIMEOUT when it is null), e.g. with one of
+         * {@code SystemInfoService.NEED_REPLAN_ERRORS} to have the statement replanned.
+         */
+        public static void failNextExecPlanFragments(int times, String errorMsg) {
+            execPlanFragmentErrorMsg = errorMsg;
+            execPlanFragmentTimeouts.set(times);
+        }
+
+        public static int getExecPlanFragmentCalls() {
+            return execPlanFragmentCalls.get();
+        }
+
+        /** How many of the failures asked for by {@link #failNextExecPlanFragments} are still pending. */
+        public static int getPendingExecPlanFragmentFailures() {
+            return execPlanFragmentTimeouts.get();
+        }
+
+        private static InternalService.PExecPlanFragmentResult execPlanFragmentResult() {
+            execPlanFragmentCalls.incrementAndGet();
+            if (execPlanFragmentTimeouts.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
+                String errorMsg = execPlanFragmentErrorMsg;
+                if (errorMsg == null) {
+                    return InternalService.PExecPlanFragmentResult.newBuilder()
+                            .setStatus(Types.PStatus.newBuilder().setStatusCode(TStatusCode.TIMEOUT.getValue())
+                                    .addErrorMsgs("injected exec_plan_fragment timeout")).build();
+                }
+                return InternalService.PExecPlanFragmentResult.newBuilder()
+                        .setStatus(Types.PStatus.newBuilder().setStatusCode(TStatusCode.INTERNAL_ERROR.getValue())
+                                .addErrorMsgs(errorMsg)).build();
+            }
+            return InternalService.PExecPlanFragmentResult.newBuilder()
+                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).build();
         }
 
         @Override
         public void execPlanFragment(InternalService.PExecPlanFragmentRequest request,
                                      StreamObserver<InternalService.PExecPlanFragmentResult> responseObserver) {
             System.out.println("get exec_plan_fragment request");
-            responseObserver.onNext(InternalService.PExecPlanFragmentResult.newBuilder()
-                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).build());
+            responseObserver.onNext(execPlanFragmentResult());
             responseObserver.onCompleted();
         }
 
@@ -445,8 +536,7 @@ public class MockedBackendFactory {
         public void execPlanFragmentPrepare(InternalService.PExecPlanFragmentRequest request,
                                             StreamObserver<InternalService.PExecPlanFragmentResult> responseObserver) {
             System.out.println("get exec_plan_fragment_prepare request");
-            responseObserver.onNext(InternalService.PExecPlanFragmentResult.newBuilder()
-                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).build());
+            responseObserver.onNext(execPlanFragmentResult());
             responseObserver.onCompleted();
         }
 
@@ -454,8 +544,7 @@ public class MockedBackendFactory {
         public void execPlanFragmentStart(InternalService.PExecPlanFragmentStartRequest request,
                                           StreamObserver<InternalService.PExecPlanFragmentResult> responseObserver) {
             System.out.println("get exec_plan_fragment_start request");
-            responseObserver.onNext(InternalService.PExecPlanFragmentResult.newBuilder()
-                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).build());
+            responseObserver.onNext(execPlanFragmentResult());
             responseObserver.onCompleted();
         }
 

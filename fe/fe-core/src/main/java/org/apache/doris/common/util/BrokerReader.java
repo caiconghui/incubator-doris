@@ -18,6 +18,7 @@
 package org.apache.doris.common.util;
 
 import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.service.FrontendOptions;
@@ -40,15 +41,17 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
+import java.io.Closeable;
 import java.io.IOException;
 
-public class BrokerReader {
+public class BrokerReader implements Closeable {
     private static final Logger LOG = LogManager.getLogger(BrokerReader.class);
 
     private BrokerDesc brokerDesc;
     private TNetworkAddress address;
     private TPaloBrokerService.Client client;
     private long currentPos;
+    private boolean clientReturned = false;
 
     public static BrokerReader create(BrokerDesc brokerDesc) throws IOException {
         try {
@@ -75,10 +78,6 @@ public class BrokerReader {
         this.client = client;
     }
 
-    public long getCurrentPos() {
-        return currentPos;
-    }
-
     public byte[] pread(TBrokerFD fd, long offset, int length) throws IOException, EOFException {
         TBrokerPReadRequest tPReadRequest = new TBrokerPReadRequest(
                 TBrokerVersion.VERSION_ONE, fd, offset, length);
@@ -103,7 +102,7 @@ public class BrokerReader {
         String clientId = NetUtils
                 .getHostPortInAccessibleFormat(FrontendOptions.getLocalHostAddress(), Config.rpc_port);
         TBrokerOpenReaderRequest tOpenReaderRequest = new TBrokerOpenReaderRequest(
-                TBrokerVersion.VERSION_ONE, path, 0, clientId, brokerDesc.getProperties());
+                TBrokerVersion.VERSION_ONE, path, 0, clientId, brokerDesc.getBackendConfigProperties());
         TBrokerOpenReaderResponse tOpenReaderResponse = null;
         try {
             tOpenReaderResponse = client.openReader(tOpenReaderRequest);
@@ -133,11 +132,25 @@ public class BrokerReader {
             LOG.warn("Broker close reader failed. fd={}, address={}, error={}", fd.toString(), address,
                     tOperationStatus.getMessage());
         }
+        // Return the Thrift client to the connection pool after closing the reader fd
+        close();
+    }
+
+    /**
+     * Returns the borrowed Thrift client back to the connection pool.
+     * Idempotent — safe to call multiple times.
+     */
+    @Override
+    public void close() {
+        if (!clientReturned && client != null) {
+            clientReturned = true;
+            ClientPool.brokerPool.returnObject(address, client);
+        }
     }
 
     public long getFileLength(String path) throws IOException {
         TBrokerListPathRequest request = new TBrokerListPathRequest(
-                TBrokerVersion.VERSION_ONE, path, false, brokerDesc.getProperties());
+                TBrokerVersion.VERSION_ONE, path, false, brokerDesc.getBackendConfigProperties());
         TBrokerListResponse tBrokerListResponse = null;
         try {
             tBrokerListResponse = client.listPath(request);

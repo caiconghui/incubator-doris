@@ -17,10 +17,8 @@
 
 package org.apache.doris.persist;
 
-import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
-import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.gson.annotations.SerializedName;
@@ -29,7 +27,9 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 
-public class DropDbInfo implements Writable, GsonPostProcessable {
+public class DropDbInfo implements Writable {
+    @SerializedName(value = "ctl")
+    private String ctlName;
     @SerializedName(value = "dbName")
     private String dbName;
     @SerializedName(value = "forceDrop")
@@ -41,10 +41,21 @@ public class DropDbInfo implements Writable, GsonPostProcessable {
         this("", false, 0);
     }
 
+    // for external table
+    public DropDbInfo(String ctlName, String dbName) {
+        this.ctlName = ctlName;
+        this.dbName = dbName;
+    }
+
+    // for internal table
     public DropDbInfo(String dbName, boolean forceDrop, long recycleTime) {
         this.dbName = dbName;
         this.forceDrop = forceDrop;
         this.recycleTime = recycleTime;
+    }
+
+    public String getCtlName() {
+        return ctlName;
     }
 
     public String getDbName() {
@@ -57,11 +68,6 @@ public class DropDbInfo implements Writable, GsonPostProcessable {
 
     public Long getRecycleTime() {
         return  recycleTime;
-    }
-
-    @Deprecated
-    private void readFields(DataInput in) throws IOException {
-        dbName = Text.readString(in);
     }
 
     public static DropDbInfo read(DataInput in) throws IOException {
@@ -89,10 +95,5 @@ public class DropDbInfo implements Writable, GsonPostProcessable {
         return (dbName.equals(info.getDbName()))
             && (forceDrop == info.isForceDrop())
             && (recycleTime == info.getRecycleTime());
-    }
-
-    @Override
-    public void gsonPostProcess() throws IOException {
-        dbName = ClusterNamespace.getNameFromFullName(dbName);
     }
 }

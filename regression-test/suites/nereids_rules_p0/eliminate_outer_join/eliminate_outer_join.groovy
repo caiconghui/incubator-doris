@@ -15,9 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import java.util.stream.Collectors
+
 suite("eliminate_outer_join") {
     sql "SET enable_nereids_planner=true"
+    sql "set runtime_filter_mode=OFF"
     sql "SET enable_fallback_to_original_planner=false"
+    sql "set disable_nereids_rules=PRUNE_EMPTY_PARTITION"
+    sql 'set be_number_for_test=3'
+    sql "set enable_parallel_result_sink=false;"
+    sql "set disable_join_reorder=true;"
+    sql "set enable_nereids_distribute_planner=false;"
 
     sql """
         DROP TABLE IF EXISTS t
@@ -33,6 +41,12 @@ suite("eliminate_outer_join") {
       "replication_allocation" = "tag.location.default: 1"
     );
     """
+
+    def variables = sql "show variables"
+    def variableString = variables.stream()
+            .map { it.toString() }
+            .collect(Collectors.joining("\n"))
+    logger.info("Variables:\n${variableString}")
 
     qt_left_outer """
         explain shape plan select * from t t1 left outer join t t2 on t1.id = t2.id where t2.score > 10;
@@ -130,8 +144,10 @@ suite("eliminate_outer_join") {
         explain shape plan select t2.id, sum(t1.score) from t t1 right outer join t t2 on t1.id = t2.id group by t2.id;
     """
 
+    // Keep the bucket-shuffle choice stable across backend counts and fuzzy pipeline parallelism.
     qt_full_outer_multiple_tables """
-        explain shape plan select * from t t1 full outer join t t2 on t1.id = t2.id full join t t3 on t1.id = t3.id where t3.name is null;
+        explain shape plan select /*+ SET_VAR(bucket_shuffle_downgrade_ratio=0) */ *
+        from t t1 full outer join t t2 on t1.id = t2.id full join t t3 on t1.id = t3.id where t3.name is null;
     """
 
     qt_left_outer_with_subquery """

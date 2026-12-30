@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.expressions;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
+import org.apache.doris.nereids.trees.expressions.typecoercion.TypeCheckResult;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 
@@ -76,13 +77,32 @@ public class OrderExpression extends Expression implements UnaryExpression, Prop
     }
 
     @Override
+    protected TypeCheckResult checkInputDataTypesInternal() {
+        DataType type = child().getDataType();
+        if (!type.allowsKeyUse(DataType.KeyUse.ORDERING)) {
+            return new TypeCheckResult(false, "ORDER BY does not support type " + type.toSql());
+        }
+        return TypeCheckResult.SUCCESS;
+    }
+
+    @Override
     public String toString() {
         return orderKey.toString();
     }
 
     @Override
-    public String toSql() {
+    public String toDigest() {
+        return orderKey.toDigest();
+    }
+
+    @Override
+    public String computeToSql() {
         return orderKey.toSql();
+    }
+
+    @Override
+    public String shapeInfo() {
+        return orderKey.shapeInfo();
     }
 
     @Override
@@ -101,7 +121,7 @@ public class OrderExpression extends Expression implements UnaryExpression, Prop
     }
 
     @Override
-    public int hashCode() {
-        return Objects.hash(super.hashCode(), orderKey);
+    public int computeHashCode() {
+        return Objects.hash(super.computeHashCode(), orderKey);
     }
 }

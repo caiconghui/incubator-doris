@@ -17,14 +17,16 @@
 
 package org.apache.doris.nereids.jobs.rewrite;
 
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.PlanProcess;
 import org.apache.doris.nereids.jobs.Job;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 
+import java.util.BitSet;
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -48,13 +50,12 @@ public class CustomRewriteJob implements RewriteJob {
 
     @Override
     public void execute(JobContext context) {
-        Set<Integer> disableRules = Job.getDisableRules(context);
-        if (disableRules.contains(ruleType.type())) {
+        BitSet disableRules = Job.getDisableRules(context);
+        if (disableRules.get(ruleType.type())) {
             return;
         }
-        Plan root = context.getCascadesContext().getRewritePlan();
-        // COUNTER_TRACER.log(CounterEvent.of(Memo.get=-StateId(), CounterType.JOB_EXECUTION, group, logicalExpression,
-        //         root));
+        CascadesContext cascadesContext = context.getCascadesContext();
+        Plan root = cascadesContext.getRewritePlan();
         Plan rewrittenRoot = customRewriter.get().rewriteRoot(root, context);
         if (rewrittenRoot == null) {
             return;
@@ -62,12 +63,18 @@ public class CustomRewriteJob implements RewriteJob {
 
         // don't remove this comment, it can help us to trace some bug when developing.
 
-        // if (!root.deepEquals(rewrittenRoot)) {
-        //     String traceBefore = root.treeString();
-        //     String traceAfter = root.treeString();
-        //     printTraceLog(ruleType, traceBefore, traceAfter);
-        // }
-        context.getCascadesContext().setRewritePlan(rewrittenRoot);
+        if (!root.deepEquals(rewrittenRoot)) {
+            if (cascadesContext.showPlanProcess()) {
+                PlanProcess planProcess = new PlanProcess(
+                        ruleType.name(),
+                        root.treeString(true, root),
+                        rewrittenRoot.treeString(true, rewrittenRoot));
+                cascadesContext.addPlanProcess(planProcess);
+            }
+            // if rewrite success, record the rule type
+            context.getCascadesContext().getStatementContext().ruleSetApplied(ruleType);
+        }
+        cascadesContext.setRewritePlan(rewrittenRoot);
     }
 
     @Override
@@ -75,8 +82,8 @@ public class CustomRewriteJob implements RewriteJob {
         return false;
     }
 
-    private void printTraceLog(RuleType ruleType, String traceBefore, String traceAfter) {
-        System.out.println("========== " + getClass().getSimpleName() + " " + ruleType
-                + " ==========\nbefore:\n" + traceBefore + "\n\nafter:\n" + traceAfter + "\n");
+    public RuleType getRuleType() {
+        return ruleType;
     }
+
 }

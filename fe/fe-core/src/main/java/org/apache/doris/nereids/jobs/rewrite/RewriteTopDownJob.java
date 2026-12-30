@@ -17,20 +17,17 @@
 
 package org.apache.doris.nereids.jobs.rewrite;
 
-import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.jobs.Job;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.JobType;
 import org.apache.doris.nereids.memo.CopyInResult;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
-import org.apache.doris.nereids.metrics.EventChannel;
-import org.apache.doris.nereids.metrics.EventProducer;
-import org.apache.doris.nereids.metrics.consumer.LogConsumer;
-import org.apache.doris.nereids.metrics.event.TransformEvent;
 import org.apache.doris.nereids.pattern.GroupExpressionMatching;
+import org.apache.doris.nereids.rules.FilteredRules;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleFactory;
+import org.apache.doris.nereids.rules.Rules;
 import org.apache.doris.nereids.trees.plans.Plan;
 
 import com.google.common.base.Preconditions;
@@ -45,20 +42,16 @@ import java.util.stream.Collectors;
  */
 public class RewriteTopDownJob extends Job {
 
-    private static final EventProducer RULE_TRANSFORM_TRACER = new EventProducer(
-            TransformEvent.class,
-            EventChannel.getDefaultChannel().addConsumers(new LogConsumer(TransformEvent.class, NereidsPlanner.LOG)));
-
     private final Group group;
-    private final List<Rule> rules;
+    private final Rules rules;
 
     public RewriteTopDownJob(Group group, JobContext context, List<RuleFactory> factories) {
-        this(group, factories.stream()
+        this(group, new FilteredRules(factories.stream()
                 .flatMap(factory -> factory.buildRules().stream())
-                .collect(Collectors.toList()), context, true);
+                .collect(Collectors.toList())), context, true);
     }
 
-    public RewriteTopDownJob(Group group, List<Rule> rules, JobContext context) {
+    public RewriteTopDownJob(Group group, Rules rules, JobContext context) {
         this(group, rules, context, true);
     }
 
@@ -69,22 +62,16 @@ public class RewriteTopDownJob extends Job {
      * @param rules rewrite rules
      * @param context planner context
      */
-    public RewriteTopDownJob(Group group, List<Rule> rules, JobContext context, boolean once) {
+    public RewriteTopDownJob(Group group, Rules rules, JobContext context, boolean once) {
         super(JobType.TOP_DOWN_REWRITE, context, once);
         this.group = Objects.requireNonNull(group, "group cannot be null");
         this.rules = Objects.requireNonNull(rules, "rules cannot be null");
     }
 
     @Override
-    public EventProducer getEventTracer() {
-        return RULE_TRANSFORM_TRACER;
-    }
-
-    @Override
     public void execute() {
         GroupExpression logicalExpression = group.getLogicalExpression();
-        countJobExecutionTimesOfGroupExpressions(logicalExpression);
-        for (Rule rule : rules) {
+        for (Rule rule : rules.getCurrentAndChildrenRules()) {
             if (rule.isInvalid(disableRules, logicalExpression)) {
                 continue;
             }
@@ -95,7 +82,7 @@ public class RewriteTopDownJob extends Job {
             // In topdown job, there must be only one matching plan.
             // This `for` loop runs at most once.
             for (Plan before : groupExpressionMatching) {
-                Optional<CopyInResult> copyInResult = invokeRewriteRuleWithTrace(rule, before, group);
+                Optional<CopyInResult> copyInResult = invokeRewriteRule(rule, before, group);
                 if (!copyInResult.isPresent()) {
                     continue;
                 }

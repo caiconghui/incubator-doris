@@ -18,23 +18,32 @@
 package org.apache.doris.nereids.trees.plans.physical;
 
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.algebra.Except;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
+import com.google.common.collect.ImmutableSet;
+
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Physical Except.
  */
-public class PhysicalExcept extends PhysicalSetOperation {
+public class PhysicalExcept extends PhysicalSetOperation implements Except {
 
     public PhysicalExcept(Qualifier qualifier,
             List<NamedExpression> outputs,
@@ -71,42 +80,86 @@ public class PhysicalExcept extends PhysicalSetOperation {
 
     @Override
     public String toString() {
+        StringBuilder sb = new StringBuilder();
+        if (!runtimeFilters.isEmpty()) {
+            sb.append(runtimeFilters.stream().map(rf -> rf.toString() + " ").collect(Collectors.joining(" ")));
+        }
         return Utils.toSqlString("PhysicalExcept",
                 "qualifier", qualifier,
                 "outputs", outputs,
                 "regularChildrenOutputs", regularChildrenOutputs,
-                "stats", statistics);
+                "stats", statistics,
+                "RFs", sb.toString());
     }
 
     @Override
     public PhysicalExcept withChildren(List<Plan> children) {
-        return new PhysicalExcept(qualifier, outputs, regularChildrenOutputs, getLogicalProperties(), children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalExcept(qualifier, outputs,
+                regularChildrenOutputs, getLogicalProperties(), children));
     }
 
     @Override
     public PhysicalExcept withGroupExpression(
             Optional<GroupExpression> groupExpression) {
-        return new PhysicalExcept(qualifier, outputs, regularChildrenOutputs,
-                groupExpression, getLogicalProperties(), children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalExcept(qualifier, outputs, regularChildrenOutputs,
+                groupExpression, getLogicalProperties(), children));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
-        return new PhysicalExcept(qualifier, outputs, regularChildrenOutputs,
-                groupExpression, logicalProperties.get(), children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalExcept(qualifier, outputs, regularChildrenOutputs,
+                groupExpression, logicalProperties.get(), children));
     }
 
     @Override
     public PhysicalExcept withPhysicalPropertiesAndStats(
             PhysicalProperties physicalProperties, Statistics statistics) {
-        return new PhysicalExcept(qualifier, outputs, regularChildrenOutputs, Optional.empty(),
-                getLogicalProperties(), physicalProperties, statistics, children);
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalExcept(qualifier, outputs, regularChildrenOutputs,
+                Optional.empty(), getLogicalProperties(), physicalProperties, statistics, children));
     }
 
     @Override
     public PhysicalExcept resetLogicalProperties() {
-        return new PhysicalExcept(qualifier, outputs, regularChildrenOutputs, Optional.empty(),
-                getLogicalProperties(), physicalProperties, statistics, children);
+        return rebuildKeepingStates(this,
+                new PhysicalExcept(qualifier, outputs, regularChildrenOutputs, Optional.empty(),
+                getLogicalProperties(), physicalProperties, statistics, children));
     }
+
+    private Map<Slot, Slot> constructReplaceMapForChild(int index) {
+        Map<Slot, Slot> replaceMap = new HashMap<>();
+        List<Slot> output = getOutput();
+        for (int i = 0; i < output.size(); i++) {
+            replaceMap.put(regularChildrenOutputs.get(index).get(i), output.get(i));
+        }
+        return replaceMap;
+    }
+
+    @Override
+    public void computeUnique(DataTrait.Builder builder) {
+        builder.addUniqueSlot(child(0).getLogicalProperties().getTrait());
+        if (qualifier == Qualifier.DISTINCT) {
+            builder.addUniqueSlot(ImmutableSet.copyOf(getOutput()));
+        }
+        builder.replaceUniqueBy(constructReplaceMapForChild(0));
+    }
+
+    @Override
+    public void computeEqualSet(DataTrait.Builder builder) {
+        builder.addEqualSet(child(0).getLogicalProperties().getTrait());
+        builder.replaceEqualSetBy(constructReplaceMapForChild(0));
+    }
+
+    @Override
+    public void computeFd(DataTrait.Builder builder) {
+        builder.addFuncDepsDG(child(0).getLogicalProperties().getTrait());
+        builder.replaceFuncDepsBy(constructReplaceMapForChild(0));
+    }
+
+    @Override
+    public void computeUniform(DataTrait.Builder builder) {
+        builder.addUniformSlot(child(0).getLogicalProperties().getTrait());
+        builder.replaceUniformBy(constructReplaceMapForChild(0));
+    }
+
 }

@@ -21,36 +21,34 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
+import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
-import org.apache.doris.persist.AlterMTMV;
+import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
+
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * Contains all operations that affect the mtmv
  */
 public interface MTMVHookService {
     /**
-     * triggered when create mtmv, only once
+     * triggered after create mtmv, only once
      *
      * @param mtmv
-     * @throws DdlException
      */
-    void createMTMV(MTMV mtmv) throws DdlException;
-
-    /**
-     * triggered when drop mtmv, only once
-     *
-     * @param mtmv
-     * @throws DdlException
-     */
-    void dropMTMV(MTMV mtmv) throws DdlException;
+    void postCreateMTMV(MTMV mtmv);
 
     /**
      * triggered when playing `create mtmv` logs
      * When triggered, db has not completed playback yet, so use dbId as param
      *
      * @param mtmv
-     * @param dbId
+     * @param dbId when load from image, table.getDatabase() will be null, so need dbId as param
      */
     void registerMTMV(MTMV mtmv, Long dbId);
 
@@ -59,16 +57,7 @@ public interface MTMVHookService {
      *
      * @param mtmv
      */
-    void deregisterMTMV(MTMV mtmv);
-
-    /**
-     * triggered when alter mtmv, only once
-     *
-     * @param mtmv
-     * @param alterMTMV
-     * @throws DdlException
-     */
-    void alterMTMV(MTMV mtmv, AlterMTMV alterMTMV) throws DdlException;
+    void unregisterMTMV(MTMV mtmv);
 
     /**
      * triggered when refresh mtmv
@@ -77,7 +66,7 @@ public interface MTMVHookService {
      * @throws DdlException
      * @throws MetaNotFoundException
      */
-    void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException;
+    void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException, JobException;
 
     /**
      * triggered when mtmv task finish
@@ -98,7 +87,75 @@ public interface MTMVHookService {
     /**
      * Triggered when baseTable is altered
      *
-     * @param table
+     * @param oldTableInfo info before alter
+     * @param newTableInfo info after alter
+     * @param isReplace
+     * @param queryJudgedChange the change, left to the judgement of the query of each MV that reads the
+     *                          table, or null when the alter is not one a query decides
      */
-    void alterTable(Table table);
+    void alterTable(BaseTableInfo oldTableInfo, Optional<BaseTableInfo> newTableInfo, boolean isReplace,
+            QueryJudgedChange queryJudgedChange);
+
+    /**
+     * A change to a base table that is left to the query of each view that reads it.
+     *
+     * <p>It carries the two things such an answer is held against. The columns are what the query is asked
+     * about: they are the names the change gives the table or takes away from it, and a name is what the
+     * change moves -- a column added where the query reaches a name answers for it from then on, and one
+     * taken away leaves the name to whatever else answers to it. Whether the change has reached the table is
+     * asked again after the query has been analysed, because a table moves on between the two, and the
+     * answer has to be about the table the change left rather than about a later one.
+     */
+    class QueryJudgedChange {
+        private final Set<String> columns;
+        private final BooleanSupplier hasReachedTheTable;
+
+        public QueryJudgedChange(Set<String> columns, BooleanSupplier hasReachedTheTable) {
+            this.columns = columns;
+            this.hasReachedTheTable = hasReachedTheTable;
+        }
+
+        public Set<String> columns() {
+            return columns;
+        }
+
+        public boolean hasReachedTheTable() {
+            return hasReachedTheTable.getAsBoolean();
+        }
+    }
+
+    /**
+     * Triggered when pause mtmv
+     *
+     * @param info
+     */
+    void pauseMTMV(PauseMTMVInfo info) throws MetaNotFoundException, DdlException, JobException;
+
+    /**
+     * Triggered when resume mtmv
+     *
+     * @param info
+     */
+    void resumeMTMV(ResumeMTMVInfo info) throws MetaNotFoundException, DdlException, JobException;
+
+    /**
+     * cancel mtmv task
+     *
+     * @param info
+     */
+    void cancelMTMVTask(CancelMTMVTaskInfo info) throws DdlException, MetaNotFoundException, JobException;
+
+    /**
+     * Triggered when baseView is altered
+     *
+     * @param baseViewInfo
+     */
+    void alterView(BaseTableInfo baseViewInfo);
+
+    /**
+     * Triggered when baseView is dropped
+     *
+     * @param baseViewInfo
+     */
+    void dropView(BaseTableInfo baseViewInfo);
 }

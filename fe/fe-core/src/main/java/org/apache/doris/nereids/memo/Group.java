@@ -19,33 +19,37 @@ package org.apache.doris.nereids.memo;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.cost.Cost;
-import org.apache.doris.nereids.jobs.joinorder.hypergraph.HyperGraph;
+import org.apache.doris.nereids.properties.DistributionSpec;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.rules.exploration.mv.StructInfo;
+import org.apache.doris.nereids.stats.GroupStructInfo;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalQuickSort;
 import org.apache.doris.nereids.util.TreeStringUtils;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 
+import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -60,13 +64,15 @@ public class Group {
 
     private final List<GroupExpression> logicalExpressions = Lists.newArrayList();
     private final List<GroupExpression> physicalExpressions = Lists.newArrayList();
-    private final List<GroupExpression> enforcers = Lists.newArrayList();
+    private final Map<GroupExpression, GroupExpression> enforcers = Maps.newHashMap();
+    private final Map<DistributionSpec, GroupExpression> enforcerSpecs = Maps.newHashMap();
+    private final GroupPlan groupPlan;
     private boolean isStatsReliable = true;
     private LogicalProperties logicalProperties;
 
     // Map of cost lower bounds
     // Map required plan props to cost lower bound of corresponding plan
-    private final Map<PhysicalProperties, Pair<Cost, GroupExpression>> lowestCostPlans = Maps.newHashMap();
+    private final Map<PhysicalProperties, Pair<Cost, GroupExpression>> lowestCostPlans = Maps.newLinkedHashMap();
 
     private boolean isExplored = false;
 
@@ -76,7 +82,21 @@ public class Group {
 
     private int chosenGroupExpressionId = -1;
 
-    private List<StructInfo> structInfos = new ArrayList<>();
+    private List<PhysicalProperties> chosenEnforcerPropertiesList = new ArrayList<>();
+    private List<Integer> chosenEnforcerIdList = new ArrayList<>();
+
+    private StructInfoMap structInfoMap = new StructInfoMap();
+
+    /**
+     * Cached simplified struct info (and its fingerprint) used by HBO. Computed lazily on the
+     * first HBO lookup; all group expressions of this group share the same struct info.
+     * Null means not computed yet; {@link GroupStructInfo#INVALID} means the group content is
+     * not supported by the simplified struct info.
+     */
+    private GroupStructInfo hboStructInfo;
+    private GroupStructInfo.ChainInfo hboChainInfo;
+    /** The mode independent structural summary of this group, computed on first hbo lookup. */
+    private GroupStructInfo.HboStructSummary hboStructSummary;
 
     /**
      * Constructor for Group.
@@ -87,6 +107,7 @@ public class Group {
         this.groupId = groupId;
         addGroupExpression(groupExpression);
         this.logicalProperties = logicalProperties;
+        this.groupPlan = new GroupPlan(this);
     }
 
     /**
@@ -97,6 +118,7 @@ public class Group {
     public Group(GroupId groupId, LogicalProperties logicalProperties) {
         this.groupId = groupId;
         this.logicalProperties = logicalProperties;
+        this.groupPlan = new GroupPlan(this);
     }
 
     public GroupId getGroupId() {
@@ -161,8 +183,67 @@ public class Group {
         return logicalExpressions.get(0);
     }
 
+    /**
+     * The simplified HBO struct info of this group (both literal modes), computed and cached on the
+     * first use.
+     * <p>
+     * NOTE: optimization is single threaded, so no synchronization is needed; the field is not
+     * volatile by design (group objects never leave the planner thread).
+     */
+    public GroupStructInfo getOrComputeHboStructInfo() {
+        return GroupStructInfo.describeGroup(this);
+    }
+
+    /** The cached struct info of this group, or null when the group was not described yet. */
+    public GroupStructInfo getHboStructInfoOrNull() {
+        return hboStructInfo;
+    }
+
+    /** The memoized conditions and leaves of the join chain this group is the root of. */
+    public GroupStructInfo.ChainInfo getHboChainInfoOrNull() {
+        return hboChainInfo;
+    }
+
+    /** Cache the struct info of this group; only called by the one build which describes it. */
+    public void setHboStructInfo(GroupStructInfo structInfo) {
+        hboStructInfo = structInfo;
+    }
+
+    /** Memoize the join chain info of this group. */
+    public void setHboChainInfo(GroupStructInfo.ChainInfo chainInfo) {
+        hboChainInfo = chainInfo;
+    }
+
+    /**
+     * Lazily compute and cache the structural summary of this group (see
+     * {@link GroupStructInfo.HboStructSummary}): how many scan tokens the struct info of this group
+     * would contain and which tables it reads.
+     *
+     * <p>It is mode independent (the shape of a sub tree does not depend on literals) and is built
+     * from the children's cached summaries, so it costs one step per group. It gates the canonical
+     * string, which is far more expensive: a group whose sub tree exceeds
+     * {@code hbo_max_scans_per_group} never renders one, and a group whose relation key can not match
+     * any injected entry does not render one either.
+     */
+    public GroupStructInfo.HboStructSummary getOrComputeHboStructSummary() {
+        if (hboStructSummary == null) {
+            hboStructSummary = GroupStructInfo.summaryOf(this);
+        }
+        return hboStructSummary;
+    }
+
+    public GroupExpression getFirstLogicalExpression() {
+        Preconditions.checkArgument(!logicalExpressions.isEmpty(),
+                "There should be more than one Logical Expression in Group");
+        return logicalExpressions.get(0);
+    }
+
     public List<GroupExpression> getPhysicalExpressions() {
         return physicalExpressions;
+    }
+
+    public GroupPlan getGroupPlan() {
+        return groupPlan;
     }
 
     /**
@@ -214,17 +295,18 @@ public class Group {
      * @return {@link Optional} of cost and {@link GroupExpression} of physical plan pair.
      */
     public Optional<Pair<Cost, GroupExpression>> getLowestCostPlan(PhysicalProperties physicalProperties) {
-        chosenProperties = physicalProperties;
         if (physicalProperties == null || lowestCostPlans.isEmpty()) {
-            chosenGroupExpressionId = -1;
             return Optional.empty();
         }
         Optional<Pair<Cost, GroupExpression>> costAndGroupExpression =
                 Optional.ofNullable(lowestCostPlans.get(physicalProperties));
-        if (costAndGroupExpression.isPresent()) {
-            chosenGroupExpressionId = costAndGroupExpression.get().second.getId().asInt();
-        }
         return costAndGroupExpression;
+    }
+
+    public Map<PhysicalProperties, Cost> getLowestCosts() {
+        return lowestCostPlans.entrySet()
+                .stream()
+                .collect(ImmutableMap.toImmutableMap(Entry::getKey, kv -> kv.getValue().first));
     }
 
     public GroupExpression getBestPlan(PhysicalProperties properties) {
@@ -234,13 +316,44 @@ public class Group {
         return null;
     }
 
-    public void addEnforcer(GroupExpression enforcer) {
-        enforcer.setOwnerGroup(this);
-        enforcers.add(enforcer);
+    /**
+     * extract the best physical plan's corresponding logical plan
+     */
+    public Plan getBestLogicalPlan(GroupExpression groupExpression) {
+        List<Group> childrenGroups = groupExpression.children();
+        for (GroupExpression logicalExpression : logicalExpressions) {
+            if (childrenGroups.equals(logicalExpression.children())) {
+                return logicalExpression.getPlan();
+            }
+        }
+        if (groupExpression.getPlan() instanceof PhysicalDistribute
+                || groupExpression.getPlan() instanceof PhysicalQuickSort || logicalExpressions.isEmpty()) {
+            return null;
+        } else {
+            return getLogicalExpression().getPlan();
+        }
     }
 
-    public List<GroupExpression> getEnforcers() {
+    /**
+     * add a new enforcer to this group.
+     */
+    public void addEnforcer(GroupExpression enforcer) {
+        enforcer.setOwnerGroup(this);
+        if (enforcer.getPlan() instanceof PhysicalDistribute) {
+            DistributionSpec distributionSpec = ((PhysicalDistribute) enforcer.getPlan()).getDistributionSpec();
+            if (null != enforcerSpecs.put(distributionSpec, enforcer)) {
+                return;
+            }
+        }
+        enforcers.put(enforcer, enforcer);
+    }
+
+    public Map<GroupExpression, GroupExpression> getEnforcers() {
         return enforcers;
+    }
+
+    public Map<DistributionSpec, GroupExpression> getEnforcerSpecs() {
+        return enforcerSpecs;
     }
 
     /**
@@ -254,6 +367,10 @@ public class Group {
         } else {
             lowestCostPlans.put(properties, Pair.of(cost, expression));
         }
+    }
+
+    public void putBestPlan(GroupExpression expression, Cost cost, PhysicalProperties properties) {
+        setBestPlan(expression, cost, properties);
     }
 
     /**
@@ -343,10 +460,11 @@ public class Group {
         parentExpressions.keySet().forEach(parent -> target.addParentExpression(parent));
 
         // move enforcers Ownership
-        enforcers.forEach(ge -> ge.children().set(0, target));
+        enforcers.forEach((k, v) -> k.children().set(0, target));
         // TODO: dedup?
-        enforcers.forEach(enforcer -> target.addEnforcer(enforcer));
+        enforcers.forEach((k, v) -> target.addEnforcer(k));
         enforcers.clear();
+        enforcerSpecs.clear();
 
         // move LogicalExpression PhysicalExpression Ownership
         Map<GroupExpression, GroupExpression> logicalSet = target.getLogicalExpressions().stream()
@@ -381,10 +499,16 @@ public class Group {
         lowestCostPlans.forEach((physicalProperties, costAndGroupExpr) -> {
             // move lowestCostPlans Ownership
             if (!target.lowestCostPlans.containsKey(physicalProperties)) {
+                // we must set owner group here, because the instance in logical expression, physical expression
+                // and enforcer maybe not same with the instance in the lowestCostPlans map
+                costAndGroupExpr.second.setOwnerGroup(target);
                 target.lowestCostPlans.put(physicalProperties, costAndGroupExpr);
             } else {
                 if (costAndGroupExpr.first.getValue()
                         < target.lowestCostPlans.get(physicalProperties).first.getValue()) {
+                    // we must set owner group here, because the instance in logical expression, physical expression
+                    // and enforcer maybe not same with the instance in the lowestCostPlans map
+                    costAndGroupExpr.second.setOwnerGroup(target);
                     target.lowestCostPlans.put(physicalProperties, costAndGroupExpr);
                 }
             }
@@ -418,12 +542,12 @@ public class Group {
         return false;
     }
 
-    public List<HyperGraph> getHyperGraphs() {
-        return new ArrayList<>();
+    public StructInfoMap getStructInfoMap() {
+        return structInfoMap;
     }
 
     public boolean isProjectGroup() {
-        return getLogicalExpression().getPlan() instanceof LogicalProject;
+        return getFirstLogicalExpression().getPlan() instanceof LogicalProject;
     }
 
     @Override
@@ -440,44 +564,131 @@ public class Group {
 
     @Override
     public int hashCode() {
-        return Objects.hash(groupId);
+        return 31 * groupId.asInt();
     }
 
     @Override
     public String toString() {
         StringBuilder str = new StringBuilder("Group[" + groupId + "]\n");
-        str.append("  logical expressions:\n");
-        for (GroupExpression logicalExpression : logicalExpressions) {
-            str.append("    ").append(logicalExpression).append("\n");
+        // Logical expressions with numbering
+        str.append("  Logical Expressions:\n");
+        if (logicalExpressions.isEmpty()) {
+            str.append("    (none)\n");
+        } else {
+            int index = 1;
+            for (GroupExpression logicalExpression : logicalExpressions) {
+                str.append("    [").append(index++).append("] ").append(logicalExpression).append("\n");
+            }
         }
-        str.append("  physical expressions:\n");
-        for (GroupExpression physicalExpression : physicalExpressions) {
-            str.append("    ").append(physicalExpression).append("\n");
+        // Physical expressions with numbering
+        str.append("  Physical Expressions:\n");
+        if (physicalExpressions.isEmpty()) {
+            str.append("    (none)\n");
+        } else {
+            int index = 1;
+            for (GroupExpression physicalExpression : physicalExpressions) {
+                str.append("    [").append(index++).append("] ").append(physicalExpression).append("\n");
+            }
         }
-        str.append("  enforcers:\n");
-        for (GroupExpression enforcer : enforcers) {
-            str.append("    ").append(enforcer).append("\n");
+        // Enforcers with numbering
+        str.append("  Enforcers:\n");
+        List<GroupExpression> enforcerList = enforcers.keySet().stream()
+                .sorted(java.util.Comparator.comparing(e1 -> e1.getId().asInt()))
+                .collect(Collectors.toList());
+
+        if (enforcerList.isEmpty()) {
+            str.append("    (none)\n");
+        } else {
+            int index = 1;
+            for (GroupExpression enforcer : enforcerList) {
+                str.append("    [").append(index++).append("] ").append(enforcer).append("\n");
+            }
+        }
+        if (!chosenEnforcerIdList.isEmpty()) {
+            str.append("  Chosen Enforcer(ID, RequiredProperties):\n");
+            for (int i = 0; i < chosenEnforcerIdList.size(); i++) {
+                str.append("      (").append(i).append(")").append(chosenEnforcerIdList.get(i)).append(",  ")
+                        .append(chosenEnforcerPropertiesList.get(i)).append("\n");
+            }
         }
         if (chosenGroupExpressionId != -1) {
-            str.append("  chosen expression id: ").append(chosenGroupExpressionId).append("\n");
-            str.append("  chosen properties: ").append(chosenProperties).append("\n");
+            str.append("  Chosen Expression ID: ").append(chosenGroupExpressionId).append("\n");
+            str.append("  Chosen Properties: ").append(chosenProperties).append("\n");
         }
-        str.append("  stats").append("\n");
+        str.append("  Statistics").append("\n");
         str.append(getStatistics() == null ? "" : getStatistics().detail("    "));
-        str.append("  lowest Plan(cost, properties, plan, childrenRequires)");
-        getAllProperties().forEach(
-                prop -> {
-                    Optional<Pair<Cost, GroupExpression>> costAndGroupExpression = getLowestCostPlan(prop);
-                    if (costAndGroupExpression.isPresent()) {
-                        Cost cost = costAndGroupExpression.get().first;
-                        GroupExpression child = costAndGroupExpression.get().second;
-                        str.append("\n\n    ").append(cost.getValue()).append(" ").append(prop)
-                                .append("\n     ").append(child).append("\n     ")
-                                .append(child.getInputPropertiesListOrEmpty(prop));
+
+        str.append("  Lowest Plan");
+        DecimalFormat format = new DecimalFormat("#,###.##");
+        // Sort by cost for better readability
+        List<Map.Entry<PhysicalProperties, Pair<Cost, GroupExpression>>> sortedEntries =
+                lowestCostPlans.entrySet().stream()
+                        .sorted(Map.Entry.comparingByValue((a, b) ->
+                                Double.compare(a.first.getValue(), b.first.getValue())))
+                        .collect(Collectors.toList());
+        int planIndex = 0;
+        for (Map.Entry<PhysicalProperties, Pair<Cost, GroupExpression>> entry : sortedEntries) {
+            PhysicalProperties prop = entry.getKey();
+            Pair<Cost, GroupExpression> costGroupExpressionPair = entry.getValue();
+            Cost cost = costGroupExpressionPair.first;
+            GroupExpression child = costGroupExpressionPair.second;
+            List<PhysicalProperties> inputProps = child.getInputPropertiesListOrEmpty(prop);
+            boolean isChosen = false;
+            // Check if it's a chosen physical expression
+            if (chosenGroupExpressionId != -1
+                    && child.getId().asInt() == chosenGroupExpressionId
+                    && prop.equals(chosenProperties)) {
+                isChosen = true;
+            }
+            // Check if it's a chosen enforcer
+            if (!isChosen && !chosenEnforcerIdList.isEmpty()) {
+                for (int i = 0; i < chosenEnforcerIdList.size(); i++) {
+                    if (child.getId().asInt() == chosenEnforcerIdList.get(i)
+                            && prop.equals(chosenEnforcerPropertiesList.get(i))) {
+                        isChosen = true;
+                        break;
                     }
                 }
-        );
+            }
+            String marker = isChosen ? " BEST" : "";
+            str.append("\n    ── Entry #").append(++planIndex)
+                    .append(" ──────────────────────────────").append(marker);
+            str.append("\n    Cost: ").append(format.format(cost.getValue()));
+            str.append("\n    Properties: ").append(prop);
+            str.append("\n    Expression ID: ").append(child.getId().asInt()).append("#").append(groupId.asInt());
+            if (!inputProps.isEmpty()) {
+                str.append("\n    ChildrenRequires:");
+                for (int i = 0; i < inputProps.size(); i++) {
+                    str.append("\n      [").append(i).append("] ").append(inputProps.get(i));
+                }
+            }
+        }
+        str.append("\n").append("  struct info map").append("\n");
+        str.append(structInfoMap);
+
         return str.toString();
+    }
+
+    /**
+     * Simplify plan string by removing redundant information.
+     */
+    private String simplifyPlanString(String planStr) {
+        // Remove redundant information that doesn't add value
+        String simplified = planStr;
+        // Remove stats=null (common and not informative)
+        simplified = simplified.replaceAll("\\s*stats=null,?", "");
+        // Remove markJoinSlotReference=Optional.empty (only show if present)
+        simplified = simplified.replaceAll("\\s*markJoinSlotReference=Optional\\.empty,?", "");
+        // Remove empty otherCondition=[]
+        simplified = simplified.replaceAll("\\s*otherCondition=\\[\\],?", "");
+        // Remove empty markCondition=[]
+        simplified = simplified.replaceAll("\\s*markCondition=\\[\\],?", "");
+        // Clean up multiple spaces and commas
+        simplified = simplified.replaceAll(",\\s*,+", ","); // Remove multiple commas
+        simplified = simplified.replaceAll("\\s+", " "); // Normalize spaces
+        simplified = simplified.replaceAll("\\(\\s*,", "("); // Remove leading comma after (
+        simplified = simplified.replaceAll(",\\s*\\)", ")"); // Remove trailing comma before )
+        return simplified.trim();
     }
 
     /**
@@ -488,9 +699,18 @@ public class Group {
     public String treeString() {
         Function<Object, String> toString = obj -> {
             if (obj instanceof Group) {
-                return "Group[" + ((Group) obj).groupId + "]";
+                Group group = (Group) obj;
+                Map<PhysicalProperties, Cost> lowestCosts = group.getLowestCosts();
+                return "Group[" + group.groupId + ", lowestCosts: " + lowestCosts + "]";
             } else if (obj instanceof GroupExpression) {
-                return ((GroupExpression) obj).getPlan().toString();
+                GroupExpression groupExpression = (GroupExpression) obj;
+                Map<PhysicalProperties, Pair<Cost, List<PhysicalProperties>>> lowestCostTable
+                        = groupExpression.getLowestCostTable();
+                Map<PhysicalProperties, PhysicalProperties> requestPropertiesMap
+                        = groupExpression.getRequestPropertiesMap();
+                Cost cost = groupExpression.getCost();
+                return groupExpression.getPlan().toString() + " [cost: " + cost + ", lowestCostTable: "
+                        + lowestCostTable + ", requestPropertiesMap: " + requestPropertiesMap + "]";
             } else if (obj instanceof Pair) {
                 // print logicalExpressions or physicalExpressions
                 // first is name, second is group expressions
@@ -541,15 +761,26 @@ public class Group {
         return TreeStringUtils.treeString(this, toString, getChildren, getExtraPlans, displayExtraPlan);
     }
 
-    public List<StructInfo> getStructInfos() {
-        return structInfos;
+    public PhysicalProperties getChosenProperties() {
+        return chosenProperties;
     }
 
-    public void addStructInfo(StructInfo structInfo) {
-        this.structInfos.add(structInfo);
+    public void setChosenProperties(PhysicalProperties chosenProperties) {
+        this.chosenProperties = chosenProperties;
     }
 
-    public void addStructInfo(List<StructInfo> structInfos) {
-        this.structInfos.addAll(structInfos);
+    /** Record the group expression which is chosen as the best one for this group. */
+    public void setChosenGroupExpressionId(int chosenGroupExpressionId) {
+        Preconditions.checkArgument(this.chosenGroupExpressionId == -1,
+                "chosenGroupExpressionId is already set");
+        this.chosenGroupExpressionId = chosenGroupExpressionId;
+    }
+
+    public void addChosenEnforcerProperties(PhysicalProperties chosenEnforcerProperties) {
+        this.chosenEnforcerPropertiesList.add(chosenEnforcerProperties);
+    }
+
+    public void addChosenEnforcerId(int chosenEnforcerId) {
+        this.chosenEnforcerIdList.add(chosenEnforcerId);
     }
 }

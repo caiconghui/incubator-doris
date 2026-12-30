@@ -72,6 +72,7 @@ class PushDownLimitTest extends TestWithFeService implements MemoPatternMatchSup
         createDatabase("test");
 
         connectContext.setDatabase("test");
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
 
         createTable("CREATE TABLE `t1` (\n"
                 + "  `k1` int(11) NULL,\n"
@@ -241,8 +242,7 @@ class PushDownLimitTest extends TestWithFeService implements MemoPatternMatchSup
         PlanChecker.from(connectContext)
                 .analyze("select k1 from t1 "
                         + "union all select k2 from t2 "
-                        + "union all select k1 from t3 "
-                        + "limit 10")
+                        + "union all (select k1 from t3 limit 10)")
                 .rewrite()
                 .matches(
                         logicalUnion(
@@ -267,6 +267,7 @@ class PushDownLimitTest extends TestWithFeService implements MemoPatternMatchSup
     void testLimitPushWindow() {
         ConnectContext context = MemoTestUtils.createConnectContext();
         context.getSessionVariable().setEnablePartitionTopN(true);
+        context.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
         NamedExpression grade = scanScore.getOutput().get(2).toSlot();
 
         List<Expression> partitionKeyList = ImmutableList.of();
@@ -309,6 +310,7 @@ class PushDownLimitTest extends TestWithFeService implements MemoPatternMatchSup
     void testTopNPushWindow() {
         ConnectContext context = MemoTestUtils.createConnectContext();
         context.getSessionVariable().setEnablePartitionTopN(true);
+        context.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
         NamedExpression grade = scanScore.getOutput().get(2).toSlot();
 
         List<Expression> partitionKeyList = ImmutableList.of();
@@ -376,8 +378,8 @@ class PushDownLimitTest extends TestWithFeService implements MemoPatternMatchSup
                 joinType,
                 joinConditions,
                 new LogicalOlapScan(scanScore.getRelationId(), PlanConstructor.score),
-                new LogicalOlapScan(scanStudent.getRelationId(), PlanConstructor.student)
-        );
+                new LogicalOlapScan(scanStudent.getRelationId(), PlanConstructor.student),
+                null);
 
         if (hasProject) {
             // return limit -> project -> join

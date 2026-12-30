@@ -21,6 +21,7 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotNotFromChildren;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 
@@ -38,8 +39,11 @@ public class CollectFilterAboveConsumer extends OneRewriteRuleFactory {
             LogicalCTEConsumer cteConsumer = filter.child();
             Set<Expression> exprs = filter.getConjuncts();
             for (Expression expr : exprs) {
+                if (expr.containsVolatileOrNoneMovableExpression()) {
+                    continue;
+                }
                 Expression rewrittenExpr = expr.rewriteUp(e -> {
-                    if (e instanceof Slot) {
+                    if (e instanceof Slot && !(e instanceof SlotNotFromChildren)) {
                         return cteConsumer.getProducerSlot((Slot) e);
                     }
                     return e;
@@ -47,6 +51,6 @@ public class CollectFilterAboveConsumer extends OneRewriteRuleFactory {
                 ctx.cascadesContext.putConsumerIdToFilter(cteConsumer.getRelationId(), rewrittenExpr);
             }
             return ctx.root;
-        }).toRule(RuleType.COLLECT_FILTER_ON_CONSUMER);
+        }).toRule(RuleType.COLLECT_FILTER_ABOVE_CTE_CONSUMER);
     }
 }

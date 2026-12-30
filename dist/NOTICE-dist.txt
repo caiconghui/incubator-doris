@@ -1,5 +1,5 @@
 Apache Doris
-Copyright 2018-2023 The Apache Software Foundation
+Copyright 2018-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
@@ -52,6 +52,15 @@ its NOTICE file:
     This product includes cryptographic software written by Eric Young
     (eay@cryptsoft.com).  This product includes software written by Tim
     Hudson (tjh@cryptsoft.com).
+
+=================================================
+NOTICE file: Lance connector Arrow C Data JNI
+=================================================
+
+The Linux x86_64 Lance connector rebuilds Apache Arrow C Data JNI with
+statically linked libstdc++ and libgcc. These GCC runtime libraries are
+distributed under the GCC Runtime Library Exception:
+https://www.gnu.org/licenses/gcc-exception-3.1.html
 
 =================================================
 NOTICE file: Apache Arrow 7.0.0

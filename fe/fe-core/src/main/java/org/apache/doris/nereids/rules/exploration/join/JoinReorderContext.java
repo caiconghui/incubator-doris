@@ -39,6 +39,11 @@ public class JoinReorderContext {
     private boolean hasRightAssociate = false;
     private boolean hasLeftAssociate = false;
 
+    private boolean isLeadingJoin = false;
+    private boolean isSaltJoinGenerated = false;
+    // Provenance of this join, retained when clear() resets exploration state.
+    private boolean ivmNullRepairAntiJoin;
+
     public JoinReorderContext() {
     }
 
@@ -52,6 +57,9 @@ public class JoinReorderContext {
         this.hasLeftAssociate = joinReorderContext.hasLeftAssociate;
         this.hasRightAssociate = joinReorderContext.hasRightAssociate;
         this.hasCommuteZigZag = joinReorderContext.hasCommuteZigZag;
+        this.isLeadingJoin = joinReorderContext.isLeadingJoin;
+        this.isSaltJoinGenerated = joinReorderContext.isSaltJoinGenerated;
+        this.ivmNullRepairAntiJoin = joinReorderContext.ivmNullRepairAntiJoin;
     }
 
     /**
@@ -64,6 +72,16 @@ public class JoinReorderContext {
         hasExchange = false;
         hasRightAssociate = false;
         hasLeftAssociate = false;
+        isLeadingJoin = false;
+        isSaltJoinGenerated = false;
+    }
+
+    public boolean isIvmNullRepairAntiJoin() {
+        return ivmNullRepairAntiJoin;
+    }
+
+    public void markIvmNullRepairAntiJoin() {
+        ivmNullRepairAntiJoin = true;
     }
 
     public boolean hasCommute() {
@@ -112,5 +130,21 @@ public class JoinReorderContext {
 
     public void setHasCommuteZigZag(boolean hasCommuteZigZag) {
         this.hasCommuteZigZag = hasCommuteZigZag;
+    }
+
+    public boolean isLeadingJoin() {
+        return isLeadingJoin;
+    }
+
+    public void setLeadingJoin(boolean leadingJoin) {
+        isLeadingJoin = leadingJoin;
+    }
+
+    public boolean isSaltJoinGenerated() {
+        return isSaltJoinGenerated;
+    }
+
+    public void setSaltJoinGenerated(boolean saltJoinGenerated) {
+        isSaltJoinGenerated = saltJoinGenerated;
     }
 }

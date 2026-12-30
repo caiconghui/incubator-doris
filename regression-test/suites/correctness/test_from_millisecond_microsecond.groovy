@@ -43,9 +43,6 @@ suite("test_from_millisecond_microsecond") {
     sql """
         insert into millimicro values(4,NULL);
     """
-    sql """
-        set enable_nereids_planner=false
-    """
 
     qt_select1 """
         select 
@@ -68,13 +65,16 @@ suite("test_from_millisecond_microsecond") {
         from_unixtime(21474836470),     from_second(21474836470);
     """ 
 
-    qt_select4 """
+    test {
+        sql """
         select 
         t,
         from_second(t), 
         second_timestamp(from_second(t))
         from millimicro order by id;
-    """ 
+        """
+        exception "out of range"
+    }
     qt_select5 """
         select 
         t,
@@ -88,9 +88,10 @@ suite("test_from_millisecond_microsecond") {
         from_microsecond(t), 
         microsecond_timestamp(from_microsecond(t))
         from millimicro order by id;
-    """ 
+    """
+
     sql """
-        set enable_nereids_planner=true,enable_fold_constant_by_be = false,forbid_unknown_col_stats = false
+        set enable_fold_constant_by_be = false
     """
    
     qt_select7 """
@@ -107,13 +108,16 @@ suite("test_from_millisecond_microsecond") {
         FROM_UNIXTIME(21474836470),from_second(21474836470);
     """ 
 
-    qt_select10 """
-        select 
-        t,
-        from_second(t), 
-        second_timestamp(from_second(t))
-        from millimicro order by id;
-    """ 
+    test {
+        sql """
+            select 
+            t,
+            from_second(t), 
+            second_timestamp(from_second(t))
+            from millimicro order by id;
+        """
+        exception "out of range"
+    }
     qt_select11 """
         select 
         t,
@@ -130,13 +134,7 @@ suite("test_from_millisecond_microsecond") {
     """ 
     qt_select13 """select SECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));""" 
     qt_select14 """select MILLISECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));""" 
-    qt_select15 """select MICROSECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));""" 
-    sql """
-        set enable_nereids_planner=false
-    """
-    qt_select16 """select SECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));""" 
-    qt_select17 """select MILLISECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));""" 
-    qt_select18 """select MICROSECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));"""
+    qt_select15 """select MICROSECOND_TIMESTAMP(cast('2023-11-18 00:09:32' as datetime));"""
 
     // not null 
     sql """ DROP TABLE IF EXISTS millimicro """
@@ -167,7 +165,6 @@ suite("test_from_millisecond_microsecond") {
         insert into millimicro values(4,NULL);
     """
 
-
     qt_select1 """
         select 
         from_millisecond(t) as t1 , 
@@ -189,13 +186,16 @@ suite("test_from_millisecond_microsecond") {
         from_unixtime(21474836470),     from_second(21474836470);
     """ 
 
-    qt_select4 """
+    test {
+        sql """
         select 
         t,
         from_second(t), 
         second_timestamp(from_second(t))
         from millimicro order by id;
-    """ 
+        """
+        exception "out of range"
+    }
     qt_select5 """
         select 
         t,
@@ -211,7 +211,7 @@ suite("test_from_millisecond_microsecond") {
         from millimicro order by id;
     """ 
     sql """
-        set enable_nereids_planner=true,enable_fold_constant_by_be = false,forbid_unknown_col_stats = false
+        set enable_fold_constant_by_be = false
     """
    
     qt_select7 """
@@ -228,13 +228,16 @@ suite("test_from_millisecond_microsecond") {
         FROM_UNIXTIME(21474836470),from_second(21474836470);
     """ 
 
-    qt_select10 """
-        select 
-        t,
-        from_second(t), 
-        second_timestamp(from_second(t))
-        from millimicro order by id;
-    """ 
+    test {
+        sql """
+            select 
+            t,
+            from_second(t), 
+            second_timestamp(from_second(t))
+            from millimicro order by id;
+        """
+        exception "out of range"
+    }
     qt_select11 """
         select 
         t,
@@ -317,6 +320,47 @@ suite("test_from_millisecond_microsecond") {
         SECOND_TIMESTAMP(t),
         MILLISECOND_TIMESTAMP(t),
         MICROSECOND_TIMESTAMP(t)
+        from millimicro
+        order by id;
+    """ 
+
+    sql " set time_zone='Asia/Shanghai' "
+    test {
+        sql " select from_second(-1) "
+        exception "out of range"
+    }
+    qt_sql " select from_microsecond(253402271999999999) "
+    test {
+        sql " select from_microsecond(253402272000000000) "
+        exception "out of range"
+    }
+
+    qt_sql_all_constent """
+        select microseconds_add('2010-11-30 23:50:50', 2) , microseconds_sub('2010-11-30 23:50:50', 2) , milliseconds_add('2010-11-30 23:50:50', 2) , milliseconds_sub('2010-11-30 23:50:50', 2);
+    """
+
+    qt_sql_all_constent """
+        select microseconds_add(cast('2010-11-30 23:50:50' as DATETIME(3)), 2) , microseconds_sub(cast('2010-11-30 23:50:50' as DATETIME(3)), 2) , milliseconds_add(cast('2010-11-30 23:50:50' as DATETIME(3)), 2) , milliseconds_sub(cast('2010-11-30 23:50:50' as DATETIME(3)), 2);
+    """
+
+    qt_select_null_datetime """
+        select 
+        id,
+        microseconds_add(t,2),
+        microseconds_sub(t,2),
+        milliseconds_add(t,2),
+        milliseconds_sub(t,2)
+        from millimicro
+        order by id;
+    """ 
+
+    qt_select_null_datetime """
+        select 
+        id,
+        microseconds_add(cast(t as DATETIME(3)),2),
+        microseconds_sub(cast(t as DATETIME(3)),2),
+        milliseconds_add(cast(t as DATETIME(3)),2),
+        milliseconds_sub(cast(t as DATETIME(3)),2)
         from millimicro
         order by id;
     """ 
