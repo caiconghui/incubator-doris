@@ -22,6 +22,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -145,11 +146,12 @@ public class CreateTableStreamTest extends TestWithFeService {
                     + " on table test_stream_boolean_validation.base_table "
                     + "properties('show_initial_rows' = '" + value + "')");
             BaseTableStream stream = (BaseTableStream) db.getTableOrDdlException("stream_" + i);
-            Assertions.assertEquals("true".equalsIgnoreCase(value), stream.isShowInitialRows());
+            Assertions.assertEquals("true".equalsIgnoreCase(value), (boolean) Deencapsulation.getField(stream, "showInitialRows"));
         }
         createTable("create stream test_stream_boolean_validation.default_stream "
                 + "on table test_stream_boolean_validation.base_table");
-        Assertions.assertFalse(((BaseTableStream) db.getTableOrDdlException("default_stream")).isShowInitialRows());
+        Assertions.assertFalse((boolean) Deencapsulation.getField(
+                db.getTableOrDdlException("default_stream"), "showInitialRows"));
     }
 
     @Test

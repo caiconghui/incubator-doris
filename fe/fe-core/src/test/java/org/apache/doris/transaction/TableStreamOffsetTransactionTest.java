@@ -21,15 +21,15 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.utframe.TestWithFeService;
 
-import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -86,22 +86,15 @@ public class TableStreamOffsetTransactionTest extends TestWithFeService {
         OlapTableStream stream = (OlapTableStream) db.getTableOrMetaException("s1");
 
         List<Long> partitionIds = new ArrayList<>(baseTable.getPartitionIds());
-        Map<Long, Long> historicalPartitionOffset = new HashMap<>();
-        Map<Long, Long> historicalPartitionTSO = new HashMap<>();
-        Map<Long, Long> partitionOffset = new HashMap<>();
+        Map<Long, PartitionStreamState> states = Deencapsulation.getField(stream, "partitionStates");
+        Map<Long, PartitionUpdate> updates = new HashMap<>();
         for (Long partitionId : partitionIds) {
-            historicalPartitionOffset.put(partitionId, 100L);
-            historicalPartitionTSO.put(partitionId, 1000L + partitionId);
-            partitionOffset.put(partitionId, 0L);
+            PartitionStreamState history = PartitionStreamState.initial().atHistory(1000L + partitionId, 100L);
+            states.put(partitionId, history);
+            updates.put(partitionId, new PartitionUpdate(-history.getHistoricalTso(),
+                    history.atOffset(history.getHistoricalTso())));
         }
-        Map<Long, Long> expectedPartitionOffset = new HashMap<>(historicalPartitionTSO);
-        Deencapsulation.setField(stream, "historicalPartitionOffset", historicalPartitionOffset);
-        Deencapsulation.setField(stream, "historicalPartitionTSO", historicalPartitionTSO);
-        Deencapsulation.setField(stream, "partitionOffset", partitionOffset);
-
-        OlapTableStreamUpdate update = new OlapTableStreamUpdate(new HashMap<>(),
-                new HashMap<>(historicalPartitionOffset));
-        Assertions.assertTrue(update.getNext().keySet().containsAll(partitionIds));
+        OlapTableStreamUpdate update = new OlapTableStreamUpdate(updates);
 
         GlobalTransactionMgr transactionMgr = (GlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr();
         TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
@@ -120,37 +113,28 @@ public class TableStreamOffsetTransactionTest extends TestWithFeService {
         long commitTime = System.currentTimeMillis();
         Deencapsulation.invoke(dbTxnMgr, "updateStreamOffset", transactionState, commitTime);
 
-        Map<Long, Long> updatedHistoricalPartitionOffset = Deencapsulation.getField(stream, "historicalPartitionOffset");
-        Map<Long, Long> updatedHistoricalPartitionTSO = Deencapsulation.getField(stream, "historicalPartitionTSO");
-        Map<Long, Long> updatedPartitionOffset = Deencapsulation.getField(stream, "partitionOffset");
-        Map<Long, Long> partitionConsumptionTime = Deencapsulation.getField(stream, "partitionConsumptionTime");
-
         for (Long pid : partitionIds) {
-            Assertions.assertFalse(updatedHistoricalPartitionOffset.containsKey(pid));
-            Assertions.assertFalse(updatedHistoricalPartitionTSO.containsKey(pid));
-            Assertions.assertEquals(expectedPartitionOffset.get(pid), updatedPartitionOffset.get(pid));
-            Assertions.assertEquals(commitTime, partitionConsumptionTime.get(pid));
+            Assertions.assertFalse(stream.hasHistoricalData(pid));
+            Assertions.assertEquals(1000L + pid, stream.getPartitionState(pid).getOffset());
+            Assertions.assertEquals(commitTime, stream.getPartitionState(pid).getConsumptionTime());
         }
     }
 
     @Test
-    public void testHistoricalConsumeConcurrentCommitPrevMissing() throws Exception {
+    public void testHistoricalConsumeConcurrentCommit() throws Exception {
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
         OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
         OlapTable targetTable = (OlapTable) db.getTableOrMetaException("tbl_target");
         OlapTableStream stream = (OlapTableStream) db.getTableOrMetaException("s1");
 
         List<Long> partitionIds = new ArrayList<>(baseTable.getPartitionIds());
-        Map<Long, Long> prev = Maps.newHashMap();
-        Map<Long, Long> next = Maps.newHashMap();
+        Map<Long, PartitionUpdate> updates = new HashMap<>();
         for (Long partitionId : partitionIds) {
-            Pair<Long, Long> streamUpdate = stream.getStreamUpdate(partitionId);
-            if (streamUpdate.first != null) {
-                prev.put(partitionId, streamUpdate.first);
-            }
-            next.put(partitionId, streamUpdate.second);
+            PartitionStreamState state = stream.getPartitionState(partitionId);
+            long historicalTso = baseTable.getPartition(partitionId).getTso();
+            updates.put(partitionId, new PartitionUpdate(-historicalTso, state.atOffset(historicalTso)));
         }
-        OlapTableStreamUpdate updateAtReadTime = new OlapTableStreamUpdate(prev, next);
+        OlapTableStreamUpdate updateAtReadTime = new OlapTableStreamUpdate(updates);
 
         long committedTime = System.currentTimeMillis();
         stream.unprotectedUpdateStreamUpdate(updateAtReadTime, committedTime);
@@ -169,6 +153,6 @@ public class TableStreamOffsetTransactionTest extends TestWithFeService {
         DatabaseTransactionMgr dbTxnMgr = transactionMgr.getDatabaseTransactionMgr(db.getId());
         TransactionCommitFailedException exception = Assertions.assertThrows(TransactionCommitFailedException.class,
                 () -> Deencapsulation.invoke(dbTxnMgr, "checkStreamOffset", transactionState));
-        Assertions.assertTrue(exception.getMessage().contains("previous version missing"));
+        Assertions.assertTrue(exception.getMessage().contains("target offset already consumed"));
     }
 }

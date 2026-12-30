@@ -114,7 +114,7 @@ public class TabletHealthProcDirTest extends TestWithFeService {
         long otherBackendId = Env.getCurrentSystemInfo().getAllBackendIds(true).stream()
                 .filter(backendId -> backendId != originalBackendId)
                 .findFirst()
-                .orElseThrow();
+                .get();
         changelogReplica.setBackendId(otherBackendId);
         try {
             assertChangelogProcClassification(pair.changelogTablet.getId(), 1, 0);
@@ -147,7 +147,7 @@ public class TabletHealthProcDirTest extends TestWithFeService {
         long otherBackendId = Env.getCurrentSystemInfo().getAllBackendIds(true).stream()
                 .filter(backendId -> backendId != existingReplica.getBackendIdWithoutException())
                 .findFirst()
-                .orElseThrow();
+                .get();
         Replica redundantReplica = new Replica(pair.changelogTablet.getId() + 1000L, otherBackendId,
                 ReplicaState.NORMAL, pair.partition.getVisibleVersion(), 0);
         redundantReplica.setPathHash(70002L);
@@ -165,7 +165,7 @@ public class TabletHealthProcDirTest extends TestWithFeService {
         MaterializedIndex changelogIndex = partition.getMaterializedIndices(IndexExtState.ALL, true).stream()
                 .filter(MaterializedIndex::isChangelog)
                 .findFirst()
-                .orElseThrow();
+                .get();
         Tablet baseTablet = partition.getBaseIndex().getTablets().get(0);
         Tablet changelogTablet = changelogIndex.getTablets().get(0);
         Assertions.assertEquals(baseTablet.getId(), changelogTablet.getChangelogBaseTabletId());

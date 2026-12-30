@@ -26,7 +26,7 @@ namespace doris {
 
 class ChangelogBlockReaderUtilsTest : public testing::Test {};
 TEST_F(ChangelogBlockReaderUtilsTest, BuildBeforeColumnName) {
-    EXPECT_EQ(changelog::build_before_column_name("v1"), "__BEFORE__v1__");
+    EXPECT_EQ(changelog::build_before_column_name("v1"), "__DORIS_CHANGELOG_BEFORE_v1__");
 }
 
 TEST_F(ChangelogBlockReaderUtilsTest, ResolveBeforeColumnIndex) {
@@ -39,7 +39,7 @@ TEST_F(ChangelogBlockReaderUtilsTest, ResolveBeforeColumnIndex) {
     vectorized::Block block;
     block.insert({std::move(col_key), int_type, "k1"});
     block.insert({std::move(col_val), int_type, "v1"});
-    block.insert({std::move(col_before_val), int_type, "__BEFORE__v1__"});
+    block.insert({std::move(col_before_val), int_type, "__DORIS_CHANGELOG_BEFORE_v1__"});
     block.insert({std::move(col_op), int_type, CHANGELOG_OP_COL});
 
     EXPECT_EQ(changelog::resolve_before_column_index(block, 1, 3), 2);
@@ -57,7 +57,7 @@ TEST_F(ChangelogBlockReaderUtilsTest, ResolveBeforeColumnIndexFallbackWhenMissin
     block.insert({std::move(col_val), int_type, "v1"});
     block.insert({std::move(col_op), int_type, CHANGELOG_OP_COL});
 
-    // If __BEFORE__v1__ is missing, fall back to the current column to avoid out-of-bounds.
+    // If __DORIS_CHANGELOG_BEFORE_v1__ is missing, fall back to the current column to avoid out-of-bounds.
     EXPECT_EQ(changelog::resolve_before_column_index(block, 1, 2), 1);
     // Non-op columns should return themselves.
     EXPECT_EQ(changelog::resolve_before_column_index(block, 0, 2), 0);

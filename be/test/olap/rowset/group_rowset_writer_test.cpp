@@ -182,7 +182,7 @@ protected:
         changelog_options.source.mow_context = mow_context;
         changelog_options.source.source_write_type = DataWriteType::TYPE_DIRECT;
 
-        auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
+        auto lsn_buffer = vectorized::AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
         auto lsn_ids = std::make_shared<std::vector<int64_t>>();
         RETURN_IF_ERROR_RESULT(allocate_changelog_lsn(lsn_buffer, num_rows, *lsn_ids));
@@ -251,7 +251,7 @@ protected:
         cfg.source.tablet_schema = _tablet->tablet_schema();
         cfg.source.is_transient_rowset_writer = true;
         cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
-        auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
+        auto lsn_buffer = vectorized::AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
         auto lsn_ids = std::make_shared<std::vector<int64_t>>();
         RETURN_IF_ERROR(allocate_changelog_lsn(lsn_buffer, num_rows, *lsn_ids));
@@ -500,7 +500,7 @@ TEST_F(GroupRowsetWriterTest, keyOnlyFixedPartialUpdateRejectsInvalidWidths) {
     ASSERT_TRUE(too_narrow_writer_result.has_value()) << too_narrow_writer_result.error();
     auto too_narrow_writer = std::move(too_narrow_writer_result.value());
     vectorized::Block too_narrow = _tablet->tablet_schema()->create_block_by_cids({0});
-    too_narrow.get_by_position(0).column->assert_mutable()->insert(
+    too_narrow.get_by_position(0).column->assume_mutable()->insert(
             vectorized::Field::create_field<PrimitiveType::TYPE_INT>(1));
     auto status = too_narrow_writer->flush_single_block(&too_narrow);
     EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;

@@ -201,7 +201,7 @@ Status ChangelogSegmentWriter::append_block(const vectorized::Block* block, size
 
     // We read historical rows only when we really need them:
     // 1. partial update: build the full AFTER row.
-    // 2. write_before: fill __BEFORE__* columns.
+    // 2. write_before: fill before-image columns.
     // 3. partial update / write_before need the old delete sign to identify INSERT -> DELETE
     //    -> INSERT correctly; otherwise the last INSERT may be treated as UPDATE because lookup
     //    hits the tombstone row.

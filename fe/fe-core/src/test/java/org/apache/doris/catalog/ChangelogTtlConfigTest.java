@@ -21,6 +21,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.persist.gson.GsonUtils;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -115,27 +116,27 @@ public class ChangelogTtlConfigTest {
     @Test
     public void alterCanOnlyChangeTheRetention() throws Exception {
         ChangelogConfig config = new ChangelogConfig(true, 60, true);
-        config.alterFromProperties(Map.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "true",
+        config.alterFromProperties(ImmutableMap.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "true",
                 PropertyAnalyzer.PROPERTIES_CHANGELOG_NEED_HISTORICAL_VALUE, "true",
                 PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "30"));
         Assertions.assertEquals(new ChangelogConfig(true, 30, true), config);
 
         AnalysisException disable = Assertions.assertThrows(AnalysisException.class,
-                () -> config.alterFromProperties(Map.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "false")));
+                () -> config.alterFromProperties(ImmutableMap.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "false")));
         Assertions.assertTrue(disable.getMessage().contains("not support change changelog.enable from true to false"),
                 disable.getMessage());
         AnalysisException historical = Assertions.assertThrows(AnalysisException.class,
-                () -> config.alterFromProperties(Map.of(
+                () -> config.alterFromProperties(ImmutableMap.of(
                         PropertyAnalyzer.PROPERTIES_CHANGELOG_NEED_HISTORICAL_VALUE, "false")));
         Assertions.assertTrue(historical.getMessage().contains(
                 "not support change changelog.need_historical_value from true to false"), historical.getMessage());
         Assertions.assertThrows(AnalysisException.class, () -> config.alterFromProperties(
-                Map.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "0")));
+                ImmutableMap.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "0")));
         Assertions.assertEquals(new ChangelogConfig(true, 30, true), config);
 
         ChangelogConfig plain = new ChangelogConfig();
         AnalysisException enable = Assertions.assertThrows(AnalysisException.class,
-                () -> plain.alterFromProperties(Map.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "true")));
+                () -> plain.alterFromProperties(ImmutableMap.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "true")));
         Assertions.assertTrue(enable.getMessage().contains("not support change changelog.enable from false to true"),
                 enable.getMessage());
     }

@@ -42,8 +42,8 @@ TEST_F(BlockReaderMinDeltaTest, ValidOperationPairs) {
             {CHANGELOG_OP_UPDATE, CHANGELOG_OP_APPEND, ResultType::UPDATE_BEFORE_AFTER},
             {CHANGELOG_OP_UPDATE, CHANGELOG_OP_UPDATE, ResultType::UPDATE_BEFORE_AFTER},
             {CHANGELOG_OP_UPDATE, CHANGELOG_OP_DELETE, ResultType::DELETE},
-            {CHANGELOG_OP_DELETE, CHANGELOG_OP_APPEND, ResultType::INSERT},
-            {CHANGELOG_OP_DELETE, CHANGELOG_OP_UPDATE, ResultType::INSERT},
+            {CHANGELOG_OP_DELETE, CHANGELOG_OP_APPEND, ResultType::UPDATE_BEFORE_AFTER},
+            {CHANGELOG_OP_DELETE, CHANGELOG_OP_UPDATE, ResultType::UPDATE_BEFORE_AFTER},
             {CHANGELOG_OP_DELETE, CHANGELOG_OP_DELETE, ResultType::DELETE},
     };
 
@@ -85,7 +85,7 @@ TEST_F(BlockReaderMinDeltaTest, SemanticScenarios) {
                                           CHANGELOG_OP_UPDATE, CHANGELOG_OP_DELETE));
 
     // Scenario 3: delete then insert (rebuild) is treated as INSERT.
-    EXPECT_EQ(ResultType::INSERT, changelog::AggregateFunctionMinDelta::calculate_result(
+    EXPECT_EQ(ResultType::UPDATE_BEFORE_AFTER, changelog::AggregateFunctionMinDelta::calculate_result(
                                           CHANGELOG_OP_DELETE, CHANGELOG_OP_APPEND));
 }
 

@@ -282,8 +282,47 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaDelete) {
     ASSERT_EQ(out.size(), 1);
     EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_DELETE);
     EXPECT_EQ(out[0].key, 1);
-    // delete uses the first op's before value (val's __BEFORE__ mirror of row 0).
+    // delete uses the first op's before value (val's before-image mirror of row 0).
     EXPECT_EQ(out[0].val, 10);
+}
+
+// DELETE then APPEND: the key existed before the window, so the net change is an update.
+TEST_F(BlockReaderChangeNextBlockTest, MinDeltaDeleteThenAppendIsUpdate) {
+    auto source = make_source_block({
+            {1, 10, 10, 1, 1, CHANGELOG_OP_DELETE},
+            {1, 30, 0, 2, 2, CHANGELOG_OP_APPEND},
+    });
+    vectorized::BlockReader reader;
+    configure_reader(reader, source, 16);
+
+    auto out = drain(reader, &vectorized::BlockReader::_min_delta_next_block);
+    ASSERT_EQ(out.size(), 2);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out[0].val, 10);
+    EXPECT_EQ(out[1].op, changelog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out[1].val, 30);
+}
+
+// A chain that returns to its original image is no change; other keys are not affected.
+TEST_F(BlockReaderChangeNextBlockTest, MinDeltaSuppressesNoOpUpdate) {
+    auto source = make_source_block({
+            {1, 20, 10, 1, 1, CHANGELOG_OP_UPDATE},
+            {1, 10, 20, 2, 2, CHANGELOG_OP_UPDATE},
+            {2, 7, 7, 3, 3, CHANGELOG_OP_DELETE},
+            {2, 7, 0, 4, 4, CHANGELOG_OP_APPEND},
+            {3, 9, 8, 5, 5, CHANGELOG_OP_UPDATE},
+    });
+    vectorized::BlockReader reader;
+    configure_reader(reader, source, 16);
+    reader._min_delta_value_pairs = {{VAL_IDX, BEFORE_VAL_IDX}};
+
+    auto out = drain(reader, &vectorized::BlockReader::_min_delta_next_block);
+    ASSERT_EQ(out.size(), 2);
+    EXPECT_EQ(out[0].key, 3);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out[0].val, 8);
+    EXPECT_EQ(out[1].op, changelog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out[1].val, 9);
 }
 
 // UPDATE then UPDATE folds to a BEFORE + AFTER pair.
@@ -391,7 +430,7 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailDelete) {
     ASSERT_EQ(out.size(), 1);
     EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_DELETE);
     EXPECT_EQ(out[0].key, 1);
-    EXPECT_EQ(out[0].val, 99); // delete uses __BEFORE__ mirror
+    EXPECT_EQ(out[0].val, 99); // delete uses before-image mirror
 }
 
 // UPDATE -> a BEFORE (before value) + AFTER (after value) pair.

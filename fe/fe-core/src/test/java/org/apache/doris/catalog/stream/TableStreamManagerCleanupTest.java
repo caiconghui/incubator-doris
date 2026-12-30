@@ -20,6 +20,8 @@ package org.apache.doris.catalog.stream;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -122,7 +124,7 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
         }
 
         long partitionId = context.baseTable.getPartition("p3").getId();
-        Assertions.assertTrue(context.stream.hasConsumedData(partitionId));
+        Assertions.assertTrue(context.stream.getPartitionState(partitionId).getOffset() != null);
     }
 
     @Test
@@ -136,8 +138,8 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
         List<Object> journalOrder = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch allowUpdate = new CountDownLatch(1);
         CountDownLatch updateDone = new CountDownLatch(1);
-        OlapTableStreamUpdate streamUpdate = new OlapTableStreamUpdate(
-                Collections.emptyMap(), Collections.singletonMap(removedPartitionId, 44L));
+        OlapTableStreamUpdate streamUpdate = new OlapTableStreamUpdate(Collections.singletonMap(
+                removedPartitionId, new PartitionUpdate(null, PartitionStreamState.initial().atOffset(44L))));
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Future<?> update = executor.submit(() -> {
             Assertions.assertTrue(allowUpdate.await(10, TimeUnit.SECONDS));
@@ -419,8 +421,9 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
             OlapTableStream stream, long partitionId, long offset, long commitTimeMs) {
         stream.writeLock();
         try {
-            stream.unprotectedUpdateStreamUpdate(new OlapTableStreamUpdate(
-                    Collections.emptyMap(), Collections.singletonMap(partitionId, offset)), commitTimeMs);
+            stream.unprotectedUpdateStreamUpdate(new OlapTableStreamUpdate(Collections.singletonMap(
+                    partitionId, new PartitionUpdate(null, PartitionStreamState.initial().atOffset(offset)))),
+                    commitTimeMs);
         } finally {
             stream.writeUnlock();
         }

@@ -17,40 +17,67 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
+import org.apache.doris.common.UserException;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.transaction.TransactionCommitFailedException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.Map;
 
 public class OlapTableStreamUpdateTest {
 
-    @Test
-    public void testCheckPartitionOffsetForHistoricalConsumeOk() throws Exception {
-        Map<Long, Long> historicalPartitionOffset = Collections.singletonMap(1L, 100L);
-        Map<Long, Long> partitionOffset = Collections.emptyMap();
+    private static OlapTableStreamUpdate update(Long previousOffset, long nextOffset) {
+        return new OlapTableStreamUpdate(Collections.singletonMap(1L,
+                new PartitionUpdate(previousOffset, PartitionStreamState.initial().atOffset(nextOffset))));
+    }
 
-        Map<Long, Long> next = Collections.singletonMap(1L, 100L);
-        Map<Long, Long> prev = Collections.emptyMap();
-        OlapTableStreamUpdate update = new OlapTableStreamUpdate(next, prev);
+    private static void check(OlapTableStreamUpdate update, PartitionStreamState state) throws UserException {
+        update.checkPartitionOffset("test_db", "s1",
+                state == null ? Collections.emptyMap() : Collections.singletonMap(1L, state));
+    }
 
-        update.checkPartitionOffset("test_db", "s1", historicalPartitionOffset, partitionOffset);
+    private static void assertConflict(String message, OlapTableStreamUpdate update, PartitionStreamState state) {
+        TransactionCommitFailedException exception = Assertions.assertThrows(TransactionCommitFailedException.class,
+                () -> check(update, state));
+        Assertions.assertTrue(exception.getMessage().contains(message), exception.getMessage());
     }
 
     @Test
-    public void testCheckPartitionOffsetForHistoricalConsumeConflict() {
-        Map<Long, Long> historicalPartitionOffset = Collections.singletonMap(1L, 100L);
-        Map<Long, Long> partitionOffset = Collections.emptyMap();
+    public void testCheckHistoricalConsume() throws Exception {
+        PartitionStreamState history = PartitionStreamState.initial().atHistory(100L, 5L);
+        check(update(-100L, 100L), history);
+        assertConflict("history offset not consumed", update(-101L, 101L), history);
+        // Another transaction consumed the initial rows first.
+        assertConflict("target offset already consumed", update(-100L, 100L), history.atOffset(100L));
+    }
 
-        Map<Long, Long> next = Collections.singletonMap(1L, 101L);
-        Map<Long, Long> prev = new HashMap<>();
-        OlapTableStreamUpdate update = new OlapTableStreamUpdate(prev, next);
+    @Test
+    public void testCheckIncrementalConsume() throws Exception {
+        PartitionStreamState consumed = PartitionStreamState.initial().atOffset(100L);
+        check(update(100L, 200L), consumed);
+        assertConflict("target offset already consumed", update(90L, 200L), consumed);
+        assertConflict("previous version missing", update(null, 200L), consumed);
+        // The partition was added after the stream was created.
+        check(update(null, 200L), null);
+    }
 
-        TransactionCommitFailedException exception = Assertions.assertThrows(TransactionCommitFailedException.class,
-                () -> update.checkPartitionOffset("test_db", "s1", historicalPartitionOffset, partitionOffset));
-        Assertions.assertTrue(exception.getMessage().contains("history offset already consumed"));
+    @Test
+    public void testPersistedStateFormat() {
+        OlapTableStreamUpdate update = update(-100L, 100L);
+        String json = GsonUtils.GSON.toJson(update);
+        Assertions.assertTrue(json.contains("\"u\":{\"1\":{\"p\":-100,\"n\":{\"o\":100,\"ct\":-1"), json);
+        Assertions.assertTrue(json.contains("\"brc\":-1,\"crc\":-1"), json);
+        Assertions.assertEquals(update.getPartitionUpdates(),
+                GsonUtils.GSON.fromJson(json, OlapTableStreamUpdate.class).getPartitionUpdates());
+
+        PartitionStreamState history = PartitionStreamState.initial().atHistory(100L, 5L).committedAt(7L);
+        PartitionStreamState restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(history),
+                PartitionStreamState.class);
+        Assertions.assertEquals(history, restored);
+        Assertions.assertEquals(5L, restored.getHistoricalVersion());
     }
 }

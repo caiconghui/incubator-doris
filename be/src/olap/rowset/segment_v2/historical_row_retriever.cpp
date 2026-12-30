@@ -138,7 +138,7 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::In
         //    the sequence columns, otherwise it may cause the merge-on-read based compaction
         //    policy to produce incorrect results.
         // 3. if changelog needs BEFORE image, delete rows must still read historical values so
-        //    __BEFORE__* columns can be populated.
+        //    before-image columns can be populated.
         if (have_delete_sign && !tablet_schema->has_sequence_col() && !write_before) {
             _has_default_or_nullable = true;
             _use_default_or_null_flag.emplace_back(true);

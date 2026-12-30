@@ -88,6 +88,11 @@ public class CreateViewTest {
         file.delete();
     }
 
+    private static void createTable(String sql) throws Exception {
+        CreateTableCommand command = (CreateTableCommand) new NereidsParser().parseSingle(sql);
+        command.run(connectContext, new StmtExecutor(connectContext, sql));
+    }
+
     private static void createView(String sql) throws Exception {
         NereidsParser nereidsParser = new NereidsParser();
         CreateViewCommand command = (CreateViewCommand) nereidsParser.parseSingle(sql);
@@ -113,17 +118,17 @@ public class CreateViewTest {
                     + " 'changelog.enable'='true', 'changelog.ttl_seconds'='60')");
             createView("create view test.view_ttl as select k, v"
                     + " from test.view_ttl_base@incr('incrementType'='DETAIL')");
-            Assertions.assertTrue(getSQLPlanOrErrorMsg("explain select * from test.view_ttl")
+            Assertions.assertTrue(UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain select * from test.view_ttl")
                     .contains("OlapScanNode"));
 
             createView("create view test.view_ttl_alter as select k from test.view_ttl_base");
             alterView("alter view test.view_ttl_alter as with changes as (select k, v"
                     + " from test.view_ttl_base@incr('incrementType'='DETAIL')) select k, v from changes");
-            Assertions.assertTrue(getSQLPlanOrErrorMsg("explain select * from test.view_ttl_alter")
+            Assertions.assertTrue(UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain select * from test.view_ttl_alter")
                     .contains("OlapScanNode"));
 
             createView("create view test.view_ttl_nested as select * from test.view_ttl");
-            Assertions.assertTrue(getSQLPlanOrErrorMsg("explain select * from test.view_ttl_nested")
+            Assertions.assertTrue(UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain select * from test.view_ttl_nested")
                     .contains("OlapScanNode"));
         } finally {
             Config.enable_feature_changelog = originalEnableChangelog;

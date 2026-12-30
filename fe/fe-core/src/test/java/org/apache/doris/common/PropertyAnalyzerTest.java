@@ -32,6 +32,7 @@ import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -100,9 +101,9 @@ public class PropertyAnalyzerTest {
         // The retention is checked against changelog.enable once the effective configuration is known.
         Assertions.assertEquals("-1", analyzed.get(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS));
         Assertions.assertEquals("false", analyzed.get(PropertyAnalyzer.PROPERTIES_CHANGELOG_NEED_HISTORICAL_VALUE));
-        Assertions.assertEquals(Map.of(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, "true"), properties);
+        Assertions.assertEquals(ImmutableMap.of(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, "true"), properties);
 
-        for (Map.Entry<String, String> invalid : Map.of(
+        for (Map.Entry<String, String> invalid : ImmutableMap.of(
                 PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, "Invalid changelog.enable value: yes",
                 PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "Invalid changelog.ttl_seconds value: yes",
                 PropertyAnalyzer.PROPERTIES_CHANGELOG_NEED_HISTORICAL_VALUE,
@@ -132,7 +133,7 @@ public class PropertyAnalyzerTest {
         Assertions.assertFalse(PropertyAnalyzer.isLegacyChangelog(properties));
 
         PropertyAnalyzer.removeLegacyBinlogProperties(properties);
-        Assertions.assertEquals(Map.of(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, "true",
+        Assertions.assertEquals(ImmutableMap.of(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, "true",
                 PropertyAnalyzer.PROPERTIES_BINLOG_TTL_SECONDS, "60"), properties);
         Assertions.assertFalse(PropertyAnalyzer.isLegacyChangelog(properties));
     }

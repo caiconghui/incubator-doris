@@ -21,14 +21,13 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-
-import java.util.Map;
 
 public class ChangelogFeatureGateTest extends TestWithFeService {
     private boolean originalEnableFeatureChangelog;
@@ -82,7 +81,7 @@ public class ChangelogFeatureGateTest extends TestWithFeService {
         createDatabase("changelog_gate_inherited");
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("changelog_gate_inherited");
         // Simulate database defaults restored from an image written while changelog was enabled.
-        db.replayUpdateDbProperties(Map.of("changelog.enable", "true"));
+        db.replayUpdateDbProperties(ImmutableMap.of("changelog.enable", "true"));
         DdlException exception = Assertions.assertThrows(DdlException.class,
                 () -> createTable("CREATE TABLE changelog_gate_inherited.inherited_changelog (k INT) "
                         + "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')"));

@@ -2110,7 +2110,7 @@ void CloudCompactionMixin::update_compaction_level() {
                 _input_rowsets.back()->rowset_meta()->compaction_level());
     } else {
         auto compaction_policy = _tablet->tablet_meta()->compaction_policy();
-        auto cumu_policy = _engine.cumu_compaction_policy(compaction_policy, _tablet->tablet_id());
+        auto cumu_policy = _engine.cumu_compaction_policy(compaction_policy);
         if (cumu_policy && (cumu_policy->name() == CUMULATIVE_TIME_SERIES_POLICY ||
                             cumu_policy->name() == CUMULATIVE_CHANGELOG_POLICY)) {
             int64_t compaction_level = cumu_policy->get_compaction_level(

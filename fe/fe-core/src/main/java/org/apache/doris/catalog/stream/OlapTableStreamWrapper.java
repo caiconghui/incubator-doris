@@ -17,31 +17,28 @@
 
 package org.apache.doris.catalog.stream;
 
-import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
-import org.apache.doris.common.Pair;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 // runtime-only class for unified query/insert experience, created when bind relation with OlapTableStream
 public class OlapTableStreamWrapper extends OlapTable {
     private OlapTableStream stream;
     private OlapTable baseTable;
-    protected Map<Long, Pair<Long, Long>> outputUpdateMap = Maps.newHashMap();
     private final KeysType keysType;
     // Changes at or before this TSO have expired. Null if the changelog of the base table never expires.
     private Long changelogCutoffTso;
@@ -132,11 +129,8 @@ public class OlapTableStreamWrapper extends OlapTable {
         return baseTable.getPartitionIds();
     }
 
-    public Pair<Long, Long> getStreamUpdate(Long partitionId) {
-        if (!outputUpdateMap.containsKey(partitionId)) {
-            outputUpdateMap.put(partitionId, stream.getStreamUpdate(partitionId));
-        }
-        return stream.getStreamUpdate(partitionId);
+    public PartitionStreamState getPartitionState(Long partitionId) {
+        return stream.getPartitionState(partitionId);
     }
 
     public void setChangelogCutoffTso(long changelogCutoffTso) {
@@ -150,7 +144,7 @@ public class OlapTableStreamWrapper extends OlapTable {
      */
     public Long getIncrementalStartTso(Long partitionId) {
         // The offset is the last consumed TSO, so the next read starts right after it.
-        Long startTso = TSOTimestamp.toExclusiveBound(getStreamUpdate(partitionId).first);
+        Long startTso = TSOTimestamp.toExclusiveBound(getPartitionState(partitionId).getOffset());
         if (changelogCutoffTso == null) {
             return startTso;
         }

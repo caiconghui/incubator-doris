@@ -664,7 +664,7 @@ public class DatabaseTransactionMgrTest {
             OlapTable table = (OlapTable) masterEnv.getInternalCatalog()
                     .getDbOrMetaException(CatalogTestUtil.testDbId1)
                     .getTableOrMetaException(CatalogTestUtil.testTableId1);
-            setTableBinlogFormat(table, BinlogConfig.BinlogFormat.STATEMENT_AND_SNAPSHOT);
+            enableCcrBinlog(table);
 
             TSOService tsoService = Mockito.mock(TSOService.class);
             Mockito.when(tsoService.getTSO()).thenReturn(12345L);
@@ -752,7 +752,7 @@ public class DatabaseTransactionMgrTest {
         FakeEnv.setEnv(masterEnv);
         Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
         OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
-        setTableBinlogFormat(table, BinlogConfig.BinlogFormat.ROW);
+        enableChangelog(table);
         setEnvTSOService(masterEnv, new TSOService());
 
         long txnId = masterTransMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
@@ -768,7 +768,7 @@ public class DatabaseTransactionMgrTest {
         }
         if (multiTable) {
             OlapTable ccrTable = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
-            setTableBinlogFormat(ccrTable, BinlogConfig.BinlogFormat.STATEMENT_AND_SNAPSHOT);
+            enableCcrBinlog(ccrTable);
             tables.add(ccrTable);
             subTransactions.addAll(GlobalTransactionMgrTest.generateSubTransactionStates(
                     masterTransMgr, transactionState, Lists.newArrayList(

@@ -21,8 +21,6 @@ import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DiskInfo.DiskState;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.Tablet;
-import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexState;
 import org.apache.doris.catalog.OlapTable;
@@ -30,8 +28,10 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Tablet.TabletHealth;
 import org.apache.doris.catalog.Tablet.TabletStatus;
+import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.changelog.ChangelogRepairReason;
 import org.apache.doris.changelog.ChangelogTabletLocality;
@@ -64,7 +64,7 @@ public class ChangelogTabletSchedulerTest {
     private MockedStatic<Env> mockedEnvStatic;
     private Env env;
     private SystemInfoService infoService;
-    private LocalTabletInvertedIndex invertedIndex;
+    private TabletInvertedIndex invertedIndex;
     private TabletScheduler tabletScheduler;
 
     @Before
@@ -76,7 +76,7 @@ public class ChangelogTabletSchedulerTest {
         env = Mockito.mock(Env.class);
         Mockito.when(env.getNextId()).thenReturn(1000L);
         Mockito.when(env.getColocateTableIndex()).thenReturn(new ColocateTableIndex());
-        invertedIndex = new LocalTabletInvertedIndex();
+        invertedIndex = new TabletInvertedIndex();
         mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
         mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(invertedIndex);
         tabletScheduler = new TabletScheduler(env, infoService, invertedIndex,

@@ -41,6 +41,7 @@
 #include "exprs/function_filter.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "io/io_common.h"
+#include "olap/changelog.h"
 #include "olap/id_manager.h"
 #include "olap/inverted_index_profile.h"
 #include "olap/olap_common.h"
@@ -99,6 +100,7 @@ OlapScanner::OlapScanner(pipeline::ScanLocalStateBase* parent, OlapScanner::Para
                                  .collection_statistics {},
                                  .ann_topn_runtime {},
                                  .changelog_scan_type = params.changelog_scan_type,
+                                 .tso_predicate_column_id = std::nullopt,
                                  .start_tso = std::nullopt,
                                  .end_tso = std::nullopt}),
           _start_tso(params.start_tso),
@@ -462,7 +464,7 @@ Status OlapScanner::_init_tablet_reader_params(
 
     // MIN_DELTA / DETAIL changelog scans reconstruct change rows in BlockReader through a
     // key-ordered merge. They must read every key column, every requested value column, the
-    // binlog meta columns (tso / op) and their __BEFORE__ mirrors. APPEND_ONLY streams rows
+    // binlog meta columns (tso / op) and their before-image mirrors. APPEND_ONLY streams rows
     // as-is and stays on the plain projection paths below.
     const bool is_changelog_merge_scan =
             _tablet_reader_params.changelog_scan_type == TChangelogScanType::MIN_DELTA ||
@@ -484,15 +486,21 @@ Status OlapScanner::_init_tablet_reader_params(
 
         for (auto cid : _return_columns) {
             if (cid >= tablet_schema->num_key_columns()) {
-                const auto& col_name = tablet_schema->column(cid).name();
-                std::string before_col_name;
-                before_col_name.append("__BEFORE__");
-                before_col_name.append(col_name);
-                before_col_name.append("__");
-                if (int32_t before_idx = tablet_schema->field_index(before_col_name);
+                if (int32_t before_idx = tablet_schema->field_index(
+                            changelog::build_before_column_name(tablet_schema->column(cid).name()));
                     before_idx >= 0) {
                     add_return_column_if_absent(static_cast<uint32_t>(before_idx));
                 }
+            }
+        }
+
+        // MIN_DELTA drops an update whose first BEFORE image equals its last AFTER image. That is
+        // a statement about the whole row, so it also needs the values the query does not project.
+        if (_tablet_reader_params.changelog_scan_type == TChangelogScanType::MIN_DELTA) {
+            for (const auto& [after_cid, before_cid] :
+                 tablet_schema->changelog_value_column_pairs()) {
+                add_return_column_if_absent(after_cid);
+                add_return_column_if_absent(before_cid);
             }
         }
     } else if (_tablet_reader_params.direct_mode) {

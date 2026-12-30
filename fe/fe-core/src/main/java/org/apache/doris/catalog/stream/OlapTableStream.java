@@ -23,7 +23,6 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -41,23 +40,98 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 public class OlapTableStream extends BaseTableStream {
 
-    @SerializedName("po")
-    private Map<Long, Long> partitionOffset;
+    @SerializedName("ps")
+    private Map<Long, PartitionStreamState> partitionStates = new HashMap<>();
 
-    @SerializedName("pct")
-    private Map<Long, Long> partitionConsumptionTime;
+    /** One committed consumption state of a partition. Its fields are persisted and replaced together. */
+    public static class PartitionStreamState {
+        // Persisted in the format of later versions, which estimate stream rows from the two counts.
+        private static final long UNKNOWN_ROW_COUNT = -1;
 
-    // temporary var, would be removed after full implementation
-    @SerializedName("hpo")
-    private Map<Long, Long> historicalPartitionOffset;
+        private static final PartitionStreamState INITIAL_STATE =
+                new PartitionStreamState(null, -1, null, null);
 
-    @SerializedName("hpt")
-    private Map<Long, Long> historicalPartitionTSO;
+        // TSO of the last consumed change, null if nothing was consumed yet.
+        @SerializedName("o")
+        private final Long offset;
+        @SerializedName("ct")
+        private final long consumptionTime;
+        // TSO of the initial rows that show_initial_rows still has to return, null once they are consumed.
+        @SerializedName("ht")
+        private final Long historicalTso;
+        // Partition version of the initial rows, set together with historicalTso.
+        @SerializedName("hv")
+        private final Long historicalVersion;
+        @SerializedName("brc")
+        private final long baseRowCount = UNKNOWN_ROW_COUNT;
+        @SerializedName("crc")
+        private final long changelogRowCount = UNKNOWN_ROW_COUNT;
+
+        private PartitionStreamState(Long offset, long consumptionTime, Long historicalTso, Long historicalVersion) {
+            this.offset = offset;
+            this.consumptionTime = consumptionTime;
+            this.historicalTso = historicalTso;
+            this.historicalVersion = historicalVersion;
+        }
+
+        public static PartitionStreamState initial() {
+            return INITIAL_STATE;
+        }
+
+        public Long getOffset() {
+            return offset;
+        }
+
+        public long getConsumptionTime() {
+            return consumptionTime;
+        }
+
+        public Long getHistoricalTso() {
+            return historicalTso;
+        }
+
+        public Long getHistoricalVersion() {
+            return historicalVersion;
+        }
+
+        public PartitionStreamState atOffset(Long nextOffset) {
+            return new PartitionStreamState(nextOffset, consumptionTime, null, null);
+        }
+
+        public PartitionStreamState atHistory(Long tso, Long version) {
+            return new PartitionStreamState(null, consumptionTime, tso, version);
+        }
+
+        public PartitionStreamState committedAt(long timestamp) {
+            return new PartitionStreamState(offset, timestamp, historicalTso, historicalVersion);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof PartitionStreamState)) {
+                return false;
+            }
+            PartitionStreamState state = (PartitionStreamState) other;
+            return Objects.equals(offset, state.offset) && consumptionTime == state.consumptionTime
+                    && Objects.equals(historicalTso, state.historicalTso)
+                    && Objects.equals(historicalVersion, state.historicalVersion);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(offset, consumptionTime, historicalTso, historicalVersion);
+        }
+    }
+
+    public PartitionStreamState getPartitionState(long partitionId) {
+        return partitionStates.getOrDefault(partitionId, PartitionStreamState.initial());
+    }
 
     // for persist
     public OlapTableStream() {
@@ -67,10 +141,6 @@ public class OlapTableStream extends BaseTableStream {
     public OlapTableStream(long id, String streamName, TableIf baseTable) {
         super(id, streamName, baseTable);
         Preconditions.checkArgument(baseTable instanceof OlapTable);
-        this.partitionOffset = new HashMap<>();
-        this.partitionConsumptionTime = new HashMap<>();
-        this.historicalPartitionOffset = new HashMap<>();
-        this.historicalPartitionTSO = new HashMap<>();
     }
 
     public OlapTableStream(String streamName, TableIf baseTable) {
@@ -126,16 +196,13 @@ public class OlapTableStream extends BaseTableStream {
         if (!showInitialRows) {
             // set partition offset
             baseTable.getPartitions()
-                    .forEach(p -> partitionOffset.put(p.getId(), p.getTso()));
+                    .forEach(p -> partitionStates.put(p.getId(), PartitionStreamState.initial().atOffset(p.getTso())));
         } else {
             baseTable.getPartitions()
                     .stream()
                     .filter(p -> p.getVisibleVersion() > Partition.PARTITION_INIT_VERSION)
-                    .forEach(p -> {
-                                historicalPartitionOffset.put(p.getId(), p.getVisibleVersion());
-                                historicalPartitionTSO.put(p.getId(), p.getTso());
-                                }
-                    );
+                    .forEach(p -> partitionStates.put(p.getId(),
+                            PartitionStreamState.initial().atHistory(p.getTso(), p.getVisibleVersion())));
         }
     }
 
@@ -172,22 +239,15 @@ public class OlapTableStream extends BaseTableStream {
                     trow.addToColumnValue(new TCell().setLongVal(id));
                     // UNIT
                     trow.addToColumnValue(new TCell().setStringVal(entry.getValue().getName()));
-                    if (partitionOffset.containsKey(entry.getKey())) {
+                    PartitionStreamState state = getPartitionState(entry.getKey());
+                    if (state.getOffset() != null) {
                         // CONSUMPTION_STATUS
-                        trow.addToColumnValue(new TCell()
-                                .setStringVal(String.valueOf(partitionOffset.get(entry.getKey()))));
+                        trow.addToColumnValue(new TCell().setStringVal(String.valueOf(state.getOffset())));
                         // LAG
-                        trow.addToColumnValue(new TCell()
-                                .setStringVal(String.valueOf(
-                                        entry.getValue().getTso()
-                                                - partitionOffset.get(entry.getKey()))));
+                        trow.addToColumnValue(new TCell().setStringVal(
+                                String.valueOf(entry.getValue().getTso() - state.getOffset())));
                         // LAST_CONSUMPTION_TIME
-                        if (partitionConsumptionTime.containsKey(entry.getKey())) {
-                            trow.addToColumnValue(new TCell()
-                                    .setLongVal(partitionConsumptionTime.get(entry.getKey())));
-                        } else {
-                            trow.addToColumnValue(new TCell().setLongVal(-1));
-                        }
+                        trow.addToColumnValue(new TCell().setLongVal(state.getConsumptionTime()));
                     } else {
                         // CONSUMPTION_STATUS
                         trow.addToColumnValue(new TCell().setStringVal("N/A"));
@@ -211,17 +271,12 @@ public class OlapTableStream extends BaseTableStream {
 
     public boolean hasData(Partition partition) {
         // if all available visible data has been consumed, return false
-        return  (!partitionOffset.containsKey(partition.getId())
-                || !partitionOffset.get(partition.getId()).equals(partition.getTso()))
+        return !Objects.equals(getPartitionState(partition.getId()).getOffset(), partition.getTso())
                 && partition.hasData();
     }
 
     public boolean hasHistoricalData(long partitionId) {
-        return historicalPartitionOffset.containsKey(partitionId);
-    }
-
-    public Pair<Long, Long> getStreamUpdate(Long partitionId) {
-        return Pair.of(partitionOffset.get(partitionId), historicalPartitionOffset.get(partitionId));
+        return getPartitionState(partitionId).getHistoricalTso() != null;
     }
 
     @Override
@@ -229,68 +284,26 @@ public class OlapTableStream extends BaseTableStream {
             throws UserException {
         Preconditions.checkArgument(update instanceof OlapTableStreamUpdate);
         // check valid
-        ((OlapTableStreamUpdate) update).checkPartitionOffset(getDBName(), getName(), historicalPartitionOffset,
-                partitionOffset);
+        ((OlapTableStreamUpdate) update).checkPartitionOffset(getDBName(), getName(), partitionStates);
     }
 
     @Override
     public void unprotectedUpdateStreamUpdate(AbstractTableStreamUpdate update, Long ts) {
-        Map<Long, Long> next = ((OlapTableStreamUpdate) update).getNext();
-        for (Map.Entry<Long, Long> entry : next.entrySet()) {
-            if (historicalPartitionOffset.containsKey(entry.getKey())) {
-                historicalPartitionOffset.remove(entry.getKey());
-                if (historicalPartitionTSO == null) {
-                    partitionOffset.put(entry.getKey(), entry.getValue());
-                } else {
-                    partitionOffset.put(entry.getKey(), historicalPartitionTSO.get(entry.getKey()));
-                    historicalPartitionTSO.remove(entry.getKey());
-                }
-            } else {
-                partitionOffset.put(entry.getKey(), entry.getValue());
-            }
-            partitionConsumptionTime.put(entry.getKey(), ts);
-        }
+        ((OlapTableStreamUpdate) update).getPartitionUpdates().forEach((id, partitionUpdate) ->
+                partitionStates.put(id, partitionUpdate.getNextState().committedAt(ts)));
     }
 
     Set<Long> unprotectedCollectStalePartitionOffsetIds(Set<Long> validPartitionIds) {
         Preconditions.checkState(isWriteLockHeldByCurrentThread(),
                 "unprotectedCollectStalePartitionOffsetIds must be called with write lock held");
-        Set<Long> stalePartitionIds = new HashSet<>();
-        for (Long partitionId : partitionOffset.keySet()) {
-            if (!validPartitionIds.contains(partitionId)) {
-                stalePartitionIds.add(partitionId);
-            }
-        }
-        for (Long partitionId : partitionConsumptionTime.keySet()) {
-            if (!validPartitionIds.contains(partitionId)) {
-                stalePartitionIds.add(partitionId);
-            }
-        }
-        for (Long partitionId : historicalPartitionOffset.keySet()) {
-            if (!validPartitionIds.contains(partitionId)) {
-                stalePartitionIds.add(partitionId);
-            }
-        }
-        if (historicalPartitionTSO != null) {
-            for (Long partitionId : historicalPartitionTSO.keySet()) {
-                if (!validPartitionIds.contains(partitionId)) {
-                    stalePartitionIds.add(partitionId);
-                }
-            }
-        }
+        Set<Long> stalePartitionIds = new HashSet<>(partitionStates.keySet());
+        stalePartitionIds.removeAll(validPartitionIds);
         return stalePartitionIds;
     }
 
     void unprotectedPrunePartitionOffsets(Set<Long> partitionIds) {
         Preconditions.checkState(isWriteLockHeldByCurrentThread(),
                 "unprotectedPrunePartitionOffsets must be called with write lock held");
-        for (Long partitionId : partitionIds) {
-            partitionOffset.remove(partitionId);
-            partitionConsumptionTime.remove(partitionId);
-            historicalPartitionOffset.remove(partitionId);
-            if (historicalPartitionTSO != null) {
-                historicalPartitionTSO.remove(partitionId);
-            }
-        }
+        partitionIds.forEach(partitionStates::remove);
     }
 }

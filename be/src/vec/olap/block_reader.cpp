@@ -30,6 +30,7 @@
 // IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
 #include "cloud/config.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
+#include "common/exception.h"
 #include "common/status.h"
 #include "vec/columns/column_string.h"
 #include "exprs/function_filter.h"
@@ -77,7 +78,7 @@ Status BlockReader::next_block_with_aggregation(Block* block, bool* eof) {
 
 // Lazily resolves the positions of the binlog meta columns (tso / lsn / op) inside the
 // merged source block, and builds _before_column_idx mapping each non-meta column to its
-// __BEFORE__ mirror. The resolved positions are reused across blocks; if the column
+// before-image mirror. The resolved positions are reused across blocks; if the column
 // layout changes (detected via _changelog_op_pos sanity check), they are re-resolved.
 Status BlockReader::_ensure_changelog_column_pos(const Block& src_block) {
     if (_changelog_column_pos_inited) {
@@ -153,7 +154,7 @@ bool BlockReader::_is_changelog_meta_column(int idx) const {
 
 // Resolves which source-block column to read from for a given binlog row position.
 // When use_before is true and idx is a regular data column, return the index of its
-// __BEFORE__ mirror (built in _before_column_idx); otherwise return idx itself.
+// before-image mirror (built in _before_column_idx); otherwise return idx itself.
 // Binlog meta columns (tso / lsn / op) have no BEFORE mirror, so they always pass through.
 int BlockReader::_resolve_source_column_index(int idx, bool use_before) const {
     if (!use_before || _is_changelog_meta_column(idx)) {
@@ -161,6 +162,50 @@ int BlockReader::_resolve_source_column_index(int idx, bool use_before) const {
     }
 
     return _before_column_idx[idx];
+}
+
+void BlockReader::_init_min_delta_value_pairs(const ReaderParams& read_params) {
+    const auto& return_columns = read_params.return_columns;
+    auto position_of = [&](ColumnId cid) {
+        auto it = std::find(return_columns.begin(), return_columns.end(), cid);
+        DORIS_CHECK(it != return_columns.end());
+        return static_cast<int>(it - return_columns.begin());
+    };
+    for (const auto& [after_cid, before_cid] : _tablet_schema->changelog_value_column_pairs()) {
+        _min_delta_value_pairs.emplace_back(position_of(after_cid), position_of(before_cid));
+    }
+}
+
+bool BlockReader::_min_delta_values_equal(size_t last_row) {
+    if (_min_delta_value_pairs.empty() || _min_delta_value_compare_unsupported) {
+        return false;
+    }
+    bool before_image_available = false;
+    for (const auto& [after_idx, before_idx] : _min_delta_value_pairs) {
+        const auto& before_column = *_stored_data_columns[before_idx];
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(before_column)) {
+            before_image_available |= !nullable->is_null_at(0);
+        } else {
+            before_image_available = true;
+        }
+        try {
+            if (before_column.compare_at(0, last_row, *_stored_data_columns[after_idx], -1) != 0) {
+                return false;
+            }
+        } catch (const Exception& e) {
+            if (e.code() != ErrorCode::NOT_IMPLEMENTED_ERROR) {
+                throw;
+            }
+            // Column types are stable for the lifetime of this reader. Once one value column
+            // reports that compare_at is unsupported, no row can be proven to be a no-op. Cache
+            // that so BITMAP-like columns pay the exception cost at most once.
+            _min_delta_value_compare_unsupported = true;
+            return false;
+        }
+    }
+    // An unavailable BEFORE image is stored as an all-NULL row and there is no persisted validity
+    // bit, so keeping the UPDATE is the only safe choice for it.
+    return before_image_available;
 }
 
 void BlockReader::_init_pending_row_columns(const Block& block) {
@@ -312,6 +357,11 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             output_row_count++;
             break;
         case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
+            if (changelog::is_valid_changelog_op(first_op) &&
+                changelog::is_valid_changelog_op(last_op) &&
+                _min_delta_values_equal(group_size - 1)) {
+                break;
+            }
             for (auto idx : _normal_columns_idx) {
                 int target_col_idx = _return_columns_loc[idx];
                 if (idx == _changelog_op_pos) {
@@ -586,6 +636,7 @@ Status BlockReader::init(const ReaderParams& read_params) {
     // MIN_DELTA: collapse consecutive same-key changes to the minimum equivalent change set
     // (e.g. INSERT+DELETE -> SKIP, INSERT+UPDATE -> INSERT). Reduces downstream traffic.
     if (read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA) {
+        _init_min_delta_value_pairs(read_params);
         _next_block_func = &BlockReader::_min_delta_next_block;
         return Status::OK();
     }

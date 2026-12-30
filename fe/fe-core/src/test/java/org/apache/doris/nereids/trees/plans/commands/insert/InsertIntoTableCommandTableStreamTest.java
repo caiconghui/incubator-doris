@@ -27,7 +27,9 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.stream.AbstractTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -118,7 +120,9 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
 
         Assertions.assertTrue(info.getUpdate() instanceof OlapTableStreamUpdate);
         OlapTableStreamUpdate update = (OlapTableStreamUpdate) info.getUpdate();
-        Assertions.assertTrue(update.getPrev().isEmpty());
+        // Nothing was consumed yet: a previous offset can only denote initial rows.
+        Assertions.assertTrue(update.getPartitionUpdates().values().stream()
+                .allMatch(change -> change.getPreviousOffset() == null || change.getPreviousOffset() < 0));
 
         List<AbstractInsertExecutor.InsertExecutorListener> listeners = Deencapsulation.getField(insertExecutor,
                 "listeners");
@@ -138,7 +142,8 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         Assertions.assertTrue(txnInfo.getUpdate() instanceof OlapTableStreamUpdate);
 
         AbstractTableStreamUpdate txnUpdate = txnInfo.getUpdate();
-        Assertions.assertEquals(update.getNext(), ((OlapTableStreamUpdate) txnUpdate).getNext());
+        Assertions.assertEquals(update.getPartitionUpdates(),
+                ((OlapTableStreamUpdate) txnUpdate).getPartitionUpdates());
     }
 
     @Test
@@ -206,7 +211,7 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
             Assertions.assertEquals(MysqlStateType.OK, connectContext.getState().getStateType());
             Assertions.assertEquals(0L, connectContext.getReturnRows());
             for (Map.Entry<Long, Long> entry : expectedTso.entrySet()) {
-                Assertions.assertEquals(entry.getValue(), stream.getStreamUpdate(entry.getKey()).first);
+                Assertions.assertEquals(entry.getValue(), stream.getPartitionState(entry.getKey()).getOffset());
             }
         } finally {
             for (Partition partition : baseTable.getPartitions()) {
@@ -229,105 +234,66 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
                 + "properties('show_initial_rows' = 'false')");
         OlapTableStream stream = (OlapTableStream) db.getTableOrMetaException("s_no_init");
 
-        Map<Long, Long> prev = new HashMap<>();
-        Map<Long, Long> next = new HashMap<>();
-        long offset = 0;
+        Map<Long, PartitionUpdate> updates = new HashMap<>();
+        long advance = 4242;
         for (Partition partition : baseTable.getPartitions()) {
-            long pid = partition.getId();
-            long previousOffset = stream.getStreamUpdate(pid).first;
-            Assertions.assertNotNull(previousOffset);
-            Assertions.assertFalse(stream.hasHistoricalData(pid));
-            prev.put(pid, previousOffset);
+            PartitionStreamState state = stream.getPartitionState(partition.getId());
+            Assertions.assertNotNull(state.getOffset());
+            Assertions.assertFalse(stream.hasHistoricalData(partition.getId()));
             // Construct a strictly larger TSO so we can detect the advance.
-            next.put(pid, previousOffset + 4242 + offset);
-            offset++;
+            updates.put(partition.getId(),
+                    new PartitionUpdate(state.getOffset(), state.atOffset(state.getOffset() + advance)));
+            advance++;
         }
-        OlapTableStreamUpdate update = new OlapTableStreamUpdate(prev, next);
 
         long ts = 12345L;
         baseTable.writeLock();
         try {
-            stream.unprotectedUpdateStreamUpdate(update, ts);
+            stream.unprotectedUpdateStreamUpdate(new OlapTableStreamUpdate(updates), ts);
         } finally {
             baseTable.writeUnlock();
         }
 
-        for (Map.Entry<Long, Long> entry : next.entrySet()) {
-            long pid = entry.getKey();
-            Assertions.assertEquals(entry.getValue(), stream.getStreamUpdate(pid).first,
-                    "partitionOffset must be advanced to next TSO");
-            Assertions.assertFalse(stream.hasHistoricalData(pid),
-                    "no historical offset should be present after advance without prior history");
-        }
-        // partitionConsumptionTime is private; verify via reflection on the same field name.
-        @SuppressWarnings("unchecked")
-        Map<Long, Long> consumptionTime = (Map<Long, Long>) Deencapsulation.getField(stream,
-                "partitionConsumptionTime");
-        for (Long pid : next.keySet()) {
-            Assertions.assertEquals(Long.valueOf(ts), consumptionTime.get(pid),
-                    "partitionConsumptionTime must be recorded with the commit ts");
-        }
+        updates.forEach((pid, update) -> {
+            Assertions.assertEquals(update.getNextState().getOffset(), stream.getPartitionState(pid).getOffset());
+            Assertions.assertFalse(stream.hasHistoricalData(pid));
+            Assertions.assertEquals(ts, stream.getPartitionState(pid).getConsumptionTime());
+        });
     }
 
     @Test
-    public void testUnprotectedUpdateClearsAndPromotesHistoryOffset() throws Exception {
-        // (B2) When historicalPartitionOffset is present, the commit must:
-        //   - remove the entry from historicalPartitionOffset
-        //   - promote historicalPartitionTSO into partitionOffset (NOT use update.next)
-        //   - clear the historicalPartitionTSO entry
-        //   - still set partitionConsumptionTime = ts.
+    public void testUnprotectedUpdateMovesHistoryToOffset() throws Exception {
+        // Consuming the initial rows leaves the stream at the TSO they were captured at.
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
         OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
         createTable("create stream if not exists test_stream.s_history on table test_stream.tbl_stream_base\n"
                 + "properties('show_initial_rows' = 'false')");
         OlapTableStream stream = (OlapTableStream) db.getTableOrMetaException("s_history");
+        Map<Long, PartitionStreamState> states = Deencapsulation.getField(stream, "partitionStates");
 
-        @SuppressWarnings("unchecked")
-        Map<Long, Long> historicalPartitionOffset = (Map<Long, Long>) Deencapsulation.getField(stream,
-                "historicalPartitionOffset");
-        @SuppressWarnings("unchecked")
-        Map<Long, Long> historicalPartitionTSO = (Map<Long, Long>) Deencapsulation.getField(stream,
-                "historicalPartitionTSO");
-
-        Map<Long, Long> prev = new HashMap<>();
-        Map<Long, Long> next = new HashMap<>();
-        Map<Long, Long> expectedPromotedTso = new HashMap<>();
-        long seed = 0;
+        Map<Long, PartitionUpdate> updates = new HashMap<>();
         for (Partition partition : baseTable.getPartitions()) {
-            long pid = partition.getId();
-            long histVer = 7000L + seed;
-            long histTso = 8000L + seed;
-            long ignoredNextTso = 9999L + seed;
-            historicalPartitionOffset.put(pid, histVer);
-            historicalPartitionTSO.put(pid, histTso);
-            prev.put(pid, histVer);
-            next.put(pid, ignoredNextTso);
-            expectedPromotedTso.put(pid, histTso);
-            seed++;
+            PartitionStreamState history = PartitionStreamState.initial().atHistory(8000L + partition.getId(), 7000L);
+            states.put(partition.getId(), history);
+            Assertions.assertTrue(stream.hasHistoricalData(partition.getId()));
+            updates.put(partition.getId(), new PartitionUpdate(-history.getHistoricalTso(),
+                    history.atOffset(history.getHistoricalTso())));
         }
-        OlapTableStreamUpdate update = new OlapTableStreamUpdate(prev, next);
 
         long ts = 67890L;
         baseTable.writeLock();
         try {
-            stream.unprotectedUpdateStreamUpdate(update, ts);
+            stream.unprotectedCheckStreamUpdate(new OlapTableStreamUpdate(updates));
+            stream.unprotectedUpdateStreamUpdate(new OlapTableStreamUpdate(updates), ts);
         } finally {
             baseTable.writeUnlock();
         }
 
-        @SuppressWarnings("unchecked")
-        Map<Long, Long> consumptionTime = (Map<Long, Long>) Deencapsulation.getField(stream,
-                "partitionConsumptionTime");
-        for (Map.Entry<Long, Long> entry : expectedPromotedTso.entrySet()) {
-            long pid = entry.getKey();
-            Assertions.assertFalse(stream.hasHistoricalData(pid),
-                    "historicalPartitionOffset must be cleared after commit");
-            Assertions.assertFalse(historicalPartitionTSO.containsKey(pid),
-                    "historicalPartitionTSO must be cleared after commit");
-            Assertions.assertEquals(entry.getValue(), stream.getStreamUpdate(pid).first,
-                    "partitionOffset must be promoted from historicalPartitionTSO, not update.next");
-            Assertions.assertEquals(Long.valueOf(ts), consumptionTime.get(pid),
-                    "partitionConsumptionTime must be recorded with the commit ts");
+        for (Long pid : updates.keySet()) {
+            Assertions.assertFalse(stream.hasHistoricalData(pid));
+            Assertions.assertEquals(8000L + pid, stream.getPartitionState(pid).getOffset());
+            Assertions.assertNull(stream.getPartitionState(pid).getHistoricalVersion());
+            Assertions.assertEquals(ts, stream.getPartitionState(pid).getConsumptionTime());
         }
     }
 
@@ -335,20 +301,15 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
     public void testInsertProducedStreamUpdateNextMatchesHistoryAndVisibleTime() throws Exception {
         // (C) End-to-end FE-side contract: the OlapTableStreamUpdate produced by the insert
         // path's planner must carry, for each selected partition,
-        //   next == historicalPartitionOffset[pid] when present,
+        //   next == the TSO of the initial rows when they are not consumed yet,
         //        else partition.getTso() (the dedicated commit-tso field).
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
         OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
         // s1 was created with show_initial_rows=true. At creation time partitions had
-        // visibleVersion=1 (init), so historicalPartitionOffset is empty. Manually seed
+        // visibleVersion=1 (init), so there are no initial rows. Manually seed
         // it for one partition to also cover the history branch.
         OlapTableStream stream = (OlapTableStream) db.getTableOrMetaException("s1");
-        @SuppressWarnings("unchecked")
-        Map<Long, Long> historicalPartitionOffset = (Map<Long, Long>) Deencapsulation.getField(stream,
-                "historicalPartitionOffset");
-        @SuppressWarnings("unchecked")
-        Map<Long, Long> historicalPartitionTSO = (Map<Long, Long>) Deencapsulation.getField(stream,
-                "historicalPartitionTSO");
+        Map<Long, PartitionStreamState> states = Deencapsulation.getField(stream, "partitionStates");
 
         // Bump partition versions so partition.getTso() differs from any initial seed and
         // is a meaningful upper bound for non-history partitions. Pass tso explicitly to
@@ -370,10 +331,9 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         // Pick the first partition to fall on the history path.
         Partition historyPartition = baseTable.getPartitions().iterator().next();
         long historyPid = historyPartition.getId();
-        long historyOffset = 4242L;
+        long historyVersion = 4242L;
         long historyTso = 6789L;
-        historicalPartitionOffset.put(historyPid, historyOffset);
-        historicalPartitionTSO.put(historyPid, historyTso);
+        states.put(historyPid, PartitionStreamState.initial().atHistory(historyTso, historyVersion));
 
         String sql = "insert into test_stream.tbl_target select * from test_stream.s1";
         LogicalPlan logicalPlan = parser.parseSingle(sql);
@@ -390,16 +350,15 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         List<TableStreamUpdateInfo> streamUpdateInfos = insertExecutor.getStreamUpdateInfos();
         Assertions.assertEquals(1, streamUpdateInfos.size());
         OlapTableStreamUpdate update = (OlapTableStreamUpdate) streamUpdateInfos.get(0).getUpdate();
-        Map<Long, Long> producedNext = update.getNext();
-        Assertions.assertFalse(producedNext.isEmpty());
+        Map<Long, PartitionUpdate> producedUpdates = update.getPartitionUpdates();
+        Assertions.assertFalse(producedUpdates.isEmpty());
 
-        for (Map.Entry<Long, Long> entry : producedNext.entrySet()) {
+        for (Map.Entry<Long, PartitionUpdate> entry : producedUpdates.entrySet()) {
             long pid = entry.getKey();
-            long actualNext = entry.getValue();
+            long actualNext = entry.getValue().getNextState().getOffset();
             if (pid == historyPid) {
-                // History path: next equals historicalPartitionOffset[pid].
-                Assertions.assertEquals(historyOffset, actualNext,
-                        "next of history partition must equal historicalPartitionOffset");
+                Assertions.assertEquals(historyTso, actualNext,
+                        "next of history partition must equal the TSO of its initial rows");
             } else {
                 // Incremental path: next equals partition.getTso() (commit tso).
                 long expected = baseTable.getPartition(pid).getTso();
@@ -407,5 +366,11 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
                         "next of incremental partition must equal partition.tso (commit tso)");
             }
         }
+    }
+
+    private void resetQueryContext() {
+        connectContext.setStartTime();
+        UUID uuid = UUID.randomUUID();
+        connectContext.setQueryId(new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits()));
     }
 }

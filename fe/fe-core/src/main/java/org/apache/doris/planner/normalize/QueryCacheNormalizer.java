@@ -21,7 +21,6 @@
 package org.apache.doris.planner.normalize;
 
 import org.apache.doris.analysis.DescriptorTable;
-import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Tablet;

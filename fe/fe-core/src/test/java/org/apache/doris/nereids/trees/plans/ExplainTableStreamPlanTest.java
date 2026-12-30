@@ -33,6 +33,7 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -268,10 +269,11 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         Assertions.assertEquals(expectedPartitionIds.size(), selectedPartitionIds.size());
         Assertions.assertTrue(selectedPartitionIds.containsAll(expectedPartitionIds));
 
-        Map<Long, Long> actualOffset = scanNode.getStreamUpdate().getNext();
-        Assertions.assertNotNull(actualOffset);
+        Map<Long, PartitionUpdate> updates = scanNode.getStreamUpdate().getPartitionUpdates();
         for (Long pid : expectedPartitionIds) {
-            Assertions.assertEquals(stream.getStreamUpdate(pid).second, actualOffset.get(pid));
+            Long historicalTso = stream.getPartitionState(pid).getHistoricalTso();
+            Assertions.assertEquals(-historicalTso, updates.get(pid).getPreviousOffset());
+            Assertions.assertEquals(historicalTso, updates.get(pid).getNextState().getOffset());
         }
 
         Map<Long, Long> tabletIdToPartitionId = new java.util.HashMap<>();
@@ -287,7 +289,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         for (TScanRangeLocations loc : locations) {
             long tabletId = loc.getScanRange().getPaloScanRange().getTabletId();
             long partitionId = tabletIdToPartitionId.get(tabletId);
-            String expectedVersion = String.valueOf(stream.getStreamUpdate(partitionId).second);
+            String expectedVersion = String.valueOf(stream.getPartitionState(partitionId).getHistoricalVersion());
             String version = loc.getScanRange().getPaloScanRange().getVersion();
             Assertions.assertEquals(expectedVersion, version);
         }
@@ -359,7 +361,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                 long tabletId = range.getTabletId();
                 long pid = tabletIdToPartitionId.get(tabletId);
                 // BE reads [startTso, endTso), so the recorded offset is shifted to its next TSO.
-                long expectedStart = TSOTimestamp.nextTso(stream.getStreamUpdate(pid).first);
+                long expectedStart = TSOTimestamp.nextTso(stream.getPartitionState(pid).getOffset());
                 Assertions.assertEquals(expectedScanType, range.getChangelogScanType(),
                         "changelog scan type should match stream consume type");
                 Assertions.assertEquals(expectedStart, range.getStartTso(),
@@ -397,7 +399,9 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         }
         Assertions.assertNotNull(incrementalScan1);
         OlapTableStreamUpdate update = incrementalScan1.getStreamUpdate();
-        Map<Long, Long> nextOffsets = new java.util.HashMap<>(update.getNext());
+        Map<Long, Long> nextOffsets = new java.util.HashMap<>();
+        update.getPartitionUpdates().forEach((id, partitionUpdate) ->
+                nextOffsets.put(id, partitionUpdate.getNextState().getOffset()));
         Assertions.assertFalse(nextOffsets.isEmpty());
 
         // Commit the offsets.
@@ -408,7 +412,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
             baseTable.writeUnlock();
         }
         for (Map.Entry<Long, Long> entry : nextOffsets.entrySet()) {
-            Assertions.assertEquals(entry.getValue(), stream.getStreamUpdate(entry.getKey()).first,
+            Assertions.assertEquals(entry.getValue(), stream.getPartitionState(entry.getKey()).getOffset(),
                     "partitionOffset should be advanced to committed next TSO");
         }
 
@@ -480,12 +484,12 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         boolean baseK1Nullable = base.getBaseSchema(false).stream()
                 .filter(c -> c.getName().equals("k1"))
                 .findFirst()
-                .orElseThrow()
+                .get()
                 .isAllowNull();
         boolean baseK2Nullable = base.getBaseSchema(false).stream()
                 .filter(c -> c.getName().equals("k2"))
                 .findFirst()
-                .orElseThrow()
+                .get()
                 .isAllowNull();
         Assertions.assertFalse(baseK2Nullable,
                 "value column k2 must be NOT NULL in the catalog baseline so widening to nullable is provable");
@@ -607,8 +611,8 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         PlanFragment fragment = getFragment(ctx, "explain select count(*) "
                 + "from test_stream.tbl_dup_stream_ttl@incr('incrementType' = 'DETAIL')");
 
-        Assertions.assertTrue(new QueryCacheNormalizer(fragment, new DescriptorTable())
-                .normalize(ctx).isEmpty());
+        Assertions.assertFalse(new QueryCacheNormalizer(fragment, new DescriptorTable())
+                .normalize(ctx).isPresent());
     }
 
     @Test
@@ -640,6 +644,40 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
             Assertions.assertFalse(containsLogicalStreamScan(tmpPlan),
                     "tmp plan for mv pre rewrite should have normalized stream scans inside cte children");
         }
+    }
+
+    private static Slot findSlot(LogicalOlapTableStreamScan scan, String name) {
+        for (Slot slot : scan.getOutput()) {
+            if (slot.getName().equals(name)) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    private LogicalOlapTableStreamScan findFirstLogicalStreamScan(Plan plan) {
+        if (plan instanceof LogicalOlapTableStreamScan) {
+            return (LogicalOlapTableStreamScan) plan;
+        }
+        for (Plan child : plan.children()) {
+            LogicalOlapTableStreamScan found = findFirstLogicalStreamScan(child);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private boolean containsLogicalStreamScan(Plan plan) {
+        if (plan instanceof LogicalOlapTableStreamScan) {
+            return true;
+        }
+        for (Plan child : plan.children()) {
+            if (containsLogicalStreamScan(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Map<Long, Long> buildTabletIdToPartitionId(OlapTable baseTable) {

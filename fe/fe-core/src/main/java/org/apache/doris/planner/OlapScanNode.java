@@ -47,10 +47,11 @@ import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
-import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.qe.ComputeGroupException;
@@ -504,10 +505,12 @@ public class OlapScanNode extends ScanNode {
         if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
             visibleVersion = partition.getVisibleVersion();
         }
-        if (olapTable instanceof OlapTableStreamWrapper
-                && ((OlapTableStreamWrapper) olapTable).getStreamUpdate(partition.getId()).second != null) {
-            // legacy support, will be removed after full olap table stream history function ready
-            visibleVersion = ((OlapTableStreamWrapper) olapTable).getStreamUpdate(partition.getId()).second;
+        if (olapTable instanceof OlapTableStreamWrapper) {
+            // The initial rows of a stream are those of the version captured when it was created.
+            Long historicalVersion = getStreamWrapper().getPartitionState(partition.getId()).getHistoricalVersion();
+            if (historicalVersion != null) {
+                visibleVersion = historicalVersion;
+            }
         }
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
         maxVersion = Math.max(maxVersion, visibleVersion);
@@ -570,7 +573,6 @@ public class OlapScanNode extends ScanNode {
                 TChangelogScanType changelogScanType =
                         parseChangelogScanType(scanParams, ((OlapChangelogTableWrapper) olapTable).getOriginTable());
                 if (((OlapChangelogTableWrapper) olapTable).getParent().isPresent()) {
-                    Pair<Long, Long> update = getStreamUpdate(partition.getId());
                     // Offsets are stored as committed (inclusive) TSOs; the scan range is the
                     // half-open [startTso, endTso), so convert only here.
                     Long startTso = ((OlapChangelogTableWrapper) olapTable).getParent().get()
@@ -578,11 +580,10 @@ public class OlapScanNode extends ScanNode {
                     if (startTso != null) {
                         paloRange.setStartTso(startTso);
                     }
-                    // No end recorded: fall back to the current committed TSO. toExclusiveBound
-                    // returns null for a partition that never got a real TSO (getTso() == -1), in
-                    // which case we leave endTso unset (no upper bound) instead of using -1.
-                    Long endTso = TSOTimestamp.toExclusiveBound(
-                            update.second != null ? update.second : partition.getTso());
+                    // Read up to the current committed TSO. toExclusiveBound returns null for a
+                    // partition that never got a real TSO (getTso() == -1), in which case we leave
+                    // endTso unset (no upper bound) instead of using -1.
+                    Long endTso = TSOTimestamp.toExclusiveBound(partition.getTso());
                     if (endTso != null) {
                         paloRange.setEndTso(endTso);
                     }
@@ -1549,33 +1550,26 @@ public class OlapScanNode extends ScanNode {
     }
 
     public OlapTableStreamUpdate getStreamUpdate() {
-        Map<Long, Long> prev = Maps.newHashMap();
-        Map<Long, Long> next = Maps.newHashMap();
+        Map<Long, PartitionUpdate> updates = Maps.newHashMap();
         for (Long partitionId : getSelectedPartitionIds()) {
-            Pair<Long, Long> streamUpdate = getStreamUpdate(partitionId);
-            if (streamUpdate.first != null) {
-                // prev could be null, in case of historical scan
-                prev.put(partitionId, streamUpdate.first);
-            }
-            if (streamUpdate.second != null) {
-                next.put(partitionId, streamUpdate.second);
+            PartitionStreamState state = getStreamWrapper().getPartitionState(partitionId);
+            if (state.getHistoricalTso() != null) {
+                // Consuming the initial rows moves the stream to the TSO they were captured at. A
+                // negative previous offset denotes such a TSO.
+                updates.put(partitionId, new PartitionUpdate(-state.getHistoricalTso(),
+                        state.atOffset(state.getHistoricalTso())));
             } else {
-                // next could be null, in case of incremental scan
-                next.put(partitionId, olapTable.getPartition(partitionId).getTso());
+                updates.put(partitionId, new PartitionUpdate(state.getOffset(),
+                        state.atOffset(olapTable.getPartition(partitionId).getTso())));
             }
         }
-        return new OlapTableStreamUpdate(prev, next);
+        return new OlapTableStreamUpdate(updates);
     }
 
-    private Pair<Long, Long> getStreamUpdate(Long partitionId) {
-        // unprotected assume partitionId is in SelectedPartitionIds
-        Pair<Long, Long> streamUpdate;
-        if (olapTable instanceof OlapChangelogTableWrapper) {
-            streamUpdate = ((OlapChangelogTableWrapper) olapTable).getParent().get().getStreamUpdate(partitionId);
-        } else {
-            streamUpdate = ((OlapTableStreamWrapper) olapTable).getStreamUpdate(partitionId);
-        }
-        return streamUpdate;
+    private OlapTableStreamWrapper getStreamWrapper() {
+        return olapTable instanceof OlapChangelogTableWrapper
+                ? ((OlapChangelogTableWrapper) olapTable).getParent().get()
+                : (OlapTableStreamWrapper) olapTable;
     }
 
     public boolean isChangeScan() {

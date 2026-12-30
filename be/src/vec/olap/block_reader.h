@@ -102,6 +102,11 @@ private:
 
     void _update_agg_value(MutableColumns& columns, int begin, int end, bool is_close = true);
 
+    void _init_min_delta_value_pairs(const ReaderParams& read_params);
+
+    // Whether the first BEFORE image of the current group equals the AFTER image of last_row.
+    bool _min_delta_values_equal(size_t last_row);
+
     Status _append_change_row(MutableColumns& target_columns, const Block& src_block,
                               size_t row_pos, int64_t output_op, bool use_before);
 
@@ -153,10 +158,15 @@ private:
     int _changelog_op_pos = -1;
     bool _changelog_column_pos_inited = false;
 
-    // For each src column index in the binlog block, the index of its companion __BEFORE__
+    // For each src column index in the binlog block, the index of its companion before-image
     // column (or itself if no BEFORE mirror exists). Built lazily by _ensure_changelog_column_pos
     // and consulted via _resolve_source_column_index when emitting BEFORE rows.
     std::vector<int> _before_column_idx;
+
+    // Positions of every (AFTER, BEFORE) value column pair in the merged block. Empty when the
+    // changelog keeps no historical value.
+    std::vector<std::pair<int, int>> _min_delta_value_pairs;
+    bool _min_delta_value_compare_unsupported = false;
     Arena _arena;
 };
 

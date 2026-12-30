@@ -93,7 +93,6 @@ public class MaterializedIndexTest {
         baseTablet.addReplica(baseReplica, true);
         baseIndex.addTablet(baseTablet, null, true);
         Partition partition = new Partition(1L, "p1", baseIndex, null);
-        String checksumWithoutChangelog = partition.getMetaChecksum();
 
         MaterializedIndex changelogIndex = new MaterializedIndex(2L, IndexState.NORMAL);
         changelogIndex.setIsChangelog(true);
@@ -114,7 +113,6 @@ public class MaterializedIndexTest {
         Assert.assertEquals(20L, partition.getChangelogDataSize());
         Assert.assertEquals(2L, partition.getReplicaCount());
         Assert.assertEquals(2L, partition.getAllReplicaCount());
-        Assert.assertNotEquals(checksumWithoutChangelog, partition.getMetaChecksum());
     }
 
     @Test

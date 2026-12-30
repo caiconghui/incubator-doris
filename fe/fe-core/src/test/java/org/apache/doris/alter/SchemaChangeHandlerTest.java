@@ -966,7 +966,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         changelogSchema.add(Column.generateChangelogKeyColumn(key));
         changelogSchema.add(new Column(Column.CHANGELOG_LSN_COL, PrimitiveType.LARGEINT));
         changelogSchema.add(new Column(Column.CHANGELOG_OP_COL, PrimitiveType.BIGINT));
-        changelogSchema.add(new Column(Column.CHANGELOG_TIMESTAMP_COL, PrimitiveType.BIGINT));
+        changelogSchema.add(new Column(Column.CHANGELOG_TSO_COL, PrimitiveType.BIGINT));
 
         Column hiddenKey = new Column("__DORIS_TEST_HIDDEN_KEY__", PrimitiveType.BIGINT);
         hiddenKey.setIsKey(true);

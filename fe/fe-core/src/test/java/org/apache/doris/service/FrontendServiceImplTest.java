@@ -349,7 +349,13 @@ public class FrontendServiceImplTest {
                 + "AUTO PARTITION BY RANGE (date_trunc(event_day, 'day')) ()\n"
                 + "DISTRIBUTED BY HASH(event_day, site_id) BUCKETS 2\n"
                 + "PROPERTIES(\"replication_num\" = \"1\", \"changelog.enable\" = \"true\");";
-        createTableWithChangelog(createOlapTblStmt);
+        boolean originalEnableChangelog = Config.enable_feature_changelog;
+        Config.enable_feature_changelog = true;
+        try {
+            createTable(createOlapTblStmt);
+        } finally {
+            Config.enable_feature_changelog = originalEnableChangelog;
+        }
 
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
         OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_range_with_changelog");
@@ -372,14 +378,14 @@ public class FrontendServiceImplTest {
                 .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true).stream()
                 .filter(MaterializedIndex::isChangelog)
                 .findFirst()
-                .orElseThrow();
+                .get();
         Assert.assertEquals(createdPartition.getBaseIndex().getTablets().size() * 2,
                 result.getTabletsSize());
         for (Tablet changelogTablet : changelogIndex.getTablets()) {
             TTabletLocation location = result.getTablets().stream()
                     .filter(tablet -> tablet.getTabletId() == changelogTablet.getId())
                     .findFirst()
-                    .orElseThrow();
+                    .get();
             Assert.assertTrue(location.isSetBaseTabletId());
             Assert.assertEquals(changelogTablet.getChangelogBaseTabletId(), location.getBaseTabletId());
         }

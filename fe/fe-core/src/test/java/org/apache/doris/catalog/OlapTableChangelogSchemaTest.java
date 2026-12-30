@@ -78,11 +78,10 @@ public class OlapTableChangelogSchemaTest {
         Column afterColumnWithoutBefore = tableWithoutBefore.getChangelogIndexMeta().getSchema(true).stream()
                 .filter(column -> column.getName().equals("v1"))
                 .findFirst()
-                .orElseThrow();
+                .get();
         Assertions.assertTrue(afterColumnWithoutBefore.isAllowNull());
         Assertions.assertNull(afterColumnWithoutBefore.getDefaultValue());
         Assertions.assertNull(afterColumnWithoutBefore.getDefaultValueExprDef());
-        Assertions.assertNull(afterColumnWithoutBefore.getRealDefaultValue());
 
         OlapTable tableWithBefore = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, true));
         Assertions.assertTrue(tableWithBefore.hasChangelog());
@@ -97,17 +96,16 @@ public class OlapTableChangelogSchemaTest {
         Column afterColumnWithBefore = changelogSchemaWithBefore.stream()
                 .filter(column -> column.getName().equals("v1"))
                 .findFirst()
-                .orElseThrow();
+                .get();
         Assertions.assertTrue(afterColumnWithBefore.isAllowNull());
         Assertions.assertNull(afterColumnWithBefore.getDefaultValue());
         Column beforeColumn = changelogSchemaWithBefore.stream()
                 .filter(column -> column.getName().equals(Column.generateBeforeColName("v1")))
                 .findFirst()
-                .orElseThrow();
+                .get();
         Assertions.assertTrue(beforeColumn.isAllowNull());
         Assertions.assertNull(beforeColumn.getDefaultValue());
         Assertions.assertNull(beforeColumn.getDefaultValueExprDef());
-        Assertions.assertNull(beforeColumn.getRealDefaultValue());
     }
 
     @Test

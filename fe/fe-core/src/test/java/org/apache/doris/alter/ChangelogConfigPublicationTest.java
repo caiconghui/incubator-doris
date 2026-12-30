@@ -17,6 +17,7 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.analysis.ModifyTablePropertiesClause;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Database;
@@ -34,7 +35,6 @@ import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.SqlCacheContext;
-import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesClause;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.ModifyTablePropertyOperationLog;
 import org.apache.doris.persist.OperationType;

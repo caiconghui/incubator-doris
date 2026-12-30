@@ -17,71 +17,105 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.common.UserException;
 import org.apache.doris.transaction.TransactionCommitFailedException;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 public class OlapTableStreamUpdate extends AbstractTableStreamUpdate {
-    // previous partition consumed version
-    @SerializedName(value = "prev")
-    private final Map<Long, Long> prev;
-    // new partition consumed version
-    @SerializedName(value = "next")
-    private final Map<Long, Long> next;
+    // partitionId -> previous offset and next complete consumption state. A null previous offset
+    // denotes a partition with no recorded consumption offset, including newly added partitions.
+    @SerializedName(value = "u")
+    private final Map<Long, PartitionUpdate> partitionUpdates;
 
     public OlapTableStreamUpdate() {
-        this.prev = new HashMap<>();
-        this.next = new HashMap<>();
+        this(0);
     }
 
-    public OlapTableStreamUpdate(Map<Long, Long> prev, Map<Long, Long> next) {
-        this.prev = prev;
-        this.next = next;
+    public static class PartitionUpdate {
+        @SerializedName(value = "p")
+        private final Long previousOffset;
+        @SerializedName(value = "n")
+        private final PartitionStreamState nextState;
+
+        public PartitionUpdate(Long previousOffset, PartitionStreamState nextState) {
+            this.previousOffset = previousOffset;
+            this.nextState = nextState;
+        }
+
+        public Long getPreviousOffset() {
+            return previousOffset;
+        }
+
+        public PartitionStreamState getNextState() {
+            return nextState;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof PartitionUpdate)) {
+                return false;
+            }
+            PartitionUpdate update = (PartitionUpdate) other;
+            return Objects.equals(previousOffset, update.previousOffset) && Objects.equals(nextState, update.nextState);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(previousOffset, nextState);
+        }
     }
 
-    public Map<Long, Long> getNext() {
-        return next;
+    private OlapTableStreamUpdate(int expectedPartitionCount) {
+        this.partitionUpdates = Maps.newHashMapWithExpectedSize(expectedPartitionCount);
     }
 
-    public Map<Long, Long> getPrev() {
-        return prev;
+    public OlapTableStreamUpdate(Map<Long, PartitionUpdate> partitionUpdates) {
+        this(partitionUpdates.size());
+        this.partitionUpdates.putAll(partitionUpdates);
+    }
+
+    public Map<Long, PartitionUpdate> getPartitionUpdates() {
+        return partitionUpdates;
     }
 
     @Override
     public void merge(AbstractTableStreamUpdate other) {
         Preconditions.checkArgument(other instanceof OlapTableStreamUpdate);
-        this.next.putAll(((OlapTableStreamUpdate) other).getNext());
-        this.prev.putAll(((OlapTableStreamUpdate) other).getPrev());
+        ((OlapTableStreamUpdate) other).getPartitionUpdates().forEach((id, update) ->
+                partitionUpdates.merge(id, update, (existing, incoming) ->
+                        new PartitionUpdate(incoming.previousOffset != null
+                                ? incoming.previousOffset : existing.previousOffset, incoming.nextState)));
     }
 
-    public void checkPartitionOffset(String dbName, String streamName, Map<Long, Long> historicalPartitionOffset,
-                                     Map<Long, Long> partitionOffset)
+    public void checkPartitionOffset(String dbName, String streamName, Map<Long, PartitionStreamState> partitionStates)
             throws UserException {
-        for (Map.Entry<Long, Long> entry : next.entrySet()) {
-            if (historicalPartitionOffset.containsKey(entry.getKey())) {
-                if (!historicalPartitionOffset.get(entry.getKey()).equals(entry.getValue())) {
-                    throw new TransactionCommitFailedException("history offset already consumed: "
-                            + dbName + '-' + streamName + '-' + entry.getKey() + '-' + entry.getValue()
-                            + " vs "  + historicalPartitionOffset.get(entry.getKey()));
-                }
-            } else if (partitionOffset.containsKey(entry.getKey())) {
-                if (!prev.containsKey(entry.getKey())) {
-                    throw new TransactionCommitFailedException(
-                            "previous version missing for partition=" + entry.getKey() + ", db=" + dbName
-                                    + ", stream=" + streamName);
-                }
-                if (!partitionOffset.get(entry.getKey()).equals(prev.get(entry.getKey()))) {
+        for (Map.Entry<Long, PartitionUpdate> entry : partitionUpdates.entrySet()) {
+            Long previousOffset = entry.getValue().previousOffset;
+            PartitionStreamState state = partitionStates.get(entry.getKey());
+            if (previousOffset != null) {
+                if (state != null && state.getHistoricalTso() != null) {
+                    if (!state.getHistoricalTso().equals(-previousOffset)) {
+                        throw new TransactionCommitFailedException("history offset not consumed: "
+                                + dbName + '-' + streamName + '-' + entry.getKey() + '-' + previousOffset
+                                + " vs " + state.getHistoricalTso());
+                    }
+                } else if (state != null && state.getOffset() != null
+                        && !state.getOffset().equals(previousOffset)) {
                     throw new TransactionCommitFailedException("target offset already consumed: "
-                            + dbName + '-' + streamName + '-' + entry.getKey() + '-' + entry.getValue()
-                            + " vs "  + partitionOffset.get(entry.getKey()));
+                            + dbName + '-' + streamName + '-' + entry.getKey() + '-' + previousOffset
+                            + " vs " + state.getOffset());
                 }
-            } else {
-                // the new partition id may not be updated in time, so key in table stream not exist is also valid
+            } else if (state != null && state.getOffset() != null) {
+                throw new TransactionCommitFailedException(
+                        "previous version missing for partition=" + entry.getKey() + ", db=" + dbName
+                                + ", stream=" + streamName);
             }
         }
     }

@@ -29,6 +29,7 @@ import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -172,7 +173,7 @@ public class ChangelogLegacyBinlogPropertiesTest extends TestWithFeService {
                 + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
         OlapTable table = (OlapTable) db.getTableOrDdlException("legacy_row");
         // What a table that enabled changelog with "binlog.format" = "ROW" looks like after the upgrade.
-        table.getTableProperty().modifyTableProperties(Map.of("binlog.enable", "true", "binlog.format", "ROW"));
+        table.getTableProperty().modifyTableProperties(ImmutableMap.of("binlog.enable", "true", "binlog.format", "ROW"));
         table.getTableProperty().buildBinlogConfig();
         Assertions.assertTrue(table.isLegacyChangelog());
         Assertions.assertFalse(table.hasChangelog());
@@ -195,7 +196,7 @@ public class ChangelogLegacyBinlogPropertiesTest extends TestWithFeService {
                 () -> createTable("CREATE STREAM legacy_binlog.legacy_stream ON TABLE legacy_binlog.legacy_row "
                         + "PROPERTIES('show_initial_rows' = 'false')"),
                 // Every load builds its sink this way.
-                () -> new OlapTableSink(table, null, null).init(new TUniqueId(0, 0), 1L, db.getId(), 10L, 1,
+                () -> new OlapTableSink(table, null, null, false).init(new TUniqueId(0, 0), 1L, db.getId(), 10L, 1,
                         false, false, 10L));
         for (Executable executable : rejected) {
             Exception exception = Assertions.assertThrows(Exception.class, executable);

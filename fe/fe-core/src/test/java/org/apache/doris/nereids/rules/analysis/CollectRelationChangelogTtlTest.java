@@ -77,7 +77,7 @@ class CollectRelationChangelogTtlTest extends TestWithFeService {
             context.newTableCollector(true).collect();
             Assertions.assertFalse(plannerStatement.getOneLevelTables().isEmpty());
             Assertions.assertEquals(plannerStatement.isChangelogReferenceTsoRequired(),
-                    plannerStatement.getSqlCacheContext().orElseThrow().hasUnsupportedTables());
+                    plannerStatement.getSqlCacheContext().get().hasUnsupportedTables());
             Assertions.assertFalse(connectionStatement.isChangelogReferenceTsoRequired());
             Assertions.assertTrue(connectionStatement.getOneLevelTables().isEmpty());
             return plannerStatement;

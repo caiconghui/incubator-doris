@@ -477,6 +477,10 @@ public:
     int32_t changelog_tso_col_idx() const { return _changelog_tso_col_idx; }
     int32_t changelog_lsn_col_idx() const { return _changelog_lsn_col_idx; }
     int32_t changelog_op_col_idx() const { return _changelog_op_col_idx; }
+    // (AFTER, BEFORE) column id of every value column of a changelog schema that keeps historical
+    // values, whose layout is [keys, AFTER values, BEFORE values] plus the meta columns. Empty for
+    // any other schema, including one where some value has no BEFORE column of the same type.
+    std::vector<std::pair<ColumnId, ColumnId>> changelog_value_column_pairs() const;
     segment_v2::CompressionTypePB compression_type() const { return _compression_type; }
     void set_row_store_page_size(long page_size) { _row_store_page_size = page_size; }
     long row_store_page_size() const { return _row_store_page_size; }

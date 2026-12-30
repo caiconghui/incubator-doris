@@ -75,7 +75,7 @@ public:
 
     Status flush() override { return Status::OK(); }
 
-    Status flush_memtable(Block* block, int32_t segment_id, int64_t* flush_size) override {
+    Status flush_memtable(vectorized::Block* block, int32_t segment_id, int64_t* flush_size) override {
         EXPECT_GT(block->rows(), 0);
         if (_flush_delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(_flush_delay_ms));
@@ -246,9 +246,9 @@ protected:
         ctx->memtable = std::make_shared<MemTable>(
                 ctx->request.tablet_id, ctx->tablet->tablet_schema(), &ctx->tuple_desc->slots(),
                 ctx->tuple_desc, false, nullptr, thread_context()->resource_ctx(), true);
-        Block block;
+        vectorized::Block block;
         for (const auto& slot : ctx->tuple_desc->slots()) {
-            block.insert(ColumnWithTypeAndName(slot->get_empty_mutable_column(), slot->type(),
+            block.insert(vectorized::ColumnWithTypeAndName(slot->get_empty_mutable_column(), slot->type(),
                                                slot->col_name()));
         }
         {

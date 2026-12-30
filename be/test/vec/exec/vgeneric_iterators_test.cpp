@@ -415,6 +415,7 @@ TEST(VGenericIteratorsTest, MergeWithSeqColumnSmallSeqFirst) {
 // any event.
 TEST(VGenericIteratorsTest, MergeKeepsAllChangelogEventsOrderedByTso) {
     auto schema = create_schema();
+    auto output_schema = std::make_shared<Schema>(schema);
     std::vector<RowwiseIteratorUPtr> inputs;
 
     int seq_column_id = 2; // BIGINT column stands in for __DORIS_CHANGELOG_TSO__.

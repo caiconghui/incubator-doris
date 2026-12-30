@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "olap/changelog.h"
 #include "olap/tablet_schema.h"
 
 #include <gen_cpp/Descriptors_types.h>
@@ -1234,6 +1235,46 @@ void TabletSchema::shawdow_copy_without_columns(const TabletSchema& tablet_schem
     _changelog_tso_col_idx = -1;
     _changelog_lsn_col_idx = -1;
     _changelog_op_col_idx = -1;
+}
+
+static bool have_same_type(const TabletColumn& lhs, const TabletColumn& rhs) {
+    if (lhs.type() != rhs.type() || lhs.is_nullable() != rhs.is_nullable() ||
+        lhs.length() != rhs.length() || lhs.precision() != rhs.precision() ||
+        lhs.frac() != rhs.frac() || lhs.get_subtype_count() != rhs.get_subtype_count()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < lhs.get_subtype_count(); ++i) {
+        if (!have_same_type(lhs.get_sub_column(i), rhs.get_sub_column(i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::pair<ColumnId, ColumnId>> TabletSchema::changelog_value_column_pairs() const {
+    std::vector<ColumnId> value_cids;
+    for (ColumnId cid = 0; cid < num_columns(); ++cid) {
+        const auto idx = static_cast<int32_t>(cid);
+        if (idx != _changelog_tso_col_idx && idx != _changelog_lsn_col_idx &&
+            idx != _changelog_op_col_idx && !column(cid).is_key()) {
+            value_cids.push_back(cid);
+        }
+    }
+    if (_changelog_op_col_idx < 0 || value_cids.size() % 2 != 0) {
+        return {};
+    }
+    const size_t count = value_cids.size() / 2;
+    std::vector<std::pair<ColumnId, ColumnId>> pairs;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& after = column(value_cids[i]);
+        const auto& before = column(value_cids[i + count]);
+        if (before.name() != changelog::build_before_column_name(after.name()) ||
+            !have_same_type(after, before)) {
+            return {};
+        }
+        pairs.emplace_back(value_cids[i], value_cids[i + count]);
+    }
+    return pairs;
 }
 
 void TabletSchema::update_index_info_from(const TabletSchema& tablet_schema) {

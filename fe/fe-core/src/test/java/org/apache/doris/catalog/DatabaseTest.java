@@ -131,36 +131,36 @@ public class DatabaseTest {
         Assert.assertEquals(9L, db.getChangelogConfigForCreateTable(tableProperties).getTtlSeconds());
 
         // The CCR retention is not the default of a changelog.
-        db.replayUpdateDbProperties(Map.of("changelog.ttl_seconds", "7", "binlog.ttl_seconds", "5"));
+        db.replayUpdateDbProperties(ImmutableMap.of("changelog.ttl_seconds", "7", "binlog.ttl_seconds", "5"));
         tableProperties.remove("changelog.ttl_seconds");
         Assertions.assertEquals(7L, db.getChangelogConfigForCreateTable(tableProperties).getTtlSeconds());
     }
 
     @Test
     public void tableWithoutChangelogSetsNoChangelogProperty() throws Exception {
-        Assertions.assertFalse(db.getChangelogConfigForCreateTable(Map.of("changelog.enable", "false")).isEnable());
+        Assertions.assertFalse(db.getChangelogConfigForCreateTable(ImmutableMap.of("changelog.enable", "false")).isEnable());
         AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
-                () -> db.getChangelogConfigForCreateTable(Map.of("changelog.ttl_seconds", "10")));
+                () -> db.getChangelogConfigForCreateTable(ImmutableMap.of("changelog.ttl_seconds", "10")));
         Assertions.assertTrue(exception.getMessage().contains(
                 "Property changelog.ttl_seconds requires \"changelog.enable\" = \"true\""), exception.getMessage());
         // A database default without changelog stays a default.
-        db.replayUpdateDbProperties(Map.of("changelog.ttl_seconds", "10", "changelog.need_historical_value", "true"));
-        Assertions.assertFalse(db.getChangelogConfigForCreateTable(Map.of()).isEnable());
-        ChangelogConfig inherited = db.getChangelogConfigForCreateTable(Map.of("changelog.enable", "true"));
+        db.replayUpdateDbProperties(ImmutableMap.of("changelog.ttl_seconds", "10", "changelog.need_historical_value", "true"));
+        Assertions.assertFalse(db.getChangelogConfigForCreateTable(ImmutableMap.of()).isEnable());
+        ChangelogConfig inherited = db.getChangelogConfigForCreateTable(ImmutableMap.of("changelog.enable", "true"));
         Assertions.assertEquals(new ChangelogConfig(true, 10, true), inherited);
     }
 
     @Test
     public void databaseCanNotEnableBothBinlogAndChangelog() throws Exception {
-        db.updateDbProperties(Map.of("changelog.enable", "true"));
+        db.updateDbProperties(ImmutableMap.of("changelog.enable", "true"));
         DdlException exception = Assertions.assertThrows(DdlException.class,
-                () -> db.updateDbProperties(Map.of("binlog.enable", "true")));
+                () -> db.updateDbProperties(ImmutableMap.of("binlog.enable", "true")));
         Assertions.assertTrue(exception.getMessage().contains("Database dbTest can not enable both binlog and "
                 + "changelog"), exception.getMessage());
         Assertions.assertFalse(db.getBinlogConfig().isEnableForCCR());
-        db.updateDbProperties(Map.of("changelog.enable", "false", "binlog.enable", "true"));
+        db.updateDbProperties(ImmutableMap.of("changelog.enable", "false", "binlog.enable", "true"));
         Assertions.assertTrue(db.getBinlogConfig().isEnableForCCR());
-        Assertions.assertThrows(DdlException.class, () -> db.updateDbProperties(Map.of("changelog.enable", "true")));
+        Assertions.assertThrows(DdlException.class, () -> db.updateDbProperties(ImmutableMap.of("changelog.enable", "true")));
         Assertions.assertFalse(db.getChangelogConfig().isEnable());
     }
 
@@ -192,12 +192,12 @@ public class DatabaseTest {
         Assertions.assertEquals("3600", db.getDbProperties().get("binlog.ttl_seconds"));
 
         Database replayed = new Database(dbId + 1, "replayed");
-        replayed.replayUpdateDbProperties(Map.of("binlog.enable", "true", "binlog.format", "ROW"));
+        replayed.replayUpdateDbProperties(ImmutableMap.of("binlog.enable", "true", "binlog.format", "ROW"));
         assertLegacyKeysDropped(replayed.getDbProperties().getProperties());
         Assertions.assertEquals("false", replayed.getDbProperties().get("binlog.enable"));
         Assertions.assertFalse(replayed.getBinlogConfig().isEnableForCCR());
         // The database can then turn on CCR binlog or changelog like any other.
-        replayed.updateDbProperties(Map.of("changelog.enable", "true"));
+        replayed.updateDbProperties(ImmutableMap.of("changelog.enable", "true"));
         Assertions.assertTrue(replayed.getChangelogConfig().isEnable());
     }
 

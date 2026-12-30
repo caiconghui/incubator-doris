@@ -181,7 +181,7 @@ public class AgentTaskTest {
                 TStorageMedium.SSD, columns, null, 0, latch, null, false, TTabletType.TABLET_TYPE_DISK, null,
                 TCompressionType.LZ4F, false, "", false, false, false, "", 0, 0, 0, 0, 0, false,
                 binlogConfig, null, objectPool, rowStorePageSize, false, storagePageSize,
-                TEncryptionAlgorithm.PLAINTEXT, storageDictPageSize, new HashMap<>(), 5);
+                TEncryptionAlgorithm.PLAINTEXT, storageDictPageSize);
         createWithChangelog.setTabletRole(TTabletRole.TABLET_ROLE_CHANGELOG);
         TAgentTaskRequest requestWithChangelog =
                 (TAgentTaskRequest) toAgentTaskRequest.invoke(agentBatchTask, createWithChangelog);
