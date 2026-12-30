@@ -567,7 +567,6 @@ public interface TableIf {
                 case MATERIALIZED_VIEW:
                 case TRINO_CONNECTOR_EXTERNAL_TABLE:
                 case DORIS_EXTERNAL_TABLE:
-                case STREAM:
                     return "BASE TABLE";
                 default:
                     return null;

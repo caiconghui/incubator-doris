@@ -62,6 +62,8 @@ public class LogicalOlapScanToPhysicalOlapScan extends OneImplementationRuleFact
                         olapScan.getOutputByIndex(olapScan.getTable().getBaseIndexId()),
                         Optional.empty(),
                         olapScan.getLogicalProperties(),
+                        null,
+                        null,
                         olapScan.getTableSample(),
                         olapScan.getOperativeSlots(),
                         olapScan.getVirtualColumns(),

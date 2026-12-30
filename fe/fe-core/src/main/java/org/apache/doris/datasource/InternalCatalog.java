@@ -3568,15 +3568,12 @@ public class InternalCatalog implements CatalogIf<Database> {
     // CreateReplicaTask).
     private void createRowBinlogTablets(MaterializedIndex rowBinlogIndex, MaterializedIndex baseIndex,
             long version, TabletMeta tabletMeta, Set<Long> tabletIdSet, IdGeneratorBuffer idGeneratorBuffer) {
-        TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
-        List<Tablet> baseTablets = baseIndex.getTablets();
-        List<Tablet> rowBinlogTablets = new ArrayList<>(baseTablets.size());
-        for (Tablet baseTablet : baseTablets) {
+        for (Tablet baseTablet : baseIndex.getTablets()) {
             Tablet rowBinlogTablet = EnvFactory.getInstance().createTablet(idGeneratorBuffer.getNextId());
             baseTablet.setRowBinlogTabletId(rowBinlogTablet.getId());
             rowBinlogTablet.setRowBinlogBaseTabletId(baseTablet.getId());
-            invertedIndex.addTablet(rowBinlogTablet.getId(), tabletMeta);
-            rowBinlogTablets.add(rowBinlogTablet);
+            // add tablet to inverted index first, because addReplica() needs it
+            rowBinlogIndex.addTablet(rowBinlogTablet, tabletMeta);
             tabletIdSet.add(rowBinlogTablet.getId());
 
             for (Replica baseReplica : baseTablet.getReplicas()) {
@@ -3586,7 +3583,6 @@ public class InternalCatalog implements CatalogIf<Database> {
                 rowBinlogTablet.addReplica(replica);
             }
         }
-        rowBinlogIndex.appendTablets(rowBinlogTablets);
     }
 
     /*

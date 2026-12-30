@@ -124,7 +124,7 @@ public class PhysicalOlapScan extends PhysicalCatalogRelation implements OlapSca
                 preAggStatus, baseOutputs,
                 groupExpression, logicalProperties, null,
                 null, tableSample, operativeSlots, virtualColumns, scoreOrderKeys, scoreLimit,
-                scoreRangeInfo, annOrderKeys, annLimit, Optional.empty());
+                scoreRangeInfo, annOrderKeys, annLimit, Optional.empty(), false, Optional.empty());
     }
 
     /**
@@ -143,7 +143,8 @@ public class PhysicalOlapScan extends PhysicalCatalogRelation implements OlapSca
                 preAggStatus, baseOutputs,
                 groupExpression, logicalProperties, null,
                 null, tableSample, operativeSlots, virtualColumns, scoreOrderKeys, scoreLimit,
-                scoreRangeInfo, annOrderKeys, annLimit, partitionPrunablePredicates);
+                scoreRangeInfo, annOrderKeys, annLimit, partitionPrunablePredicates,
+                false, Optional.empty());
     }
 
     /**
@@ -162,7 +163,8 @@ public class PhysicalOlapScan extends PhysicalCatalogRelation implements OlapSca
                 preAggStatus, baseOutputs,
                 groupExpression, logicalProperties, null,
                 null, tableSample, operativeSlots, virtualColumns, scoreOrderKeys, scoreLimit,
-                scoreRangeInfo, annOrderKeys, annLimit, partitionPrunablePredicates);
+                scoreRangeInfo, annOrderKeys, annLimit, partitionPrunablePredicates,
+                false, Optional.empty());
     }
 
     /**
@@ -181,7 +183,7 @@ public class PhysicalOlapScan extends PhysicalCatalogRelation implements OlapSca
                 false, distributionSpec, preAggStatus, baseOutputs, groupExpression,
                 logicalProperties, physicalProperties, statistics, tableSample, operativeSlots, virtualColumns,
                 scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
-                Optional.empty());
+                Optional.empty(), false, Optional.empty());
     }
 
     /**
@@ -220,7 +222,7 @@ public class PhysicalOlapScan extends PhysicalCatalogRelation implements OlapSca
                 false, distributionSpec, preAggStatus, baseOutputs, groupExpression,
                 logicalProperties, physicalProperties, statistics, tableSample, operativeSlots, virtualColumns,
                 scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
-                partitionPrunablePredicates);
+                partitionPrunablePredicates, false, Optional.empty());
     }
 
     /**

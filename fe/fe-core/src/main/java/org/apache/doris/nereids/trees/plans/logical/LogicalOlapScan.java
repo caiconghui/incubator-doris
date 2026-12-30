@@ -297,7 +297,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
                 specifiedPartitions, hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
                 colToSubPathsMap, specifiedTabletIds, operativeSlots, virtualColumns,
                 scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit,
-                partitionPrunablePredicates);
+                partitionPrunablePredicates, Optional.empty());
     }
 
     /**
@@ -376,7 +376,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
                 selectedTabletIds, selectedIndexId, indexSelected, preAggStatus, specifiedPartitions, hints,
                 cacheSlotWithSlotName, Optional.empty(), tableSample, directMvScan, colToSubPathsMap,
                 specifiedTabletIds, ImmutableList.of(), ImmutableList.of(), ImmutableList.of(),
-                Optional.empty(), Optional.empty(), ImmutableList.of(), Optional.empty(), "",
+                Optional.empty(), Optional.empty(), ImmutableList.of(), Optional.empty(),
                 Optional.empty(), scanParams);
     }
 
