@@ -17,119 +17,48 @@
 
 package org.apache.doris.utframe;
 
-import com.google.common.collect.ImmutableMap;
-import org.apache.doris.analysis.CreateDbStmt;
-import org.apache.doris.analysis.CreateTableStmt;
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Database;
-import org.apache.doris.catalog.DiskInfo;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.common.DdlException;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.planner.ExchangeNode;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
-import org.apache.doris.system.Backend;
-import org.apache.doris.system.SystemInfoService;
-import org.apache.doris.thrift.TNetworkAddress;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultBeThriftServiceImpl;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultHeartbeatServiceImpl;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultPBackendServiceImpl;
-import org.apache.doris.utframe.MockedFrontend.EnvVarNotSetException;
-import org.apache.doris.utframe.MockedFrontend.FeStartException;
-import org.apache.doris.utframe.MockedFrontend.NotInitException;
 
-import com.google.common.base.Strings;
-import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
-import org.junit.AfterClass;
-import org.junit.Assert;
-import org.junit.BeforeClass;
-import org.junit.Test;
-
-import java.io.IOException;
-import java.nio.file.Files;
 import java.util.List;
-import java.util.Map;
-import java.util.UUID;
 
 /*
- * This demo is mainly used to confirm that 
+ * This demo is mainly used to confirm that
  * repeatedly starting FE and BE in 2 UnitTest will not cause conflict
  */
-public class AnotherDemoTest {
+public class AnotherDemoTest extends TestWithFeService {
 
     private static int fe_http_port;
     private static int fe_rpc_port;
     private static int fe_query_port;
+    private static int fe_arrow_flight_sql_port;
     private static int fe_edit_log_port;
 
     private static int be_heartbeat_port;
     private static int be_thrift_port;
     private static int be_brpc_port;
     private static int be_http_port;
+    private static int be_arrow_flight_sql_port;
 
-    // use a unique dir so that it won't be conflict with other unit test which
-    // may also start a Mocked Frontend
-    private static String runningDirBase = "fe";
-    private static String runningDir = runningDirBase + "/mocked/AnotherDemoTest/" + UUID.randomUUID().toString() + "/";
-
-    @BeforeClass
-    public static void beforeClass() throws EnvVarNotSetException, IOException,
-            FeStartException, NotInitException, DdlException, InterruptedException {
+    @Override
+    protected void beforeCreatingConnectContext() throws Exception {
         FeConstants.default_scheduler_interval_millisecond = 10;
-        // get DORIS_HOME
-        String dorisHome = System.getenv("DORIS_HOME");
-        if (Strings.isNullOrEmpty(dorisHome)) {
-            dorisHome = Files.createTempDirectory("DORIS_HOME").toAbsolutePath().toString();
-        }
-
-        getPorts();
-
-        // start fe in "DORIS_HOME/fe/mocked/"
-        MockedFrontend frontend = MockedFrontend.getInstance();
-        Map<String, String> feConfMap = Maps.newHashMap();
-        // set additional fe config
-        feConfMap.put("http_port", String.valueOf(fe_http_port));
-        feConfMap.put("rpc_port", String.valueOf(fe_rpc_port));
-        feConfMap.put("query_port", String.valueOf(fe_query_port));
-        feConfMap.put("edit_log_port", String.valueOf(fe_edit_log_port));
-        feConfMap.put("tablet_create_timeout_second", "10");
-        frontend.init(dorisHome + "/" + runningDir, feConfMap);
-        frontend.start(new String[0]);
-
-        // start be
-        MockedBackend backend = MockedBackendFactory.createBackend("127.0.0.1",
-                be_heartbeat_port, be_thrift_port, be_brpc_port, be_http_port,
-                new DefaultHeartbeatServiceImpl(be_thrift_port, be_http_port, be_brpc_port),
-                new DefaultBeThriftServiceImpl(), new DefaultPBackendServiceImpl());
-        backend.setFeAddress(new TNetworkAddress("127.0.0.1", frontend.getRpcPort()));
-        backend.start();
-
-        // add be
-        Backend be = new Backend(10001, backend.getHost(), backend.getHeartbeatPort());
-        Map<String, DiskInfo> disks = Maps.newHashMap();
-        DiskInfo diskInfo1 = new DiskInfo("/path1");
-        diskInfo1.setTotalCapacityB(1000000);
-        diskInfo1.setAvailableCapacityB(500000);
-        diskInfo1.setDataUsedCapacityB(480000);
-        disks.put(diskInfo1.getRootPath(), diskInfo1);
-        be.setDisks(ImmutableMap.copyOf(disks));
-        be.setAlive(true);
-        be.setOwnerClusterName(SystemInfoService.DEFAULT_CLUSTER);
-        Catalog.getCurrentSystemInfo().addBackend(be);
-
-        // sleep to wait first heartbeat
-        Thread.sleep(6000);
-    }
-
-    @AfterClass
-    public static void TearDown() {
-        UtFrameUtils.cleanDorisFeDir(runningDirBase);
     }
 
     // generate all port from valid ports
@@ -137,12 +66,14 @@ public class AnotherDemoTest {
         fe_http_port = UtFrameUtils.findValidPort();
         fe_rpc_port = UtFrameUtils.findValidPort();
         fe_query_port = UtFrameUtils.findValidPort();
+        fe_arrow_flight_sql_port = UtFrameUtils.findValidPort();
         fe_edit_log_port = UtFrameUtils.findValidPort();
 
         be_heartbeat_port = UtFrameUtils.findValidPort();
         be_thrift_port = UtFrameUtils.findValidPort();
         be_brpc_port = UtFrameUtils.findValidPort();
         be_http_port = UtFrameUtils.findValidPort();
+        be_arrow_flight_sql_port = UtFrameUtils.findValidPort();
     }
 
     @Test
@@ -151,36 +82,55 @@ public class AnotherDemoTest {
         ConnectContext ctx = UtFrameUtils.createDefaultCtx();
         // 2. create database db1
         String createDbStmtStr = "create database db1;";
-        CreateDbStmt createDbStmt = (CreateDbStmt) UtFrameUtils.parseAndAnalyzeStmt(createDbStmtStr, ctx);
-        Catalog.getCurrentCatalog().createDb(createDbStmt);
-        System.out.println(Catalog.getCurrentCatalog().getDbNames());
+        NereidsParser nereidsParser = new NereidsParser();
+        LogicalPlan logicalPlan = nereidsParser.parseSingle(createDbStmtStr);
+        StmtExecutor stmtExecutor = new StmtExecutor(ctx, createDbStmtStr);
+        if (logicalPlan instanceof CreateDatabaseCommand) {
+            ((CreateDatabaseCommand) logicalPlan).run(ctx, stmtExecutor);
+        }
+        System.out.println(Env.getCurrentInternalCatalog().getDbNames());
         // 3. create table tbl1
         String createTblStmtStr = "create table db1.tbl1(k1 int) distributed by hash(k1) buckets 3 properties('replication_num' = '1');";
-        CreateTableStmt createTableStmt = (CreateTableStmt) UtFrameUtils.parseAndAnalyzeStmt(createTblStmtStr, ctx);
-        Catalog.getCurrentCatalog().createTable(createTableStmt);
+        nereidsParser = new NereidsParser();
+        LogicalPlan parsed = nereidsParser.parseSingle(createTblStmtStr);
+        stmtExecutor = new StmtExecutor(ctx, createTblStmtStr);
+        if (parsed instanceof CreateTableCommand) {
+            ((CreateTableCommand) parsed).run(ctx, stmtExecutor);
+        }
         // 4. get and test the created db and table
-        Database db = Catalog.getCurrentCatalog().getDb("default_cluster:db1");
-        Assert.assertNotNull(db);
-        db.readLock();
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("db1");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("tbl1", Table.TableType.OLAP);
+        tbl.readLock();
         try {
-            OlapTable tbl = (OlapTable) db.getTable("tbl1");
-            Assert.assertNotNull(tbl);
+            Assertions.assertNotNull(tbl);
             System.out.println(tbl.getName());
-            Assert.assertEquals("Doris", tbl.getEngine());
-            Assert.assertEquals(1, tbl.getBaseSchema().size());
+            Assertions.assertEquals("Doris", tbl.getEngine());
+            Assertions.assertEquals(1, tbl.getBaseSchema().size());
         } finally {
-            db.readUnlock();
+            tbl.readUnlock();
         }
         // 5. query
         // TODO: we can not process real query for now. So it has to be a explain query
-        String queryStr = "explain select * from db1.tbl1";
-        StmtExecutor stmtExecutor = new StmtExecutor(ctx, queryStr);
+        String queryStr = "explain select /*+ SET_VAR(disable_nereids_rules=PRUNE_EMPTY_PARTITION, "
+                + "enable_parallel_result_sink=true) */ * from db1.tbl1";
+        stmtExecutor = new StmtExecutor(ctx, queryStr);
         stmtExecutor.execute();
         Planner planner = stmtExecutor.planner();
         List<PlanFragment> fragments = planner.getFragments();
-        Assert.assertEquals(1, fragments.size());
+        Assertions.assertEquals(1, fragments.size());
         PlanFragment fragment = fragments.get(0);
-        Assert.assertTrue(fragment.getPlanRoot() instanceof OlapScanNode);
-        Assert.assertEquals(0, fragment.getChildren().size());
+        Assertions.assertTrue(fragment.getPlanRoot() instanceof OlapScanNode);
+        Assertions.assertEquals(0, fragment.getChildren().size());
+
+        queryStr = "explain select /*+ SET_VAR(disable_nereids_rules=PRUNE_EMPTY_PARTITION, "
+                + "enable_parallel_result_sink=false) */ * from db1.tbl1";
+        stmtExecutor = new StmtExecutor(ctx, queryStr);
+        stmtExecutor.execute();
+        planner = stmtExecutor.planner();
+        fragments = planner.getFragments();
+        Assertions.assertEquals(2, fragments.size());
+        fragment = fragments.get(0);
+        Assertions.assertTrue(fragment.getPlanRoot() instanceof ExchangeNode);
+        Assertions.assertEquals(1, fragment.getChildren().size());
     }
 }

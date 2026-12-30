@@ -18,10 +18,13 @@
 package org.apache.doris.http;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.http.HttpAuthManager.SessionValue;
+import org.apache.doris.httpv2.HttpAuthManager;
 
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 
 public class HttpAuthManagerTest {
@@ -29,17 +32,25 @@ public class HttpAuthManagerTest {
     @Test
     public void testNormal() {
         HttpAuthManager authMgr = HttpAuthManager.getInstance();
-        String sessionId = "test_session_id"; 
+        String sessionId = "test_session_id";
         String username = "test-user";
-        SessionValue sessionValue = new SessionValue();
+        HttpAuthManager.SessionValue sessionValue = new HttpAuthManager.SessionValue();
         sessionValue.currentUser = UserIdentity.createAnalyzedUserIdentWithIp(username, "%");
         authMgr.addSessionValue(sessionId, sessionValue);
-        Assert.assertEquals(1, authMgr.getAuthSessions().size());
-        System.out.println("username in test: " + authMgr.getSessionValue(sessionId).currentUser);
-        Assert.assertEquals(username, authMgr.getSessionValue(sessionId).currentUser.getQualifiedUser());
-        
+        Assertions.assertEquals(1, authMgr.getAuthSessions().size());
+        Assertions.assertNotNull(sessionValue.csrfToken);
+        Assertions.assertFalse(sessionValue.csrfToken.isEmpty());
+        List<String> sessionIds = new ArrayList<>();
+        sessionIds.add(sessionId);
+        System.out.println("username in test: " + authMgr.getSessionValue(sessionIds).currentUser);
+        Assertions.assertEquals(username, authMgr.getSessionValue(sessionIds).currentUser.getQualifiedUser());
+
+
         String noExistSession = "no-exist-session-id";
-        Assert.assertNull(authMgr.getSessionValue(noExistSession));
-        Assert.assertEquals(1, authMgr.getAuthSessions().size());
+        sessionIds.clear();
+        sessionIds.add(noExistSession);
+        Assertions.assertNull(authMgr.getSessionValue(sessionIds));
+        Assertions.assertEquals(1, authMgr.getAuthSessions().size());
+        authMgr.removeSession(sessionId);
     }
 }

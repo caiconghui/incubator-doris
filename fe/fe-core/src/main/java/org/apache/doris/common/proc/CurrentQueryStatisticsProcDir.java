@@ -21,27 +21,36 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.QueryStatisticsFormatter;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryStatisticsItem;
+import org.apache.doris.thrift.TQueryStatistics;
 
-import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import org.apache.commons.codec.digest.DigestUtils;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+
 /*
  * show proc "/current_queries"
+ * the statistics is same as the data in audit log.
  */
 public class CurrentQueryStatisticsProcDir implements ProcDirInterface {
-    private static final Logger LOG = LogManager.getLogger(CurrentQueryStatisticsProcDir.class);
+    // ProcessRows temp used for doris manager compatibility, will be implemented future.
     public static final ImmutableList<String> TITLE_NAMES = new ImmutableList.Builder<String>()
-            .add("QueryId").add("ConnectionId").add("Database").add("User")
-            .add("ScanBytes").add("ProcessRows").add("ExecTime").build();
+            .add("QueryId").add("ConnectionId").add("Catalog").add("Database").add("User")
+            .add("ExecTime").add("SqlHash").add("Statement")
+            .add("ScanRows").add("ScanBytes").add("ProcessRows").add("CpuMs")
+            .add("MaxPeakMemoryBytes").add("CurrentUsedMemoryBytes").add("WorkloadGroupId")
+            .add("ShuffleSendBytes").add("ShuffleSendRows")
+            .add("ScanBytesFromLocalStorage").add("ScanBytesFromRemoteStorage")
+            .add("SpillWriteBytesToLocalStorage").add("SpillReadBytesFromLocalStorage")
+            .add("BytesWriteIntoCache")
+            .add("TotalTasks").add("FinishedTasks").add("Progress")
+            // Keep legacy positions: old FE aggregators concatenate remote rows by position.
+            // Only new aggregators normalize by name, so inserting columns would mislabel old FE results.
+            .add("SpillWriteBytesToRemoteStorage").add("SpillReadBytesFromRemoteStorage").build();
 
-    private static final int EXEC_TIME_INDEX = 6;
+    private static final int EXEC_TIME_INDEX = 5;
 
     @Override
     public boolean register(String name, ProcNodeInterface node) {
@@ -50,53 +59,71 @@ public class CurrentQueryStatisticsProcDir implements ProcDirInterface {
 
     @Override
     public ProcNodeInterface lookup(String name) throws AnalysisException {
-        if (Strings.isNullOrEmpty(name)) {
-            return null;
-        }
-        final Map<String, QueryStatisticsItem> statistic = QeProcessorImpl.INSTANCE.getQueryStatistics();
-        final QueryStatisticsItem item = statistic.get(name);
-        if (item == null) {
-            throw new AnalysisException(name + " does't exist.");
-        }
-        return new CurrentQuerySqlProcDir(item);
+        throw new AnalysisException("operation doesn't support.");
     }
 
     @Override
     public ProcResult fetchResult() throws AnalysisException {
         final BaseProcResult result = new BaseProcResult();
-        final Map<String, QueryStatisticsItem> statistic = 
+        final Map<String, QueryStatisticsItem> statistic =
                 QeProcessorImpl.INSTANCE.getQueryStatistics();
         result.setNames(TITLE_NAMES.asList());
         final List<List<String>> sortedRowData = Lists.newArrayList();
-
-        final CurrentQueryInfoProvider provider = new CurrentQueryInfoProvider();
-        final Map<String, CurrentQueryInfoProvider.QueryStatistics> statisticsMap
-                = provider.getQueryStatistics(statistic.values());
         for (QueryStatisticsItem item : statistic.values()) {
             final List<String> values = Lists.newArrayList();
+            final TQueryStatistics queryStatistics = item.getQueryStatistics();
             values.add(item.getQueryId());
             values.add(item.getConnId());
+            values.add(item.getCatalog());
             values.add(item.getDb());
             values.add(item.getUser());
-            final CurrentQueryInfoProvider.QueryStatistics statistics 
-                    = statisticsMap.get(item.getQueryId());
-            values.add(QueryStatisticsFormatter.getScanBytes(
-                    statistics.getScanBytes()));
-            values.add(QueryStatisticsFormatter.getRowsReturned(
-                    statistics.getRowsReturned()));
             values.add(item.getQueryExecTime());
+            values.add(DigestUtils.md5Hex(item.getSql()));
+            values.add(item.getSql());
+            values.add(QueryStatisticsFormatter.getRowsReturned(queryStatistics.getScanRows()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getScanBytes()));
+            values.add(QueryStatisticsFormatter.getRowsReturned(queryStatistics.getProcessRows()));
+            values.add(String.valueOf(queryStatistics.getCpuMs()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getMaxPeakMemoryBytes()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getCurrentUsedMemoryBytes()));
+            values.add(String.valueOf(queryStatistics.getWorkloadGroupId()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getShuffleSendBytes()));
+            values.add(QueryStatisticsFormatter.getRowsReturned(queryStatistics.getShuffleSendRows()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getScanBytesFromLocalStorage()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getScanBytesFromRemoteStorage()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getSpillWriteBytesToLocalStorage()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getSpillReadBytesFromLocalStorage()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getBytesWriteIntoCache()));
+
+            long total = queryStatistics.isSetTotalTasksNum() ? queryStatistics.getTotalTasksNum() : 0;
+            long finished = queryStatistics.isSetFinishedTasksNum() ? queryStatistics.getFinishedTasksNum() : 0;
+            values.add(String.valueOf(total));
+            values.add(String.valueOf(finished));
+            values.add(formatProgress(total, finished));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getSpillWriteBytesToRemoteStorage()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getSpillReadBytesFromRemoteStorage()));
+
             sortedRowData.add(values);
         }
-        // sort according to ExecTime
-        sortedRowData.sort(new Comparator<List<String>>() {
-            @Override
-            public int compare(List<String> l1, List<String> l2) {
-                final int execTime1 = Integer.valueOf(l1.get(EXEC_TIME_INDEX));
-                final int execTime2 = Integer.valueOf(l2.get(EXEC_TIME_INDEX));
-                return execTime1 <= execTime2 ? 1 : -1;
-            }
+
+        sortedRowData.sort((l1, l2) -> {
+            final long execTime1 = Long.parseLong(l1.get(EXEC_TIME_INDEX));
+            final long execTime2 = Long.parseLong(l2.get(EXEC_TIME_INDEX));
+            return Long.compare(execTime2, execTime1);
         });
         result.setRows(sortedRowData);
         return result;
+    }
+
+    /**
+     * Format task progress as a percentage string with one decimal place.
+     * Visible for testing.
+     */
+    static String formatProgress(long total, long finished) {
+        if (total > 0) {
+            double pct = (double) finished * 100 / total;
+            return String.format("%.1f%%", pct);
+        }
+        return "0.0%";
     }
 }

@@ -17,10 +17,14 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.catalog.TokenManager.TokenEntry;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.HeartbeatResponse;
 
 import com.google.common.collect.Lists;
+import com.google.gson.annotations.SerializedName;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -29,7 +33,13 @@ import java.util.List;
 
 public class HbPackage implements Writable {
 
+    @SerializedName("hbr")
     private List<HeartbeatResponse> hbResults = Lists.newArrayList();
+
+    @SerializedName("tokens")
+    private List<TokenEntry> tokens;
+    @SerializedName("activeSigningTokenId")
+    private String activeSigningTokenId;
 
     public HbPackage() {
 
@@ -43,26 +53,25 @@ public class HbPackage implements Writable {
         return hbResults;
     }
 
+    public void setTokens(List<TokenEntry> tokens, String activeSigningTokenId) {
+        this.tokens = List.copyOf(tokens);
+        this.activeSigningTokenId = activeSigningTokenId;
+    }
+
+    public List<TokenEntry> getTokens() {
+        return tokens;
+    }
+
+    public String getActiveSigningTokenId() {
+        return activeSigningTokenId;
+    }
+
     public static HbPackage read(DataInput in) throws IOException {
-        HbPackage hbPackage = new HbPackage();
-        hbPackage.readFields(in);
-        return hbPackage;
+        return GsonUtils.GSON.fromJson(Text.readString(in), HbPackage.class);
     }
 
     @Override
     public void write(DataOutput out) throws IOException {
-        out.writeInt(hbResults.size());
-        for (HeartbeatResponse heartbeatResult : hbResults) {
-            heartbeatResult.write(out);
-        }
+        Text.writeString(out, GsonUtils.GSON.toJson(this));
     }
-
-    public void readFields(DataInput in) throws IOException {
-        int size = in.readInt();
-        for (int i = 0; i < size; i++) {
-            HeartbeatResponse result = HeartbeatResponse.read(in);
-            hbResults.add(result);
-        }
-    }
-
 }

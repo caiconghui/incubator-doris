@@ -19,8 +19,9 @@ package org.apache.doris.common.proc;
 
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.qe.QueryStatisticsItem;
 import org.apache.doris.qe.QeProcessorImpl;
+import org.apache.doris.qe.QueryStatisticsItem;
+
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -44,7 +45,7 @@ public class CurrentQueryBackendInstanceProcDir implements ProcDirInterface {
 
     @Override
     public ProcNodeInterface lookup(String name) throws AnalysisException {
-        throw new AnalysisException(name + " does't exist.");
+        throw new AnalysisException(name + " doesn't exist.");
     }
 
     @Override
@@ -78,9 +79,9 @@ public class CurrentQueryBackendInstanceProcDir implements ProcDirInterface {
         }
 
         // sort according to InstanceNum
-        List<List<RowData>> sortedRowDatas = Lists.newArrayList();
-        sortedRowDatas.addAll(hostInstances.values());
-        sortedRowDatas.sort(new Comparator<List<RowData>>() {
+        List<List<RowData>> sortedRowData = Lists.newArrayList();
+        sortedRowData.addAll(hostInstances.values());
+        sortedRowData.sort(new Comparator<List<RowData>>() {
             @Override
             public int compare(List<RowData> l1, List<RowData> l2) {
                 return l1.size() <= l2.size() ? 1 : -1;
@@ -89,7 +90,7 @@ public class CurrentQueryBackendInstanceProcDir implements ProcDirInterface {
 
         final BaseProcResult result = new BaseProcResult();
         result.setNames(TITLE_NAMES.asList());
-        for (List<RowData> itemList : sortedRowDatas) {
+        for (List<RowData> itemList : sortedRowData) {
             for (RowData item : itemList) {
                 final List<String> rowData = Lists.newArrayList();
                 rowData.add(item.getHost());

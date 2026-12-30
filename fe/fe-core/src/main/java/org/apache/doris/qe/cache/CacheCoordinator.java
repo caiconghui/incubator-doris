@@ -17,36 +17,37 @@
 
 package org.apache.doris.qe.cache;
 
-import com.google.common.collect.Lists;
-import org.apache.doris.catalog.Catalog;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.lock.MonitoredReentrantLock;
+import org.apache.doris.proto.Types;
 import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.system.Backend;
-import org.apache.doris.proto.PUniqueId;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.HashMap;
 import java.util.Hashtable;
+import java.util.Iterator;
 import java.util.List;
 import java.util.SortedMap;
 import java.util.TreeMap;
-import java.util.Iterator;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Use consistent hashing to find the BE corresponding to the key to avoid the change of BE leading to failure to hit the Cache
+ * Use consistent hashing to find the BE corresponding to the key to
+ * avoid the change of BE leading to failure to hit the Cache
  */
 public class CacheCoordinator {
     private static final Logger LOG = LogManager.getLogger(CacheCoordinator.class);
     private static final int VIRTUAL_NODES = 10;
     private static final int REFRESH_NODE_TIME = 300000;
-    public boolean DebugModel = false;
+    public boolean debugModel = false;
     private Hashtable<Long, Backend> realNodes = new Hashtable<>();
     private SortedMap<Long, Backend> virtualNodes = new TreeMap<>();
-    private static Lock belock = new ReentrantLock();
+    private static MonitoredReentrantLock belock = new MonitoredReentrantLock();
 
     private long lastRefreshTime;
     private static CacheCoordinator cachePartition;
@@ -67,13 +68,13 @@ public class CacheCoordinator {
      * @param sqlKey 128 bit's sql md5
      * @return Backend
      */
-    public Backend findBackend(PUniqueId sqlKey) {
+    public Backend findBackend(Types.PUniqueId sqlKey) {
         resetBackend();
         Backend virtualNode = null;
         try {
             belock.lock();
-            SortedMap<Long, Backend> headMap = virtualNodes.headMap(sqlKey.hi);
-            SortedMap<Long, Backend> tailMap = virtualNodes.tailMap(sqlKey.hi);
+            SortedMap<Long, Backend> headMap = virtualNodes.headMap(sqlKey.getHi());
+            SortedMap<Long, Backend> tailMap = virtualNodes.tailMap(sqlKey.getHi());
             int retryTimes = 0;
             while (true) {
                 if (tailMap == null || tailMap.size() == 0) {
@@ -82,10 +83,12 @@ public class CacheCoordinator {
                 }
                 Long key = tailMap.firstKey();
                 virtualNode = tailMap.get(key);
-                if (SimpleScheduler.isAlive(virtualNode)) {
+                if (SimpleScheduler.isAvailable(virtualNode)) {
                     break;
                 } else {
-                    LOG.debug("backend {} not alive, key {}, retry {}", virtualNode.getId(), key, retryTimes);
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("backend {} not alive, key {}, retry {}", virtualNode.getId(), key, retryTimes);
+                    }
                     virtualNode = null;
                 }
                 tailMap = tailMap.tailMap(key + 1);
@@ -107,9 +110,9 @@ public class CacheCoordinator {
         }
         try {
             belock.lock();
-            ImmutableMap<Long, Backend> idToBackend = Catalog.getCurrentSystemInfo().getIdToBackend();
+            ImmutableMap<Long, Backend> idToBackend = Env.getCurrentSystemInfo().getAllBackendsByAllCluster();
             if (idToBackend != null) {
-                if (!DebugModel) {
+                if (!debugModel) {
                     clearBackend(idToBackend);
                 }
                 for (Backend backend : idToBackend.values().asList()) {
@@ -117,6 +120,9 @@ public class CacheCoordinator {
                 }
             }
             this.lastRefreshTime = System.currentTimeMillis();
+        } catch (UserException e) {
+            LOG.warn("cant get backend", e);
+            throw new RuntimeException(e);
         } finally {
             belock.unlock();
         }
@@ -130,9 +136,12 @@ public class CacheCoordinator {
             if (!idToBackend.containsKey(bid)) {
                 for (int i = 0; i < VIRTUAL_NODES; i++) {
                     String nodeName = String.valueOf(bid) + "::" + String.valueOf(i);
-                    PUniqueId nodeId = CacheBeProxy.getMd5(nodeName);
-                    virtualNodes.remove(nodeId.hi);
-                    LOG.debug("remove backend id {}, virtual node name {} hashcode {}", bid, nodeName, nodeId.hi);
+                    Types.PUniqueId nodeId = CacheBeProxy.getMd5(nodeName);
+                    virtualNodes.remove(nodeId.getHi());
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("remove backend id {}, virtual node name {} hashcode {}",
+                                bid, nodeName, nodeId.getHi());
+                    }
                 }
                 itr.remove();
             }
@@ -140,15 +149,17 @@ public class CacheCoordinator {
     }
 
     public void addBackend(Backend backend) {
-        if (realNodes.contains(backend.getId())) {
+        if (realNodes.putIfAbsent(backend.getId(), backend) != null) {
             return;
         }
-        realNodes.put(backend.getId(), backend);
         for (int i = 0; i < VIRTUAL_NODES; i++) {
-            String nodeName = String.valueOf(backend.getId()) + "::" + String.valueOf(i);
-            PUniqueId nodeId = CacheBeProxy.getMd5(nodeName);
-            virtualNodes.put(nodeId.hi, backend);
-            LOG.debug("add backend id {}, virtual node name {} hashcode {}", backend.getId(), nodeName, nodeId.hi);
+            String nodeName = backend.getId() + "::" + i;
+            Types.PUniqueId nodeId = CacheBeProxy.getMd5(nodeName);
+            virtualNodes.put(nodeId.getHi(), backend);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("add backend id {}, virtual node name {} hashcode {}",
+                        backend.getId(), nodeName, nodeId.getHi());
+            }
         }
     }
 

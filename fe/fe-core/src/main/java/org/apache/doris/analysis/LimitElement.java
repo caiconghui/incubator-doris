@@ -14,33 +14,22 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/fe/src/main/java/org/apache/impala/LimitElement.java
+// and modified by Doris
 
 package org.apache.doris.analysis;
+
+import org.apache.doris.nereids.util.Utils;
+
+import java.util.List;
 
 /**
  * Combination of limit and offset expressions.
  */
 public class LimitElement {
-    public static LimitElement NO_LIMIT = new LimitElement();
-    
-    /////////////////////////////////////////
-    // BEGIN: Members that need to be reset()
-    
-    private long limit;
-    private long offset;
-
-    // END: Members that need to be reset()
-    /////////////////////////////////////////
-    
-    public LimitElement() {
-        limit = -1;
-        offset = 0;
-    }
-
-    public LimitElement(long limit) {
-        this.limit = limit;
-        offset = 0;
-    }
+    private final long limit;
+    private final long offset;
 
     public LimitElement(long offset, long limit) {
         this.offset = offset;
@@ -77,9 +66,27 @@ public class LimitElement {
         return offset;
     }
 
-    public boolean hasOffset() {
-        return offset != 0;
+    /**
+     * Returns the window of {@code rows} selected by this offset and limit.
+     *
+     * <p>Both values reach here as user supplied 64-bit integers, so the range is computed in
+     * long and saturated at {@code rows.size()} before it is narrowed to int. Narrowing first
+     * wraps: an offset or limit above {@link Integer#MAX_VALUE} can truncate to zero and
+     * silently return an empty window, or truncate to a negative index and make
+     * {@link List#subList} throw {@link IndexOutOfBoundsException}.
+     *
+     * <p>When no limit is set, the window runs from the offset to the end of {@code rows}.
+     */
+    public <T> List<T> applyTo(List<T> rows) {
+        int size = rows.size();
+        long begin = Math.min(Math.max(offset, 0L), size);
+        long end = size;
+        if (hasLimit() && !Utils.addOverflows(begin, limit)) {
+            end = Math.min(begin + limit, size);
+        }
+        return rows.subList((int) begin, (int) end);
     }
+
 
     public String toSql() {
         if (limit == -1) {
@@ -93,10 +100,15 @@ public class LimitElement {
         return sb.toString();
     }
 
-    public void analyze(Analyzer analyzer) {
-        if (limit == 0) analyzer.setHasEmptyResultSet();
-    }
-    
-    public void reset() {
+    public String toDigest() {
+        if (limit == -1) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(" LIMIT ");
+        if (offset != 0) {
+            sb.append(offset + "?, ");
+        }
+        sb.append("" + " ? ");
+        return sb.toString();
     }
 }

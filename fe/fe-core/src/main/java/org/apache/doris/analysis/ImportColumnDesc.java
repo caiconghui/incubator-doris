@@ -17,16 +17,16 @@
 
 package org.apache.doris.analysis;
 
-public class ImportColumnDesc {
-    private String columnName;
-    private Expr expr;
+import org.apache.doris.analysis.BinaryPredicate.Operator;
 
-    public ImportColumnDesc(ImportColumnDesc other) {
-        this.columnName = other.columnName;
-        if (other.expr != null) {
-            this.expr = other.expr.clone();
-        }
-    }
+import com.google.common.base.Preconditions;
+import com.google.gson.annotations.SerializedName;
+
+public class ImportColumnDesc {
+    @SerializedName("cn")
+    private String columnName;
+    @SerializedName("expr")
+    private Expr expr;
 
     public ImportColumnDesc(String column) {
         this.columnName = column;
@@ -41,12 +41,26 @@ public class ImportColumnDesc {
         return columnName;
     }
 
+    public void setColumnName(String columnName) {
+        this.columnName = columnName;
+    }
+
     public Expr getExpr() {
         return expr;
     }
 
+    public void setExpr(Expr expr) {
+        this.expr = expr;
+    }
+
     public boolean isColumn() {
         return expr == null;
+    }
+
+    public Expr toBinaryPredicate() {
+        Preconditions.checkState(!isColumn());
+        BinaryPredicate pred = new BinaryPredicate(Operator.EQ, new SlotRef(null, columnName), expr);
+        return pred;
     }
 
     @Override
@@ -54,8 +68,9 @@ public class ImportColumnDesc {
         StringBuilder sb = new StringBuilder();
         sb.append(columnName);
         if (expr != null) {
-            sb.append("=").append(expr.toSql());
+            sb.append("=").append(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE));
         }
         return sb.toString();
     }
+
 }

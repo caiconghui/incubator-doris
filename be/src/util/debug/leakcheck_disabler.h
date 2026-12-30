@@ -14,10 +14,9 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-#ifndef DORIS_UTIL_DEBUG_LEAKCHECK_DISABLER_H_
-#define DORIS_UTIL_DEBUG_LEAKCHECK_DISABLER_H_
 
-#include "gutil/macros.h"
+#pragma once
+
 #include "util/debug/leak_annotations.h"
 
 namespace doris {
@@ -26,20 +25,16 @@ namespace debug {
 // Scoped object that generically disables LSAN leak checking in a given scope.
 // While this object is alive, calls to "new" will not be checked for leaks.
 class ScopedLeakCheckDisabler {
- public:
-  ScopedLeakCheckDisabler() {}
+public:
+    ScopedLeakCheckDisabler() {}
 
- private:
-
+private:
 #if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER)
-  ScopedLSANDisabler lsan_disabler;
+    ScopedLSANDisabler lsan_disabler;
 #endif
 
-  DISALLOW_COPY_AND_ASSIGN(ScopedLeakCheckDisabler);
+    DISALLOW_COPY_AND_ASSIGN(ScopedLeakCheckDisabler);
 };
 
 } // namespace debug
 } // namespace doris
-
-#endif // DORIS_UTIL_DEBUG_LEAKCHECK_DISABLER_H_
-

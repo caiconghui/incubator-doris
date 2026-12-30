@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-
 package org.apache.doris.load.routineload;
 
 public enum LoadDataSourceType {
-    KAFKA
+    KAFKA,
+    KINESIS
 }

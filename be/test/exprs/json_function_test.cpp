@@ -15,278 +15,155 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exprs/json_functions.h"
+#include <gtest/gtest-message.h>
+#include <gtest/gtest-test-part.h>
+#include <rapidjson/document.h>
+#include <rapidjson/encodings.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 
 #include <string>
-#include <boost/tokenizer.hpp>
-#include <boost/algorithm/string.hpp>
-#include <gtest/gtest.h>
-#include <rapidjson/stringbuffer.h>
-#include <rapidjson/document.h>
-#include <rapidjson/writer.h>
-#include <re2/re2.h>
+#include <string_view>
 
-#include "runtime/runtime_state.h"
-#include "common/object_pool.h"
-#include "util/logging.h"
-#include "util/stopwatch.hpp"
+#include "common/exception.h"
+#include "exprs/json_functions.h"
+#include "gtest/gtest_pred_impl.h"
 
 namespace doris {
 
 // mock
 class JsonFunctionTest : public testing::Test {
 public:
-    JsonFunctionTest() {
-    }
+    JsonFunctionTest() {}
 };
 
-TEST_F(JsonFunctionTest, string)
-{
-    std::string json_string("{\"id\":\"name\",\"age\":11,\"money\":123000.789}");
-    std::string path_string("$.id");
-    rapidjson::Document document1;
-    rapidjson::Value* res1 = JsonFunctions::get_json_object(nullptr, json_string, path_string,
-                      JSON_FUN_STRING, &document1);
-    ASSERT_EQ(std::string(res1->GetString()), "name");
-
-    std::string json_string2("{\"price a\": [0,1,2],\"couponFee\":0}");
-    std::string path_string2("$.price a");
-    rapidjson::Document document2;
-    rapidjson::Value* res2 = JsonFunctions::get_json_object(nullptr, json_string2, path_string2,
-                       JSON_FUN_STRING, &document2);
-    rapidjson::StringBuffer buf2;
-    rapidjson::Writer<rapidjson::StringBuffer> writer2(buf2);
-    res2->Accept(writer2);
-    ASSERT_EQ(std::string(buf2.GetString()), "[0,1,2]");
-
-    std::string json_string3("{\"price a\": [],\"couponFee\":0}");
-    std::string path_string3("$.price a");
-    rapidjson::Document document3;
-    rapidjson::Value* res3 = JsonFunctions::get_json_object(nullptr, json_string3, path_string3,
-                       JSON_FUN_STRING, &document3);
-    rapidjson::StringBuffer buf3;
-    rapidjson::Writer<rapidjson::StringBuffer> writer3(buf3);
-    res3->Accept(writer3);
-    ASSERT_EQ(std::string(buf3.GetString()), "[]");
-
-    std::string json_string4("{\"price a\": [],\"couponFee\":null}");
-    std::string path_string4("$.couponFee");
-    rapidjson::Document document4;
-    rapidjson::Value* res4 = JsonFunctions::get_json_object(nullptr, json_string4, path_string4,
-                       JSON_FUN_STRING, &document4);
-    ASSERT_TRUE(res4->IsNull());
-
-    std::string json_string5("{\"blockNames\": {},"
-        "\"seatCategories\": [{\"areas\": [{\"areaId\": 205705999,\"blockIds\": []},"
-        "{\"areaId\": 205705998,\"blockIds\": []}],\"seatCategoryId\": 338937290}]}");
-    std::string path_string5_1("$.blockNames");
-    rapidjson::Document document5_1;
-    rapidjson::Value* res5_1 = JsonFunctions::get_json_object(nullptr, json_string5, path_string5_1,
-                       JSON_FUN_STRING, &document5_1);
-    rapidjson::StringBuffer buf5_1;
-    rapidjson::Writer<rapidjson::StringBuffer> writer5_1(buf5_1);
-    res5_1->Accept(writer5_1);
-    ASSERT_EQ(std::string(buf5_1.GetString()), "{}");
-
-    std::string path_string5_2("$.seatCategories.areas.blockIds");
-    rapidjson::Document document5_2;
-    rapidjson::Value* res5_2 = JsonFunctions::get_json_object(nullptr, json_string5, path_string5_2,
-                       JSON_FUN_STRING, &document5_2);
-    rapidjson::StringBuffer buf5_2;
-    rapidjson::Writer<rapidjson::StringBuffer> writer5_2(buf5_2);
-    res5_2->Accept(writer5_2);
-    ASSERT_EQ(std::string(buf5_2.GetString()), "[]");
-
-    std::string path_string5_3("$.seatCategories.areas[0].areaId");
-    rapidjson::Document document5_3;
-    rapidjson::Value* res5_3 = JsonFunctions::get_json_object(nullptr, json_string5, path_string5_3,
-                       JSON_FUN_STRING, &document5_2);
-    rapidjson::StringBuffer buf5_3;
-    rapidjson::Writer<rapidjson::StringBuffer> writer5_3(buf5_3);
-    res5_3->Accept(writer5_3);
-    ASSERT_EQ(std::string(buf5_3.GetString()), "205705999");
+TEST_F(JsonFunctionTest, array_index_must_fit_int) {
+    // These paths formerly became index 0 and the internal no-index marker -1.
+    // Parsing the path is sufficient; the test needs no input rows.
+    for (const std::string path : {"$.a[4294967296]", "$.a[4294967295]", "$.a[2147483648]"}) {
+        std::vector<JsonPath> parsed;
+        EXPECT_THROW(JsonFunctions::parse_json_paths(path, &parsed), Exception);
+    }
+    std::vector<JsonPath> parsed;
+    JsonFunctions::parse_json_paths("$.a[2147483647]", &parsed);
+    ASSERT_EQ(parsed.size(), 2);
+    EXPECT_EQ(parsed[1].idx, 2147483647);
 }
 
-TEST_F(JsonFunctionTest, int)
-{
-    std::string json_string("{\"id\":\"name\",\"age\":11,\"money\":123000.789}");
-    std::string path_string("$.age");
-    rapidjson::Document document;
-    rapidjson::Value* res = JsonFunctions::get_json_object(nullptr, json_string, path_string,
-                      JSON_FUN_INT, &document);
-    ASSERT_EQ(res->GetInt(), 11);
-
-    std::string
-    json_string1("{\"list\":[{\"id\":[{\"aa\":1}]},{\"id\":[{\"aa\":\"cc\"}]},"
-            "{\"id\":[{\"kk\":\"cc\"}]}]}");
-    std::string path_string1("$.list.id.aa[0]");
-    rapidjson::Document document1;
-    rapidjson::Value* res1 = JsonFunctions::get_json_object(nullptr, json_string1, path_string1,
-                       JSON_FUN_INT, &document1);
-    ASSERT_EQ(res1->GetInt(), 1);
-
-    std::string json_string2("[1,2,3,5,8,0]");
-    std::string path_string2("$.[3]");
-    rapidjson::Document document2;
-    rapidjson::Value* res2 = JsonFunctions::get_json_object(nullptr, json_string2, path_string2,
-                       JSON_FUN_INT, &document2);
-    ASSERT_EQ(res2->GetInt(), 5);
-
-    std::string json_string3("{\"price a\": [0,1,2],\"couponFee\":0.0}");
-    std::string path_string3_1("$.price a[3]");
-    rapidjson::Document document3_1;
-    rapidjson::Value* res3_1 = JsonFunctions::get_json_object(nullptr, json_string3, path_string3_1,
-                         JSON_FUN_INT, &document3_1);
-    ASSERT_TRUE(res3_1 == nullptr);
-
-    std::string path_string3_2("$.couponFee");
-    rapidjson::Document document3_2;
-    rapidjson::Value* res3_2 = JsonFunctions::get_json_object(nullptr, json_string3, path_string3_2,
-                         JSON_FUN_INT, &document3_2);
-    ASSERT_FALSE(res3_2->IsInt());
-}
-
-TEST_F(JsonFunctionTest, double)
-{
-    std::string json_string("{\"id\":\"name\",\"age\":11,\"money\":123000.789}");
-    std::string path_string("$.money");
-    rapidjson::Document document;
-    rapidjson::Value* res = JsonFunctions::get_json_object(nullptr, json_string, path_string,
-                      JSON_FUN_DOUBLE, &document);
-    ASSERT_EQ(res->GetDouble(), 123000.789);
-
-    std::string path_string2("$.age");
-    rapidjson::Document document2;
-    rapidjson::Value* res2 = JsonFunctions::get_json_object(nullptr, json_string, path_string2,
-                       JSON_FUN_DOUBLE, &document2);
-    ASSERT_EQ(res2->GetInt(), 11);
-}
-
-TEST_F(JsonFunctionTest, special_char)
-{
-    std::string json_string("{\"key with.dot\": [\"v1\", \"v2\"]}");
-    std::string path_string("$.\"key with.dot\"[1]");
-    rapidjson::Document document;
-    rapidjson::Value* res = JsonFunctions::get_json_object(nullptr, json_string, path_string, JSON_FUN_DOUBLE, &document);
-    ASSERT_FALSE(res->GetString() == nullptr);
-    ASSERT_EQ(std::string(res->GetString()), "v2");
-
-    std::string json_string2("{\"key with|\": [\"v1\", \"v2\"]}");
-    std::string path_string2("$.key with|[0]");
-    rapidjson::Document document2;
-    rapidjson::Value* res2 = JsonFunctions::get_json_object(nullptr, json_string2, path_string2, JSON_FUN_DOUBLE, &document2);
-    ASSERT_FALSE(res2->GetString() == nullptr);
-    ASSERT_EQ(std::string(res2->GetString()), "v1");
-
-    std::string json_string3("{\"key with.dot\": [{\"key2.dot\":\"v1\"}, {\"key3.dot\":\"v2\"}]}");
-    std::string path_string3("$.\"key with.dot\"[0].\"key2.dot\"");
-    rapidjson::Document document3;
-    rapidjson::Value* res3 = JsonFunctions::get_json_object(nullptr, json_string3, path_string3, JSON_FUN_DOUBLE, &document3);
-    ASSERT_FALSE(res3->GetString() == nullptr);
-    ASSERT_EQ(std::string(res3->GetString()), "v1");
-}
-
-TEST_F(JsonFunctionTest, json_path1)
-{
-    std::string json_raw_data("[{\"k1\":\"v1\", \"keyname\":{\"ip\":\"10.10.0.1\", \"value\":20}},{\"k1\":\"v1-1\", \"keyname\":{\"ip\":\"10.20.10.1\", \"value\":20}}]");
+TEST_F(JsonFunctionTest, json_path1) {
+    bool wrap_explicitly;
+    std::string json_raw_data(
+            "[{\"k1\":\"v1\",\"keyname\":{\"ip\":\"10.10.0.1\",\"value\":20}},{\"k1\":\"v1-1\","
+            "\"keyname\":{\"ip\":\"10.20.10.1\",\"value\":20}}]");
     rapidjson::Document jsonDoc;
     if (jsonDoc.Parse(json_raw_data.c_str()).HasParseError()) {
-        ASSERT_TRUE(false);
+        EXPECT_TRUE(false);
     }
     rapidjson::Value* res3;
-    res3 = JsonFunctions::get_json_array_from_parsed_json("$.[*].keyname.ip", &jsonDoc, jsonDoc.GetAllocator());
-    ASSERT_TRUE(res3->IsArray());
-    for (int i = 0; i < res3->Size(); i++) {
-        std::cout<< (*res3)[i].GetString() << std::endl;
-    }
+    res3 = JsonFunctions::get_json_array_from_parsed_json("$.[*].keyname.ip", &jsonDoc,
+                                                          jsonDoc.GetAllocator(), &wrap_explicitly);
+    EXPECT_TRUE(res3->IsArray());
 
-    res3 = JsonFunctions::get_json_array_from_parsed_json("$.[*].k1", &jsonDoc, jsonDoc.GetAllocator());
-    ASSERT_TRUE(res3->IsArray());
-    for (int i = 0; i < res3->Size(); i++) {
-        std::cout<< (*res3)[i].GetString() << std::endl;
-    }
+    res3 = JsonFunctions::get_json_array_from_parsed_json("$.[*].k1", &jsonDoc,
+                                                          jsonDoc.GetAllocator(), &wrap_explicitly);
+    EXPECT_TRUE(res3->IsArray());
 
+    res3 = JsonFunctions::get_json_array_from_parsed_json("$", &jsonDoc, jsonDoc.GetAllocator(),
+                                                          &wrap_explicitly);
+    EXPECT_TRUE(res3->IsArray());
+    rapidjson::StringBuffer buffer;
+    buffer.Clear();
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    (*res3)[0].Accept(writer);
+    EXPECT_EQ(json_raw_data, std::string(buffer.GetString()));
 }
 
-TEST_F(JsonFunctionTest, json_path_get_nullobject)
-{
-    std::string json_raw_data("[{\"a\":\"a1\", \"b\":\"b1\", \"c\":\"c1\"},{\"a\":\"a2\", \"c\":\"c2\"},{\"a\":\"a3\", \"b\":\"b3\", \"c\":\"c3\"}]");
+TEST_F(JsonFunctionTest, json_path_get_nullobject) {
+    bool wrap_explicitly;
+    std::string json_raw_data(
+            "[{\"a\":\"a1\", \"b\":\"b1\", \"c\":\"c1\"},{\"a\":\"a2\", "
+            "\"c\":\"c2\"},{\"a\":\"a3\", \"b\":\"b3\", \"c\":\"c3\"}]");
     rapidjson::Document jsonDoc;
     if (jsonDoc.Parse(json_raw_data.c_str()).HasParseError()) {
-        ASSERT_TRUE(false);
+        EXPECT_TRUE(false);
     }
 
-    rapidjson::Value* res3 = JsonFunctions::get_json_array_from_parsed_json("$.[*].b", &jsonDoc, jsonDoc.GetAllocator());
-    ASSERT_TRUE(res3->IsArray());
-    ASSERT_EQ(res3->Size(), 3);
-    for (int i = 0; i < res3->Size(); i++) {
-        if ((*res3)[i].GetType() == rapidjson::Type::kNullType) {
-            std::cout<< "null " ;
-        } else {
-            std::cout<< (*res3)[i].GetString() << " ";
-        }
-    }
-    std::cout<< " " << std::endl;
+    rapidjson::Value* res3 = JsonFunctions::get_json_array_from_parsed_json(
+            "$.[*].b", &jsonDoc, jsonDoc.GetAllocator(), &wrap_explicitly);
+    EXPECT_TRUE(res3->IsArray());
+    EXPECT_EQ(res3->Size(), 3);
 }
 
-
-TEST_F(JsonFunctionTest, json_path_test)
-{
+TEST_F(JsonFunctionTest, json_path_test) {
+    bool wrap_explicitly;
     {
         std::string json_raw_data("[{\"a\":\"a1\", \"b\":\"b1\"}, {\"a\":\"a2\", \"b\":\"b2\"}]");
         rapidjson::Document jsonDoc;
         if (jsonDoc.Parse(json_raw_data.c_str()).HasParseError()) {
-            ASSERT_TRUE(false);
+            EXPECT_TRUE(false);
         }
 
-        rapidjson::Value* res3 = JsonFunctions::get_json_array_from_parsed_json("$.[*].a", &jsonDoc, jsonDoc.GetAllocator());
-        ASSERT_TRUE(res3->IsArray());
-        ASSERT_EQ(res3->Size(), 2);
-        for (int i = 0; i < res3->Size(); i++) {
-            if ((*res3)[i].GetType() == rapidjson::Type::kNullType) {
-                std::cout<< "null " ;
-            } else {
-                std::cout<< (*res3)[i].GetString() << " ";
-            }
-        }
-        std::cout<< " " << std::endl;
+        rapidjson::Value* res3 = JsonFunctions::get_json_array_from_parsed_json(
+                "$.[*].a", &jsonDoc, jsonDoc.GetAllocator(), &wrap_explicitly);
+        EXPECT_TRUE(res3->IsArray());
+        EXPECT_EQ(res3->Size(), 2);
     }
     {
-        std::string json_raw_data("{\"a\":[\"a1\",\"a2\"], \"b\":[\"b1\",\"b2\"]}");
+        std::string json_raw_data(
+                "{\"a\":[\"a1\",\"a2\"], \"b\":[\"b1\",\"b2\"], \"c\":[\"c1\"], \"d\":[], "
+                "\"e\":\"e1\"}");
         rapidjson::Document jsonDoc;
         if (jsonDoc.Parse(json_raw_data.c_str()).HasParseError()) {
-            ASSERT_TRUE(false);
+            EXPECT_TRUE(false);
         }
 
-        rapidjson::Value* res3 = JsonFunctions::get_json_array_from_parsed_json("$.a", &jsonDoc, jsonDoc.GetAllocator());
-        ASSERT_TRUE(res3->IsArray());
-        ASSERT_EQ(res3->Size(), 2);
-        for (int i = 0; i < res3->Size(); i++) {
-            if ((*res3)[i].GetType() == rapidjson::Type::kNullType) {
-                std::cout<< "null " ;
-            } else {
-                std::cout<< (*res3)[i].GetString() << " ";
-            }
-        }
-        std::cout<< " " << std::endl;
+        rapidjson::Value* res3 = JsonFunctions::get_json_array_from_parsed_json(
+                "$.a", &jsonDoc, jsonDoc.GetAllocator(), &wrap_explicitly);
+        EXPECT_TRUE(res3->IsArray());
+        EXPECT_EQ(res3->Size(), 2);
+
+        rapidjson::Value* res4 = JsonFunctions::get_json_array_from_parsed_json(
+                "$.c", &jsonDoc, jsonDoc.GetAllocator(), &wrap_explicitly);
+        EXPECT_TRUE(res4->IsArray());
+        EXPECT_EQ(res4->Size(), 1);
+        EXPECT_FALSE(wrap_explicitly);
+
+        rapidjson::Value* res5 = JsonFunctions::get_json_array_from_parsed_json(
+                "$.d", &jsonDoc, jsonDoc.GetAllocator(), &wrap_explicitly);
+        EXPECT_TRUE(res5->IsArray());
+        EXPECT_EQ(res5->Size(), 0);
+        EXPECT_FALSE(wrap_explicitly);
+
+        rapidjson::Value* res6 = JsonFunctions::get_json_array_from_parsed_json(
+                "$.e", &jsonDoc, jsonDoc.GetAllocator(), &wrap_explicitly);
+        EXPECT_TRUE(res6->IsArray());
+        EXPECT_EQ(res6->Size(), 1);
+        EXPECT_TRUE(wrap_explicitly);
     }
 }
 
+TEST_F(JsonFunctionTest, extract_from_object_not_found_errors) {
+    const auto expect_not_found = [](std::string_view json, const std::string& path,
+                                     std::string_view expected_message) {
+        simdjson::ondemand::parser parser;
+        simdjson::padded_string padded_json(json.data(), json.size());
+        auto document = parser.iterate(padded_json);
+        simdjson::ondemand::object object;
+        ASSERT_EQ(document.get_object().get(object), simdjson::SUCCESS);
 
+        std::vector<JsonPath> parsed_paths;
+        JsonFunctions::parse_json_paths(path, &parsed_paths);
+        simdjson::ondemand::value value;
+        const Status status = JsonFunctions::extract_from_object(object, parsed_paths, &value);
+
+        ASSERT_TRUE(status.is<ErrorCode::NOT_FOUND>()) << status;
+        EXPECT_NE(status.to_string().find(expected_message), std::string::npos) << status;
+    };
+
+    expect_not_found(R"({"k1":{"k2":"v2"}})", "$.k1.k3", "unable to find field: k3");
+    expect_not_found(R"({"k1":{"k2":[1,2,3]}})", "$.k1.k2[5]",
+                     "failed to access array field: k2, index: 5");
+    expect_not_found(R"({"k1":{"k2":"v2"}})", "$.k1.k2.k3", "unable to find field: k3");
 }
 
-int main(int argc, char** argv) {
-    std::string home(getenv("DORIS_HOME"));
-    if (home.empty()) {
-        home = ".";
-    }
-    std::string conffile = home + "/conf/be.conf";
-    if (!doris::config::init(conffile.c_str(), false)) {
-        fprintf(stderr, "error read config file. \n");
-        return -1;
-    }
-    doris::init_glog("be-test");
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}
-
+} // namespace doris

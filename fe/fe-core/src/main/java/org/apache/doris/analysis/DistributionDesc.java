@@ -19,60 +19,53 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DistributionInfo;
-import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
+import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 
-import org.apache.commons.lang.NotImplementedException;
+import org.apache.commons.lang3.NotImplementedException;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
 import java.util.List;
 import java.util.Set;
 
-public class DistributionDesc implements Writable {
-    protected DistributionInfoType type;
+public class DistributionDesc {
+    protected int numBucket;
+    protected boolean autoBucket;
 
-    public DistributionDesc() {
-
+    public DistributionDesc(int numBucket) {
+        this(numBucket, false);
     }
 
-    public void analyze(Set<String> colSet) throws AnalysisException {
-        throw new NotImplementedException();
+    public DistributionDesc(int numBucket, boolean autoBucket) {
+        this.numBucket = numBucket;
+        this.autoBucket = autoBucket;
+    }
+
+    public int getBuckets() {
+        return numBucket;
+    }
+
+    public boolean isAutoBucket() {
+        return autoBucket;
+    }
+
+    public void analyze(Set<String> colSet, List<ColumnDef> columnDefs, KeysDesc keysDesc) throws AnalysisException {
+        throw new NotImplementedException("analyze not implemented");
     }
 
     public String toSql() {
-        throw new NotImplementedException();
+        throw new NotImplementedException("toSql not implemented");
     }
 
     public DistributionInfo toDistributionInfo(List<Column> columns) throws DdlException {
-        throw new NotImplementedException();
+        throw new NotImplementedException("toDistributionInfo not implemented");
     }
 
-    public static DistributionDesc read(DataInput in) throws IOException {
-        DistributionInfoType type = DistributionInfoType.valueOf(Text.readString(in));
-        if (type == DistributionInfoType.HASH) {
-            DistributionDesc desc = new HashDistributionDesc();
-            desc.readFields(in);
-            return desc;
-        } else if (type == DistributionInfoType.RANDOM) {
-            DistributionDesc desc = new RandomDistributionDesc();
-            desc.readFields(in);
-            return desc;
-        } else {
-            throw new IOException("Unknow distribution type: " + type);
-        }
+    public List<String> getDistributionColumnNames() {
+        throw new NotImplementedException("getDistributionColumnNames not implemented");
     }
 
-    @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, type.name());
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        throw new NotImplementedException();
+    public DistributionDescriptor toDistributionDescriptor() {
+        throw new NotImplementedException("toDistributionDescriptor not implemented");
     }
 }

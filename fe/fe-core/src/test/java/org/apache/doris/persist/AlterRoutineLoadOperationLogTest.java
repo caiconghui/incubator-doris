@@ -17,14 +17,15 @@
 
 package org.apache.doris.persist;
 
-import org.apache.doris.analysis.CreateRoutineLoadStmt;
-import org.apache.doris.analysis.RoutineLoadDataSourceProperties;
-import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.load.routineload.kafka.KafkaConfiguration;
+import org.apache.doris.load.routineload.kafka.KafkaDataSourceProperties;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateRoutineLoadInfo;
 
 import com.google.common.collect.Maps;
-
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -38,23 +39,25 @@ public class AlterRoutineLoadOperationLogTest {
     private static String fileName = "./AlterRoutineLoadOperationLogTest";
 
     @Test
-    public void testSerialzeAlterViewInfo() throws IOException, AnalysisException {
+    public void testSerializeAlterRoutineLoadOperationLog() throws IOException, UserException {
         // 1. Write objects to file
         File file = new File(fileName);
         file.createNewFile();
+        file.deleteOnExit();
         DataOutputStream out = new DataOutputStream(new FileOutputStream(file));
 
         long jobId = 1000;
         Map<String, String> jobProperties = Maps.newHashMap();
-        jobProperties.put(CreateRoutineLoadStmt.DESIRED_CONCURRENT_NUMBER_PROPERTY, "5");
-        
-        String typeName = "kafka";
+        jobProperties.put(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY, "5");
+
         Map<String, String> dataSourceProperties = Maps.newHashMap();
-        dataSourceProperties.put(CreateRoutineLoadStmt.KAFKA_PARTITIONS_PROPERTY, "0, 1");
-        dataSourceProperties.put(CreateRoutineLoadStmt.KAFKA_OFFSETS_PROPERTY, "10000, 20000");
+        dataSourceProperties.put(KafkaConfiguration.KAFKA_PARTITIONS.getName(), "0, 1");
+        dataSourceProperties.put(KafkaConfiguration.KAFKA_OFFSETS.getName(), "10000, 20000");
         dataSourceProperties.put("property.group.id", "mygroup");
-        RoutineLoadDataSourceProperties routineLoadDataSourceProperties = new RoutineLoadDataSourceProperties(typeName,
+        KafkaDataSourceProperties routineLoadDataSourceProperties = new KafkaDataSourceProperties(
                 dataSourceProperties);
+        routineLoadDataSourceProperties.setAlter(true);
+        routineLoadDataSourceProperties.setTimezone(TimeUtils.DEFAULT_TIME_ZONE);
         routineLoadDataSourceProperties.analyze();
 
         AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(jobId,
@@ -67,14 +70,17 @@ public class AlterRoutineLoadOperationLogTest {
         DataInputStream in = new DataInputStream(new FileInputStream(file));
 
         AlterRoutineLoadJobOperationLog log2 = AlterRoutineLoadJobOperationLog.read(in);
-        Assert.assertEquals(1, log2.getJobProperties().size());
-        Assert.assertEquals("5", log2.getJobProperties().get(CreateRoutineLoadStmt.DESIRED_CONCURRENT_NUMBER_PROPERTY));
-        Assert.assertEquals(1, log2.getDataSourceProperties().getCustomKafkaProperties().size());
-        Assert.assertEquals("mygroup", log2.getDataSourceProperties().getCustomKafkaProperties().get("group.id"));
-        Assert.assertEquals(routineLoadDataSourceProperties.getKafkaPartitionOffsets().get(0),
-                log2.getDataSourceProperties().getKafkaPartitionOffsets().get(0));
-        Assert.assertEquals(routineLoadDataSourceProperties.getKafkaPartitionOffsets().get(1),
-                log2.getDataSourceProperties().getKafkaPartitionOffsets().get(1));
+        Assertions.assertEquals(1, log2.getJobProperties().size());
+        Assertions.assertEquals("5", log2.getJobProperties().get(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY));
+        KafkaDataSourceProperties kafkaDataSourceProperties = (KafkaDataSourceProperties) log2.getDataSourceProperties();
+        Assertions.assertEquals(null, kafkaDataSourceProperties.getBrokerList());
+        Assertions.assertEquals(null, kafkaDataSourceProperties.getTopic());
+        Assertions.assertEquals(1, kafkaDataSourceProperties.getCustomKafkaProperties().size());
+        Assertions.assertEquals("mygroup", kafkaDataSourceProperties.getCustomKafkaProperties().get("group.id"));
+        Assertions.assertEquals(routineLoadDataSourceProperties.getKafkaPartitionOffsets().get(0),
+                kafkaDataSourceProperties.getKafkaPartitionOffsets().get(0));
+        Assertions.assertEquals(routineLoadDataSourceProperties.getKafkaPartitionOffsets().get(1),
+                kafkaDataSourceProperties.getKafkaPartitionOffsets().get(1));
 
         in.close();
     }

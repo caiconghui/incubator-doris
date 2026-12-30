@@ -14,26 +14,27 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/fe/src/main/java/org/apache/impala/ExchangeNode.java
+// and modified by Doris
 
 package org.apache.doris.planner;
 
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
-import org.apache.doris.common.UserException;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
+import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TExchangeNode;
+import org.apache.doris.thrift.TExplainLevel;
+import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
-import org.apache.doris.thrift.TSortInfo;
 
-import com.google.common.base.MoreObjects;
-import com.google.common.base.MoreObjects.ToStringHelper;
-import com.google.common.base.Preconditions;
-import com.google.common.collect.Lists;
-
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+import java.util.Collections;
 
 /**
  * Receiver side of a 1:n data stream. Logically, an ExchangeNode consumes the data
@@ -48,84 +49,70 @@ import org.apache.logging.log4j.Logger;
  * inputs are also sorted individually on the same SortInfo parameter.
  */
 public class ExchangeNode extends PlanNode {
-    private static final Logger LOG = LogManager.getLogger(ExchangeNode.class);
+
+    public static final String EXCHANGE_NODE = "EXCHANGE";
+    public static final String MERGING_EXCHANGE_NODE = "MERGING-EXCHANGE";
 
     // The parameters based on which sorted input streams are merged by this
     // exchange node. Null if this exchange does not merge sorted streams
     private SortInfo mergeInfo;
 
-    // Offset after which the exchange begins returning rows. Currently valid
-    // only if mergeInfo_ is non-null, i.e. this is a merging exchange node.
-    private long offset;
+    private boolean isRightChildOfBroadcastHashJoin = false;
+    private TPartitionType partitionType;
 
     /**
-     * Create ExchangeNode that consumes output of inputNode.
-     * An ExchangeNode doesn't have an input node as a child, which is why we
-     * need to compute the cardinality here.
+     * use for Nereids only.
      */
-    public ExchangeNode(PlanNodeId id, PlanNode inputNode, boolean copyConjuncts) {
-        super(id, inputNode, "EXCHANGE");
+    public ExchangeNode(PlanNodeId id, PlanNode inputNode) {
+        super(id, inputNode, EXCHANGE_NODE);
         offset = 0;
+        limit = -1;
+        this.conjuncts = Collections.emptyList();
         children.add(inputNode);
-        if (!copyConjuncts) {
-            this.conjuncts = Lists.newArrayList();
-        }
-        if (hasLimit()) {
-            cardinality = Math.min(limit, inputNode.cardinality);
+        TupleDescriptor outputTupleDesc = inputNode.getOutputTupleDesc();
+        updateTupleIds(outputTupleDesc);
+    }
+
+    public TPartitionType getPartitionType() {
+        return partitionType;
+    }
+
+    public void setPartitionType(TPartitionType partitionType) {
+        this.partitionType = partitionType;
+    }
+
+    public void updateTupleIds(TupleDescriptor outputTupleDesc) {
+        if (outputTupleDesc != null) {
+            clearTupleIds();
+            tupleIds.add(outputTupleDesc.getId());
         } else {
-            cardinality = inputNode.cardinality;
+            clearTupleIds();
+            tupleIds.addAll(getChild(0).getOutputTupleIds());
         }
-        // Only apply the limit at the receiver if there are multiple senders.
-        if (inputNode.getFragment().isPartitioned()) limit = inputNode.limit;
-        computeTupleIds();
-    }
-
-    @Override
-    public final void computeTupleIds() {
-        clearTupleIds();
-        tupleIds.addAll(getChild(0).getTupleIds());
-        tblRefIds.addAll(getChild(0).getTblRefIds());
-        nullableTupleIds.addAll(getChild(0).getNullableTupleIds());
-    }
-
-    @Override
-    public void init(Analyzer analyzer) throws UserException {
-        super.init(analyzer);
-        Preconditions.checkState(conjuncts.isEmpty());
     }
 
     /**
      * Set the parameters used to merge sorted input streams. This can be called
      * after init().
      */
-    public void setMergeInfo(SortInfo info, long offset) {
+    public void setMergeInfo(SortInfo info) {
         this.mergeInfo = info;
-        this.offset = offset;
-        this.planNodeName = "MERGING-EXCHANGE";
+        this.planNodeName =  "V" + MERGING_EXCHANGE_NODE;
     }
 
     @Override
     protected void toThrift(TPlanNode msg) {
+        msg.setIsSerialOperator(isSerialOperatorOnBe(ConnectContext.get()));
         msg.node_type = TPlanNodeType.EXCHANGE_NODE;
         msg.exchange_node = new TExchangeNode();
         for (TupleId tid : tupleIds) {
-            msg.exchange_node.addToInput_row_tuples(tid.asInt());
+            msg.exchange_node.addToInputRowTuples(tid.asInt());
         }
         if (mergeInfo != null) {
-            TSortInfo sortInfo = new TSortInfo(
-                Expr.treesToThrift(mergeInfo.getOrderingExprs()), mergeInfo.getIsAscOrder(),
-                mergeInfo.getNullsFirst());
-            msg.exchange_node.setSort_info(sortInfo);
-            msg.exchange_node.setOffset(offset);
+            msg.exchange_node.setSortInfo(mergeInfo.toThrift());
         }
-    }
-
-    @Override
-    protected String debugString() {
-        ToStringHelper helper = MoreObjects.toStringHelper(this);
-        helper.addValue(super.debugString());
-        helper.add("offset", offset);
-        return helper.toString();
+        msg.exchange_node.setOffset(offset);
+        msg.exchange_node.setPartitionType(partitionType);
     }
 
     @Override
@@ -133,4 +120,83 @@ public class ExchangeNode extends PlanNode {
         return numInstances;
     }
 
+    @Override
+    public String getNodeExplainString(String prefix, TExplainLevel detailLevel) {
+        return prefix + "offset: " + offset + "\n";
+    }
+
+    public boolean isRightChildOfBroadcastHashJoin() {
+        return isRightChildOfBroadcastHashJoin;
+    }
+
+    public void setRightChildOfBroadcastHashJoin(boolean value) {
+        isRightChildOfBroadcastHashJoin = value;
+    }
+
+    /**
+     * If table `t1` has unique key `k1` and value column `v1`.
+     * Now use plan below to load data into `t1`:
+     * ```
+     * FRAGMENT 0:
+     *  Merging Exchange (id = 1)
+     *   NL Join (id = 2)
+     *  DataStreamSender (id = 3, dst_id = 3) (OLAP_TABLE_SINK_HASH_PARTITIONED)
+     *
+     * FRAGMENT 1:
+     *  Exchange (id = 3)
+     *  OlapTableSink (id = 4) ```
+     *
+     * In this plan, `Exchange (id = 1)` needs to do merge sort using column `k1` and `v1` so parallelism
+     * of FRAGMENT 0 must be 1 and data will be shuffled to FRAGMENT 1 which also has only 1 instance
+     * because this loading job relies on the global ordering of column `k1` and `v1`.
+     *
+     * So FRAGMENT 0 should not use serial source.
+     *
+     * Important: this method does NOT call fragment.useSerialSource() — that path would
+     * recurse into hasNullAwareLeftAntiJoin and walk the entire plan tree, and was
+     * previously found to blow the stack on deep plans.  The fragment-level gating is
+     * applied in {@link #isSerialOperatorOnBe} instead.
+     */
+    @Override
+    public boolean isSerialNode() {
+        return (ConnectContext.get() != null && ConnectContext.get().getSessionVariable().isUseSerialExchange()
+                || partitionType == TPartitionType.UNPARTITIONED) && mergeInfo == null;
+    }
+
+    @Override
+    public boolean isSerialOperatorOnBe(ConnectContext context) {
+        if (context != null && context.getSessionVariable().isEnableLocalShufflePlanner()) {
+            // When FE local shuffle planner is on, decouple exchange from scan's serial flag.
+            // Scan pooling is handled by LE(PT) after scan; exchange keeps its own parallelism.
+            return fragment != null
+                    && isSerialNode()
+                    && fragment.useSerialSource(context);
+        }
+        return fragment != null
+                && (isSerialNode() || fragment.hasSerialScanNode())
+                && fragment.useSerialSource(context);
+    }
+
+    @Override
+    public boolean hasSerialChildren() {
+        return isSerialNode();
+    }
+
+    @Override
+    public boolean hasSerialScanChildren() {
+        return false;
+    }
+
+    @Override
+    public Pair<PlanNode, LocalExchangeType> enforceAndDeriveLocalExchange(PlanTranslatorContext translatorContext,
+            PlanNode parent, LocalExchangeTypeRequire parentRequire) {
+        // Report actual distribution. Serial handling is done by the framework
+        // (enforceRequire step 2.5 overrides serial child output to NOOP).
+        if (partitionType == TPartitionType.HASH_PARTITIONED) {
+            return Pair.of(this, LocalExchangeType.GLOBAL_EXECUTION_HASH_SHUFFLE);
+        } else if (partitionType == TPartitionType.BUCKET_SHFFULE_HASH_PARTITIONED) {
+            return Pair.of(this, LocalExchangeType.BUCKET_HASH_SHUFFLE);
+        }
+        return Pair.of(this, LocalExchangeType.NOOP);
+    }
 }

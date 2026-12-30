@@ -17,447 +17,348 @@
 
 package org.apache.doris.qe;
 
-import mockit.Expectations;
-import mockit.Mocked;
-import org.apache.doris.analysis.Analyzer;
-import org.apache.doris.analysis.TupleDescriptor;
-import org.apache.doris.analysis.TupleId;
-import org.apache.doris.catalog.Catalog;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
+import org.apache.doris.cloud.catalog.CloudEnvFactory;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.persist.EditLog;
-import org.apache.doris.planner.DataPartition;
-import org.apache.doris.planner.ExchangeNode;
-import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
+import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.PlanFragment;
-import org.apache.doris.planner.PlanFragmentId;
-import org.apache.doris.planner.PlanNode;
-import org.apache.doris.planner.PlanNodeId;
-import org.apache.doris.planner.Planner;
-import org.apache.doris.service.FrontendOptions;
+import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.runtime.MultiFragmentsPipelineTask;
+import org.apache.doris.qe.runtime.PipelineExecutionTask;
+import org.apache.doris.qe.runtime.SingleFragmentPipelineTask;
 import org.apache.doris.system.Backend;
-import org.apache.doris.thrift.TNetworkAddress;
-import org.apache.doris.thrift.TScanRange;
-import org.apache.doris.thrift.TScanRangeLocation;
-import org.apache.doris.thrift.TScanRangeLocations;
+import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TPipelineFragmentParams;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.utframe.TestWithFeService;
 
-import com.google.common.collect.ImmutableMap;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
-import org.junit.Assert;
-import org.junit.BeforeClass;
-
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
-public class CoordinatorTest extends Coordinator {
-    static Planner planner = new Planner();
-    static ConnectContext context = new ConnectContext(null);
-    static {
-        context.setQueryId(new TUniqueId(1, 2));
-    }
-    @Mocked
-    static Catalog catalog;
-    @Mocked
-    static EditLog editLog;
-    @Mocked
-    static FrontendOptions frontendOptions;
-    static Analyzer analyzer = new Analyzer(catalog, null);
-    static Backend backendA;
-    static Backend backendB;
-    static Backend backendC;
-    static Backend backendD;
+public class CoordinatorTest extends TestWithFeService {
+    @BeforeAll
+    public void init() throws Exception {
+        FeConstants.runningUnitTest = true;
 
-    public CoordinatorTest() {
-        super(context, analyzer, planner);
+        createDatabase("test");
+        useDatabase("test");
+
+        createTable("create table tbl(id int) distributed by hash(id) buckets 10 properties('replication_num' = '1');");
     }
 
-    private static Coordinator coor;
+    @Test
+    public void testCoordinatorScanRangeNum() throws IOException {
+        NereidsPlanner planner = plan("select * from test.tbl");
+        Coordinator coordinator = (Coordinator) EnvFactory.getInstance()
+                .createCoordinator(connectContext, planner, null);
+        int scanRangeNum = coordinator.getScanRangeNum();
+        Assertions.assertEquals(10, scanRangeNum);
+    }
 
-    @BeforeClass
-    public static void beforeTest() throws IllegalAccessException, IllegalArgumentException,
-            InvocationTargetException, NoSuchFieldException,
-            SecurityException, NoSuchMethodException {
-        coor = new Coordinator(context, analyzer, planner);
-        new Expectations() {
-            {
-                editLog.logAddBackend((Backend) any);
-                minTimes = 0;
+    @Test
+    public void testCoordinatorScanRangeNum2() throws IOException {
+        NereidsPlanner planner = plan("select * from information_schema.columns");
+        Coordinator coordinator = (Coordinator) EnvFactory.getInstance()
+                .createCoordinator(connectContext, planner, null);
+        int scanRangeNum = coordinator.getScanRangeNum();
+        Assertions.assertEquals(0, scanRangeNum);
+    }
 
-                editLog.logDropBackend((Backend) any);
-                minTimes = 0;
+    @Test
+    public void testSimpleQueryUseOneInstance() throws IOException {
+        ConnectContext connectContext = createDefaultCtx();
+        connectContext.getSessionVariable().parallelPipelineTaskNum = 10;
+        NereidsPlanner planner = plan("select * from test.tbl", connectContext);
+        for (PlanFragment fragment : planner.getFragments()) {
+            Assertions.assertEquals(1, fragment.getParallelExecNum());
+        }
 
-                editLog.logBackendStateChange((Backend) any);
-                minTimes = 0;
+        planner = plan("select * from test.tbl where id=1", connectContext);
+        for (PlanFragment fragment : planner.getFragments()) {
+            Assertions.assertEquals(1, fragment.getParallelExecNum());
+        }
 
-                catalog.getEditLog();
-                minTimes = 0;
-                result = editLog;
+        planner = plan("select id, id + 1 from test.tbl where id = 2 limit 1", connectContext);
+        for (PlanFragment fragment : planner.getFragments()) {
+            Assertions.assertEquals(1, fragment.getParallelExecNum());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TStatusCode.class, names = {"CANCELLED", "TIMEOUT"})
+    public void testTerminateBeforeFragmentDispatch(TStatusCode statusCode) throws Exception {
+        ConnectContext context = createDefaultCtx();
+        NereidsPlanner planner = plan("select * from test.tbl", context);
+        Status cancelReason = new Status(statusCode, "terminate before fragment dispatch");
+        Coordinator coordinator = new Coordinator(context, planner, null) {
+            @Override
+            protected void processTopSink(CoordinatorContext coordinatorContext,
+                    PipelineDistributedPlan topPlan) throws AnalysisException {
+                cancel(cancelReason);
             }
         };
 
-        new Expectations(catalog) {
-            {
-                Catalog.getCurrentCatalog();
-                minTimes = 0;
-                result = catalog;
+        UserException exception = Assertions.assertThrows(UserException.class, coordinator::exec);
+        Assertions.assertTrue(exception.getMessage().contains("terminate before fragment dispatch"));
+    }
 
-                Catalog.getCurrentCatalogJournalVersion();
-                minTimes = 0;
-                result = FeConstants.meta_version;
+    @Test
+    public void testCancelPublishesStatusBeforeScanCleanupFailure() throws Exception {
+        ConnectContext context = createDefaultCtx();
+        NereidsPlanner planner = plan("select * from test.tbl", context);
+        Status cancelReason = new Status(TStatusCode.TIMEOUT, "timeout before scan cleanup");
+        ScanNode failingScan = Mockito.mock(ScanNode.class);
+        Mockito.doThrow(new RuntimeException("scan cleanup failed")).when(failingScan).stop();
+        ScanNode remainingScan = Mockito.mock(ScanNode.class);
+        AtomicInteger cancelInternalCalls = new AtomicInteger();
+        Coordinator coordinator = new Coordinator(context, planner, null) {
+            @Override
+            protected void cancelInternal(Status status) {
+                cancelInternalCalls.incrementAndGet();
+            }
+        };
+        coordinator.coordinatorContext.scanNodes.clear();
+        coordinator.coordinatorContext.scanNodes.add(failingScan);
+        coordinator.coordinatorContext.scanNodes.add(remainingScan);
+
+        // A fallible scan cleanup must neither escape to the caller nor skip the remaining scans; the
+        // terminal status is published before cleanup and cancelInternal() still runs in finally.
+        Assertions.assertDoesNotThrow(() -> coordinator.cancel(cancelReason));
+
+        Assertions.assertEquals(TStatusCode.TIMEOUT, coordinator.getExecStatus().getErrorCode());
+        Assertions.assertEquals("timeout before scan cleanup", coordinator.getExecStatus().getErrorMsg());
+        Assertions.assertTrue(cancelInternalCalls.get() >= 1);
+        Mockito.verify(remainingScan).stop();
+    }
+
+    @Test
+    public void testStopSplitGenerationUsesCoordinatorContextScans() throws Exception {
+        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
+                connectContext, plan("select * from test.tbl"), null);
+        ScanNode scan = Mockito.mock(ScanNode.class);
+        coordinator.getCoordinatorContext().scanNodes.clear();
+        coordinator.getCoordinatorContext().scanNodes.add(scan);
+
+        coordinator.getCoordinatorContext().stopSplitGeneration();
+
+        Mockito.verify(scan).stopSplitGeneration();
+        Mockito.verify(scan, Mockito.never()).stop();
+    }
+
+    @Test
+    public void testCloseContinuesAfterScanCleanupFailure() throws Exception {
+        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
+                connectContext, plan("select * from test.tbl"), null);
+        ScanNode failingScan = Mockito.mock(ScanNode.class);
+        Mockito.doThrow(new RuntimeException("scan cleanup failed")).when(failingScan).stop();
+        ScanNode remainingScan = Mockito.mock(ScanNode.class);
+        coordinator.getCoordinatorContext().scanNodes.clear();
+        coordinator.getCoordinatorContext().scanNodes.add(failingScan);
+        coordinator.getCoordinatorContext().scanNodes.add(remainingScan);
+
+        Assertions.assertDoesNotThrow(coordinator::close);
+
+        Mockito.verify(remainingScan).stop();
+    }
+
+    @Test
+    public void testQueueCancellationPrefersRetainedTerminalReason() throws Exception {
+        ConnectContext context = createDefaultCtx();
+        NereidsPlanner planner = plan("select * from test.tbl", context);
+        Coordinator coordinator = new Coordinator(context, planner, null) {
+            @Override
+            protected void cancelInternal(Status status) {
             }
         };
 
-        new Expectations(frontendOptions) {
-            {
-                FrontendOptions.getLocalHostAddress();
-                minTimes = 0;
-                result = "127.0.0.1";
+        Assertions.assertTrue(coordinator.preferTerminalReason(new UserException("query is cancelled"))
+                .getMessage().contains("query is cancelled"));
+
+        coordinator.cancel(new Status(TStatusCode.TIMEOUT, "retained queue timeout"));
+        Assertions.assertTrue(coordinator.preferTerminalReason(new UserException("query is cancelled"))
+                .getMessage().contains("retained queue timeout"));
+    }
+
+    @Test
+    public void testCancelStillCleansUpWhenStatusPublicationFails() throws Exception {
+        ConnectContext context = createDefaultCtx();
+        NereidsPlanner planner = plan("select * from test.tbl", context);
+        Status cancelReason = new Status(TStatusCode.TIMEOUT, "timeout before cleanup");
+        ScanNode scanNode = Mockito.mock(ScanNode.class);
+        AtomicInteger cancelInternalCalls = new AtomicInteger();
+        Coordinator coordinator = new Coordinator(context, planner, null) {
+            @Override
+            protected void cancelInternal(Status status) {
+                // updateStatusIfOk calls this while publishing; simulate a partially initialized processor
+                // whose cancel throws before the cleanup scope used to start.
+                if (cancelInternalCalls.incrementAndGet() == 1) {
+                    throw new RuntimeException("partially initialized processor cancel");
+                }
             }
         };
+        coordinator.coordinatorContext.scanNodes.clear();
+        coordinator.coordinatorContext.scanNodes.add(scanNode);
 
-        FeConstants.heartbeat_interval_second = Integer.MAX_VALUE;
-        backendA = new Backend(0, "machineA", 0);
-        backendA.updateOnce(10000, 0, 0);
-        backendB = new Backend(1, "machineB", 0);
-        backendB.updateOnce(10000, 0, 0);
-        backendC = new Backend(2, "machineC", 0);
-        backendC.updateOnce(10000, 0, 0);
-        backendD = new Backend(3, "machineD", 0);
-        backendD.updateOnce(10000, 0, 0);
-
-        // private 方法赋值
-        Field field = coor.getClass().getDeclaredField("idToBackend");
-        field.setAccessible(true);
-        Map<Long, Backend> backendMap = new HashMap<Long, Backend>();
-        backendMap.put(Long.valueOf(0), backendA);
-        backendMap.put(Long.valueOf(1), backendB);
-        ImmutableMap<Long, Backend> idToBackendAB = ImmutableMap.copyOf(backendMap);
-        field.set(coor, idToBackendAB);
+        Assertions.assertThrows(RuntimeException.class, () -> coordinator.cancel(cancelReason));
+        // The publication threw, but the scan cleanup and the final internal cancel still ran.
+        Mockito.verify(scanNode).stop();
+        Assertions.assertTrue(cancelInternalCalls.get() >= 2, "the final internal cancel must still be resent");
+        Assertions.assertEquals(TStatusCode.TIMEOUT, coordinator.getExecStatus().getErrorCode());
     }
 
-    static void invokeFunction(String functionName) throws IllegalAccessException,
-            IllegalArgumentException, InvocationTargetException, NoSuchFieldException,
-            SecurityException, NoSuchMethodException {
-        Method method = coor.getClass().getDeclaredMethod(functionName);
-        method.setAccessible(true);
-        method.invoke(coor);
+    @Test
+    public void testCoordinatorRetainsScanLifecycleAndBackendIds() throws Exception {
+        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
+                connectContext, plan("select * from test.tbl"), null);
+        ScanNode scan = Mockito.mock(ScanNode.class);
+        Mockito.when(scan.getScanBackendIds()).thenReturn(Set.of(10001L));
+        coordinator.getCoordinatorContext().scanNodes.clear();
+        coordinator.getCoordinatorContext().scanNodes.add(scan);
+        Assertions.assertFalse(coordinator.mustOutliveDispatch());
+        Mockito.when(scan.coordinatorMustOutliveDispatch()).thenReturn(true);
+        Assertions.assertTrue(coordinator.mustOutliveDispatch());
+        Assertions.assertEquals(List.of(10001L), coordinator.getScanBackendIds());
+        coordinator.close();
+        Mockito.verify(scan).stop();
     }
 
-    static Object getField(Object object, String fieldName) throws NoSuchFieldException,
-            SecurityException, IllegalArgumentException, IllegalAccessException {
-        Field field = object.getClass().getDeclaredField(fieldName);
-        field.setAccessible(true);
-        Object after = field.get(object);
-        return after;
+    @Test
+    public void testCloudFactoryUsesCoordinatorForSqlAndLoad() throws Exception {
+        CloudEnvFactory factory = new CloudEnvFactory();
+        NereidsPlanner planner = plan("select * from test.tbl");
+        Assertions.assertEquals(Coordinator.class,
+                factory.createCoordinator(connectContext, planner, null).getClass());
+        Coordinator insert = factory.createCoordinator(connectContext, planner, null, 123L);
+        Assertions.assertEquals(123L, insert.getJobId());
+        Coordinator load = factory.createCoordinator(456L, connectContext.queryId(), planner.getDescTable(),
+                planner.getFragments(), planner.getScanNodes(), "UTC", false, false);
+        Assertions.assertEquals(Coordinator.class, load.getClass());
+        Assertions.assertEquals(456L, load.getJobId());
+        Assertions.assertTrue(load.getQueryOptions().isNewVersionUnixTimestamp());
+        Assertions.assertTrue(load.getQueryOptions().isNewVersionPercentile());
+        Assertions.assertTrue(load.getQueryOptions().isNewVersionBitmapOpCount());
     }
 
-    /*
-     * 场景1：扫描2个scanRange，每个scanRange都分布在两台机器上（MachineA，machineB）
-     * 返回结果： 根据调度策略，machineA和machineB各扫描1个scanRange
-     *
-     * 场景2：扫描3个scanRange，每个scanRange都分布在两台机器上（MachineA，machineB）
-     * 返回结果： 根据调度策略，machineA扫描2个scanRange，machineB扫描1个scanRange
-     *
-     * 场景3：扫描3个scanRange，每个scanRange分布在不同的两台机器上（分别分布在（MachineA，machineB），（MachineA，machineC）
-     *      （MachineC，machineB）上。
-     * 返回结果：根据调度策略，machineA，machineB，machineC分布扫描1个scanRange
-     */
-    // TODO(lingbin): PALO-2051.
-    // Comment out these code temporatily.
-    // @Test
-    public void testComputeScanRangeAssignment() throws IllegalAccessException,
-            IllegalArgumentException, InvocationTargetException, NoSuchFieldException,
-            SecurityException, NoSuchMethodException {
-        Method method = coor.getClass().getDeclaredMethod(
-                "computeScanRangeAssignment",
-                PlanNodeId.class,
-                List.class,
-                Coordinator.FragmentScanRangeAssignment.class);
-        method.setAccessible(true);
-        int planNodeId = 2;
-        // 输出参数
-        FragmentScanRangeAssignment assignment = coor.new FragmentScanRangeAssignment();
-        // 输入参数
-        List<TScanRangeLocations> locations = new ArrayList<TScanRangeLocations>();
-
-        TScanRangeLocations scanRangeLocationsA = new TScanRangeLocations();
-        List<TScanRangeLocation> listLocationsA = new ArrayList<TScanRangeLocation>();
-        listLocationsA.add((new TScanRangeLocation())
-                .setServer(new TNetworkAddress("machineA", 10000)).setBackend_id(0));
-        listLocationsA.add((new TScanRangeLocation())
-                .setServer(new TNetworkAddress("machineB", 10000)).setBackend_id(1));
-        scanRangeLocationsA.setLocations(listLocationsA).setScan_range(new TScanRange());
-
-        TScanRangeLocations scanRangeLocationsB = new TScanRangeLocations();
-        List<TScanRangeLocation> listLocationsB = new ArrayList<TScanRangeLocation>();
-        listLocationsB.add((new TScanRangeLocation())
-                .setServer(new TNetworkAddress("machineB", 10000)).setBackend_id(1));
-        listLocationsB.add((new TScanRangeLocation())
-                .setServer(new TNetworkAddress("machineC", 10000)).setBackend_id(2));
-        scanRangeLocationsB.setLocations(listLocationsB).setScan_range(new TScanRange());
-
-        TScanRangeLocations scanRangeLocationsC = new TScanRangeLocations();
-        List<TScanRangeLocation> listLocationsC = new ArrayList<TScanRangeLocation>();
-        listLocationsC.add((new TScanRangeLocation())
-                .setServer(new TNetworkAddress("machineC", 10000)).setBackend_id(2));
-        listLocationsC.add((new TScanRangeLocation())
-                .setServer(new TNetworkAddress("machineA", 10000)).setBackend_id(0));
-        scanRangeLocationsC.setLocations(listLocationsC).setScan_range(new TScanRange());
-
-        // 场景1： 2个scanRange
-        {
-            assignment.clear();
-            locations.clear();
-            locations.add(scanRangeLocationsA);
-            locations.add(scanRangeLocationsA);
-            // 调用函数
-            method.invoke(
-                    coor,
-                    new PlanNodeId(planNodeId),
-                    locations,
-                    assignment);
-            // 判断返回值
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineA", 10000))
-                    .get(planNodeId).size(), 1);
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineB", 10000))
-                    .get(planNodeId).size(), 1);
-        }
-        // 场景2： 3个scanRange，每个scan_range都分布在两台机器上（A和B）
-        {
-            assignment.clear();
-            locations.clear();
-            locations.add(scanRangeLocationsA);
-            locations.add(scanRangeLocationsA);
-            locations.add(scanRangeLocationsA);
-
-            // 调用函数
-            method.invoke(
-                    coor,
-                    new PlanNodeId(planNodeId),
-                    locations,
-                    assignment);
-            // 判断返回值
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineA", 10000))
-                    .get(planNodeId).size(), 2);
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineB", 10000))
-                    .get(planNodeId).size(), 1);
-        }
-        // 场景3： 3个scanRange，scan_range分别分布在（A，B）（A，C）（C,B）上
-        {
-            Field field = coor.getClass().getDeclaredField("idToBackend");
-            field.setAccessible(true);
-            Map<Long, Backend> backendMap = new HashMap<Long, Backend>();
-            backendMap.put(Long.valueOf(0), backendA);
-            backendMap.put(Long.valueOf(1), backendB);
-            backendMap.put(Long.valueOf(2), backendC);
-            ImmutableMap<Long, Backend> idToBackendAB = ImmutableMap.copyOf(backendMap);
-            field.set(coor, idToBackendAB);
-
-            assignment.clear();
-            locations.clear();
-            locations.add(scanRangeLocationsA);
-            locations.add(scanRangeLocationsB);
-            locations.add(scanRangeLocationsC);
-            // 调用函数
-            method.invoke(
-                    coor,
-                    new PlanNodeId(planNodeId),
-                    locations,
-                    assignment);
-            // 判断返回值
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineA", 10000))
-                    .get(planNodeId).size(), 1);
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineB", 10000))
-                    .get(planNodeId).size(), 1);
-            Assert.assertEquals(assignment.get(new TNetworkAddress("machineC", 10000))
-                    .get(planNodeId).size(), 1);
-        }
-    }
-    /*
-     * 场景1：扫描UNPARTITIONED的fragment
-     * 返回结果： fragment执行参数的host列表为随机分配fragment
-     *
-     * 场景2：fragment的最左节点为ScanNode
-     * 返回结果：fragment执行参数的host列表为ScanNode的host列表
-     *
-     * 场景3：fragment的最左节点为非ScanNode
-     * 返回结果：fragment执行参数的host列表为来源fragment的执行参数的host列表
-     */
-    // TODO(lingbin): PALO-2051.
-    // Comment out these code temporatily.
-    // @Test
-    public void testcomputeFragmentHosts() throws NoSuchMethodException, SecurityException,
-            IllegalAccessException, IllegalArgumentException,
-            InvocationTargetException, NoSuchFieldException {
-        Method method = coor.getClass().getDeclaredMethod(
-                "computeFragmentHosts");
-        method.setAccessible(true);
-        // 场景1：UNPARTITIONED
-        {
-            PlanFragment fragment = new PlanFragment(new PlanFragmentId(1),
-                    new OlapScanNode(new PlanNodeId(1), new TupleDescriptor(new TupleId(10)), "null scanNode"),
-                    DataPartition.UNPARTITIONED );
-            List<PlanFragment> privateFragments =
-                    (ArrayList<PlanFragment>) getField(coor, "fragments");
-            Map<PlanFragmentId, FragmentExecParams> privateFragmentExecParams =
-                    (HashMap<PlanFragmentId, FragmentExecParams>) getField(
-                            coor, "fragmentExecParams");
-            privateFragments.clear();
-            privateFragments.add(fragment);
-            privateFragmentExecParams.put(new PlanFragmentId(1), new FragmentExecParams(fragment));
-
-            // 调用函数
-            method.invoke(coor);
-            // 判断返回值
-            // Assert.assertEquals(privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.get(0).hostname, "machineA");
-            // Assert.assertEquals(privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.get(0).port, 10000);
-        }
-        // 场景2： ScanNode
-        {
-            PlanFragment fragment = new PlanFragment(new PlanFragmentId(1),
-                    new OlapScanNode(new PlanNodeId(1), new TupleDescriptor(new TupleId(10)), "null scanNode"),
-                    DataPartition.RANDOM );
-            List<PlanFragment> privateFragments =
-                    (ArrayList<PlanFragment>) getField(coor, "fragments");
-            Map<PlanFragmentId, FragmentExecParams> privateFragmentExecParams =
-                    (HashMap<PlanFragmentId, FragmentExecParams>) getField(
-                            coor, "fragmentExecParams");
-            Map<PlanFragmentId, FragmentScanRangeAssignment> privateScanRangeAssignment =
-                    (HashMap<PlanFragmentId, FragmentScanRangeAssignment>) getField(
-                            coor, "scanRangeAssignment");
-            FragmentScanRangeAssignment assignment = new FragmentScanRangeAssignment();
-            assignment.put(new TNetworkAddress("machineC", 10000), null);
-            assignment.put(new TNetworkAddress("machineD", 10000), null);
-
-            privateScanRangeAssignment.put(new PlanFragmentId(1), assignment);
-
-            privateFragments.clear();
-            privateFragments.add(fragment);
-            privateFragmentExecParams.put(new PlanFragmentId(1), new FragmentExecParams(fragment));
-
-            // 调用函数
-            method.invoke(coor);
-            // 判断返回值
-            // Assert.assertEquals(2, privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.size());
-            // String hostname1 = privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.get(0).hostname;
-            // String hostname2 = privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.get(1).hostname;
-            // Assert.assertTrue(hostname1.equals("machineC") || hostname1.equals("machineD"));
-            // Assert.assertTrue(hostname2.equals("machineC") || hostname1.equals("machineD"));
-            // Assert.assertFalse(hostname1.equals(hostname2));
-        }
-        // 场景3： 非ScanNode
-        {
-             /*     fragmentFather(UNPARITIONED) fragmentID=0
-              *     exchangeNode
-              *
-              *     fragmentSon(RANDOM) fragmentID=1
-              *     olapScannode
-              * */
-
-            Field field = coor.getClass().getDeclaredField("idToBackend");
-            field.setAccessible(true);
-            Map<Long, Backend> backendMap = new HashMap<Long, Backend>();
-            backendMap.put(Long.valueOf(0), backendA);
-            backendMap.put(Long.valueOf(1), backendB);
-            backendMap.put(Long.valueOf(2), backendC);
-            backendMap.put(Long.valueOf(3), backendD);
-            ImmutableMap<Long, Backend> idToBackendAB = ImmutableMap.copyOf(backendMap);
-            field.set(coor, idToBackendAB);
-
-            PlanNode olapNode = new OlapScanNode(new PlanNodeId(1), new TupleDescriptor(new TupleId(10)),
-                    "null scanNode");
-            PlanFragment fragmentFather = new PlanFragment(new PlanFragmentId(0),
-                    new ExchangeNode(new PlanNodeId(10), olapNode,  false),
-                    DataPartition.UNPARTITIONED);
-            PlanFragment fragmentSon = new PlanFragment(new PlanFragmentId(1),
-                    olapNode,
-                    DataPartition.RANDOM );
-            // fragmentSon.setDestination(fragmentFather, new PlanNodeId(10));
-
-            List<PlanFragment> privateFragments = (ArrayList<PlanFragment>) getField(
-                    coor, "fragments");
-            Map<PlanFragmentId, FragmentExecParams> privateFragmentExecParams =
-                    (HashMap<PlanFragmentId, FragmentExecParams>) getField(
-                            coor, "fragmentExecParams");
-            Map<PlanFragmentId, FragmentScanRangeAssignment> privateScanRangeAssignment =
-                    (HashMap<PlanFragmentId, FragmentScanRangeAssignment>) getField(
-                            coor, "scanRangeAssignment");
-
-            FragmentScanRangeAssignment assignment = new FragmentScanRangeAssignment();
-            assignment.put(new TNetworkAddress("machineC", 10000), null);
-            assignment.put(new TNetworkAddress("machineD", 10000), null);
-            privateScanRangeAssignment.put(new PlanFragmentId(1), assignment);
-
-            privateFragments.clear();
-            privateFragments.add(fragmentFather);
-            privateFragments.add(fragmentSon);
-
-            privateFragmentExecParams.put(new PlanFragmentId(1),
-                    new FragmentExecParams(fragmentSon));
-            privateFragmentExecParams.put(new PlanFragmentId(0),
-                    new FragmentExecParams(fragmentFather));
-
-            // 调用函数
-            method.invoke(coor);
-            // 判断返回值
-            // Assert.assertEquals(privateFragmentExecParams.get(new PlanFragmentId(0))
-            // .hosts.get(0).hostname, "machineB");
-            // Assert.assertEquals(privateFragmentExecParams.get(new PlanFragmentId(0))
-            // .hosts.get(0).port, 10000);
-            // Assert.assertEquals(2, privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.size());
-            // String hostname1 = privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.get(0).hostname;
-            // String hostname2 = privateFragmentExecParams.get(new PlanFragmentId(1))
-            // .hosts.get(1).hostname;
-            // Assert.assertTrue(hostname1.equals("machineC") || hostname1.equals("machineD"));
-            // Assert.assertTrue(hostname2.equals("machineC") || hostname2.equals("machineD"));
-            // Assert.assertFalse(hostname1.equals(hostname2));
-        }
-    }
-
-    /*
-    public void testNetworkException() throws TException, NoSuchFieldException,
-            SecurityException, IllegalArgumentException, IllegalAccessException,
-            NoSuchMethodException, InvocationTargetException {
-        Map<PlanFragmentId, FragmentExecParams> privateFragmentExecParams =
-                (HashMap<PlanFragmentId, FragmentExecParams>) getField(
-                        coor, "fragmentExecParams");
-        ConcurrentMap<TUniqueId, BackendExecState> privateBackendExecStateMap =
-                (ConcurrentMap<TUniqueId, BackendExecState>) getField(coor, "backendExecStateMap");
-        TQueryOptions privateQueryOptions = (TQueryOptions) getField(coor, "queryOptions");
-        // 设置超时时间为2s，尽快返回连接超时
-        privateQueryOptions.setQuery_timeout(2);
-        // Configure.qe_query_timeout_s  = 2;
-
-        privateFragmentExecParams.clear();
-        privateFragmentExecParams.put(new PlanFragmentId(23), new FragmentExecParams(null));
-        // privateFragmentExecParams.get(new PlanFragmentId(23)).hosts.add(
-        // new TNetworkAddress("machine", 10000));
-        privateBackendExecStateMap.put(new TUniqueId(11, 12), coor.new BackendExecState(
-                new PlanFragmentId(23), 0, 0, new TExecPlanFragmentParams(),
-                new HashMap<TNetworkAddress, Long>()));
-        // 调用函数
-        boolean isException = false;
+    @ParameterizedTest
+    @ValueSource(strings = {"", "sync_mode"})
+    public void testHttpStreamLoadPlanUsesNereidsTransport(String groupCommitMode) throws Exception {
+        ConnectContext context = createDefaultCtx();
+        UUID uuid = UUID.randomUUID();
+        context.setQueryId(new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits()));
+        context.setBackendId(Env.getCurrentSystemInfo().getAllBackendsByAllCluster().keySet().iterator().next());
+        context.getSessionVariable().groupCommit = groupCommitMode;
+        context.getSessionVariable().setPipelineTaskNum("8");
+        context.setThreadLocalInfo();
         try {
-            privateBackendExecStateMap.get(new TUniqueId(11, 12)).execRemoteFragment();
-        } catch (org.apache.thrift.transport.TTransportException e) {
-            isException = true;
-        } catch (Exception e) {
-            isException = false;
+            StmtExecutor executor = new StmtExecutor(context,
+                    "insert into test.tbl select * from http_stream('format'='csv','csv_schema'='c1:int')");
+            executor.generateHttpStreamPlan(context.queryId());
+            Coordinator coordinator = EnvFactory.getInstance().createCoordinator(context, executor.planner(), null);
+            coordinator.setLoadMemLimit(123456L);
+            TPipelineFragmentParams params = coordinator.getStreamLoadPlan();
+            Assertions.assertEquals(123456L, params.getQueryOptions().getLoadMemLimit());
+            Assertions.assertEquals(context.queryId(), params.getQueryId());
+            Assertions.assertEquals(groupCommitMode.isEmpty()
+                            ? TDataSinkType.OLAP_TABLE_SINK : TDataSinkType.GROUP_COMMIT_BLOCK_SINK,
+                    params.getFragment().getOutputSink().getType());
+            Assertions.assertEquals(1, params.getLocalParamsSize());
+        } finally {
+            connectContext.setThreadLocalInfo();
         }
-        Assert.assertTrue("need get the TTransportException", isException);
     }
-    */
-}
 
+    @Test
+    public void testBackendCancellationUsesNereidsTasksAndSkipsRemoteCatalogs() throws Exception {
+        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
+                connectContext, plan("select * from test.tbl"), null);
+        Backend backend = new Backend(10001L, "127.0.0.1", 9050);
+        backend.setAlive(true);
+        PipelineExecutionTask task = Mockito.mock(
+                PipelineExecutionTask.class);
+        MultiFragmentsPipelineTask backendTask = Mockito.mock(
+                MultiFragmentsPipelineTask.class);
+        Mockito.when(backendTask.getBackend()).thenReturn(backend);
+        Mockito.when(backendTask.getChildrenTasks()).thenReturn(Map.of());
+        BackendWorker worker =
+                new BackendWorker(0L, backend);
+        Mockito.when(task.getChildrenTasks()).thenReturn(Map.of(worker, backendTask));
+        coordinator.executionTask = task;
+        Assertions.assertTrue(coordinator.shouldCancel(List.of(backend)).ok());
+        Assertions.assertFalse(coordinator.shouldCancel(List.of()).ok());
+        backend.setAlive(false);
+        Assertions.assertFalse(coordinator.shouldCancel(List.of(backend)).ok());
+
+        worker = new BackendWorker(999L, backend);
+        Mockito.when(task.getChildrenTasks()).thenReturn(Map.of(worker, backendTask));
+        Assertions.assertTrue(coordinator.shouldCancel(List.of()).ok());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1L, 0L})
+    public void testBackendEpochInitializationCancelsWaitingQuery(long capturedEpoch) throws Exception {
+        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
+                connectContext, plan("select * from test.tbl"), null);
+        Backend backend = new Backend(10001L, "127.0.0.1", 9050);
+        backend.setAlive(true);
+        backend.setLastStartTime(capturedEpoch);
+        SingleFragmentPipelineTask fragmentTask = new SingleFragmentPipelineTask(backend, 0, Set.of());
+        PipelineExecutionTask task = Mockito.mock(PipelineExecutionTask.class);
+        MultiFragmentsPipelineTask backendTask = Mockito.mock(MultiFragmentsPipelineTask.class);
+        Mockito.when(backendTask.getBackend()).thenReturn(backend);
+        Mockito.when(backendTask.getChildrenTasks()).thenReturn(Map.of(0, fragmentTask));
+        Mockito.when(task.getChildrenTasks()).thenReturn(Map.of(new BackendWorker(0L, backend), backendTask));
+        coordinator.executionTask = task;
+
+        Assertions.assertTrue(coordinator.shouldCancel(List.of(backend)).ok());
+        backend.setLastStartTime(100L);
+        Assertions.assertFalse(coordinator.shouldCancel(List.of(backend)).ok());
+        // A current epoch of zero remains the legacy replay/upgrade exception.
+        backend.setLastStartTime(0L);
+        Assertions.assertTrue(coordinator.shouldCancel(List.of(backend)).ok());
+    }
+
+    @Test
+    public void testRemovedSwitchCannotSelectLegacyScheduling() throws Exception {
+        connectContext.getState().reset();
+        getSqlStmtExecutor("set enable_nereids_distribute_planner=false");
+        Assertions.assertNotEquals(QueryState.MysqlStateType.ERR, connectContext.getState().getStateType());
+        NereidsPlanner planner = plan("select * from test.tbl");
+        Assertions.assertFalse(planner.getDistributedPlans().isEmpty());
+        Assertions.assertEquals(Coordinator.class,
+                EnvFactory.getInstance().createCoordinator(connectContext, planner, null).getClass());
+    }
+
+    private NereidsPlanner plan(String sql) throws IOException {
+        return plan(sql, connectContext);
+    }
+
+    private NereidsPlanner plan(String sql, ConnectContext connectContext) throws IOException {
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION,OLAP_SCAN_TABLET_PRUNE");
+        connectContext.setThreadLocalInfo();
+
+        UUID uuid = UUID.randomUUID();
+        connectContext.setQueryId(new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits()));
+        NereidsPlanner planner = PlanChecker.from(connectContext).plan(sql);
+        return planner;
+    }
+}

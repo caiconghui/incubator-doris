@@ -18,40 +18,49 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.io.Text;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TMySQLTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
 import com.google.common.base.Strings;
-
+import com.google.gson.annotations.SerializedName;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
-import java.io.UnsupportedEncodingException;
 import java.util.List;
 import java.util.Map;
-import java.util.zip.Adler32;
 
 public class MysqlTable extends Table {
-    private static final Logger LOG = LogManager.getLogger(OlapTable.class);
+    private static final Logger LOG = LogManager.getLogger(MysqlTable.class);
 
+    private static final String ODBC_CATALOG_RESOURCE = "odbc_catalog_resource";
     private static final String MYSQL_HOST = "host";
     private static final String MYSQL_PORT = "port";
     private static final String MYSQL_USER = "user";
     private static final String MYSQL_PASSWORD = "password";
     private static final String MYSQL_DATABASE = "database";
     private static final String MYSQL_TABLE = "table";
+    private static final String MYSQL_CHARSET = "charset";
 
+    @SerializedName("ocrn")
+    private String odbcCatalogResourceName;
+    @SerializedName("h")
     private String host;
+    @SerializedName("p")
     private String port;
+    @SerializedName("un")
     private String userName;
+    @SerializedName("pwd")
     private String passwd;
+    @SerializedName("mdn")
     private String mysqlDatabaseName;
+    @SerializedName("mtn")
     private String mysqlTableName;
+    @SerializedName("c")
+    private String charset;
 
     public MysqlTable() {
         super(TableType.MYSQL);
@@ -66,41 +75,69 @@ public class MysqlTable extends Table {
     private void validate(Map<String, String> properties) throws DdlException {
         if (properties == null) {
             throw new DdlException("Please set properties of mysql table, "
-                    + "they are: host, port, user, password, database and table");
+                    + "they are: odbc_catalog_resource or [host, port, user, password] and database and table");
         }
 
-        // Set up
-        host = properties.get(MYSQL_HOST);
-        if (Strings.isNullOrEmpty(host)) {
-            throw new DdlException("Host of MySQL table is null. "
-                    + "Please add properties('host'='xxx.xxx.xxx.xxx') when create table");
-        }
+        if (properties.containsKey(ODBC_CATALOG_RESOURCE)) {
+            odbcCatalogResourceName = properties.get(ODBC_CATALOG_RESOURCE);
 
-        port = properties.get(MYSQL_PORT);
-        if (Strings.isNullOrEmpty(port)) {
-            // Maybe null pointer or number convert
-            throw new DdlException("Port of MySQL table is null. "
-                    + "Please add properties('port'='3306') when create table");
-        } else {
-            try {
-                Integer.valueOf(port);
-            } catch (Exception e) {
-                throw new DdlException("Port of MySQL table must be a number."
-                        + "Please add properties('port'='3306') when create table");
-
+            // 1. check whether resource exist
+            Resource oriResource = Env.getCurrentEnv().getResourceMgr().getResource(odbcCatalogResourceName);
+            if (oriResource == null) {
+                throw new DdlException("Resource does not exist. name: " + odbcCatalogResourceName);
             }
-        }
 
-        userName = properties.get(MYSQL_USER);
-        if (Strings.isNullOrEmpty(userName)) {
-            throw new DdlException("User of MySQL table is null. "
-                    + "Please add properties('user'='root') when create table");
-        }
+            // 2. check resource usage privilege
+            if (!Env.getCurrentEnv().getAccessManager().checkResourcePriv(ConnectContext.get(),
+                    odbcCatalogResourceName,
+                    PrivPredicate.USAGE)) {
+                throw new DdlException("USAGE denied to user '" + ConnectContext.get().getQualifiedUser()
+                        + "'@'" + ConnectContext.get().getRemoteIP()
+                        + "' for resource '" + odbcCatalogResourceName + "'");
+            }
+        } else {
+            // Set up
+            host = properties.get(MYSQL_HOST);
+            if (Strings.isNullOrEmpty(host)) {
+                throw new DdlException("Host of MySQL table is null. "
+                        + "Please set proper resource or add properties('host'='xxx.xxx.xxx.xxx') when create table");
+            }
 
-        passwd = properties.get(MYSQL_PASSWORD);
-        if (passwd == null) {
-            throw new DdlException("Password of MySQL table is null. "
-                    + "Please add properties('password'='xxxx') when create table");
+            port = properties.get(MYSQL_PORT);
+            if (Strings.isNullOrEmpty(port)) {
+                // Maybe null pointer or number convert
+                throw new DdlException("Port of MySQL table is null. "
+                        + "Please set proper resource or add properties('port'='3306') when create table");
+            } else {
+                try {
+                    Integer.valueOf(port);
+                } catch (Exception e) {
+                    throw new DdlException("Port of MySQL table must be a number."
+                            + "Please set proper resource or add properties('port'='3306') when create table");
+
+                }
+            }
+
+            userName = properties.get(MYSQL_USER);
+            if (Strings.isNullOrEmpty(userName)) {
+                throw new DdlException("User of MySQL table is null. "
+                        + "Please set proper resource or add properties('user'='root') when create table");
+            }
+
+            passwd = properties.get(MYSQL_PASSWORD);
+            if (passwd == null) {
+                throw new DdlException("Password of MySQL table is null. "
+                        + "Please set proper resource or add properties('password'='xxxx') when create table");
+            }
+
+            charset = properties.get(MYSQL_CHARSET);
+            if (charset == null) {
+                charset = "utf8";
+            }
+            if (!charset.equalsIgnoreCase("utf8") && !charset.equalsIgnoreCase("utf8mb4")) {
+                throw new DdlException("Unknown character set of MySQL table. "
+                        + "Please set charset 'utf8' or 'utf8mb4', other charsets not be unsupported now.");
+            }
         }
 
         mysqlDatabaseName = properties.get(MYSQL_DATABASE);
@@ -116,20 +153,51 @@ public class MysqlTable extends Table {
         }
     }
 
+    private String getPropertyFromResource(String propertyName) {
+        OdbcCatalogResource odbcCatalogResource = (OdbcCatalogResource)
+                (Env.getCurrentEnv().getResourceMgr().getResource(odbcCatalogResourceName));
+        if (odbcCatalogResource == null) {
+            throw new RuntimeException("Resource does not exist. name: " + odbcCatalogResourceName);
+        }
+
+        String property = odbcCatalogResource.getProperty(propertyName);
+        if (property == null) {
+            throw new RuntimeException("The property:" + propertyName
+                    + " do not set in resource " + odbcCatalogResourceName);
+        }
+        return property;
+    }
+
+    public String getOdbcCatalogResourceName() {
+        return odbcCatalogResourceName;
+    }
+
     public String getHost() {
-        return host;
+        if (host != null) {
+            return host;
+        }
+        return getPropertyFromResource(MYSQL_HOST);
     }
 
     public String getPort() {
-        return port;
+        if (port != null) {
+            return port;
+        }
+        return getPropertyFromResource(MYSQL_PORT);
     }
 
     public String getUserName() {
-        return userName;
+        if (userName != null) {
+            return userName;
+        }
+        return getPropertyFromResource(MYSQL_USER);
     }
 
     public String getPasswd() {
-        return passwd;
+        if (passwd != null) {
+            return passwd;
+        }
+        return getPropertyFromResource(MYSQL_PASSWORD);
     }
 
     public String getMysqlDatabaseName() {
@@ -140,9 +208,16 @@ public class MysqlTable extends Table {
         return mysqlTableName;
     }
 
+    public String getCharset() {
+        if (charset != null) {
+            return charset;
+        }
+        return "utf8";
+    }
+
     public TTableDescriptor toThrift() {
-        TMySQLTable tMySQLTable = 
-                new TMySQLTable(host, port, userName, passwd, mysqlDatabaseName, mysqlTableName);
+        TMySQLTable tMySQLTable = new TMySQLTable(getHost(), getPort(), getUserName(), getPasswd(),
+                mysqlDatabaseName, mysqlTableName, getCharset());
         TTableDescriptor tTableDescriptor = new TTableDescriptor(getId(), TTableType.MYSQL_TABLE,
                 fullSchema.size(), 0, getName(), "");
         tTableDescriptor.setMysqlTable(tMySQLTable);
@@ -150,58 +225,21 @@ public class MysqlTable extends Table {
     }
 
     @Override
-    public int getSignature(int signatureVersion) {
-        Adler32 adler32 = new Adler32();
-        adler32.update(signatureVersion);
-        String charsetName = "UTF-8";
-
-        try {
-            // name
-            adler32.update(name.getBytes(charsetName));
-            // type
-            adler32.update(type.name().getBytes(charsetName));
-            // host
-            adler32.update(host.getBytes(charsetName));
-            // port
-            adler32.update(port.getBytes(charsetName));
-            // username
-            adler32.update(userName.getBytes(charsetName));
-            // passwd
-            adler32.update(passwd.getBytes(charsetName));
-            // mysql db
-            adler32.update(mysqlDatabaseName.getBytes(charsetName));
-            // mysql table
-            adler32.update(mysqlTableName.getBytes(charsetName));
-
-        } catch (UnsupportedEncodingException e) {
-            LOG.error("encoding error", e);
-            return -1;
+    public String getSignature(int signatureVersion) {
+        StringBuilder sb = new StringBuilder(signatureVersion);
+        sb.append(name);
+        sb.append(type.name());
+        sb.append(getHost());
+        sb.append(getPort());
+        sb.append(getUserName());
+        sb.append(getPasswd());
+        sb.append(mysqlDatabaseName);
+        sb.append(mysqlTableName);
+        sb.append(getCharset());
+        String md5 = DigestUtils.md5Hex(sb.toString());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("get signature of mysql table {}: {}. signature string: {}", name, md5, sb.toString());
         }
-
-        return Math.abs((int) adler32.getValue());
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-
-        Text.writeString(out, host);
-        Text.writeString(out, port);
-        Text.writeString(out, userName);
-        Text.writeString(out, passwd);
-        Text.writeString(out, mysqlDatabaseName);
-        Text.writeString(out, mysqlTableName);
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-
-        // Read MySQL meta
-        host = Text.readString(in);
-        port = Text.readString(in);
-        userName = Text.readString(in);
-        passwd = Text.readString(in);
-        mysqlDatabaseName = Text.readString(in);
-        mysqlTableName = Text.readString(in);
+        return md5;
     }
 }

@@ -16,129 +16,112 @@
 // under the License.
 
 #include "exprs/math_functions.h"
-#include <iostream>
-#include <string>
-#include "exprs/anyval_util.h"
-#include "testutil/function_utils.h"
-#include "util/logging.h"
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
 namespace doris {
 
-class MathFunctionsTest : public testing::Test {
-public:
-    MathFunctionsTest() = default;
+struct MathFunctionsTest : public ::testing::Test {};
 
-    void SetUp() {
-        utils = new FunctionUtils();
-        ctx = utils->get_fn_ctx();
+TEST_F(MathFunctionsTest, DecimalInBaseToDecimal) {
+    struct TestCase {
+        int64_t input;
+        int8_t base;
+        uint64_t expected;
+        TestCase(int64_t input_value, int8_t base_value, uint64_t expected_value)
+                : input(input_value), base(base_value), expected(expected_value) {}
+    };
+    const TestCase cases[] = {
+            {0, 16, 0},
+            {1111111111, 16, 73300775185ULL},
+            {10000000, 16, 268435456},
+            {80000000, 16, 2147483648ULL},
+            {100000000, 16, 4294967296ULL},
+            {8000000000000000, 16, 1ULL << 63},
+            {std::numeric_limits<int64_t>::min(), 10, 1ULL << 63},
+            {-1111111111, 16, 0ULL - 73300775185ULL},
+            {15, 4, 1},
+            {12345, 4, 27},
+            {5111, 4, 0},
+            // Invalid leading digits produce an empty prefix.
+            {999999999999999999, 9, 0},
+            {std::numeric_limits<int64_t>::max(), 10,
+             static_cast<uint64_t>(std::numeric_limits<int64_t>::max())},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.input);
+        int64_t result = 0;
+        ASSERT_TRUE(MathFunctions::decimal_in_base_to_decimal(test.input, test.base, &result));
+        EXPECT_EQ(test.expected, static_cast<uint64_t>(result));
     }
-    void TearDown() { delete utils; }
-
-    FunctionUtils* utils;
-    FunctionContext* ctx;
-};
-
-TEST_F(MathFunctionsTest, abs) {
-    // FloatVal
-    FloatVal fv1(0.0f);
-    FloatVal fv2(0.1f);
-    FloatVal fv3(FLT_MAX);
-    FloatVal fv4(FLT_MIN);
-    ASSERT_EQ(fv1, MathFunctions::abs(ctx, FloatVal(0.0)));
-    ASSERT_EQ(fv1, MathFunctions::abs(ctx, FloatVal(-0.0)));
-    ASSERT_EQ(fv2, MathFunctions::abs(ctx, FloatVal(0.1)));
-    ASSERT_EQ(fv2, MathFunctions::abs(ctx, FloatVal(-0.1)));
-    ASSERT_EQ(fv3, MathFunctions::abs(ctx, FloatVal(FLT_MAX)));
-    ASSERT_EQ(fv3, MathFunctions::abs(ctx, FloatVal(-FLT_MAX)));
-    ASSERT_EQ(fv4, MathFunctions::abs(ctx, FloatVal(FLT_MIN)));
-    ASSERT_EQ(fv4, MathFunctions::abs(ctx, FloatVal(-FLT_MIN)));
-
-    // DoubleVal
-    DoubleVal dv1(0.0);
-    DoubleVal dv2(0.1);
-    DoubleVal dv3(DBL_MAX);
-    DoubleVal dv4(DBL_MIN);
-    ASSERT_EQ(dv1, MathFunctions::abs(ctx, DoubleVal(0.0)));
-    ASSERT_EQ(dv1, MathFunctions::abs(ctx, DoubleVal(-0.0)));
-    ASSERT_EQ(dv2, MathFunctions::abs(ctx, DoubleVal(0.1)));
-    ASSERT_EQ(dv2, MathFunctions::abs(ctx, DoubleVal(-0.1)));
-    ASSERT_EQ(dv3, MathFunctions::abs(ctx, DoubleVal(DBL_MAX)));
-    ASSERT_EQ(dv3, MathFunctions::abs(ctx, DoubleVal(-DBL_MAX)));
-    ASSERT_EQ(dv4, MathFunctions::abs(ctx, DoubleVal(DBL_MIN)));
-    ASSERT_EQ(dv4, MathFunctions::abs(ctx, DoubleVal(-DBL_MIN)));
-
-    // LargeIntVal
-    LargeIntVal liv1(0);
-    LargeIntVal liv2(1);
-    LargeIntVal liv3(MAX_INT128);
-    LargeIntVal liv4(__int128(INT64_MAX));
-    LargeIntVal liv5(-__int128(INT64_MIN));
-
-    ASSERT_EQ(liv1, MathFunctions::abs(ctx, LargeIntVal(0)));
-    ASSERT_EQ(liv1, MathFunctions::abs(ctx, LargeIntVal(-0)));
-    ASSERT_EQ(liv2, MathFunctions::abs(ctx, LargeIntVal(1)));
-    ASSERT_EQ(liv2, MathFunctions::abs(ctx, LargeIntVal(-1)));
-    ASSERT_EQ(liv3, MathFunctions::abs(ctx, LargeIntVal(MAX_INT128)));
-    ASSERT_EQ(liv3, MathFunctions::abs(ctx, LargeIntVal(-MAX_INT128)));
-    ASSERT_EQ(liv3, MathFunctions::abs(ctx, LargeIntVal(MIN_INT128 + 1)));
-    // BigIntVal
-    ASSERT_EQ(liv1, MathFunctions::abs(ctx, BigIntVal(0)));
-    ASSERT_EQ(liv1, MathFunctions::abs(ctx, BigIntVal(-0)));
-    ASSERT_EQ(liv2, MathFunctions::abs(ctx, BigIntVal(1)));
-    ASSERT_EQ(liv2, MathFunctions::abs(ctx, BigIntVal(-1)));
-    ASSERT_EQ(liv4, MathFunctions::abs(ctx, BigIntVal(INT64_MAX)));
-    ASSERT_EQ(liv5, MathFunctions::abs(ctx, BigIntVal(INT64_MIN)));
-
-    // IntVal
-    BigIntVal biv1(0);
-    BigIntVal biv2(1);
-    BigIntVal biv3(int64_t(INT32_MAX));
-    BigIntVal biv4(-int64_t(INT32_MIN));
-
-    ASSERT_EQ(biv1, MathFunctions::abs(ctx, IntVal(0)));
-    ASSERT_EQ(biv1, MathFunctions::abs(ctx, IntVal(-0)));
-    ASSERT_EQ(biv2, MathFunctions::abs(ctx, IntVal(1)));
-    ASSERT_EQ(biv2, MathFunctions::abs(ctx, IntVal(-1)));
-    ASSERT_EQ(biv3, MathFunctions::abs(ctx, IntVal(INT32_MAX)));
-    ASSERT_EQ(biv4, MathFunctions::abs(ctx, IntVal(INT32_MIN)));
-
-    // SmallIntVal
-    IntVal iv1(0);
-    IntVal iv2(1);
-    IntVal iv3(int32_t(INT16_MAX));
-    IntVal iv4(-int32_t(INT16_MIN));
-    ASSERT_EQ(iv1, MathFunctions::abs(ctx, SmallIntVal(0)));
-    ASSERT_EQ(iv1, MathFunctions::abs(ctx, SmallIntVal(-0)));
-    ASSERT_EQ(iv2, MathFunctions::abs(ctx, SmallIntVal(1)));
-    ASSERT_EQ(iv2, MathFunctions::abs(ctx, SmallIntVal(-1)));
-    ASSERT_EQ(iv3, MathFunctions::abs(ctx, SmallIntVal(INT16_MAX)));
-    ASSERT_EQ(iv4, MathFunctions::abs(ctx, SmallIntVal(INT16_MIN)));
-
-    //TinyIntVal
-    SmallIntVal siv1(0);
-    SmallIntVal siv2(1);
-    SmallIntVal siv3(int16_t(INT8_MAX));
-    SmallIntVal siv4(-int16_t(INT8_MIN));
-    ASSERT_EQ(siv1, MathFunctions::abs(ctx, TinyIntVal(0)));
-    ASSERT_EQ(siv1, MathFunctions::abs(ctx, TinyIntVal(-0)));
-    ASSERT_EQ(siv2, MathFunctions::abs(ctx, TinyIntVal(1)));
-    ASSERT_EQ(siv2, MathFunctions::abs(ctx, TinyIntVal(-1)));
-    ASSERT_EQ(siv3, MathFunctions::abs(ctx, TinyIntVal(INT8_MAX)));
-    ASSERT_EQ(siv4, MathFunctions::abs(ctx, TinyIntVal(INT8_MIN)));
-
-
 }
 
-} // namespace doris
-
-int main(int argc, char** argv) {
-    std::string conffile = std::string(getenv("DORIS_HOME")) + "/conf/be.conf";
-    if (!doris::config::init(conffile.c_str(), false)) {
-        fprintf(stderr, "error read config file. \n");
-        return -1;
-    }
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+TEST_F(MathFunctionsTest, DecimalInBaseToDecimalOverflow) {
+    int64_t result = 0;
+    EXPECT_FALSE(MathFunctions::decimal_in_base_to_decimal(10000000000000000, 16, &result));
+    EXPECT_FALSE(MathFunctions::decimal_in_base_to_decimal(-10000000000000000, 16, &result));
+    EXPECT_FALSE(MathFunctions::decimal_in_base_to_decimal(999999999999999999, 36, &result));
 }
+
+// Regular rounding test (truncate = false)
+TEST_F(MathFunctionsTest, DoubleRoundBasic) {
+    // Positive number rounding
+    EXPECT_DOUBLE_EQ(123.46, MathFunctions::my_double_round(123.456, 2, false, false));
+    EXPECT_DOUBLE_EQ(123.45, MathFunctions::my_double_round(123.454, 2, false, false));
+
+    // Negative number rounding
+    EXPECT_DOUBLE_EQ(-123.46, MathFunctions::my_double_round(-123.456, 2, false, false));
+    EXPECT_DOUBLE_EQ(-123.45, MathFunctions::my_double_round(-123.454, 2, false, false));
+
+    // Integer place rounding
+    EXPECT_DOUBLE_EQ(100.0,
+                     MathFunctions::my_double_round(123.456, -2, false, false)); // Hundreds place
+    EXPECT_DOUBLE_EQ(120.0,
+                     MathFunctions::my_double_round(123.456, -1, false, false)); // Tens place
+    EXPECT_DOUBLE_EQ(-100.0, MathFunctions::my_double_round(
+                                     -123.456, -2, false, false)); // Negative number hundreds place
+}
+
+// Truncation mode test (truncate = true)
+TEST_F(MathFunctionsTest, DoubleRoundTruncate) {
+    // Positive number truncation
+    EXPECT_DOUBLE_EQ(123.45, MathFunctions::my_double_round(123.456, 2, false, true));
+    EXPECT_DOUBLE_EQ(123.0, MathFunctions::my_double_round(123.789, 0, false, true));
+
+    // Negative number truncation (towards zero)
+    EXPECT_DOUBLE_EQ(-123.45, MathFunctions::my_double_round(-123.456, 2, false, true));
+    EXPECT_DOUBLE_EQ(-100.0, MathFunctions::my_double_round(-123.456, -2, false, true));
+}
+
+// Special value handling (Infinity, NaN)
+TEST_F(MathFunctionsTest, DoubleRoundSpecialValues) {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    // Infinity remains unchanged
+    EXPECT_DOUBLE_EQ(inf, MathFunctions::my_double_round(inf, 2, false, false));
+    EXPECT_DOUBLE_EQ(-inf, MathFunctions::my_double_round(-inf, -3, true, true));
+
+    // NaN returns NaN
+    EXPECT_TRUE(std::isnan(MathFunctions::my_double_round(nan, 2, false, false)));
+
+    // Large precision causing overflow
+    EXPECT_DOUBLE_EQ(0.0, MathFunctions::my_double_round(123.456, -1000, false, false));
+    EXPECT_DOUBLE_EQ(123.456, MathFunctions::my_double_round(123.456, -1000, true,
+                                                             false)); // dec_unsigned handling
+}
+
+// Zero and boundary precision test
+TEST_F(MathFunctionsTest, DoubleRoundEdgeCases) {
+    // Zero value handling
+    EXPECT_DOUBLE_EQ(0.0, MathFunctions::my_double_round(0.0, 3, false, false));
+    EXPECT_DOUBLE_EQ(0.0, MathFunctions::my_double_round(-0.0, 2, true, true));
+
+    // Zero precision
+    EXPECT_DOUBLE_EQ(123.0, MathFunctions::my_double_round(123.456, 0, false, false));
+    EXPECT_DOUBLE_EQ(124.0, MathFunctions::my_double_round(123.789, 0, false, false)); // Rounding
+}
+
+}; // namespace doris

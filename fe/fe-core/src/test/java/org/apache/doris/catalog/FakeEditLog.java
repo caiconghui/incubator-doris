@@ -17,100 +17,54 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.alter.AlterJobV2;
-import org.apache.doris.alter.BatchAlterJobPersistInfo;
-import org.apache.doris.alter.RollupJob;
-import org.apache.doris.alter.SchemaChangeJob;
-import org.apache.doris.cluster.Cluster;
+import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.EditLog;
-import org.apache.doris.persist.ModifyTablePropertyOperationLog;
-import org.apache.doris.persist.RoutineLoadOperation;
-import org.apache.doris.system.Backend;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.transaction.TransactionState;
+
+import org.mockito.MockedConstruction;
+import org.mockito.Mockito;
 
 import java.util.HashMap;
 import java.util.Map;
 
-import mockit.Mock;
-import mockit.MockUp;
+public class FakeEditLog implements AutoCloseable {
 
-public class FakeEditLog extends MockUp<EditLog> {
-    
     private Map<Long, TransactionState> allTransactionState = new HashMap<>();
-    
-    @Mock
-    public void $init(String nodeName) {
-        // do nothing
-        System.out.println("abc");
-    }
-    
-    @Mock
-    public void logInsertTransactionState(TransactionState transactionState) {
-        // do nothing
-        System.out.println("insert transaction manager is called");
-        allTransactionState.put(transactionState.getTransactionId(), transactionState);
+    private MockedConstruction<EditLog> mockedConstruction;
+
+    public FakeEditLog() {
+        mockedConstruction = Mockito.mockConstruction(EditLog.class,
+            (mock, context) -> {
+                Mockito.when(mock.getNumEditStreams()).thenReturn(1);
+                Mockito.doAnswer(inv -> {
+                    TransactionState ts = inv.getArgument(0);
+                    System.out.println("insert transaction manager is called");
+                    allTransactionState.put(ts.getTransactionId(), ts);
+                    return null;
+                }).when(mock).logInsertTransactionState(Mockito.any(TransactionState.class));
+                Mockito.doAnswer(inv -> {
+                    short op = inv.getArgument(0);
+                    Writable writable = inv.getArgument(1);
+                    if (writable instanceof TransactionState) {
+                        TransactionState ts = (TransactionState) writable;
+                        if (op == OperationType.OP_UPSERT_TRANSACTION_STATE) {
+                            allTransactionState.put(ts.getTransactionId(), ts);
+                        } else if (op == OperationType.OP_DELETE_TRANSACTION_STATE) {
+                            allTransactionState.remove(ts.getTransactionId());
+                        }
+                    }
+                    return null;
+                }).when(mock).submitEdit(Mockito.anyShort(), Mockito.any(Writable.class));
+            });
     }
 
-    @Mock
-    public void logDeleteTransactionState(TransactionState transactionState) {
-        // do nothing
-        System.out.println("delete transaction state is deleted");
-        allTransactionState.remove(transactionState.getTransactionId());
-    }
-    
-    @Mock
-    public void logSaveNextId(long nextId) {
-        // do nothing
-    }
-    
-    @Mock
-    public void logCreateCluster(Cluster cluster) {
-        // do nothing
-    }
-    
-    @Mock
-    public void logStartRollup(RollupJob rollupJob) {
-        
-    }
-
-    @Mock
-    public void logFinishingRollup(RollupJob rollupJob) {
-        
-    }
-    
-    @Mock
-    public void logCancelRollup(RollupJob rollupJob) {
-    }
-    
-    @Mock
-    public void logStartSchemaChange(SchemaChangeJob schemaChangeJob) {
-    }
-    
-    @Mock
-    public void logFinishingSchemaChange(SchemaChangeJob schemaChangeJob) {
-    }
-    
-    @Mock
-    public void logOpRoutineLoadJob(RoutineLoadOperation operation) {
-    }
-
-    @Mock
-    public void logBackendStateChange(Backend be) {
-    }
-
-    @Mock
-    public void logAlterJob(AlterJobV2 alterJob) {
-
-    }
-
-    @Mock
-    public void logBatchAlterJob(BatchAlterJobPersistInfo batchAlterJobV2) {
-
-    }
-
-    @Mock
-    public void logDynamicPartition(ModifyTablePropertyOperationLog info) {
-
+    @Override
+    public void close() {
+        if (mockedConstruction != null) {
+            mockedConstruction.close();
+            mockedConstruction = null;
+        }
     }
 
     public TransactionState getTransaction(long transactionId) {

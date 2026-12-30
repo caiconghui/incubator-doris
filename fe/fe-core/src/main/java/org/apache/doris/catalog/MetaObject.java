@@ -17,29 +17,30 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.io.Writable;
 
-import java.io.DataInput;
+import com.google.gson.annotations.SerializedName;
+import org.apache.commons.codec.digest.DigestUtils;
+
 import java.io.DataOutput;
 import java.io.IOException;
-import java.util.zip.Adler32;
 
-public class MetaObject implements Writable {
-    
+public abstract class MetaObject implements Writable {
+
+    @SerializedName(value = "signature")
     protected long signature;
+    @SerializedName(value = "lastCheckTime")
     protected long lastCheckTime; // last check consistency time
 
-    public MetaObject() {
+    protected MetaObject() {
         signature = -1L;
         lastCheckTime = -1L;
     }
 
     // implement this in derived class
-    public int getSignature(int signatureVersion) {
-        Adler32 adler32 = new Adler32();
-        adler32.update(signatureVersion);
-        return Math.abs((int) adler32.getValue());
+    public String getSignature(int signatureVersion) {
+        String md5 = DigestUtils.md5Hex(Integer.toString(signatureVersion));
+        return md5;
     }
 
     public long getLastCheckTime() {
@@ -55,15 +56,4 @@ public class MetaObject implements Writable {
         out.writeLong(signature);
         out.writeLong(lastCheckTime);
     }
-
-    public void readFields(DataInput in) throws IOException {
-        if (Catalog.getCurrentCatalogJournalVersion() >= FeMetaVersion.VERSION_22) {
-            this.signature = in.readLong();
-        }
-
-        if (Catalog.getCurrentCatalogJournalVersion() >= 6) {
-            this.lastCheckTime = in.readLong();
-        }
-    }
-
 }

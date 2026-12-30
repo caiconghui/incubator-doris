@@ -23,6 +23,7 @@ import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.TimeUtils;
 
@@ -61,10 +62,10 @@ public class IndicesProcDir implements ProcDirInterface {
         BaseProcResult result = new BaseProcResult();
         // get info
         List<List<Comparable>> indexInfos = new ArrayList<List<Comparable>>();
-        db.readLock();
+        olapTable.readLock();
         try {
             result.setNames(TITLE_NAMES);
-            for (MaterializedIndex materializedIndex : partition.getMaterializedIndices(IndexExtState.ALL)) {
+            for (MaterializedIndex materializedIndex : partition.getMaterializedIndices(IndexExtState.ALL, true)) {
                 List<Comparable> indexInfo = new ArrayList<Comparable>();
                 indexInfo.add(materializedIndex.getId());
                 indexInfo.add(olapTable.getIndexNameById(materializedIndex.getId()));
@@ -75,7 +76,7 @@ public class IndicesProcDir implements ProcDirInterface {
             }
 
         } finally {
-            db.readUnlock();
+            olapTable.readUnlock();
         }
 
         // sort by index id
@@ -105,23 +106,24 @@ public class IndicesProcDir implements ProcDirInterface {
         if (Strings.isNullOrEmpty(indexIdStr)) {
             throw new AnalysisException("Index id is null");
         }
-        
+
         long indexId;
         try {
             indexId = Long.valueOf(indexIdStr);
         } catch (NumberFormatException e) {
             throw new AnalysisException("Invalid index id format: " + indexIdStr);
         }
-        
-        db.readLock();
+
+        olapTable.readLock();
         try {
             MaterializedIndex materializedIndex = partition.getIndex(indexId);
             if (materializedIndex == null) {
                 throw new AnalysisException("Index[" + indexId + "] does not exist.");
             }
-            return new TabletsProcDir(db, materializedIndex);
+            long partitionCachedVisibleVersion = Config.isCloudMode() ? partition.getCachedVisibleVersion() : -1L;
+            return new TabletsProcDir(olapTable, materializedIndex, partitionCachedVisibleVersion);
         } finally {
-            db.readUnlock();
+            olapTable.readUnlock();
         }
     }
 

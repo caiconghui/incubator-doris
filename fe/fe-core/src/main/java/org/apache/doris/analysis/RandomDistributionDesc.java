@@ -19,55 +19,56 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DistributionInfo;
-import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-@Deprecated
 public class RandomDistributionDesc extends DistributionDesc {
-    int numBucket;
-
-    public RandomDistributionDesc() {
-        type = DistributionInfoType.RANDOM;
+    public RandomDistributionDesc(int numBucket) {
+        super(numBucket);
     }
 
-    public RandomDistributionDesc(int numBucket) {
-        type = DistributionInfoType.RANDOM;
-        this.numBucket = numBucket;
+    public RandomDistributionDesc(int numBucket, boolean autoBucket) {
+        super(numBucket, autoBucket);
     }
 
     @Override
-    public void analyze(Set<String> colSet) throws AnalysisException {
-        throw new AnalysisException("Random distribution is deprecated now, use Hash distribution instead");
+    public void analyze(Set<String> colSet, List<ColumnDef> columnDefs, KeysDesc keysDesc) throws AnalysisException {
+        if (numBucket <= 0) {
+            throw new AnalysisException("Number of random distribution should be greater than zero.");
+        }
     }
 
     @Override
     public String toSql() {
         StringBuilder stringBuilder = new StringBuilder();
         stringBuilder.append("DISTRIBUTED BY RANDOM\n")
-                .append("BUCKETS ").append(numBucket);
+                .append("BUCKETS ");
+        if (autoBucket) {
+            stringBuilder.append("AUTO");
+        } else {
+            stringBuilder.append(numBucket);
+        }
         return stringBuilder.toString();
     }
 
     @Override
     public DistributionInfo toDistributionInfo(List<Column> columns) {
-        RandomDistributionInfo randomDistributionInfo = new RandomDistributionInfo(numBucket);
+        RandomDistributionInfo randomDistributionInfo = new RandomDistributionInfo(numBucket, autoBucket);
         return randomDistributionInfo;
     }
 
     @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-        out.writeInt(numBucket);
+    public List<String> getDistributionColumnNames() {
+        return null;
     }
 
-    public void readFields(DataInput in) throws IOException {
-        numBucket = in.readInt();
+    @Override
+    public DistributionDescriptor toDistributionDescriptor() {
+        return new DistributionDescriptor(false, this.autoBucket, this.numBucket, new ArrayList<>());
     }
 }

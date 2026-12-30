@@ -17,7 +17,7 @@
 
 package org.apache.doris.load.routineload;
 
-import org.apache.doris.catalog.Catalog;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.LoadException;
 import org.apache.doris.common.MetaNotFoundException;
@@ -28,7 +28,6 @@ import org.apache.doris.common.util.MasterDaemon;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -43,7 +42,7 @@ public class RoutineLoadScheduler extends MasterDaemon {
     @VisibleForTesting
     public RoutineLoadScheduler() {
         super();
-        routineLoadManager = Catalog.getCurrentCatalog().getRoutineLoadManager();
+        routineLoadManager = Env.getCurrentEnv().getRoutineLoadManager();
     }
 
     public RoutineLoadScheduler(RoutineLoadManager routineLoadManager) {
@@ -63,6 +62,8 @@ public class RoutineLoadScheduler extends MasterDaemon {
     private void process() throws UserException {
         // update
         routineLoadManager.updateRoutineLoadJob();
+        // refresh lag cache after job progress and partition metadata are updated
+        routineLoadManager.updateRoutineLoadJobLag();
         // get need schedule routine jobs
         List<RoutineLoadJob> routineLoadJobList = null;
         try {
@@ -71,20 +72,23 @@ public class RoutineLoadScheduler extends MasterDaemon {
             LOG.warn("failed to get need schedule routine jobs", e);
         }
 
-        LOG.info("there are {} job need schedule", routineLoadJobList.size());
+        if (!routineLoadJobList.isEmpty()) {
+            LOG.info("there are {} job need schedule", routineLoadJobList.size());
+        }
+
         for (RoutineLoadJob routineLoadJob : routineLoadJobList) {
             RoutineLoadJob.JobState errorJobState = null;
             UserException userException = null;
             try {
                 routineLoadJob.prepare();
-                // judge nums of tasks more then max concurrent tasks of cluster
+                // judge nums of tasks more than max concurrent tasks of cluster
                 int desiredConcurrentTaskNum = routineLoadJob.calculateCurrentConcurrentTaskNum();
                 if (desiredConcurrentTaskNum <= 0) {
                     // the job will be rescheduled later.
                     LOG.info(new LogBuilder(LogKey.ROUTINE_LOAD_JOB, routineLoadJob.getId())
-                                     .add("msg", "the current concurrent num is less then or equal to zero, "
-                                             + "job will be rescheduled later")
-                                     .build());
+                            .add("msg", "the current concurrent num is less than or equal to zero, "
+                                    + "job will be rescheduled later")
+                            .build());
                     continue;
                 }
                 // check state and divide job into tasks
@@ -101,19 +105,20 @@ public class RoutineLoadScheduler extends MasterDaemon {
 
             if (errorJobState != null) {
                 LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_JOB, routineLoadJob.getId())
-                                 .add("current_state", routineLoadJob.getState())
-                                 .add("desired_state", errorJobState)
-                                 .add("warn_msg", "failed to scheduler job, change job state to desired_state with error reason " + userException.getMessage())
-                                 .build(), userException);
+                        .add("current_state", routineLoadJob.getState())
+                        .add("desired_state", errorJobState)
+                        .add("warn_msg", "failed to scheduler job,"
+                                + " change job state to desired_state with error reason " + userException.getMessage())
+                        .build(), userException);
                 try {
                     ErrorReason reason = new ErrorReason(userException.getErrorCode(), userException.getMessage());
                     routineLoadJob.updateState(errorJobState, reason, false);
                 } catch (UserException e) {
                     LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_JOB, routineLoadJob.getId())
-                                     .add("current_state", routineLoadJob.getState())
-                                     .add("desired_state", errorJobState)
-                                     .add("warn_msg", "failed to change state to desired state")
-                                     .build(), e);
+                            .add("current_state", routineLoadJob.getState())
+                            .add("desired_state", errorJobState)
+                            .add("warn_msg", "failed to change state to desired state")
+                            .build(), e);
                 }
             }
         }
@@ -122,11 +127,12 @@ public class RoutineLoadScheduler extends MasterDaemon {
         routineLoadManager.processTimeoutTasks();
 
         routineLoadManager.cleanOldRoutineLoadJobs();
+
+        routineLoadManager.cleanOverLimitRoutineLoadJobs();
     }
 
     private List<RoutineLoadJob> getNeedScheduleRoutineJobs() throws LoadException {
         return routineLoadManager.getRoutineLoadJobByState(Sets.newHashSet(RoutineLoadJob.JobState.NEED_SCHEDULE));
     }
-
 
 }

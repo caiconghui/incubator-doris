@@ -14,21 +14,23 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/be/src/util/parse-util.cc
+// and modified by Doris
 
 #include "util/parse_util.h"
 
-#include "util/mem_info.h"
 #include "util/string_parser.hpp"
 
 namespace doris {
-
-int64_t ParseUtil::parse_mem_spec(const std::string& mem_spec_str, bool* is_percent) {
+int64_t ParseUtil::parse_mem_spec(const std::string& mem_spec_str, int64_t parent_limit,
+                                  int64_t physical_mem, bool* is_percent) {
     if (mem_spec_str.empty()) {
         return 0;
     }
 
     // Assume last character indicates unit or percent.
-    int32_t number_str_len = mem_spec_str.size() - 1;
+    auto number_str_len = mem_spec_str.size() - 1;
     *is_percent = false;
     int64_t multiplier = -1;
 
@@ -62,46 +64,54 @@ int64_t ParseUtil::parse_mem_spec(const std::string& mem_spec_str, bool* is_perc
         break;
     default:
         // No unit was given. Default to bytes.
-        number_str_len = mem_spec_str.size();
+        number_str_len = (int)mem_spec_str.size();
         break;
     }
 
     StringParser::ParseResult result;
-    int64_t bytes;
+    int64_t bytes = -1;
 
-    if (multiplier != -1) {
-        // Parse float - MB or GB
-        double limit_val = StringParser::string_to_float<double>(mem_spec_str.data(),
-                           number_str_len, &result);
+    if (multiplier != -1 || *is_percent) {
+        // Parse float - MB or GB or percent
+        double limit_val =
+                StringParser::string_to_float<double>(mem_spec_str.data(), number_str_len, &result);
 
         if (result != StringParser::PARSE_SUCCESS) {
             return -1;
         }
 
-        bytes = multiplier * limit_val;
+        if (multiplier != -1) {
+            bytes = int64_t((double)multiplier * limit_val);
+        } else if (*is_percent) {
+            if (parent_limit == -1) {
+                bytes = int64_t(limit_val / 100.0 * (double)physical_mem);
+            } else {
+                bytes = int64_t(limit_val / 100.0 * (double)parent_limit);
+            }
+        }
     } else {
-        // Parse int - bytes or percent
-        int64_t limit_val = StringParser::string_to_int<int64_t>(mem_spec_str.data(),
-                            number_str_len, &result);
+        // Parse int - bytes
+        int64_t limit_val =
+                StringParser::string_to_int<int64_t>(mem_spec_str.data(), number_str_len, &result);
 
         if (result != StringParser::PARSE_SUCCESS) {
             return -1;
         }
 
-        if (*is_percent) {
-            bytes =
-                (static_cast<double>(limit_val) / 100.0) * MemInfo::physical_mem();
-        } else {
-            bytes = limit_val;
+        auto limit_val_double =
+                StringParser::string_to_float<double>(mem_spec_str.data(), number_str_len, &result);
+        if (result == StringParser::PARSE_SUCCESS && limit_val_double != (double)limit_val) {
+            return -1; // mem_spec_str is double.
         }
+
+        bytes = limit_val;
     }
 
     // Accept -1 as indicator for infinite memory that we report by a 0 return value.
     if (bytes == -1) {
         return 0;
     }
-
     return bytes;
 }
 
-}
+} // namespace doris

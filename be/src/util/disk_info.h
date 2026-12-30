@@ -15,14 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#ifndef DORIS_BE_SRC_COMMON_UTIL_DISK_INFO_H
-#define DORIS_BE_SRC_COMMON_UTIL_DISK_INFO_H
+#pragma once
+
+#include <sys/types.h>
 
 #include <map>
-#include <string>
 #include <set>
+#include <string>
+#include <vector>
 
-#include <boost/cstdint.hpp>
+#include "common/cast_set.h"
 #include "common/logging.h"
 #include "common/status.h"
 
@@ -41,24 +43,8 @@ public:
     // Returns the number of (logical) disks on the system
     static int num_disks() {
         DCHECK(_s_initialized);
-        return _s_disks.size();
+        return cast_set<int>(_s_disks.size());
     }
-
-#if 0
-    // Returns the number of (logical) disks the data node is using.
-    // It is possible for this to be more than num_disks since the datanode
-    // can be configured to have multiple data directories on the same physical
-    // disk.
-    static int num_datanode_dirs() {
-        DCHECK(_initialized);
-        return _num_datanode_dirs;
-    }
-
-    // Returns a 0-based disk index for the data node dirs index.
-    static int disk_id(int datanode_dir_idx) {
-        return 0;
-    }
-#endif
 
     // Returns the 0-based disk index for 'path' (path must be a FS path, not
     // hdfs path).
@@ -99,8 +85,8 @@ private:
         Disk() : name(""), id(0) {}
         Disk(const std::string& name) : name(name), id(0), is_rotational(true) {}
         Disk(const std::string& name, int id) : name(name), id(id), is_rotational(true) {}
-        Disk(const std::string& name, int id, bool is_rotational) :
-                name(name), id(id), is_rotational(is_rotational) {}
+        Disk(const std::string& name, int id, bool is_rotational)
+                : name(name), id(id), is_rotational(is_rotational) {}
     };
 
     // All disks
@@ -114,8 +100,8 @@ private:
 
     static int _s_num_datanode_dirs;
 
+    static std::string resolve_disk_name(const std::string& device);
     static void get_device_names();
 };
 
-}
-#endif
+} // namespace doris

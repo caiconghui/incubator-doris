@@ -14,76 +14,66 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// This file is copied from
+// https://github.com/apache/impala/blob/branch-2.9.0/be/src/util/thread.h
+// and modified by Doris
 
-#ifndef DORIS_BE_SRC_UTIL_THREAD_H
-#define DORIS_BE_SRC_UTIL_THREAD_H
-
+#pragma once
+#include <butil/macros.h>
 #include <pthread.h>
-#include <syscall.h>
+#include <stdint.h>
 
-#include <atomic>
+#include <functional>
+#include <string>
+#include <utility>
 
 #include "common/status.h"
-#include "gutil/ref_counted.h"
-#include "http/web_page_handler.h"
 #include "util/countdown_latch.h"
 
 namespace doris {
+class WebPageHandler;
 
-class Thread : public RefCountedThreadSafe<Thread> {
+class Thread {
 public:
-    enum CreateFlags { NO_FLAGS = 0, NO_STACK_WATCHDOG = 1 };
-
-    template <class F>
-    static Status create_with_flags(const std::string& category, const std::string& name,
-                                    const F& f, uint64_t flags, scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, f, flags, holder);
-    }
-
     template <class F>
     static Status create(const std::string& category, const std::string& name, const F& f,
-                         scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, f, NO_FLAGS, holder);
+                         std::shared_ptr<Thread>* holder) {
+        return start_thread(category, name, f, holder);
     }
 
     template <class F, class A1>
     static Status create(const std::string& category, const std::string& name, const F& f,
-                         const A1& a1, scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, std::bind(f, a1), NO_FLAGS, holder);
+                         const A1& a1, std::shared_ptr<Thread>* holder) {
+        return start_thread(category, name, std::bind(f, a1), holder);
     }
 
     template <class F, class A1, class A2>
     static Status create(const std::string& category, const std::string& name, const F& f,
-                         const A1& a1, const A2& a2, scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, std::bind(f, a1, a2), NO_FLAGS, holder);
+                         const A1& a1, const A2& a2, std::shared_ptr<Thread>* holder) {
+        return start_thread(category, name, std::bind(f, a1, a2), holder);
     }
 
     template <class F, class A1, class A2, class A3>
     static Status create(const std::string& category, const std::string& name, const F& f,
-                         const A1& a1, const A2& a2, const A3& a3, scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, std::bind(f, a1, a2, a3), NO_FLAGS, holder);
+                         const A1& a1, const A2& a2, const A3& a3,
+                         std::shared_ptr<Thread>* holder) {
+        return start_thread(category, name, std::bind(f, a1, a2, a3), holder);
     }
 
     template <class F, class A1, class A2, class A3, class A4>
     static Status create(const std::string& category, const std::string& name, const F& f,
                          const A1& a1, const A2& a2, const A3& a3, const A4& a4,
-                         scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, std::bind(f, a1, a2, a3, a4), NO_FLAGS, holder);
+                         std::shared_ptr<Thread>* holder) {
+        return start_thread(category, name, std::bind(f, a1, a2, a3, a4), holder);
     }
 
-    template <class F, class A1, class A2, class A3, class A4, class A5>
-    static Status create(const std::string& category, const std::string& name, const F& f,
-                         const A1& a1, const A2& a2, const A3& a3, const A4& a4, const A5& a5,
-                         scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, std::bind(f, a1, a2, a3, a4, a5), NO_FLAGS, holder);
-    }
+    static void set_self_name(const std::string& name);
 
-    template <class F, class A1, class A2, class A3, class A4, class A5, class A6>
-    static Status create(const std::string& category, const std::string& name, const F& f,
-                         const A1& a1, const A2& a2, const A3& a3, const A4& a4, const A5& a5,
-                         const A6& a6, scoped_refptr<Thread>* holder) {
-        return start_thread(category, name, std::bind(f, a1, a2, a3, a4, a5, a6), NO_FLAGS, holder);
-    }
+#ifndef __APPLE__
+    static void set_idle_sched();
+
+    static void set_thread_nice_value();
+#endif
 
     ~Thread();
 
@@ -105,7 +95,7 @@ public:
     const std::string& category() const;
     std::string to_string() const;
 
-    // The current thread of execution, or NULL if the current thread isn't a doris::Thread.
+    // The current thread of execution, or nullptr if the current thread isn't a doris::Thread.
     // This call is signal-safe.
     static Thread* current_thread();
 
@@ -130,9 +120,20 @@ public:
     // Thread object, so will be faster to call.
     //
     // Thread::unique_thread_id() (or Thread::tid()) should be preferred for
-    // performance sensistive code, however it is only guaranteed to return a
+    // performance sensitive code, however it is only guaranteed to return a
     // unique and stable thread ID, not necessarily the system thread ID.
     static int64_t current_thread_id();
+
+    // User function to be executed by this thread.
+    using ThreadFunctor = std::function<void()>;
+    Thread(std::string category, std::string name, ThreadFunctor functor)
+            : _thread(0),
+              _tid(INVALID_TID),
+              _functor(std::move(functor)),
+              _category(std::move(category)),
+              _name(std::move(name)),
+              _done(1),
+              _joinable(false) {}
 
 private:
     friend class ThreadJoiner;
@@ -141,17 +142,6 @@ private:
         INVALID_TID = -1,
         PARENT_WAITING_TID = -2,
     };
-
-    // User function to be executed by this thread.
-    typedef std::function<void()> ThreadFunctor;
-    Thread(const std::string& category, const std::string& name, ThreadFunctor functor)
-            : _thread(0),
-              _tid(INVALID_TID),
-              _functor(std::move(functor)),
-              _category(std::move(category)),
-              _name(std::move(name)),
-              _done(1),
-              _joinable(false) {}
 
     // Library-specific thread ID.
     pthread_t _thread;
@@ -165,7 +155,7 @@ private:
     //    thread has not yet begun running. Therefore the TID is not yet known
     //    but it will be set once the thread starts.
     // 3. <positive value>: the thread is running.
-    int64_t _tid;
+    std::atomic<int64_t> _tid;
 
     const ThreadFunctor _functor;
 
@@ -181,9 +171,13 @@ private:
 
     bool _joinable;
 
-    // Thread local pointer to the current thread of execution. Will be NULL if the current
+    // Thread local pointer to the current thread of execution. Will be nullptr if the current
     // thread is not a Thread.
     static __thread Thread* _tls;
+
+    // keep self do not released when thread is running
+    // release it after thread joined
+    std::shared_ptr<Thread> _shared_self;
 
     // Wait for the running thread to publish its tid.
     int64_t wait_for_tid() const;
@@ -193,14 +187,13 @@ private:
     // thread that initialisation is complete before returning. On success, stores a
     // reference to the thread in holder.
     static Status start_thread(const std::string& category, const std::string& name,
-                               const ThreadFunctor& functor, uint64_t flags,
-                               scoped_refptr<Thread>* holder);
+                               const ThreadFunctor& functor, std::shared_ptr<Thread>* holder);
 
     // Wrapper for the user-supplied function. Invoked from the new thread,
     // with the Thread as its only argument. Executes _functor, but before
     // doing so registers with the global ThreadMgr and reads the thread's
     // system ID. After _functor terminates, unregisters with the ThreadMgr.
-    // Always returns NULL.
+    // Always returns nullptr.
     //
     // supervise_thread() notifies start_thread() when thread initialisation is
     // completed via the _tid, which is set to the new thread's system ID.
@@ -267,7 +260,7 @@ private:
         kDefaultGiveUpAfterMs = -1 // forever
     };
 
-    Thread* _thread;
+    Thread* _thread = nullptr;
 
     int _warn_after_ms;
     int _warn_every_ms;
@@ -280,5 +273,3 @@ private:
 void register_thread_display_page(WebPageHandler* web_page_handler);
 
 } //namespace doris
-
-#endif //DORIS_BE_SRC_UTIL_THREAD_H

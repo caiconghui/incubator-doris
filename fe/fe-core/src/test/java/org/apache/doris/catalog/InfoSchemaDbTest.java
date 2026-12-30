@@ -17,21 +17,22 @@
 
 package org.apache.doris.catalog;
 
-import org.junit.Assert;
-import org.junit.Test;
+import org.apache.doris.common.DdlException;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 
 public class InfoSchemaDbTest {
     @Test
-    public void testNormal() throws IOException {
+    public void testNormal() throws IOException, DdlException {
         Database db = new InfoSchemaDb();
 
-        Assert.assertFalse(db.createTable(null));
-        Assert.assertFalse(db.createTableWithLock(null, false, false));
-        db.dropTable("authors");
-        db.dropTableWithLock("authors");
-        db.write(null);
-        Assert.assertNull(db.getTable("authors"));
+        Assertions.assertFalse(db.registerTable(null));
+        Assertions.assertFalse(db.createTableWithLock(null, false, false).first);
+        db.unregisterTable("authors");
+        Assertions.assertThrows(IOException.class, () -> db.write(null));
+        Assertions.assertNull(db.getTableNullable("authors"));
     }
 }

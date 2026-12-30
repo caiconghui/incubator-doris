@@ -18,42 +18,45 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.analysis.DistributionDesc;
-import org.apache.doris.analysis.Expr;
-import org.apache.doris.common.io.Text;
-import org.apache.doris.common.io.Writable;
 
-import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
+import org.apache.commons.lang3.NotImplementedException;
 
-import org.apache.commons.lang.NotImplementedException;
+import java.util.Objects;
 
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
-import java.util.List;
-import java.util.Map;
-
-public abstract class DistributionInfo implements Writable {
+public abstract class DistributionInfo {
 
     public enum DistributionInfoType {
         HASH,
-        @Deprecated
         RANDOM
     }
 
     // for Gson runtime type adaptor
-    @SerializedName(value = "typeStr")
-    protected String typeStr;
     @SerializedName(value = "type")
     protected DistributionInfoType type;
-    
+
+    @SerializedName(value = "bucketNum")
+    protected int bucketNum;
+
+    @SerializedName(value = "autoBucket")
+    protected boolean autoBucket;
+
     public DistributionInfo() {
         // for persist
     }
 
     public DistributionInfo(DistributionInfoType type) {
+        this(type, 0, false);
+    }
+
+    public DistributionInfo(DistributionInfoType type, int bucketNum) {
+        this(type, bucketNum, false);
+    }
+
+    public DistributionInfo(DistributionInfoType type, int bucketNum, boolean autoBucket) {
         this.type = type;
-        this.typeStr = this.type.name();
+        this.bucketNum = bucketNum;
+        this.autoBucket = autoBucket;
     }
 
     public DistributionInfoType getType() {
@@ -61,57 +64,55 @@ public abstract class DistributionInfo implements Writable {
     }
 
     public int getBucketNum() {
-        // should override in sub class
-        throw new NotImplementedException("not implemented");
+        return bucketNum;
+    }
+
+    public void setBucketNum(int bucketNum) {
+        this.bucketNum = bucketNum;
+    }
+
+    public void markAutoBucket() {
+        autoBucket = true;
+    }
+
+    public void setAutoBucket(boolean autoBucket) {
+        this.autoBucket = autoBucket;
     }
 
     public DistributionDesc toDistributionDesc() {
-        throw new NotImplementedException();
+        throw new NotImplementedException("toDistributionDesc not implemented");
     }
 
-    @Override
-    public void write(DataOutput out) throws IOException {
-        Text.writeString(out, type.name());
+    public boolean getAutoBucket() {
+        return autoBucket;
     }
 
-    public void readFields(DataInput in) throws IOException {
-        type = DistributionInfoType.valueOf(Text.readString(in));
+    public String getColumnsName() {
+        throw new NotImplementedException("getColumnsName not implemented");
     }
 
-    public String toSql() {
+    public String toSql(boolean forSync) {
         return "";
     }
 
-    public boolean eqauls(DistributionInfo info) {
-        return false;
+    public String toSql() {
+        return toSql(false);
     }
 
-    public static List<Expr> toDistExpr(OlapTable tbl, DistributionInfo distInfo, Map<String, Expr> exprByCol) {
-        List<Expr> distExprs = Lists.newArrayList();
-        if (distInfo instanceof RandomDistributionInfo) {
-            for (Column col : tbl.getBaseSchema()) {
-                if (col.isKey()) {
-                    Expr distExpr = exprByCol.get(col.getName());
-                    // used to compute hash
-                    if (col.getDataType() == PrimitiveType.CHAR) {
-                        distExpr.setType(Type.CHAR);
-                    }
-                    distExprs.add(distExpr);
-                } else {
-                    break;
-                }
-            }
-        } else if (distInfo instanceof HashDistributionInfo) {
-            HashDistributionInfo hashDistInfo = (HashDistributionInfo) distInfo;
-            for (Column col : hashDistInfo.getDistributionColumns()) {
-                Expr distExpr = exprByCol.get(col.getName());
-                // used to compute hash
-                if (col.getDataType() == PrimitiveType.CHAR) {
-                    distExpr.setType(Type.CHAR);
-                }
-                distExprs.add(distExpr);
-            }
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
         }
-        return distExprs;
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        DistributionInfo that = (DistributionInfo) o;
+        return type == that.type;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(type);
     }
 }

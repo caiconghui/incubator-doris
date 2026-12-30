@@ -17,63 +17,56 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.catalog.Catalog;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
-import org.apache.doris.mysql.MysqlProto;
-import org.apache.doris.mysql.nio.NConnectContext;
-import org.apache.doris.mysql.privilege.PrivPredicate;
-
-import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
+import org.apache.doris.qe.ConnectContext.ThreadInfo;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TimerTask;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// 查询请求的调度器
-// 当前的策略比较简单，有请求过来，就为其单独申请一个线程进行服务。
-// TODO(zhaochun): 应当后面考虑本地文件的连接是否可以超过最大连接数
+// The scheduler of query requests
+// Now the strategy is simple, we allocate a thread for it when a request comes.
+// TODO(zhaochun): We should consider if the number of local file connection can >= maximum connections later.
 public class ConnectScheduler {
     private static final Logger LOG = LogManager.getLogger(ConnectScheduler.class);
-    private int maxConnections;
-    private int numberConnection;
-    private AtomicInteger nextConnectionId;
-    private Map<Long, ConnectContext> connectionMap = Maps.newHashMap();
-    private Map<String, AtomicInteger> connByUser = Maps.newHashMap();
-    private ExecutorService executor = ThreadPoolManager.newDaemonCacheThreadPool(Config.max_connection_scheduler_threads_num, "connect-scheduler-pool", true);
+    private final AtomicInteger nextConnectionId;
+    // Every connection of every protocol: see ConnectPoolMgr.
+    private final ConnectPoolMgr connectPoolMgr;
 
     // Use a thread to check whether connection is timeout. Because
     // 1. If use a scheduler, the task maybe a huge number when query is messy.
     //    Let timeout is 10m, and 5000 qps, then there are up to 3000000 tasks in scheduler.
     // 2. Use a thread to poll maybe lose some accurate, but is enough to us.
-    private ScheduledExecutorService checkTimer = ThreadPoolManager.newDaemonScheduledThreadPool(1,
-            "Connect-Scheduler-Check-Timer", true);
+    private final ScheduledExecutorService checkTimer = ThreadPoolManager.newDaemonScheduledThreadPool(1,
+            "connect-scheduler-check-timer", true);
 
-    public ConnectScheduler(int maxConnections) {
-        this.maxConnections = maxConnections;
-        numberConnection = 0;
+    /**
+     * @param maxConnections       the pool's limit, {@code qe_max_connection}
+     * @param flightMaxConnections the Arrow Flight SQL sub-quota, {@code arrow_flight_max_connections};
+     *                             negative is half of {@code maxConnections}
+     */
+    public ConnectScheduler(int maxConnections, int flightMaxConnections) {
         nextConnectionId = new AtomicInteger(0);
+        this.connectPoolMgr = new ConnectPoolMgr(maxConnections, flightMaxConnections);
         checkTimer.scheduleAtFixedRate(new TimeoutChecker(), 0, 1000L, TimeUnit.MILLISECONDS);
     }
 
-    private class TimeoutChecker extends TimerTask {
-        @Override
-        public void run() {
-            long now = System.currentTimeMillis();
-            synchronized (ConnectScheduler.this) {
-                for (ConnectContext connectContext : connectionMap.values()) {
-                    connectContext.checkTimeout(now);
-                }
-            }
-        }
+    public ConnectScheduler(int maxConnections) {
+        this(maxConnections, Config.arrow_flight_max_connections);
+    }
+
+    public ConnectPoolMgr getConnectPoolMgr() {
+        return connectPoolMgr;
     }
 
     // submit one MysqlContext to this scheduler.
@@ -83,111 +76,65 @@ public class ConnectScheduler {
         if (context == null) {
             return false;
         }
-
         context.setConnectionId(nextConnectionId.getAndAdd(1));
-        // no necessary for nio.
-        if(context instanceof NConnectContext){
-            return true;
-        }
-        if (executor.submit(new LoopHandler(context)) == null) {
-            LOG.warn("Submit one thread failed.");
-            return false;
-        }
+        context.resetLoginTime();
         return true;
     }
 
-    // Register one connection with its connection id.
-    public synchronized boolean registerConnection(ConnectContext ctx) {
-        if (numberConnection >= maxConnections) {
-            return false;
-        }
-        // Check user
-        if (connByUser.get(ctx.getQualifiedUser()) == null) {
-            connByUser.put(ctx.getQualifiedUser(), new AtomicInteger(0));
-        }
-        int conns = connByUser.get(ctx.getQualifiedUser()).get();
-        if (conns >= ctx.getCatalog().getAuth().getMaxConn(ctx.getQualifiedUser())) {
-            return false;
-        }
-        numberConnection++;
-        connByUser.get(ctx.getQualifiedUser()).incrementAndGet();
-        connectionMap.put((long) ctx.getConnectionId(), ctx);
-        return true;
+    public ConnectContext getContext(int connectionId) {
+        return connectPoolMgr.getContext(connectionId);
     }
 
-    public synchronized void unregisterConnection(ConnectContext ctx) {
-        if (connectionMap.remove((long) ctx.getConnectionId()) != null) {
-            numberConnection--;
-            AtomicInteger conns = connByUser.get(ctx.getQualifiedUser());
-            if (conns != null) {
-                conns.decrementAndGet();
-            }
-        }
+    /** The Arrow Flight SQL session registered under this peer identity (bearer token), or null. */
+    public ConnectContext getContextWithPeerIdentity(String peerIdentity) {
+        return connectPoolMgr.getContextWithPeerIdentity(peerIdentity);
     }
 
-    public synchronized ConnectContext getContext(long connectionId) {
-        return connectionMap.get(connectionId);
+    public ConnectContext getContextWithQueryId(String queryId) {
+        return connectPoolMgr.getContextWithQueryId(queryId);
     }
 
-    public synchronized int getConnectionNum() {
-        return numberConnection;
+    public boolean cancelQuery(String queryId, Status cancelReason) {
+        return connectPoolMgr.cancelQuery(queryId, cancelReason);
     }
 
-    public synchronized List<ConnectContext.ThreadInfo> listConnection(String user) {
-        List<ConnectContext.ThreadInfo> infos = Lists.newArrayList();
-
-        for (ConnectContext ctx : connectionMap.values()) {
-            // Check auth
-            if (!ctx.getQualifiedUser().equals(user) &&
-                    !Catalog.getCurrentCatalog().getAuth().checkGlobalPriv(ConnectContext.get(),
-                                                                           PrivPredicate.GRANT)) {
-                continue;
-            }
-            
-            infos.add(ctx.toThreadInfo());
-        }
-        return infos;
+    public int getConnectionNum() {
+        return connectPoolMgr.getConnectionNum();
     }
 
-    private class LoopHandler implements Runnable {
-        ConnectContext context;
+    public List<ThreadInfo> listConnection(String user, boolean isFull) {
+        return connectPoolMgr.listConnection(user, isFull);
+    }
 
-        LoopHandler(ConnectContext context) {
-            this.context = context;
-        }
+    // used for thrift
+    public List<List<String>> listConnectionForRpc(UserIdentity userIdentity, boolean isShowFullSql,
+            Optional<String> timeZone) {
+        return connectPoolMgr.listConnectionForRpc(userIdentity, isShowFullSql, timeZone);
+    }
 
+    public String getQueryIdByTraceId(String traceId) {
+        return connectPoolMgr.getQueryIdByTraceId(traceId);
+    }
+
+    public void removeOldTraceId(String traceId) {
+        connectPoolMgr.removeTraceId(traceId);
+    }
+
+    public Map<Integer, ConnectContext> getConnectionMap() {
+        return connectPoolMgr.getConnectionMap();
+    }
+
+    public Map<String, AtomicInteger> getUserConnectionMap() {
+        return connectPoolMgr.getUserConnectionMap();
+    }
+
+    private class TimeoutChecker extends TimerTask {
         @Override
         public void run() {
             try {
-                // Set thread local info
-                context.setThreadLocalInfo();
-                context.setConnectScheduler(ConnectScheduler.this);
-                // authenticate check failed.
-                if (!MysqlProto.negotiate(context)) {
-                    return;
-                }
-
-                if (registerConnection(context)) {
-                    MysqlProto.sendResponsePacket(context);
-                } else {
-                    context.getState().setError("Reach limit of connections");
-                    MysqlProto.sendResponsePacket(context);
-                    return;
-                }
-
-                context.setStartTime();
-                ConnectProcessor processor = new ConnectProcessor(context);
-                processor.loop();
-            } catch (Exception e) {
-                // for unauthrorized access such lvs probe request, may cause exception, just log it in debug level
-                if (context.getCurrentUserIdentity() != null) {
-                    LOG.warn("connect processor exception because ", e);
-                } else {
-                    LOG.debug("connect processor exception because ", e);
-                }
-            } finally {
-                unregisterConnection(context);
-                context.cleanup();
+                connectPoolMgr.timeoutChecker(System.currentTimeMillis());
+            } catch (Throwable t) {
+                LOG.warn("failed to check connection timeout", t);
             }
         }
     }

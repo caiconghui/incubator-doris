@@ -18,12 +18,16 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.AggregateType;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 
-import com.google.common.base.Preconditions;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * This is a result of semantic analysis for AddMaterializedViewClause.
@@ -32,29 +36,39 @@ import com.google.common.base.Preconditions;
  * It just a intermediate variable between semantic analysis and final handler.
  */
 public class MVColumnItem {
-    private String name;
+    private final String name;
     // the origin type of slot ref
     private Type type;
     private boolean isKey;
     private AggregateType aggregationType;
     private boolean isAggregationTypeImplicit;
-    private Expr defineExpr;
-    private String baseColumnName;
+    private final Expr defineExpr;
+    private final Set<String> baseColumnNames;
 
-    public MVColumnItem(String name, Type type, AggregateType aggregateType, boolean isAggregationTypeImplicit,
-            Expr defineExpr, String baseColumnName) {
+    public MVColumnItem(String name, Type type, AggregateType aggregateType, Expr defineExpr) {
         this.name = name;
         this.type = type;
         this.aggregationType = aggregateType;
-        this.isAggregationTypeImplicit = isAggregationTypeImplicit;
-        this.defineExpr = defineExpr;
-        this.baseColumnName = baseColumnName;
+        this.isAggregationTypeImplicit = false;
+        this.defineExpr = Objects.requireNonNull(defineExpr, "defineExpr is null");
+        baseColumnNames = extractBaseColumnNames(defineExpr);
     }
 
-    public MVColumnItem(String name, Type type) {
+    public MVColumnItem(Expr defineExpr) throws AnalysisException {
+        this(defineExpr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE), defineExpr);
+    }
+
+    public MVColumnItem(String name, Expr defineExpr) {
         this.name = name;
-        this.type = type;
-        this.baseColumnName = name;
+        this.isAggregationTypeImplicit = false;
+        this.defineExpr = Objects.requireNonNull(defineExpr, "defineExpr is null");
+
+        this.type = defineExpr.getType();
+        if (this.type instanceof ScalarType && this.type.isStringType()) {
+            this.type = new ScalarType(type.getPrimitiveType());
+            ((ScalarType) this.type).setMaxLength();
+        }
+        baseColumnNames = extractBaseColumnNames(defineExpr);
     }
 
     public String getName() {
@@ -86,37 +100,37 @@ public class MVColumnItem {
         return aggregationType;
     }
 
-    public boolean isAggregationTypeImplicit() {
-        return isAggregationTypeImplicit;
-    }
-
     public Expr getDefineExpr() {
         return defineExpr;
     }
 
-    public void setDefineExpr(Expr defineExpr) {
-        this.defineExpr = defineExpr;
+    public Set<String> getBaseColumnNames() {
+        return baseColumnNames;
     }
 
-    public String getBaseColumnName() {
-        return baseColumnName;
-    }
-
-    public Column toMVColumn(OlapTable olapTable) throws DdlException {
-        Column baseColumn = olapTable.getBaseColumn(name);
-        if (baseColumn == null) {
-            Preconditions.checkNotNull(defineExpr != null);
-            Column result = new Column(name, type, isKey, aggregationType, ColumnDef.DefaultValue.ZERO, "");
-            result.setDefineExpr(defineExpr);
-            return result;
-        } else {
-            Column result = new Column(baseColumn);
-            result.setIsKey(isKey);
-            // If the mv column type is inconsistent with the base column type, the daily test will core.
-            // So, I comment this line firstly.
-//            result.setType(type);
-            result.setAggregationType(aggregationType, isAggregationTypeImplicit);
-            return result;
+    public Column toMVColumn(Map<String, String> sessionVars) throws DdlException {
+        Column result;
+        if (type == null) {
+            throw new DdlException("MVColumnItem type is null");
         }
+        result = new Column(name, type, isKey, aggregationType, null, "");
+        result.setIsAllowNull(defineExpr.isNullable());
+        result.setName(name);
+        result.setAggregationType(aggregationType, isAggregationTypeImplicit);
+        result.setDefineExpr(defineExpr);
+        result.setSessionVariables(sessionVars);
+        return result;
+    }
+
+    private Set<String> extractBaseColumnNames(Expr defineExpr) {
+        Set<String> result = new HashSet<>();
+        Set<SlotRef> slotRefs = new HashSet<>();
+        defineExpr.collect(SlotRef.class, slotRefs);
+        for (SlotRef slotRef : slotRefs) {
+            if (slotRef.getCol() != null) {
+                result.add(slotRef.getCol());
+            }
+        }
+        return result;
     }
 }

@@ -15,146 +15,171 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#ifndef DORIS_BE_SERVICE_BACKEND_SERVICE_H
-#define DORIS_BE_SERVICE_BACKEND_SERVICE_H
+#pragma once
 
-#include <map>
+#include <gen_cpp/BackendService.h>
+#include <gen_cpp/Status_types.h>
+
 #include <memory>
-#include <time.h>
-#include <thrift/protocol/TDebugProtocol.h>
+#include <string>
+#include <vector>
 
 #include "agent/agent_server.h"
+#include "agent/topic_subscriber.h"
 #include "common/status.h"
-#include "gen_cpp/BackendService.h"
-#include "gen_cpp/TDorisExternalService.h"
-#include "gen_cpp/DorisExternalService_types.h"
+#include "load/stream_load/stream_load_recorder.h"
 
 namespace doris {
 
+class StorageEngine;
 class ExecEnv;
-class ThriftServer;
 class TAgentResult;
 class TAgentTaskRequest;
 class TAgentPublishRequest;
-class TMiniLoadEtlTaskRequest;
-class TMiniLoadEtlStatusResult;
-class TMiniLoadEtlStatusRequest;
-class TDeleteEtlFilesRequest;
-class TPlanExecRequest;
-class TPlanExecParams;
-class TExecPlanFragmentParams;
-class TExecPlanFragmentResult;
-class TInsertResult;
-class TReportExecStatusArgs;
-class TReportExecStatusParams;
-class TReportExecStatusResult;
-class TCancelPlanFragmentArgs;
-class TCancelPlanFragmentResult;
-class TTransmitDataArgs;
-class TTransmitDataResult;
-class TNetworkAddress;
-class TClientRequest;
-class TExecRequest;
-class TSessionState;
-class TQueryOptions;
-class TExportTaskRequest;
-class TExportStatusResult;
+class TStreamLoadRecordResult;
+class TDiskTrashInfo;
+class TCheckStorageFormatResult;
+class TRoutineLoadTask;
+class TSnapshotRequest;
+class TStatus;
+class TTabletStatResult;
+class TUniqueId;
+class TIngestBinlogRequest;
+class TIngestBinlogResult;
+class ThreadPool;
 
-
-// This class just forword rpc for actual handler
+// This class just forward rpc for actual handler
 // make this class because we can bind multiple service on single point
-class BackendService : public BackendServiceIf {
+class BaseBackendService : public BackendServiceIf {
 public:
-    BackendService(ExecEnv* exec_env);
+    BaseBackendService(ExecEnv* exec_env);
 
-    virtual ~BackendService() {
-        // _is_stop = true;
-        // _keep_alive_reaper->join();
-    }
+    ~BaseBackendService() override;
 
-    // NOTE: now we do not support multiple backend in one process
-    static Status create_service(
-        ExecEnv* exec_env, int port, ThriftServer** server);
+    // Start runtime workers that the thrift server depends on (agent workers,
+    // ingest-binlog thread pool, etc.). Must be called before constructing the
+    // thrift server. The name makes the side effects explicit: this is not a
+    // lightweight preparation hook.
+    virtual Status start_thrift_dependencies() = 0;
 
     // Agent service
-    virtual void submit_tasks(
-            TAgentResult& return_value,
-            const std::vector<TAgentTaskRequest>& tasks) {
+    void submit_tasks(TAgentResult& return_value,
+                      const std::vector<TAgentTaskRequest>& tasks) override {
         _agent_server->submit_tasks(return_value, tasks);
     }
 
-    virtual void make_snapshot(
-            TAgentResult& return_value,
-            const TSnapshotRequest& snapshot_request) {
-        _agent_server->make_snapshot(return_value, snapshot_request);
-    }
-
-    virtual void release_snapshot(TAgentResult& return_value, const std::string& snapshot_path) {
-        _agent_server->release_snapshot(return_value, snapshot_path);
-    }
-
-    virtual void publish_cluster_state(TAgentResult& result,
-                                       const TAgentPublishRequest& request) {
+    void publish_cluster_state(TAgentResult& result, const TAgentPublishRequest& request) override {
         _agent_server->publish_cluster_state(result, request);
     }
 
-    virtual void submit_etl_task(TAgentResult& result,
-                                 const TMiniLoadEtlTaskRequest& request) {
-        VLOG_RPC << "submit_etl_task. request is "
-            << apache::thrift::ThriftDebugString(request).c_str();
-        _agent_server->submit_etl_task(result, request);
+    void publish_topic_info(TPublishTopicResult& result,
+                            const TPublishTopicRequest& topic_request) override {
+        _agent_server->get_topic_subscriber()->handle_topic_info(topic_request);
     }
 
-    virtual void get_etl_status(TMiniLoadEtlStatusResult& result,
-                                const TMiniLoadEtlStatusRequest& request) {
-        _agent_server->get_etl_status(result, request);
-    }
+    void submit_routine_load_task(TStatus& t_status,
+                                  const std::vector<TRoutineLoadTask>& tasks) override;
 
-    virtual void delete_etl_files(TAgentResult& result,
-                                  const TDeleteEtlFilesRequest& request) {
-        _agent_server->delete_etl_files(result, request);
-    }
+    ////////////////////////////////////////////////////////////////////////////
+    // begin local backend functions
+    ////////////////////////////////////////////////////////////////////////////
+    void get_tablet_stat(TTabletStatResult& result) override;
 
-    // DorisServer service
-    virtual void exec_plan_fragment(TExecPlanFragmentResult& return_val,
-                                    const TExecPlanFragmentParams& params);
+    int64_t get_trash_used_capacity() override;
 
-    virtual void cancel_plan_fragment(TCancelPlanFragmentResult& return_val,
-                                      const TCancelPlanFragmentParams& params);
+    void get_stream_load_record(TStreamLoadRecordResult& result,
+                                int64_t last_stream_record_time) override;
 
-    virtual void transmit_data(TTransmitDataResult& return_val,
-                               const TTransmitDataParams& params);
+    void get_disk_trash_used_capacity(std::vector<TDiskTrashInfo>& diskTrashInfos) override;
 
-    virtual void fetch_data(TFetchDataResult& return_val,
-                            const TFetchDataParams& params);
+    void make_snapshot(TAgentResult& return_value,
+                       const TSnapshotRequest& snapshot_request) override;
 
-    void submit_export_task(TStatus& t_status, const TExportTaskRequest& request) override;
+    void release_snapshot(TAgentResult& return_value, const std::string& snapshot_path) override;
 
-    void get_export_status(TExportStatusResult& result, const TUniqueId& task_id) override;
+    void check_storage_format(TCheckStorageFormatResult& result) override;
 
-    void erase_export_task(TStatus& t_status, const TUniqueId& task_id) override;
+    void ingest_binlog(TIngestBinlogResult& result, const TIngestBinlogRequest& request) override;
 
-    virtual void get_tablet_stat(TTabletStatResult& result) override;
+    void query_ingest_binlog(TQueryIngestBinlogResult& result,
+                             const TQueryIngestBinlogRequest& request) override;
 
-    virtual void submit_routine_load_task(TStatus& t_status, const std::vector<TRoutineLoadTask>& tasks) override;
+    void get_realtime_exec_status(TGetRealtimeExecStatusResponse& response,
+                                  const TGetRealtimeExecStatusRequest& request) override;
 
-    // used for external service, open means start the scan procedure
-    virtual void open_scanner(TScanOpenResult& result_, const TScanOpenParams& params);
+    void get_dictionary_status(TDictionaryStatusList& result,
+                               const std::vector<int64_t>& dictionary_id) override;
 
-    // used for external service, external use getNext to fetch data batch after batch until eos = true
-    virtual void get_next(TScanBatchResult& result_, const TScanNextBatchParams& params);
+    void test_storage_connectivity(TTestStorageConnectivityResponse& response,
+                                   const TTestStorageConnectivityRequest& request) override;
 
-    // used for external service, close some context and release resource related with this context
-    virtual void close_scanner(TScanCloseResult& result_, const TScanCloseParams& params);
+    void get_python_envs(std::vector<TPythonEnvInfo>& result) override;
+
+    void get_python_packages(std::vector<TPythonPackageInfo>& result,
+                             const std::string& python_version) override;
+
+    ////////////////////////////////////////////////////////////////////////////
+    // begin cloud backend functions
+    ////////////////////////////////////////////////////////////////////////////
+    void warm_up_cache_async(TWarmUpCacheAsyncResponse& response,
+                             const TWarmUpCacheAsyncRequest& request) override;
+
+    void check_warm_up_cache_async(TCheckWarmUpCacheAsyncResponse& response,
+                                   const TCheckWarmUpCacheAsyncRequest& request) override;
+
+    // If another cluster load, FE need to notify the cluster to sync the load data
+    void sync_load_for_tablets(TSyncLoadForTabletsResponse& response,
+                               const TSyncLoadForTabletsRequest& request) override;
+
+    void get_top_n_hot_partitions(TGetTopNHotPartitionsResponse& response,
+                                  const TGetTopNHotPartitionsRequest& request) override;
+
+    void warm_up_tablets(TWarmUpTabletsResponse& response,
+                         const TWarmUpTabletsRequest& request) override;
+
+    void stop_works() { _agent_server->stop_report_workers(); }
+
+protected:
+    void get_stream_load_record(TStreamLoadRecordResult& result, int64_t last_stream_record_time,
+                                std::shared_ptr<StreamLoadRecorder> stream_load_recorder);
+
+    ExecEnv* _exec_env = nullptr;
+    std::unique_ptr<AgentServer> _agent_server;
+    std::unique_ptr<ThreadPool> _ingest_binlog_workers;
+};
+
+// `StorageEngine` mixin for `BaseBackendService`
+class BackendService final : public BaseBackendService {
+public:
+    BackendService(StorageEngine& engine, ExecEnv* exec_env);
+
+    ~BackendService() override;
+
+    Status start_thrift_dependencies() override;
+
+    void get_tablet_stat(TTabletStatResult& result) override;
+
+    int64_t get_trash_used_capacity() override;
+
+    void get_stream_load_record(TStreamLoadRecordResult& result,
+                                int64_t last_stream_record_time) override;
+
+    void get_disk_trash_used_capacity(std::vector<TDiskTrashInfo>& diskTrashInfos) override;
+
+    void make_snapshot(TAgentResult& return_value,
+                       const TSnapshotRequest& snapshot_request) override;
+
+    void release_snapshot(TAgentResult& return_value, const std::string& snapshot_path) override;
+
+    void check_storage_format(TCheckStorageFormatResult& result) override;
+
+    void ingest_binlog(TIngestBinlogResult& result, const TIngestBinlogRequest& request) override;
+
+    void query_ingest_binlog(TQueryIngestBinlogResult& result,
+                             const TQueryIngestBinlogRequest& request) override;
 
 private:
-
-    Status start_plan_fragment_execution(const TExecPlanFragmentParams& exec_params);
-    ExecEnv* _exec_env;
-    std::unique_ptr<AgentServer> _agent_server;
-
+    StorageEngine& _engine;
 };
 
 } // namespace doris
-
-#endif // DORIS_BE_SERVICE_BACKEND_SERVICE_H

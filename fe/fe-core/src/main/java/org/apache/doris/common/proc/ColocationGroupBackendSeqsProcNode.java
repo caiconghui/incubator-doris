@@ -20,34 +20,47 @@ package org.apache.doris.common.proc;
 import org.apache.doris.common.AnalysisException;
 
 import com.google.common.base.Joiner;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
 import java.util.List;
+import java.util.Map;
 
 /*
  * show proc "/colocation_group/group_name";
  */
 public class ColocationGroupBackendSeqsProcNode implements ProcNodeInterface {
-    public static final ImmutableList<String> TITLE_NAMES = new ImmutableList.Builder<String>()
-            .add("BucketIndex").add("BackendIds").build();
+    // Column name -> per-bucket backend id sequence. The column name is a resource Tag in
+    // local mode, a compute group name in cloud mode, or "BackendIds" when there is no
+    // per-scope breakdown.
+    private Map<String, List<List<Long>>> backendsSeqByColumn;
 
-    private List<List<Long>> backendsSeq;
-
-    public ColocationGroupBackendSeqsProcNode(List<List<Long>> backendsSeq) {
-        this.backendsSeq = backendsSeq;
+    public ColocationGroupBackendSeqsProcNode(Map<String, List<List<Long>>> backendsSeqByColumn) {
+        this.backendsSeqByColumn = backendsSeqByColumn;
     }
 
     @Override
     public ProcResult fetchResult() throws AnalysisException {
         BaseProcResult result = new BaseProcResult();
-        result.setNames(TITLE_NAMES);
-        
-        int index = 0;
-        for (List<Long> seqs : backendsSeq) {
+        List<String> titleNames = Lists.newArrayList();
+        titleNames.add("BucketIndex");
+        int bucketNum = 0;
+        for (String column : backendsSeqByColumn.keySet()) {
+            titleNames.add(column);
+            if (bucketNum == 0) {
+                bucketNum = backendsSeqByColumn.get(column).size();
+            } else if (bucketNum != backendsSeqByColumn.get(column).size()) {
+                throw new AnalysisException("Invalid bucket number: "
+                        + bucketNum + " vs. " + backendsSeqByColumn.get(column).size());
+            }
+        }
+        result.setNames(titleNames);
+        for (int i = 0; i < bucketNum; i++) {
             List<String> info = Lists.newArrayList();
-            info.add(String.valueOf(index++));
-            info.add(Joiner.on(", ").join(seqs));
+            info.add(String.valueOf(i)); // bucket index
+            for (String column : backendsSeqByColumn.keySet()) {
+                List<List<Long>> bucketBackends = backendsSeqByColumn.get(column);
+                info.add(Joiner.on(", ").join(bucketBackends.get(i)));
+            }
             result.addRow(info);
         }
         return result;

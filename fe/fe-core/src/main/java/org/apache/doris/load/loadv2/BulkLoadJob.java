@@ -19,57 +19,69 @@ package org.apache.doris.load.loadv2;
 
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.DataDescription;
-import org.apache.doris.analysis.LoadStmt;
-import org.apache.doris.analysis.SqlParser;
-import org.apache.doris.analysis.SqlScanner;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AuthorizationInfo;
-import org.apache.doris.catalog.Catalog;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.io.Text;
 import org.apache.doris.common.util.LogBuilder;
 import org.apache.doris.common.util.LogKey;
-import org.apache.doris.common.util.SqlParserUtils;
 import org.apache.doris.load.BrokerFileGroup;
 import org.apache.doris.load.BrokerFileGroupAggInfo;
+import org.apache.doris.load.EtlJobType;
 import org.apache.doris.load.FailMsg;
+import org.apache.doris.nereids.load.NereidsDataDescription;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
+import org.apache.doris.persist.gson.GsonPostProcessable;
+import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.plugin.audit.LoadAuditEvent;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.resource.BackendSelection;
+import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.TransactionState;
-
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.gson.annotations.SerializedName;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
-import java.io.DataInput;
-import java.io.DataOutput;
 import java.io.IOException;
-import java.io.StringReader;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * parent class of BrokerLoadJob and SparkLoadJob from load stmt
  */
-public abstract class BulkLoadJob extends LoadJob {
+public abstract class BulkLoadJob extends LoadJob implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(BulkLoadJob.class);
 
     // input params
+    @SerializedName(value = "bd")
     protected BrokerDesc brokerDesc;
     // this param is used to persist the expr of columns
     // the origin stmt is persisted instead of columns expr
-    // the expr of columns will be reanalyze when the log is replayed
+    // the expr of columns will be reanalyzed when the log is replayed
+    @SerializedName(value = "os")
     private OriginStatement originStmt;
 
     // include broker desc and data desc
@@ -78,67 +90,113 @@ public abstract class BulkLoadJob extends LoadJob {
 
     // sessionVariable's name -> sessionVariable's value
     // we persist these sessionVariables due to the session is not available when replaying the job.
-    private Map<String, String> sessionVariables = Maps.newHashMap();
+    @SerializedName(value = "svs")
+    protected Map<String, String> sessionVariables = Maps.newHashMap();
 
-    // only for log replay
-    public BulkLoadJob() {
-        super();
+    @SerializedName(value = "lbsc")
+    private BackendSelection.SelectionHint loadBackendSelectionHint;
+
+    public BulkLoadJob(EtlJobType jobType) {
+        super(jobType);
     }
 
-    public BulkLoadJob(long dbId, String label, OriginStatement originStmt) throws MetaNotFoundException {
-        super(dbId, label);
+    public BulkLoadJob(EtlJobType jobType, long dbId, String label,
+            OriginStatement originStmt, UserIdentity userInfo) throws MetaNotFoundException {
+        super(jobType, dbId, label);
         this.originStmt = originStmt;
         this.authorizationInfo = gatherAuthInfo();
+        this.userInfo = userInfo;
 
         if (ConnectContext.get() != null) {
             SessionVariable var = ConnectContext.get().getSessionVariable();
             sessionVariables.put(SessionVariable.SQL_MODE, Long.toString(var.getSqlMode()));
+            sessionVariables.put(SessionVariable.AUTO_PROFILE_THRESHOLD_MS,
+                                    Long.toString(var.getAutoProfileThresholdMs()));
+            sessionVariables.put(SessionVariable.PROFILE_LEVEL, Long.toString(var.getProfileLevel()));
         } else {
             sessionVariables.put(SessionVariable.SQL_MODE, String.valueOf(SqlModeHelper.MODE_DEFAULT));
+            sessionVariables.put(SessionVariable.AUTO_PROFILE_THRESHOLD_MS, Long.toString(-1));
+            sessionVariables.put(SessionVariable.PROFILE_LEVEL, Long.toString(1));
         }
     }
 
-    public static BulkLoadJob fromLoadStmt(LoadStmt stmt) throws DdlException {
+    public static BulkLoadJob fromLoadCommand(LoadCommand command, StmtExecutor executor, ConnectContext ctx)
+            throws Exception {
         // get db id
-        String dbName = stmt.getLabel().getDbName();
-        Database db = Catalog.getCurrentCatalog().getDb(dbName);
-        if (db == null) {
-            throw new DdlException("Database[" + dbName + "] does not exist");
-        }
+        String dbName = command.getLabel().getDb();
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(dbName);
 
         // create job
-        BulkLoadJob bulkLoadJob = null;
+        BulkLoadJob bulkLoadJob;
         try {
-            switch (stmt.getEtlJobType()) {
+            switch (command.getEtlJobType()) {
                 case BROKER:
-                    bulkLoadJob = new BrokerLoadJob(db.getId(), stmt.getLabel().getLabelName(),
-                                                    stmt.getBrokerDesc(), stmt.getOrigStmt());
+                    bulkLoadJob = EnvFactory.getInstance().createBrokerLoadJob(db.getId(),
+                            command.getLabel().getLabel(), command.getBrokerDesc(), executor.getOriginStmt(),
+                            command.getUserIdentity());
                     break;
-                case SPARK:
-                    bulkLoadJob = new SparkLoadJob(db.getId(), stmt.getLabel().getLabelName(),
-                                                   stmt.getResourceDesc(), stmt.getOrigStmt());
-                    break;
-                case MINI:
                 case DELETE:
-                case HADOOP:
                 case INSERT:
-                    throw new DdlException("LoadManager only support create broker and spark load job from stmt.");
+                    throw new DdlException("LoadManager only support create broker load job from stmt.");
                 default:
                     throw new DdlException("Unknown load job type.");
             }
-            bulkLoadJob.setJobProperties(stmt.getProperties());
-            bulkLoadJob.checkAndSetDataSourceInfo(db, stmt.getDataDescriptions());
+            bulkLoadJob.setComment(command.getComment());
+            bulkLoadJob.setJobProperties(command.getProperties());
+            bulkLoadJob.setLoadBackendSelectionHint(BackendSelectionManager.captureLoadSelection(ctx));
+            bulkLoadJob.checkAndSetDataSourceInfoByNereids(db, command.getDataDescriptions(), ctx);
+            // In the construction method, there may not be table information yet
+            bulkLoadJob.rebuildAuthorizationInfo();
             return bulkLoadJob;
         } catch (MetaNotFoundException e) {
             throw new DdlException(e.getMessage());
         }
     }
 
-    private void checkAndSetDataSourceInfo(Database db, List<DataDescription> dataDescriptions) throws DdlException {
+    public void setLoadBackendSelectionHint(BackendSelection.SelectionHint hint) {
+        loadBackendSelectionHint = hint;
+    }
+
+    public BackendSelection.SelectionHint getLoadBackendSelectionHint() {
+        return loadBackendSelectionHint;
+    }
+
+    public void checkAndSetDataSourceInfoByNereids(Database db, List<NereidsDataDescription> dataDescriptions,
+                                                       ConnectContext ctx) throws Exception {
         // check data source info
         db.readLock();
         try {
+            LoadTask.MergeType mergeType = null;
+            for (NereidsDataDescription dataDescription : dataDescriptions) {
+                if (mergeType == null) {
+                    mergeType = dataDescription.getMergeType();
+                }
+                if (mergeType != dataDescription.getMergeType()) {
+                    throw new DdlException("merge type in all statement must be the same.");
+                }
+
+                DataDescription legacyDataDesc = dataDescription.toDataDescription(ctx);
+                BrokerFileGroup brokerFileGroup = new BrokerFileGroup(legacyDataDesc);
+                brokerFileGroup.parse(db, legacyDataDesc);
+                fileGroupAggInfo.addFileGroup(brokerFileGroup);
+            }
+        } finally {
+            db.readUnlock();
+        }
+    }
+
+    public void checkAndSetDataSourceInfo(Database db, List<DataDescription> dataDescriptions) throws DdlException {
+        // check data source info
+        db.readLock();
+        try {
+            LoadTask.MergeType mergeType = null;
             for (DataDescription dataDescription : dataDescriptions) {
+                if (mergeType == null) {
+                    mergeType = dataDescription.getMergeType();
+                }
+                if (mergeType != dataDescription.getMergeType()) {
+                    throw new DdlException("merge type in all statement must be the same.");
+                }
                 BrokerFileGroup fileGroup = new BrokerFileGroup(dataDescription);
                 fileGroup.parse(db, dataDescription);
                 fileGroupAggInfo.addFileGroup(fileGroup);
@@ -149,71 +207,62 @@ public abstract class BulkLoadJob extends LoadJob {
     }
 
     private AuthorizationInfo gatherAuthInfo() throws MetaNotFoundException {
-        Database database = Catalog.getCurrentCatalog().getDb(dbId);
-        if (database == null) {
-            throw new MetaNotFoundException("Database " + dbId + "has been deleted");
-        }
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
         return new AuthorizationInfo(database.getFullName(), getTableNames());
+    }
+
+    public void rebuildAuthorizationInfo() throws MetaNotFoundException {
+        this.authorizationInfo = gatherAuthInfo();
     }
 
     @Override
     public Set<String> getTableNamesForShow() {
-        Set<String> result = Sets.newHashSet();
-        Database database = Catalog.getCurrentCatalog().getDb(dbId);
-        if (database == null) {
-            for (long tableId : fileGroupAggInfo.getAllTableIds()) {
-                result.add(String.valueOf(tableId));
-            }
-            return result;
-        }
-        for (long tableId : fileGroupAggInfo.getAllTableIds()) {
-            Table table = database.getTable(tableId);
-            if (table == null) {
-                result.add(String.valueOf(tableId));
-            } else {
-                result.add(table.getName());
-            }
-        }
-        return result;
+        Optional<Database> db = Env.getCurrentInternalCatalog().getDb(dbId);
+        return fileGroupAggInfo.getAllTableIds().stream()
+                .map(tableId -> db.flatMap(d -> d.getTable(tableId)).map(TableIf::getName)
+                        .orElse(String.valueOf(tableId)))
+                .collect(Collectors.toSet());
     }
 
     @Override
-    public Set<String> getTableNames() throws MetaNotFoundException{
-        Set<String> result = Sets.newHashSet();
-        Database database = Catalog.getCurrentCatalog().getDb(dbId);
-        if (database == null) {
-            throw new MetaNotFoundException("Database " + dbId + "has been deleted");
-        }
-        // The database will not be locked in here.
-        // The getTable is a thread-safe method called without read lock of database
-        for (long tableId : fileGroupAggInfo.getAllTableIds()) {
-            Table table = database.getTable(tableId);
-            if (table == null) {
-                throw new MetaNotFoundException("Failed to find table " + tableId + " in db " + dbId);
-            } else {
+    public Set<String> getTableNames() throws MetaNotFoundException {
+        try {
+            Set<String> result = Sets.newHashSet();
+            Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
+            // The database will not be locked in here.
+            // The getTable is a thread-safe method called without read lock of database
+            for (long tableId : fileGroupAggInfo.getAllTableIds()) {
+                Table table = database.getTableOrMetaException(tableId);
                 result.add(table.getName());
             }
+            return result;
+        } catch (Exception e) {
+            LOG.warn(e);
+            throw e;
         }
-        return result;
     }
 
     @Override
     public void onTaskFailed(long taskId, FailMsg failMsg) {
+        List<LoadTask> retriedTasks = Lists.newArrayList();
         writeLock();
         try {
             // check if job has been completed
             if (isTxnDone()) {
                 LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
-                                 .add("state", state)
-                                 .add("error_msg", "this task will be ignored when job is: " + state)
-                                 .build());
+                        .add("state", state)
+                        .add("error_msg", "this task will be ignored when job is: " + state)
+                        .build());
                 return;
             }
             LoadTask loadTask = idToTasks.get(taskId);
             if (loadTask == null) {
                 return;
             }
-            if (loadTask.getRetryTime() <= 0) {
+            Predicate<LoadTask> isTaskTimeout =
+                    (LoadTask task) -> task instanceof LoadLoadingTask
+                            && ((LoadLoadingTask) task).getLeftTimeMs() <= 0;
+            if (loadTask.getRetryTime() <= 0 || isTaskTimeout.test(loadTask)) {
                 unprotectedExecuteCancel(failMsg, true);
                 logFinalOperation();
                 return;
@@ -226,11 +275,30 @@ public abstract class BulkLoadJob extends LoadJob {
                 loadTask.updateRetryInfo();
                 idToTasks.put(loadTask.getSignature(), loadTask);
                 // load id will be added to loadStatistic when executing this task
-                Catalog.getCurrentCatalog().getLoadTaskScheduler().submit(loadTask);
-                return;
+                retriedTasks.add(loadTask);
             }
         } finally {
             writeUnlock();
+        }
+
+        // submit retried loading task outside the job's lock, cause task submitting may be block for a while
+        for (LoadTask loadTask : retriedTasks) {
+            try {
+                if (loadTask.getTaskType() == LoadTask.TaskType.PENDING) {
+                    Env.getCurrentEnv().getPendingLoadTaskScheduler().submit(loadTask);
+                } else if (loadTask.getTaskType() == LoadTask.TaskType.LOADING) {
+                    Env.getCurrentEnv().getLoadingLoadTaskScheduler().submit(loadTask);
+                }
+            } catch (RejectedExecutionException e) {
+                writeLock();
+                try {
+                    unprotectedExecuteCancel(failMsg, true);
+                    logFinalOperation();
+                    return;
+                } finally {
+                    writeUnlock();
+                }
+            }
         }
     }
 
@@ -244,27 +312,48 @@ public abstract class BulkLoadJob extends LoadJob {
         }
         // Reset dataSourceInfo, it will be re-created in analyze
         fileGroupAggInfo = new BrokerFileGroupAggInfo();
-        SqlParser parser = new SqlParser(new SqlScanner(new StringReader(originStmt.originStmt),
-                Long.valueOf(sessionVariables.get(SessionVariable.SQL_MODE))));
-        LoadStmt stmt = null;
+        NereidsParser nereidsParser = new NereidsParser();
+        ConnectContext ctx = ConnectContext.get();
         try {
-            stmt = (LoadStmt) SqlParserUtils.getStmt(parser, originStmt.idx);
-            for (DataDescription dataDescription : stmt.getDataDescriptions()) {
-                dataDescription.analyzeWithoutCheckPriv();
+            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(dbId);
+            if (ctx == null) {
+                ctx = ConnectContextUtil.getDummyCtx(db.getName());
             }
-            Database db = Catalog.getCurrentCatalog().getDb(dbId);
-            if (db == null) {
-                throw new DdlException("Database[" + dbId + "] does not exist");
-            }
-            checkAndSetDataSourceInfo(db, stmt.getDataDescriptions());
+            LoadCommand command = (LoadCommand) nereidsParser.parseSingle(originStmt.originStmt);
+            analyzeCommand(command, db, ctx);
         } catch (Exception e) {
             LOG.info(new LogBuilder(LogKey.LOAD_JOB, id)
-                             .add("origin_stmt", originStmt)
-                             .add("msg", "The failure happens in analyze, the load job will be cancelled with error:"
-                                     + e.getMessage())
-                             .build(), e);
+                    .add("origin_stmt", originStmt)
+                    .add("msg", "The failure happens in analyze, the load job will be cancelled with error:"
+                            + e.getMessage())
+                    .build(), e);
             cancelJobWithoutCheck(new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, e.getMessage()), false, true);
         }
+    }
+
+    protected void analyzeCommand(LoadCommand command, Database db, ConnectContext ctx) throws Exception {
+        if (command == null || db == null || ctx == null) {
+            return;
+        }
+
+        for (NereidsDataDescription dataDescription : command.getDataDescriptions()) {
+            dataDescription.analyzeWithoutCheckPriv(db.getFullName());
+        }
+        // This replay path re-parses originStmt and skips LoadCommand.run(), which is where file
+        // paths are normalized on fresh submission. Concrete filesystems only accept their native
+        // schemes, so re-apply the same normalization (e.g. cos:// with s3.* properties -> s3://)
+        // before the paths land in BrokerFileGroup, or a pending job rescheduled after an FE
+        // restart / master failover would fail scheme validation and be cancelled.
+        BrokerDesc brokerDesc = command.getBrokerDesc();
+        if (brokerDesc != null && !brokerDesc.isMultiLoadBroker()) {
+            for (NereidsDataDescription dataDescription : command.getDataDescriptions()) {
+                List<String> filePaths = dataDescription.getFilePaths();
+                for (int i = 0; i < filePaths.size(); i++) {
+                    filePaths.set(i, brokerDesc.getFileLocation(filePaths.get(i)));
+                }
+            }
+        }
+        checkAndSetDataSourceInfoByNereids(db, command.getDataDescriptions(), ctx);
     }
 
     @Override
@@ -278,51 +367,62 @@ public abstract class BulkLoadJob extends LoadJob {
         unprotectReadEndOperation((LoadJobFinalOperation) txnState.getTxnCommitAttachment());
     }
 
+    public OriginStatement getOriginStmt() {
+        return this.originStmt;
+    }
+
     @Override
-    public void write(DataOutput out) throws IOException {
-        super.write(out);
-        brokerDesc.write(out);
-        originStmt.write(out);
+    public void gsonPostProcess() throws IOException {
+        super.gsonPostProcess();
+    }
 
-        out.writeInt(sessionVariables.size());
-        for (Map.Entry<String, String> entry : sessionVariables.entrySet()) {
-            Text.writeString(out, entry.getKey());
-            Text.writeString(out, entry.getValue());
+    public UserIdentity getUserInfo() {
+        return userInfo;
+    }
+
+    public void recycleProgress() {
+        // Recycle memory occupied by Progress.
+        Env.getCurrentProgressManager().removeProgress(String.valueOf(id));
+    }
+
+    @Override
+    protected void auditFinishedLoadJob() {
+        try {
+            String dbName = getDb().getFullName();
+            String tableListName = StringUtils.join(getTableNames(), ",");
+            List<String> filePathList = Lists.newArrayList();
+            for (List<BrokerFileGroup> brokerFileGroups : fileGroupAggInfo.getAggKeyToFileGroups().values()) {
+                for (BrokerFileGroup brokerFileGroup : brokerFileGroups) {
+                    filePathList.add("(" + StringUtils.join(brokerFileGroup.getFilePaths(), ",") + ")");
+                }
+            }
+            String filePathListName = StringUtils.join(filePathList, ",");
+            String brokerUserName = getBrokerUserName();
+            AuditEvent auditEvent = new LoadAuditEvent.AuditEventBuilder()
+                    .setEventType(AuditEvent.EventType.LOAD_SUCCEED)
+                    .setJobId(id).setLabel(label).setLoadType(jobType.name()).setDb(dbName).setTableList(tableListName)
+                    .setFilePathList(filePathListName).setBrokerUser(brokerUserName).setTimestamp(createTimestamp)
+                    .setLoadStartTime(loadStartTimestamp).setLoadFinishTime(finishTimestamp)
+                    .setScanRows(loadStatistic.getScannedRows()).setScanBytes(loadStatistic.totalFileSizeB)
+                    .setFileNumber(loadStatistic.fileNum)
+                    .build();
+            Env.getCurrentEnv().getAuditEventProcessor().handleAuditEvent(auditEvent);
+        } catch (Exception e) {
+            LOG.warn("audit finished load job info failed", e);
         }
     }
 
-    public void readFields(DataInput in) throws IOException {
-        super.readFields(in);
-        brokerDesc = BrokerDesc.read(in);
-        if (Catalog.getCurrentCatalogJournalVersion() < FeMetaVersion.VERSION_61) {
-            fileGroupAggInfo.readFields(in);
+    private String getBrokerUserName() {
+        Map<String, String> properties = brokerDesc.getProperties();
+        if (properties.containsKey("kerberos_principal")) {
+            return properties.get("kerberos_principal");
+        } else if (properties.containsKey("username")) {
+            return properties.get("username");
+        } else if (properties.containsKey("bos_accesskey")) {
+            return properties.get("bos_accesskey");
+        } else if (properties.containsKey("fs.s3a.access.key")) {
+            return properties.get("fs.s3a.access.key");
         }
-
-        if (Catalog.getCurrentCatalogJournalVersion() >= FeMetaVersion.VERSION_58) {
-            if (Catalog.getCurrentCatalogJournalVersion() < FeMetaVersion.VERSION_76) {
-                String stmt = Text.readString(in);
-                originStmt = new OriginStatement(stmt, 0);
-            } else {
-                originStmt = OriginStatement.read(in);
-            }
-        } else {
-            originStmt = new OriginStatement("", 0);
-        }
-        // The origin stmt does not be analyzed in here.
-        // The reason is that it will thrown MetaNotFoundException when the tableId could not be found by tableName.
-        // The origin stmt will be analyzed after the replay is completed.
-
-        if (Catalog.getCurrentCatalogJournalVersion() >= FeMetaVersion.VERSION_66) {
-            int size = in.readInt();
-            for (int i = 0; i < size; i++) {
-                String key = Text.readString(in);
-                String value = Text.readString(in);
-                sessionVariables.put(key, value);
-            }
-        } else {
-            // old version of load does not have sqlmode, set it to default
-            sessionVariables.put(SessionVariable.SQL_MODE, String.valueOf(SqlModeHelper.MODE_DEFAULT));
-        }
+        return null;
     }
-
 }

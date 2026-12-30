@@ -17,11 +17,8 @@
 
 package org.apache.doris.common.util;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertTrue;
-
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 public class VersionTest {
 
@@ -30,24 +27,24 @@ public class VersionTest {
         DigitalVersion v = new DigitalVersion(1100000);
 
         System.out.println(v);
-        assertEquals(1, v.major);
-        assertEquals(10, v.minor);
-        assertEquals(0, v.revision);
+        Assertions.assertEquals(1, v.major);
+        Assertions.assertEquals(10, v.minor);
+        Assertions.assertEquals(0, v.revision);
 
         DigitalVersion s = new DigitalVersion((byte) 50, (byte) 2, (byte) 3);
-        assertEquals(50020300, s.id);
+        Assertions.assertEquals(50020300, s.id);
 
-        assertTrue(s.onOrAfter(v));
-        assertFalse(s.before(v));
+        Assertions.assertTrue(s.onOrAfter(v));
+        Assertions.assertFalse(s.before(v));
 
         DigitalVersion vs = new DigitalVersion((byte) 1, (byte) 10, (byte) 0);
-        assertEquals(vs, v);
+        Assertions.assertEquals(vs, v);
     }
 
     @Test
     public void testFromString() {
         try {
-            assertEquals(1060000, DigitalVersion.fromString("1.6.0.123.123").id);
+            Assertions.assertEquals(1060000, DigitalVersion.fromString("1.6.0.123.123").id);
         } catch (IllegalArgumentException e) {
             e.printStackTrace();
         }
@@ -55,22 +52,22 @@ public class VersionTest {
         try {
             DigitalVersion.fromString("");
         } catch (Exception e) {
-            assertTrue(e instanceof IllegalArgumentException);
-            assertTrue(e.getMessage().contains("Illegal empty version"));
+            Assertions.assertTrue(e instanceof IllegalArgumentException);
+            Assertions.assertTrue(e.getMessage().contains("Illegal empty version"));
         }
 
         try {
             DigitalVersion.fromString("1.6123123.123");
         } catch (Exception e) {
-            assertTrue(e instanceof IllegalArgumentException);
-            assertTrue(e.getMessage().contains("Illegal version format"));
+            Assertions.assertTrue(e instanceof IllegalArgumentException);
+            Assertions.assertTrue(e.getMessage().contains("Illegal version format"));
         }
 
         try {
             DigitalVersion.fromString("a.b.c");
         } catch (Exception e) {
-            assertTrue(e instanceof IllegalArgumentException);
-            assertTrue(e.getMessage().contains("Illegal version format"));
+            Assertions.assertTrue(e instanceof IllegalArgumentException);
+            Assertions.assertTrue(e.getMessage().contains("Illegal version format"));
         }
     }
 }

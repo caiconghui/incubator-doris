@@ -72,10 +72,25 @@ public class MysqlCapability {
 
     private static final EnumSet<Flag> FLAG_SET = EnumSet.allOf(Flag.class);
 
+    // What the server advertises in the handshake, and its side of the negotiation: a connection
+    // gets the intersection of this set with what the client asks for. The multi-statement flags
+    // are advertised as MySQL does because Connector/J 8 and 9 mask the flags they ask for with the
+    // advertised ones: without them a driver with allowMultiQueries=true never asks for
+    // CLIENT_MULTI_STATEMENTS, and gets only the last statement's response of a multi-statement
+    // request (see MysqlProtocolAdapter.finishStatement).
     private static final int DEFAULT_FLAGS = Flag.CLIENT_PROTOCOL_41.getFlagBit()
             | Flag.CLIENT_CONNECT_WITH_DB.getFlagBit() | Flag.CLIENT_SECURE_CONNECTION.getFlagBit()
-            | Flag.CLIENT_PLUGIN_AUTH.getFlagBit();
+            | Flag.CLIENT_PLUGIN_AUTH.getFlagBit() | Flag.CLIENT_CONNECT_ATTRS.getFlagBit()
+            | Flag.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA.getFlagBit()
+            | Flag.CLIENT_LOCAL_FILES.getFlagBit() | Flag.CLIENT_LONG_FLAG.getFlagBit()
+            | Flag.CLIENT_DEPRECATE_EOF.getFlagBit()
+            | Flag.CLIENT_MULTI_STATEMENTS.getFlagBit() | Flag.CLIENT_MULTI_RESULTS.getFlagBit()
+            | Flag.CLIENT_PS_MULTI_RESULTS.getFlagBit();
+
+    private static final int SSL_FLAGS = DEFAULT_FLAGS | Flag.CLIENT_SSL.getFlagBit();
+
     public static final MysqlCapability DEFAULT_CAPABILITY = new MysqlCapability(DEFAULT_FLAGS);
+    public static final MysqlCapability SSL_CAPABILITY = new MysqlCapability(SSL_FLAGS);
 
     private int flags;
 
@@ -112,6 +127,10 @@ public class MysqlCapability {
         return (flags & Flag.CLIENT_PROTOCOL_41.getFlagBit()) != 0;
     }
 
+    public boolean isClientUseSsl() {
+        return (flags & Flag.CLIENT_SSL.getFlagBit()) != 0;
+    }
+
     public boolean isTransactions() {
 
         return (flags & Flag.CLIENT_TRANSACTIONS.getFlagBit()) != 0;
@@ -141,9 +160,21 @@ public class MysqlCapability {
         return (flags & Flag.CLIENT_SESSION_TRACK.getFlagBit()) != 0;
     }
 
+    public boolean supportClientLocalFile() {
+        return (flags & Flag.CLIENT_LOCAL_FILES.getFlagBit()) != 0;
+    }
+
+    public boolean isDeprecatedEOF() {
+        return (flags & Flag.CLIENT_DEPRECATE_EOF.getFlagBit()) != 0;
+    }
+
+    public boolean isClientMultiStatements() {
+        return (flags & Flag.CLIENT_MULTI_STATEMENTS.getFlagBit()) != 0;
+    }
+
     @Override
     public boolean equals(Object obj) {
-        if (obj == null || !(obj instanceof MysqlCapability)) {
+        if (!(obj instanceof MysqlCapability)) {
             return false;
         }
         if (flags != ((MysqlCapability) obj).flags) {

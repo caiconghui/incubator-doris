@@ -15,12 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <functional>
-#include <gtest/gtest.h>
-
-#include "gutil/ref_counted.h"
 #include "util/countdown_latch.h"
-#include "util/monotime.h"
+
+#include <gtest/gtest-message.h>
+#include <gtest/gtest-test-part.h>
+
+#include <functional>
+#include <memory>
+#include <thread>
+
+#include "common/status.h"
+#include "gtest/gtest_pred_impl.h"
 #include "util/thread.h"
 #include "util/threadpool.h"
 
@@ -37,41 +42,36 @@ static void decrement_latch(CountDownLatch* latch, int amount) {
 // Tests that we can decrement the latch by arbitrary amounts, as well
 // as 1 by one.
 TEST(TestCountDownLatch, TestLatch) {
-
     std::unique_ptr<ThreadPool> pool;
-    ASSERT_TRUE(ThreadPoolBuilder("cdl-test").set_max_threads(1).build(&pool).ok());
+    EXPECT_TRUE(ThreadPoolBuilder("cdl-test").set_max_threads(1).build(&pool).ok());
 
     CountDownLatch latch(1000);
 
     // Decrement the count by 1 in another thread, this should not fire the
     // latch.
-    ASSERT_TRUE(pool->submit_func(std::bind(decrement_latch, &latch, 1)).ok());
-    ASSERT_FALSE(latch.wait_for(MonoDelta::FromMilliseconds(200)));
-    ASSERT_EQ(999, latch.count());
+    EXPECT_TRUE(pool->submit_func(std::bind(decrement_latch, &latch, 1)).ok());
+    EXPECT_FALSE(latch.wait_for(std::chrono::milliseconds(200)));
+    EXPECT_EQ(999, latch.count());
 
     // Now decrement by 1000 this should decrement to 0 and fire the latch
     // (even though 1000 is one more than the current count).
-    ASSERT_TRUE(pool->submit_func(std::bind(decrement_latch, &latch, 1000)).ok());
+    EXPECT_TRUE(pool->submit_func(std::bind(decrement_latch, &latch, 1000)).ok());
     latch.wait();
-    ASSERT_EQ(0, latch.count());
+    EXPECT_EQ(0, latch.count());
+    pool.reset();
 }
 
 // Test that resetting to zero while there are waiters lets the waiters
 // continue.
 TEST(TestCountDownLatch, TestResetToZero) {
     CountDownLatch cdl(100);
-    scoped_refptr<Thread> t;
-    ASSERT_TRUE(Thread::create("test", "cdl-test", &CountDownLatch::wait, &cdl, &t).ok());
+    std::shared_ptr<Thread> t;
+    EXPECT_TRUE(Thread::create("test", "cdl-test", &CountDownLatch::wait, &cdl, &t).ok());
 
     // Sleep for a bit until it's likely the other thread is waiting on the latch.
-    SleepFor(MonoDelta::FromMilliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     cdl.reset(0);
     t->join();
 }
 
 } // namespace doris
-
-int main(int argc, char* argv[]) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}

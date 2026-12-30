@@ -15,84 +15,80 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#ifndef DORIS_BE_SRC_AGENT_UTILS_H
-#define DORIS_BE_SRC_AGENT_UTILS_H
+#pragma once
 
-#include "agent/status.h"
-#include "gen_cpp/FrontendService.h"
-#include "gen_cpp/FrontendService_types.h"
-#include "gen_cpp/HeartbeatService_types.h"
-#include "runtime/client_cache.h"
+#include <butil/macros.h>
+
+#include <map>
+#include <string>
+
+#include "common/status.h"
+#include "util/client_cache.h"
 
 namespace doris {
+class TConfirmUnusedRemoteFilesRequest;
+class TConfirmUnusedRemoteFilesResult;
+class TFinishTaskRequest;
+class TMasterResult;
+class TReportRequest;
+class ClusterInfo;
 
 class MasterServerClient {
 public:
-    MasterServerClient(const TMasterInfo& master_info, FrontendServiceClientCache* client_cache);
-    virtual ~MasterServerClient() {};
+    static MasterServerClient* create(const ClusterInfo* cluster_info);
+    static MasterServerClient* instance();
 
-    // Reprot finished task to the master server
+    ~MasterServerClient() = default;
+
+    // Report finished task to the master server
     //
     // Input parameters:
-    // * request: The infomation of finished task
+    // * request: The information of finished task
     //
     // Output parameters:
     // * result: The result of report task
-    virtual AgentStatus finish_task(const TFinishTaskRequest& request, TMasterResult* result);
+    Status finish_task(const TFinishTaskRequest& request, TMasterResult* result);
 
     // Report tasks/olap tablet/disk state to the master server
     //
     // Input parameters:
-    // * request: The infomation to report
+    // * request: The information to report
     //
     // Output parameters:
     // * result: The result of report task
-    virtual AgentStatus report(const TReportRequest& request, TMasterResult* result);
+    Status report(const TReportRequest& request, TMasterResult* result);
+
+    Status confirm_unused_remote_files(const TConfirmUnusedRemoteFilesRequest& request,
+                                       TConfirmUnusedRemoteFilesResult* result);
 
 private:
+    MasterServerClient(const ClusterInfo* cluster_info);
+
     DISALLOW_COPY_AND_ASSIGN(MasterServerClient);
 
-    // Not ownder. Reference to the ExecEnv::_master_info
-    const TMasterInfo& _master_info;
-    FrontendServiceClientCache* _client_cache;
+    // Not owner. Reference to the ExecEnv::_cluster_info
+    const ClusterInfo* _cluster_info;
+    std::unique_ptr<FrontendServiceClientCache> _client_cache;
 };
 
 class AgentUtils {
 public:
-    AgentUtils() {};
-    virtual ~AgentUtils() {};
+    AgentUtils() = default;
+    virtual ~AgentUtils() = default;
 
-    // Use rsync synchronize folder from remote agent to local folder
-    //
-    // Input parameters:
-    // * remote_host: the host of remote server
-    // * remote_file_path: remote file folder path
-    // * local_file_path: local file folder path
-    // * exclude_file_patterns: the patterns of the exclude file
-    // * transport_speed_limit_kbps: speed limit of transport(kb/s)
-    // * timeout_second: timeout of synchronize
-    virtual AgentStatus rsync_from_remote(
-            const std::string& remote_host,
-            const std::string& remote_file_path,
-            const std::string& local_file_path,
-            const std::vector<std::string>& exclude_file_patterns,
-            const uint32_t transport_speed_limit_kbps,
-            const uint32_t timeout_second);
+    // Quote one shell argument. For example, "a;pwd" must remain one file name.
+    static std::string shell_quote(const std::string& argument);
 
-    // Print AgentStatus as string
-    virtual std::string print_agent_status(AgentStatus status);
-
-    // Execute shell cmd
-    virtual bool exec_cmd(const std::string& command, std::string* errmsg);
+    // Execute a shell command. Use shell_quote for each variable argument.
+    virtual bool exec_cmd(const std::string& command, std::string* errmsg,
+                          bool redirect_stderr = true);
 
     // Write a map to file by json format
-    virtual bool write_json_to_file(
-            const std::map<std::string, std::string>& info,
-            const std::string& path);
+    virtual bool write_json_to_file(const std::map<std::string, std::string>& info,
+                                    const std::string& path);
 
 private:
     DISALLOW_COPY_AND_ASSIGN(AgentUtils);
-};  // class AgentUtils
+}; // class AgentUtils
 
-}  // namespace doris
-#endif  // DORIS_BE_SRC_AGENT_UTILS_H
+} // namespace doris

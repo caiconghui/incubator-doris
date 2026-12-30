@@ -19,118 +19,113 @@ package org.apache.doris.qe;
 
 import com.google.common.collect.Multiset;
 import com.google.common.collect.TreeMultiset;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
-
-import org.junit.Assert;
-import org.junit.Test;
 
 public class JournalObservableTest {
     @Test
     public void testUpperBound() {
         Multiset<JournalObserver> elements = TreeMultiset.create();
-        JournalObserver ovserver2 = new JournalObserver(2L);
-        JournalObserver ovserver4 = new JournalObserver(4L);
-        JournalObserver ovserver41 = new JournalObserver(4L);
-        JournalObserver ovserver42 = new JournalObserver(4L);
-        JournalObserver ovserver6 = new JournalObserver(6L);
+        JournalObserver observer2 = new JournalObserver(2L);
+        JournalObserver observer4 = new JournalObserver(4L);
+        JournalObserver observer41 = new JournalObserver(4L);
+        JournalObserver observer42 = new JournalObserver(4L);
+        JournalObserver observer6 = new JournalObserver(6L);
 
         // empty
-        {
-            Assert.assertEquals(0, JournalObservable.upperBound(elements.toArray(), 0, 1L));
-        }
+        { // CHECKSTYLE IGNORE THIS LINE
+            Assertions.assertEquals(0, JournalObservable.upperBound(elements.toArray(), 0, 1L));
+        } // CHECKSTYLE IGNORE THIS LINE
 
         // one element
-        {
-            elements.add(ovserver2);
+        { // CHECKSTYLE IGNORE THIS LINE
+            elements.add(observer2);
             int size = elements.size();
-            Assert.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
-            Assert.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 2L));
-            Assert.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 3L));
-        }
+            Assertions.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
+            Assertions.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 2L));
+            Assertions.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 3L));
+        } // CHECKSTYLE IGNORE THIS LINE
 
         // same element
-        {
+        { // CHECKSTYLE IGNORE THIS LINE
             elements.clear();
-            elements.add(ovserver2);
-            elements.add(ovserver6);
-            elements.add(ovserver4);
-            elements.add(ovserver41);
-            elements.add(ovserver42);
+            elements.add(observer2);
+            elements.add(observer6);
+            elements.add(observer4);
+            elements.add(observer41);
+            elements.add(observer42);
 
             for (JournalObserver journalObserver : elements) {
                 System.out.println(journalObserver);
             }
 
             int size = elements.size();
-            Assert.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
-            Assert.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 2L));
-            Assert.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 3L));
-            Assert.assertEquals(4, JournalObservable.upperBound(elements.toArray(), size, 4L));
-            elements.remove(ovserver41);
-            Assert.assertEquals(3, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
-            elements.remove(ovserver4);
-            Assert.assertEquals(2, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
-            elements.remove(ovserver42);
-            Assert.assertEquals(1, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
-        }
+            Assertions.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
+            Assertions.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 2L));
+            Assertions.assertEquals(1, JournalObservable.upperBound(elements.toArray(), size, 3L));
+            Assertions.assertEquals(4, JournalObservable.upperBound(elements.toArray(), size, 4L));
+            elements.remove(observer41);
+            Assertions.assertEquals(3, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
+            elements.remove(observer4);
+            Assertions.assertEquals(2, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
+            elements.remove(observer42);
+            Assertions.assertEquals(1, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
+        } // CHECKSTYLE IGNORE THIS LINE
 
         // same element 2
-        {
+        { // CHECKSTYLE IGNORE THIS LINE
             elements.clear();
-            elements.add(ovserver4);
-            elements.add(ovserver41);
+            elements.add(observer4);
+            elements.add(observer41);
 
             int size = elements.size();
-            Assert.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 4L));
-            elements.remove(ovserver41);
-            Assert.assertEquals(1, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
-            elements.remove(ovserver4);
-            Assert.assertEquals(0, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
-        }
+            Assertions.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 4L));
+            elements.remove(observer41);
+            Assertions.assertEquals(1, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
+            elements.remove(observer4);
+            Assertions.assertEquals(0, JournalObservable.upperBound(elements.toArray(), elements.size(), 4L));
+        } // CHECKSTYLE IGNORE THIS LINE
 
         // odd elements
-        {
+        { // CHECKSTYLE IGNORE THIS LINE
             elements.clear();
-            elements.add(ovserver2);
-            elements.add(ovserver2);
-            elements.add(ovserver4);
-            elements.add(ovserver4);
-            elements.add(ovserver6);
-            elements.add(ovserver6);
+            elements.add(observer2);
+            elements.add(observer2);
+            elements.add(observer4);
+            elements.add(observer4);
+            elements.add(observer6);
+            elements.add(observer6);
             int size = elements.size();
-//            System.out.println("size=" + size);
-//            for(int i = 0; i < size; i ++) {
-//                System.out.println("array " + i + " = " + ((MasterOpExecutor)elements.get(i)).getTargetJournalId());
-//            }
-            Assert.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
-            Assert.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 2L));
-            Assert.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 3L));
-            Assert.assertEquals(4, JournalObservable.upperBound(elements.toArray(), size, 4L));
-            Assert.assertEquals(4, JournalObservable.upperBound(elements.toArray(), size, 5L));
-            Assert.assertEquals(6, JournalObservable.upperBound(elements.toArray(), size, 6L));
-            Assert.assertEquals(6, JournalObservable.upperBound(elements.toArray(), size, 7L));
-        }
+            Assertions.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
+            Assertions.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 2L));
+            Assertions.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 3L));
+            Assertions.assertEquals(4, JournalObservable.upperBound(elements.toArray(), size, 4L));
+            Assertions.assertEquals(4, JournalObservable.upperBound(elements.toArray(), size, 5L));
+            Assertions.assertEquals(6, JournalObservable.upperBound(elements.toArray(), size, 6L));
+            Assertions.assertEquals(6, JournalObservable.upperBound(elements.toArray(), size, 7L));
+        } // CHECKSTYLE IGNORE THIS LINE
         // even elements
-        {
+        { // CHECKSTYLE IGNORE THIS LINE
             elements.clear();
-            elements.add(ovserver2);
-            elements.add(ovserver2);
-            elements.add(ovserver4);
-            elements.add(ovserver4);
-            elements.add(ovserver4);
-            elements.add(ovserver6);
-            elements.add(ovserver6);
+            elements.add(observer2);
+            elements.add(observer2);
+            elements.add(observer4);
+            elements.add(observer4);
+            elements.add(observer4);
+            elements.add(observer6);
+            elements.add(observer6);
             int size = elements.size();
-            Assert.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
-            Assert.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 2L));
-            Assert.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 3L));
-            Assert.assertEquals(5, JournalObservable.upperBound(elements.toArray(), size, 4L));
-            Assert.assertEquals(5, JournalObservable.upperBound(elements.toArray(), size, 5L));
-            Assert.assertEquals(7, JournalObservable.upperBound(elements.toArray(), size, 6L));
-            Assert.assertEquals(7, JournalObservable.upperBound(elements.toArray(), size, 7L));
-        }
-        {
+            Assertions.assertEquals(0, JournalObservable.upperBound(elements.toArray(), size, 1L));
+            Assertions.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 2L));
+            Assertions.assertEquals(2, JournalObservable.upperBound(elements.toArray(), size, 3L));
+            Assertions.assertEquals(5, JournalObservable.upperBound(elements.toArray(), size, 4L));
+            Assertions.assertEquals(5, JournalObservable.upperBound(elements.toArray(), size, 5L));
+            Assertions.assertEquals(7, JournalObservable.upperBound(elements.toArray(), size, 6L));
+            Assertions.assertEquals(7, JournalObservable.upperBound(elements.toArray(), size, 7L));
+        } // CHECKSTYLE IGNORE THIS LINE
+        { // CHECKSTYLE IGNORE THIS LINE
             CountDownLatch latch = new CountDownLatch(1);
             System.out.println(latch.getCount());
 
@@ -142,8 +137,6 @@ public class JournalObservableTest {
 
             latch.countDown();
             System.out.println(latch.getCount());
-        }
-        System.out.println("success");
+        } // CHECKSTYLE IGNORE THIS LINE
     }
 }
-

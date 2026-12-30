@@ -17,9 +17,11 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.common.util.RuntimeProfile;
+import org.apache.doris.common.profile.RuntimeProfile;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TQueryStatistics;
 import org.apache.doris.thrift.TUniqueId;
+
 import com.google.common.collect.Lists;
 
 import java.util.List;
@@ -29,26 +31,37 @@ public final class QueryStatisticsItem {
     private final String queryId;
     private final String user;
     private final String sql;
+    private final String catalog;
     private final String db;
     private final String connId;
     private final long queryStartTime;
     private final List<FragmentInstanceInfo> fragmentInstanceInfos;
     // root query profile
     private final RuntimeProfile queryProfile;
+    private final boolean isReportSucc;
+    // query statistics same as statistics in audit log
+    private final TQueryStatistics queryStatistics;
 
     private QueryStatisticsItem(Builder builder) {
         this.queryId = builder.queryId;
         this.user = builder.user;
         this.sql = builder.sql;
+        this.catalog = builder.catalog;
         this.db = builder.db;
         this.connId = builder.connId;
         this.queryStartTime = builder.queryStartTime;
         this.fragmentInstanceInfos = builder.fragmentInstanceInfos;
         this.queryProfile = builder.queryProfile;
+        this.isReportSucc = builder.isReportSucc;
+        this.queryStatistics = builder.queryStatistics;
     }
 
     public String getDb() {
         return db;
+    }
+
+    public String getCatalog() {
+        return catalog;
     }
 
     public String getUser() {
@@ -65,7 +78,11 @@ public final class QueryStatisticsItem {
 
     public String getQueryExecTime() {
         final long currentTime = System.currentTimeMillis();
-        return String.valueOf(currentTime - queryStartTime);
+        if (queryStartTime <= 0) {
+            return String.valueOf(-1);
+        } else {
+            return String.valueOf(currentTime - queryStartTime);
+        }
     }
 
     public String getQueryId() {
@@ -80,8 +97,17 @@ public final class QueryStatisticsItem {
         return queryProfile;
     }
 
+    public boolean getIsReportSucc() {
+        return isReportSucc;
+    }
+
+    public TQueryStatistics getQueryStatistics() {
+        return queryStatistics;
+    }
+
     public static final class Builder {
         private String queryId;
+        private String catalog;
         private String db;
         private String user;
         private String sql;
@@ -89,6 +115,8 @@ public final class QueryStatisticsItem {
         private long queryStartTime;
         private List<FragmentInstanceInfo> fragmentInstanceInfos;
         private RuntimeProfile queryProfile;
+        private boolean isReportSucc;
+        private TQueryStatistics queryStatistics;
 
         public Builder() {
             fragmentInstanceInfos = Lists.newArrayList();
@@ -101,6 +129,11 @@ public final class QueryStatisticsItem {
 
         public Builder db(String db) {
             this.db = db;
+            return this;
+        }
+
+        public Builder catalog(String catalog) {
+            this.catalog = catalog;
             return this;
         }
 
@@ -134,6 +167,16 @@ public final class QueryStatisticsItem {
             return this;
         }
 
+        public Builder isReportSucc(boolean isReportSucc) {
+            this.isReportSucc = isReportSucc;
+            return this;
+        }
+
+        public Builder queryStatistics(TQueryStatistics queryStatistics) {
+            this.queryStatistics = queryStatistics;
+            return this;
+        }
+
         public QueryStatisticsItem build() {
             initDefaultValue(this);
             return new QueryStatisticsItem(this);
@@ -162,6 +205,10 @@ public final class QueryStatisticsItem {
 
             if (queryProfile == null) {
                 queryProfile = new RuntimeProfile("");
+            }
+
+            if (queryStatistics == null) {
+                queryStatistics = new TQueryStatistics();
             }
         }
     }

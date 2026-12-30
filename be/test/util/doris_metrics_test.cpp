@@ -15,185 +15,231 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <gtest/gtest.h>
+#include "common/metrics/doris_metrics.h"
 
-#include "common/config.h"
-#include "util/logging.h"
-#include "util/doris_metrics.h"
+#include <gtest/gtest-message.h>
+#include <gtest/gtest-test-part.h>
+
+#include "gtest/gtest_pred_impl.h"
+#include "io/cache/block_file_cache_profile.h"
 
 namespace doris {
+namespace {
+
+struct IndexRemoteMetricSnapshot {
+    int64_t inverted_index_remote = 0;
+    int64_t segment_footer_index_remote = 0;
+};
+
+IndexRemoteMetricSnapshot get_index_remote_metric_snapshot() {
+    // Update only file cache exported metrics. Triggering every server hook here
+    // can touch test-local objects registered by unrelated unit tests.
+    io::FileCacheMetrics::instance().update_metrics_callback();
+    return {
+            .inverted_index_remote =
+                    DorisMetrics::instance()->inverted_index_bytes_read_from_remote->value(),
+            .segment_footer_index_remote =
+                    DorisMetrics::instance()->segment_footer_index_bytes_read_from_remote->value(),
+    };
+}
+
+} // namespace
 
 class DorisMetricsTest : public testing::Test {
 public:
-    DorisMetricsTest() { }
-    virtual ~DorisMetricsTest() {
-    }
+    DorisMetricsTest() {}
+    virtual ~DorisMetricsTest() {}
 };
 
 TEST_F(DorisMetricsTest, Normal) {
-    auto metric_registry = DorisMetrics::instance()->metric_registry();
-    auto server_entity = metric_registry->get_entity("server");
+    auto server_entity = DorisMetrics::instance()->server_entity();
     // check metric
     {
-        DorisMetrics::instance()->fragment_requests_total.increment(12);
+        DorisMetrics::instance()->fragment_requests_total->set_value(0);
+        DorisMetrics::instance()->fragment_requests_total->increment(12);
         auto metric = server_entity->get_metric("fragment_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("12", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("12", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->fragment_request_duration_us.increment(101);
+        DorisMetrics::instance()->fragment_request_duration_us->set_value(0);
+        DorisMetrics::instance()->fragment_request_duration_us->increment(101);
         auto metric = server_entity->get_metric("fragment_request_duration_us");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("101", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("101", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->http_requests_total.increment(102);
-        auto metric = server_entity->get_metric("http_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("102", metric->to_string().c_str());
-    }
-    {
-        DorisMetrics::instance()->http_request_send_bytes.increment(104);
-        auto metric = server_entity->get_metric("http_request_send_bytes");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("104", metric->to_string().c_str());
-    }
-    {
-        DorisMetrics::instance()->query_scan_bytes.increment(104);
+        // Scanner tests in the same process may already have reported query I/O.
+        DorisMetrics::instance()->query_scan_bytes->set_value(0);
+        DorisMetrics::instance()->query_scan_bytes->increment(104);
         auto metric = server_entity->get_metric("query_scan_bytes");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("104", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("104", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->query_scan_rows.increment(105);
+        DorisMetrics::instance()->query_scan_rows->set_value(0);
+        DorisMetrics::instance()->query_scan_rows->increment(105);
         auto metric = server_entity->get_metric("query_scan_rows");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("105", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("105", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->push_requests_success_total.increment(106);
-        auto metric = server_entity->get_metric("push_requests_success_total", "push_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("106", metric->to_string().c_str());
+        DorisMetrics::instance()->push_requests_success_total->increment(106);
+        auto metric =
+                server_entity->get_metric("push_requests_success_total", "push_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("106", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->push_requests_fail_total.increment(107);
+        DorisMetrics::instance()->push_requests_fail_total->increment(107);
         auto metric = server_entity->get_metric("push_requests_fail_total", "push_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("107", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("107", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->push_request_duration_us.increment(108);
+        DorisMetrics::instance()->push_request_duration_us->increment(108);
         auto metric = server_entity->get_metric("push_request_duration_us");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("108", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("108", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->push_request_write_bytes.increment(109);
+        DorisMetrics::instance()->push_request_write_bytes->increment(109);
         auto metric = server_entity->get_metric("push_request_write_bytes");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("109", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("109", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->push_request_write_rows.increment(110);
+        DorisMetrics::instance()->push_request_write_rows->increment(110);
         auto metric = server_entity->get_metric("push_request_write_rows");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("110", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("110", metric->to_string().c_str());
     }
     // engine request
     {
-        DorisMetrics::instance()->create_tablet_requests_total.increment(15);
-        auto metric = server_entity->get_metric("create_tablet_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("15", metric->to_string().c_str());
+        DorisMetrics::instance()->create_tablet_requests_total->set_value(0);
+        DorisMetrics::instance()->create_tablet_requests_total->increment(15);
+        auto metric =
+                server_entity->get_metric("create_tablet_requests_total", "engine_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("15", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->drop_tablet_requests_total.increment(16);
-        auto metric = server_entity->get_metric("drop_tablet_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("16", metric->to_string().c_str());
+        DorisMetrics::instance()->drop_tablet_requests_total->set_value(0);
+        DorisMetrics::instance()->drop_tablet_requests_total->increment(16);
+        auto metric =
+                server_entity->get_metric("drop_tablet_requests_total", "engine_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("16", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->report_all_tablets_requests_total.increment(17);
-        auto metric = server_entity->get_metric("report_all_tablets_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("17", metric->to_string().c_str());
+        DorisMetrics::instance()->report_all_tablets_requests_skip->increment(1);
+        auto metric = server_entity->get_metric("report_all_tablets_requests_skip",
+                                                "engine_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("1", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->report_tablet_requests_total.increment(18);
-        auto metric = server_entity->get_metric("report_tablet_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("18", metric->to_string().c_str());
+        DorisMetrics::instance()->schema_change_requests_total->increment(19);
+        auto metric =
+                server_entity->get_metric("schema_change_requests_total", "engine_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("19", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->schema_change_requests_total.increment(19);
-        auto metric = server_entity->get_metric("schema_change_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("19", metric->to_string().c_str());
+        DorisMetrics::instance()->create_rollup_requests_total->increment(20);
+        auto metric =
+                server_entity->get_metric("create_rollup_requests_total", "engine_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("20", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->create_rollup_requests_total.increment(20);
-        auto metric = server_entity->get_metric("create_rollup_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("20", metric->to_string().c_str());
+        DorisMetrics::instance()->storage_migrate_requests_total->set_value(0);
+        DorisMetrics::instance()->storage_migrate_requests_total->increment(21);
+        auto metric = server_entity->get_metric("storage_migrate_requests_total",
+                                                "engine_requests_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("21", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->storage_migrate_requests_total.increment(21);
-        auto metric = server_entity->get_metric("storage_migrate_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("21", metric->to_string().c_str());
-    }
-    {
-        DorisMetrics::instance()->delete_requests_total.increment(22);
+        DorisMetrics::instance()->delete_requests_total->increment(22);
         auto metric = server_entity->get_metric("delete_requests_total", "engine_requests_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("22", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("22", metric->to_string().c_str());
     }
-    //  comapction
+    //  compaction
     {
-        DorisMetrics::instance()->base_compaction_deltas_total.increment(30);
-        auto metric = server_entity->get_metric("base_compaction_deltas_total", "compaction_deltas_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("30", metric->to_string().c_str());
-    }
-    {
-        DorisMetrics::instance()->cumulative_compaction_deltas_total.increment(31);
-        auto metric = server_entity->get_metric("cumulative_compaction_deltas_total", "compaction_deltas_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("31", metric->to_string().c_str());
+        DorisMetrics::instance()->base_compaction_deltas_total->increment(30);
+        auto metric = server_entity->get_metric("base_compaction_deltas_total",
+                                                "compaction_deltas_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("30", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->base_compaction_bytes_total.increment(32);
-        auto metric = server_entity->get_metric("base_compaction_bytes_total", "compaction_bytes_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("32", metric->to_string().c_str());
+        DorisMetrics::instance()->cumulative_compaction_deltas_total->increment(31);
+        auto metric = server_entity->get_metric("cumulative_compaction_deltas_total",
+                                                "compaction_deltas_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("31", metric->to_string().c_str());
     }
     {
-        DorisMetrics::instance()->cumulative_compaction_bytes_total.increment(33);
-        auto metric = server_entity->get_metric("cumulative_compaction_bytes_total", "compaction_bytes_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("33", metric->to_string().c_str());
+        DorisMetrics::instance()->tablet_size_based_max_compaction_score->set_value(41);
+        auto metric = server_entity->get_metric("tablet_size_based_max_compaction_score");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("41", metric->to_string().c_str());
+    }
+    {
+        DorisMetrics::instance()->tablet_time_series_max_compaction_score->set_value(42);
+        auto metric = server_entity->get_metric("tablet_time_series_max_compaction_score");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("42", metric->to_string().c_str());
+    }
+    {
+        DorisMetrics::instance()->base_compaction_bytes_total->increment(32);
+        auto metric =
+                server_entity->get_metric("base_compaction_bytes_total", "compaction_bytes_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("32", metric->to_string().c_str());
+    }
+    {
+        DorisMetrics::instance()->cumulative_compaction_bytes_total->increment(33);
+        auto metric = server_entity->get_metric("cumulative_compaction_bytes_total",
+                                                "compaction_bytes_total");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("33", metric->to_string().c_str());
     }
     // Gauge
     {
-        DorisMetrics::instance()->memory_pool_bytes_total.increment(40);
+        DorisMetrics::instance()->memory_pool_bytes_total->increment(40);
         auto metric = server_entity->get_metric("memory_pool_bytes_total");
-        ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("40", metric->to_string().c_str());
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("40", metric->to_string().c_str());
+    }
+    {
+        DorisMetrics::instance()->get_remote_tablet_slow_time_ms->increment(1000);
+        auto* metric = server_entity->get_metric("get_remote_tablet_slow_time_ms");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("1000", metric->to_string().c_str());
+
+        DorisMetrics::instance()->get_remote_tablet_slow_cnt->increment(10);
+        metric = server_entity->get_metric("get_remote_tablet_slow_cnt");
+        EXPECT_TRUE(metric != nullptr);
+        EXPECT_STREQ("10", metric->to_string().c_str());
     }
 }
 
+TEST_F(DorisMetricsTest, FileCacheMetricsExportRemoteIndexBytes) {
+    const auto before = get_index_remote_metric_snapshot();
+
+    io::FileCacheStatistics stats;
+    stats.inverted_index_bytes_read_from_remote = 23;
+    stats.segment_footer_index_bytes_read_from_remote = 33;
+    io::FileCacheMetrics::instance().update(&stats);
+
+    const auto after = get_index_remote_metric_snapshot();
+    EXPECT_EQ(after.inverted_index_remote - before.inverted_index_remote,
+              stats.inverted_index_bytes_read_from_remote);
+    EXPECT_EQ(after.segment_footer_index_remote - before.segment_footer_index_remote,
+              stats.segment_footer_index_bytes_read_from_remote);
 }
 
-int main(int argc, char** argv) {
-#if 0
-    std::string conffile = std::string(getenv("DORIS_HOME")) + "/conf/be.conf";
-    if (!doris::config::init(conffile.c_str(), false)) {
-        fprintf(stderr, "error read config file. \n");
-        return -1;
-    }
-    doris::init_glog("be-test");
-#endif
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}
+} // namespace doris

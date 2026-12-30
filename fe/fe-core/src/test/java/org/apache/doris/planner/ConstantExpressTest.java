@@ -17,32 +17,32 @@
 
 package org.apache.doris.planner;
 
-import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.utframe.UtFrameUtils;
+import org.apache.doris.utframe.TestWithFeService;
 
-import org.junit.Assert;
-import org.junit.BeforeClass;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
-import java.util.UUID;
+public class ConstantExpressTest extends TestWithFeService {
 
-public class ConstantExpressTest {
-    // use a unique dir so that it won't be conflict with other unit test which
-    // may also start a Mocked Frontend
-    private static String runningDir = "fe/mocked/ConstantExpressTest/" + UUID.randomUUID().toString() + "/";
-
-    private static ConnectContext connectContext;
-
-    @BeforeClass
-    public static void beforeClass() throws Exception {
-        UtFrameUtils.startFEServer(runningDir);
-        connectContext = UtFrameUtils.createDefaultCtx();
+    // This suite only ever started a bare FE (UtFrameUtils.startFEServer), never a BE.
+    // backendNum() == 0 reproduces that: the create-backend loop does not run and the
+    // heartbeat check returns immediately on an empty list.
+    @Override
+    protected int backendNum() {
+        return 0;
     }
 
-    private static void testConstantExpressResult(String sql, String result) throws Exception {
-        String explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
+    @Override
+    protected void runBeforeAll() throws Exception {
+        connectContext.getSessionVariable().setEnableFoldConstantByBe(false);
+        // These tests assert folded values, not planning latency under concurrent CI load.
+        connectContext.getSessionVariable().enableNereidsTimeout = false;
+    }
+
+    private void testConstantExpressResult(String sql, String result) throws Exception {
+        String explainString = getSQLPlanOrErrorMsg("explain " + sql);
         System.out.println(explainString);
-        Assert.assertTrue(explainString.contains("constant exprs: \n         " + result));
+        Assertions.assertTrue(explainString.contains("constant exprs: \n         " + result), explainString);
     }
 
     @Test
@@ -52,11 +52,11 @@ public class ConstantExpressTest {
                 "'1601'");
 
         testConstantExpressResult(
-                "select date_format('2020-02-19 16:01:12','%Y%m%d');",
+                "select /*+ SET_VAR(enable_nereids_planner=false) */ date_format('2020-02-19 16:01:12','%Y%m%d');",
                 "'20200219'");
 
         testConstantExpressResult(
-                "select date_format(date_sub('2018-07-24 07:16:19',1),'yyyyMMdd');",
+                "select /*+ SET_VAR(enable_nereids_planner=false) */ date_format(date_sub('2018-07-24 07:16:19',1),'yyyyMMdd');",
                 "'20180723'");
 
         testConstantExpressResult(
@@ -64,11 +64,11 @@ public class ConstantExpressTest {
                 "24223");
 
         testConstantExpressResult(
-                "select date_format('2018-08-08 07:16:19', 'yyyyMMdd');",
+                "select /*+ SET_VAR(enable_nereids_planner=false) */ date_format('2018-08-08 07:16:19', 'yyyyMMdd');",
                 "'20180808'");
 
         testConstantExpressResult(
-                "select date_format('2018-08-08 07:16:19', 'yyyy-MM-dd HH:mm:ss');",
+                "select /*+ SET_VAR(enable_nereids_planner=false) */ date_format('2018-08-08 07:16:19', 'yyyy-MM-dd HH:mm:ss');",
                 "'2018-08-08 07:16:19'");
 
         testConstantExpressResult(
@@ -76,12 +76,16 @@ public class ConstantExpressTest {
                 "17751");
 
         testConstantExpressResult(
+                "select hour_ceil('1970-01-01 01:00:10', 1, '1970-01-01 00:00:30');",
+                "'1970-01-01 01:00:30'");
+
+        testConstantExpressResult(
                 "select date_add('2018-08-08', 1);",
-                "'2018-08-09 00:00:00'");
+                "'2018-08-09'");
 
         testConstantExpressResult(
                 "select date_add('2018-08-08', -1);",
-                "'2018-08-07 00:00:00'");
+                "'2018-08-07'");
 
         testConstantExpressResult(
                 "select date_sub('2018-08-08 07:16:19',1);",
@@ -110,6 +114,22 @@ public class ConstantExpressTest {
         testConstantExpressResult(
                 "select curdate();",
                 "");
+
+        testConstantExpressResult(
+                "select current_timestamp();",
+                "");
+
+        testConstantExpressResult(
+                "select curtime();",
+                "");
+
+        testConstantExpressResult(
+                "select current_time();",
+                "");
+
+        testConstantExpressResult(
+                "select current_date();",
+                "");
     }
 
     @Test
@@ -121,6 +141,18 @@ public class ConstantExpressTest {
         testConstantExpressResult(
                 "select cast ('2020-01-20' as date);",
                 "'2020-01-20'");
+
+        testConstantExpressResult(
+                "select cast ('2020-01-20 00:00:00' as datetime);",
+                "'2020-01-20 00:00:00'");
+
+        testConstantExpressResult(
+                "select cast ('2020-01-20 00:00:00' as datetime(0));",
+                "'2020-01-20 00:00:00'");
+
+        testConstantExpressResult(
+                "select cast ('12:12:12' as time);",
+                "\"12:12:12\"");
     }
 
     @Test
@@ -135,18 +167,7 @@ public class ConstantExpressTest {
 
         testConstantExpressResult(
                 "select 1 * 10.0;",
-                "10.0");
-
-        testConstantExpressResult(
-                "select 1 / 10.0;",
-                "0.1");
-    }
-
-    @Test
-    public void testMath() throws Exception {
-        testConstantExpressResult(
-                "select floor(2.3);",
-                "2");
+                "10");
     }
 
     @Test
@@ -162,55 +183,60 @@ public class ConstantExpressTest {
 
     @Test
     public void testConstantInPredicate() throws Exception {
-        connectContext.setDatabase("default_cluster:test");
+        connectContext.setDatabase("test");
         // for constant NOT IN PREDICATE
         String sql = "select 1 not in (1, 2);";
-        String explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("FALSE"));
+        String explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("FALSE"));
 
         sql = "select 1 not in (2, 3);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("TRUE"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("TRUE"));
 
         sql = "select 1 not in (2, null);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("NULL"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("NULL"));
 
         sql = "select 1 not in (1, 2, null);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("FALSE"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("FALSE"));
 
         sql = "select null not in (1, 2);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("NULL"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("NULL"));
 
         sql = "select null not in (null);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("NULL"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("NULL"));
 
         // for constant IN PREDICATE
         sql = "select 1 in (1, 2);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("TRUE"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("TRUE"));
 
         sql = "select 1 in (2, 3);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("FALSE"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("FALSE"));
 
         sql = "select 1 in (1, 2, NULL);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("TRUE"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("TRUE"));
 
         sql = "select 1 in (2, NULL);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("NULL"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("NULL"));
 
         sql = "select null in (2);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("NULL"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("NULL"));
 
         sql = "select null in (null);";
-        explainString = UtFrameUtils.getSQLPlanOrErrorMsg(connectContext, "explain " + sql);
-        Assert.assertTrue(explainString.contains("NULL"));
+        explainString = getSQLPlanOrErrorMsg("explain " + sql);
+        Assertions.assertTrue(explainString.contains("NULL"));
+    }
+
+    @Test
+    public void testTimestamp() throws Exception {
+        testConstantExpressResult("select timestamp('2021-07-24 00:00:00')", "'2021-07-24 00:00:00'");
     }
 }

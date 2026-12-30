@@ -18,6 +18,8 @@
 package org.apache.doris.clone;
 
 import com.google.common.collect.Lists;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -31,6 +33,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * A simple statistic of tablet checker and scheduler
  */
 public class TabletSchedulerStat {
+    private static final Logger LOG = LogManager.getLogger(TabletSchedulerStat.class);
 
     @Target({ ElementType.FIELD })
     @Retention(RetentionPolicy.RUNTIME)
@@ -104,12 +107,20 @@ public class TabletSchedulerStat {
     public AtomicLong counterReplicaRedundantErr = new AtomicLong(0L);
     @StatField("num of replica missing in cluster error")
     public AtomicLong counterReplicaMissingInClusterErr = new AtomicLong(0L);
+    @StatField("num of replica missing for tag error")
+    public AtomicLong counterReplicaMissingForTagErr = new AtomicLong(0L);
     @StatField("num of balance scheduled")
     public AtomicLong counterBalanceSchedule = new AtomicLong(0L);
+    @StatField("num of BE balance rejected for zero data size")
+    public AtomicLong counterBalanceRejectByZeroDataSize = new AtomicLong(0L);
     @StatField("num of colocate replica mismatch")
     public AtomicLong counterReplicaColocateMismatch = new AtomicLong(0L);
     @StatField("num of colocate replica redundant")
     public AtomicLong counterReplicaColocateRedundant = new AtomicLong(0L);
+    @StatField("num of changelog replica mismatch")
+    public AtomicLong counterReplicaChangelogMismatch = new AtomicLong(0L);
+    @StatField("num of changelog replica redundant")
+    public AtomicLong counterReplicaChangelogRedundant = new AtomicLong(0L);
 
     private TabletSchedulerStat lastSnapshot = null;
 
@@ -126,11 +137,11 @@ public class TabletSchedulerStat {
                 if (!field.isAnnotationPresent(StatField.class)) {
                     continue;
                 }
-                
+
                 ((AtomicLong) field.get(lastSnapshot)).set(((AtomicLong) field.get(this)).get());
             }
         } catch (ClassNotFoundException | IllegalArgumentException | IllegalAccessException e) {
-            e.printStackTrace();
+            LOG.warn("", e);
             lastSnapshot = null;
         }
     }
@@ -148,14 +159,14 @@ public class TabletSchedulerStat {
                 if (!field.isAnnotationPresent(StatField.class)) {
                     continue;
                 }
-                
+
                 List<String> info = Lists.newArrayList();
                 info.add(field.getAnnotation(StatField.class).value());
                 info.add(String.valueOf(((AtomicLong) field.get(this)).get()));
                 result.add(info);
             }
         } catch (ClassNotFoundException | IllegalArgumentException | IllegalAccessException e) {
-            e.printStackTrace();
+            LOG.warn("", e);
             return Lists.newArrayList();
         }
         return result;
@@ -181,7 +192,7 @@ public class TabletSchedulerStat {
                 sb.append(current).append(" (+").append(current - last).append(")\n");
             }
         } catch (ClassNotFoundException | IllegalArgumentException | IllegalAccessException e) {
-            e.printStackTrace();
+            LOG.warn("", e);
             return "";
         }
 

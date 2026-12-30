@@ -18,17 +18,23 @@
 package org.apache.doris.load.loadv2;
 
 import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.analysis.StorageBackend;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.BrokerUtil;
 import org.apache.doris.common.util.LogBuilder;
 import org.apache.doris.common.util.LogKey;
+import org.apache.doris.filesystem.FileEntry;
+import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.GlobListing;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.load.BrokerFileGroup;
 import org.apache.doris.load.BrokerFileGroupAggInfo.FileGroupAggKey;
 import org.apache.doris.load.FailMsg;
 import org.apache.doris.thrift.TBrokerFileStatus;
 
 import com.google.common.collect.Lists;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -39,13 +45,13 @@ public class BrokerLoadPendingTask extends LoadTask {
 
     private static final Logger LOG = LogManager.getLogger(BrokerLoadPendingTask.class);
 
-    private Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups;
-    private BrokerDesc brokerDesc;
+    protected Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups;
+    protected BrokerDesc brokerDesc;
 
     public BrokerLoadPendingTask(BrokerLoadJob loadTaskCallback,
-            Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups,
-            BrokerDesc brokerDesc) {
-        super(loadTaskCallback);
+                                 Map<FileGroupAggKey, List<BrokerFileGroup>> aggKeyToBrokerFileGroups,
+                                 BrokerDesc brokerDesc, Priority priority) {
+        super(loadTaskCallback, TaskType.PENDING, priority);
         this.retryTime = 3;
         this.attachment = new BrokerPendingTaskAttachment(signature);
         this.aggKeyToBrokerFileGroups = aggKeyToBrokerFileGroups;
@@ -54,12 +60,13 @@ public class BrokerLoadPendingTask extends LoadTask {
     }
 
     @Override
-    void executeTask() throws UserException {
+    public void executeTask() throws UserException {
         LOG.info("begin to execute broker pending task. job: {}", callback.getCallbackId());
         getAllFileStatus();
+        ((BrokerLoadJob) callback).beginTxn();
     }
 
-    private void getAllFileStatus() throws UserException {
+    protected void getAllFileStatus() throws UserException {
         long start = System.currentTimeMillis();
         long totalFileSize = 0;
         int totalFileNum = 0;
@@ -71,32 +78,97 @@ public class BrokerLoadPendingTask extends LoadTask {
             long tableTotalFileSize = 0;
             int tableTotalFileNum = 0;
             int groupNum = 0;
-            for (BrokerFileGroup fileGroup : fileGroups) {
-                long groupFileSize = 0;
-                List<TBrokerFileStatus> fileStatuses = Lists.newArrayList();
-                for (String path : fileGroup.getFilePaths()) {
-                    BrokerUtil.parseFile(path, brokerDesc, fileStatuses);
-                }
-                fileStatusList.add(fileStatuses);
-                for (TBrokerFileStatus fstatus : fileStatuses) {
-                    groupFileSize += fstatus.getSize();
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
-                                .add("file_status", fstatus).build());
+            if (brokerDesc.isMultiLoadBroker()) {
+                for (BrokerFileGroup fileGroup : fileGroups) {
+                    if (fileGroup.getFilePaths().size() != fileGroup.getFileSize().size()) {
+                        LOG.warn("Cannot get file size, file path count {}, file size count {}",
+                                fileGroup.getFilePaths().size(), fileGroup.getFileSize().size());
+                        throw new AnalysisException("Cannot get file size.");
                     }
+                    List<TBrokerFileStatus> fileStatuses = Lists.newArrayList();
+                    tableTotalFileNum += fileGroup.getFilePaths().size();
+                    for (int i = 0; i < fileGroup.getFilePaths().size(); i++) {
+                        tableTotalFileSize += fileGroup.getFileSize().get(i);
+                        TBrokerFileStatus fileStatus = new TBrokerFileStatus(fileGroup.getFilePaths().get(i),
+                                false, fileGroup.getFileSize().get(i), false);
+                        fileStatuses.add(fileStatus);
+                    }
+                    fileStatusList.add(fileStatuses);
                 }
-                tableTotalFileSize += groupFileSize;
-                tableTotalFileNum += fileStatuses.size();
-                LOG.info("get {} files in file group {} for table {}. size: {}. job: {}",
-                        fileStatuses.size(), groupNum, entry.getKey(), groupFileSize, callback.getCallbackId());
-                groupNum++;
+            } else {
+                for (BrokerFileGroup fileGroup : fileGroups) {
+                    long groupFileSize = 0;
+                    List<TBrokerFileStatus> fileStatuses = Lists.newArrayList();
+                    for (String path : fileGroup.getFilePaths()) {
+                        try (FileSystem fs = FileSystemFactory.getFileSystem(brokerDesc)) {
+                            // Use glob semantics (matching the old BrokerUtil.parseFile/globList behavior):
+                            // exact paths match only that file, glob patterns expand.
+                            // Plain listFiles uses S3 prefix matching which can return unintended
+                            // prefix-siblings (e.g. "file.csv.bz2" when listing "file.csv").
+                            List<FileEntry> entries;
+                            try {
+                                GlobListing listing = fs.globListWithLimit(
+                                        Location.of(path), null, 0, 0);
+                                entries = listing.getFiles();
+                            } catch (UnsupportedOperationException ex) {
+                                entries = fs.listFiles(Location.of(path));
+                            }
+                            for (FileEntry e : entries) {
+                                fileStatuses.add(new TBrokerFileStatus(
+                                        e.location().uri(), e.isDirectory(), e.length(), !e.isDirectory()));
+                            }
+                        } catch (java.io.IOException e) {
+                            throw new org.apache.doris.common.UserException(
+                                    brokerDesc.getName() + " list path exception. path=" + path
+                                    + ", err: " + e.getMessage(), e);
+                        }
+                    }
+                    if (!fileStatuses.isEmpty()) {
+                        fileGroup.initDeferredFileFormatPropertiesIfNecessary(fileStatuses);
+                        boolean isBinaryFileFormat = fileGroup.isBinaryFileFormat();
+                        List<TBrokerFileStatus> filteredFileStatuses = Lists.newArrayList();
+                        for (TBrokerFileStatus fstatus : fileStatuses) {
+                            if (fstatus.getSize() == 0 && isBinaryFileFormat) {
+                                // Binary readers require a container header even when there are no rows.
+                                if (LOG.isDebugEnabled()) {
+                                    LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
+                                            .add("empty file", fstatus).build());
+                                }
+                            } else {
+                                groupFileSize += fstatus.size;
+                                filteredFileStatuses.add(fstatus);
+                                if (LOG.isDebugEnabled()) {
+                                    LOG.debug(new LogBuilder(LogKey.LOAD_JOB, callback.getCallbackId())
+                                            .add("file_status", fstatus).build());
+                                }
+                            }
+                        }
+                        fileStatusList.add(filteredFileStatuses);
+                        tableTotalFileSize += groupFileSize;
+                        tableTotalFileNum += filteredFileStatuses.size();
+                        LOG.info("get {} files in file group {} for table {}. size: {}. job: {}, broker: {} ",
+                                filteredFileStatuses.size(), groupNum, entry.getKey(), groupFileSize,
+                                callback.getCallbackId(),
+                                brokerDesc.getStorageType() == StorageBackend.StorageType.BROKER
+                                        ? BrokerUtil.getAddress(brokerDesc) : brokerDesc.getStorageType());
+                    } else {
+                        LOG.info("no file found in file group {} for table {}, job: {}, broker: {}",
+                                groupNum, entry.getKey(), callback.getCallbackId(),
+                                brokerDesc.getStorageType() == StorageBackend.StorageType.BROKER
+                                        ? BrokerUtil.getAddress(brokerDesc) : brokerDesc.getStorageType());
+                        throw new UserException("No source files found in the specified paths: "
+                                + fileGroup.getFilePaths());
+                    }
+                    groupNum++;
+                }
             }
 
             totalFileSize += tableTotalFileSize;
             totalFileNum += tableTotalFileNum;
             ((BrokerPendingTaskAttachment) attachment).addFileStatus(aggKey, fileStatusList);
             LOG.info("get {} files to be loaded. total size: {}. cost: {} ms, job: {}",
-                    tableTotalFileNum, tableTotalFileSize, (System.currentTimeMillis() - start), callback.getCallbackId());
+                    tableTotalFileNum, tableTotalFileSize, (System.currentTimeMillis() - start),
+                    callback.getCallbackId());
         }
 
         ((BrokerLoadJob) callback).setLoadFileInfo(totalFileNum, totalFileSize);

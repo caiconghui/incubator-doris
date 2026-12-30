@@ -17,81 +17,60 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.cluster.ClusterNamespace;
-import org.apache.doris.common.SystemIdGenerator;
-
-import java.io.DataInput;
-import java.io.DataOutput;
-import java.io.IOException;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.qe.GlobalVariable;
 
 // Information schema used for MySQL compatible.
-public class InfoSchemaDb extends Database {
+public class InfoSchemaDb extends MysqlCompatibleDatabase {
     public static final String DATABASE_NAME = "information_schema";
-    
+    public static final long DATABASE_ID = 0L;
+
+    /**
+     * The schema name a MySQL client sees for a database. With
+     * {@code show_full_dbname_in_info_schema_db} on, a database outside the internal
+     * catalog is qualified with the name of its catalog, so that databases of the same
+     * name in different catalogs stay apart.
+     *
+     * <p>Every information_schema column that carries a schema name has to go through
+     * here. A column that reports the raw name instead is not just inconsistent with the
+     * rest of the output: a client's own {@code TABLE_SCHEMA = 'catalog.db'} filter then
+     * matches none of its rows.
+     */
+    public static String getMysqlTableSchema(String catalogName, String dbName) {
+        if (!GlobalVariable.showFullDbNameInInfoSchemaDb) {
+            return dbName;
+        }
+        if (InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalogName)) {
+            return dbName;
+        }
+        return catalogName + "." + dbName;
+    }
+
+    /** The inverse of {@link #getMysqlTableSchema}, for a name that arrives from a client. */
+    public static String getDbNameFromMysqlTableSchema(String catalogName, String schemaName) {
+        if (InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalogName)) {
+            return schemaName;
+        }
+        String[] parts = schemaName.split("\\.");
+        if (parts.length == 2) {
+            return parts[1];
+        }
+        return schemaName;
+    }
+
     public InfoSchemaDb() {
-        super(SystemIdGenerator.getNextId(), DATABASE_NAME);
-        initTables();
-    }
-    
-    public InfoSchemaDb(String cluster) {
-        super(SystemIdGenerator.getNextId(), ClusterNamespace.getFullName(cluster, DATABASE_NAME));
-        initTables();
+        super(DATABASE_ID, DATABASE_NAME);
     }
 
     @Override
-    public boolean createTableWithLock(Table table, boolean isReplay, boolean setIfNotExist) {
-        return false;
-    }
-
-    @Override
-    public boolean createTable(Table table) {
-        // Do nothing.
-        return false;
-    }
-
-    @Override
-    public void dropTableWithLock(String name) {
-        // Do nothing.
-    }
-
-    @Override
-    public void dropTable(String name) {
-        // Do nothing.
-    }
-
-    @Override
-    public void write(DataOutput out) throws IOException {
-        // Do nothing
-    }
-
-    public void readFields(DataInput in) throws IOException {
-        throw new IOException("Not support.");
-    }
-
-    private void initTables() {
+    protected void initTables() {
         for (Table table : SchemaTable.TABLE_MAP.values()) {
-            super.createTable(table);
+            super.registerTable(table);
         }
     }
 
     @Override
-    public Table getTable(String name) {
-        return super.getTable(name.toLowerCase());
-    }
-
-    public static String getFullInfoSchemaDbName(String cluster) {
-        return ClusterNamespace.getFullName(cluster, DATABASE_NAME);
-    }
-
-    public static boolean isInfoSchemaDb(String dbName) {
-        if (dbName == null) {
-            return false;
-        }
-        String[] ele = dbName.split(ClusterNamespace.CLUSTER_DELIMITER);
-        String newDbName = dbName;
-        if (ele.length == 2) {
-            newDbName = ele[1];
-        }
-        return DATABASE_NAME.equalsIgnoreCase(newDbName);
+    public boolean registerTable(TableIf table) {
+        return false;
     }
 }
