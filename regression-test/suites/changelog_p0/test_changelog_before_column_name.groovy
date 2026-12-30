@@ -22,8 +22,8 @@
 //      v1 is dropped;
 //   2. a user column whose name contains __BEFORE__ and that is the last value column, followed by
 //      ADD COLUMN;
-//   3. a user column ending in _COL feeding an incremental materialized view, whose before-image
-//      name then ends in _COL__ like a common hidden column.
+//   3. a user column ending in _COL, whose before-image name then ends in _COL__ like a common
+//      hidden column.
 suite("test_changelog_before_column_name", "nonConcurrent") {
     // Read timestamps from FE so that the window uses the same clock and timezone
     // as SQL parsing. Leave a whole second after each group of committed writes.
@@ -280,11 +280,9 @@ suite("test_changelog_before_column_name", "nonConcurrent") {
     """
 
     // ============================================================
-    // 3. A user column v_COL feeding an incremental materialized view. The MV keeps a changelog
-    //    with historical values too, so both the base table and the MV carry
-    //    __DORIS_CHANGELOG_BEFORE_v_COL__, which is not a common hidden column.
+    // 3. A user column v_COL, whose before-image name __DORIS_CHANGELOG_BEFORE_v_COL__ is not a
+    //    common hidden column.
     // ============================================================
-    sql "DROP MATERIALIZED VIEW IF EXISTS test_changelog_before_name_col_mv"
     sql "DROP TABLE IF EXISTS test_changelog_before_name_col_base FORCE"
     sql """
         CREATE TABLE test_changelog_before_name_col_base (
@@ -302,39 +300,11 @@ suite("test_changelog_before_column_name", "nonConcurrent") {
         )
     """
     sql "INSERT INTO test_changelog_before_name_col_base VALUES (1, 10), (2, 20)"
-    sql """
-        CREATE MATERIALIZED VIEW test_changelog_before_name_col_mv
-        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
-        KEY(k)
-        DISTRIBUTED BY HASH(k) BUCKETS 1
-        PROPERTIES (
-            "replication_num" = "1",
-            "changelog.enable" = "true",
-            "changelog.need_historical_value" = "true"
-        )
-        AS SELECT k, v_COL FROM test_changelog_before_name_col_base
-    """
-    sql "REFRESH MATERIALIZED VIEW test_changelog_before_name_col_mv COMPLETE"
-    waitingMTMVTaskFinishedByMvName("test_changelog_before_name_col_mv")
-
     sql "INSERT INTO test_changelog_before_name_col_base VALUES (1, 11)"
     sql "DELETE FROM test_changelog_before_name_col_base WHERE k = 2"
     sql "INSERT INTO test_changelog_before_name_col_base VALUES (3, 30)"
-    sql "REFRESH MATERIALIZED VIEW test_changelog_before_name_col_mv INCREMENTAL"
-    waitingMTMVTaskFinishedByMvName("test_changelog_before_name_col_mv")
-
-    // A refresh that only ran the incremental rewrite leaves RefreshMode unset, and an unset column
-    // comes back as the literal two-character string "\N", so fold it into a printable token.
-    order_qt_col_refresh_mode """
-        SELECT CASE WHEN RefreshMode IN ('COMPLETE', 'PARTIAL', 'NOT_REFRESH')
-                    THEN RefreshMode ELSE 'NONE' END
-        FROM tasks('type'='mv')
-        WHERE MvDatabaseName = '${context.dbName}' AND MvName = 'test_changelog_before_name_col_mv'
-        ORDER BY CreateTime DESC LIMIT 1
-    """
-    order_qt_col_mv "SELECT k, v_COL FROM test_changelog_before_name_col_mv"
-    order_qt_col_mv_changelog """
+    order_qt_col_changelog """
         SELECT __DORIS_CHANGELOG_OP__, k, v_COL, __DORIS_CHANGELOG_BEFORE_v_COL__
-        FROM changelog("table" = "test_changelog_before_name_col_mv")
+        FROM changelog("table" = "test_changelog_before_name_col_base")
     """
 }

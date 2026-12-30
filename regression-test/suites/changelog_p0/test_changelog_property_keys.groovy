@@ -252,13 +252,7 @@ suite("test_changelog_property_keys") {
             "changelog.enable" = "true"
         )
     """
-    order_qt_db_format """
-        SELECT PROPERTY_NAME, PROPERTY_VALUE
-        FROM information_schema.database_properties
-        WHERE CATALOG_NAME = 'internal'
-            AND SCHEMA_NAME = 'test_changelog_property_keys_db'
-            AND PROPERTY_NAME IN ('binlog.enable', 'changelog.enable')
-    """
+    qt_db_format "SHOW CREATE DATABASE test_changelog_property_keys_db"
 
     // A table created in the database inherits the changelog.
     sql """
@@ -378,13 +372,7 @@ suite("test_changelog_property_keys") {
             "changelog.enable" = "false"
         )
     """
-    order_qt_altered_db_format """
-        SELECT PROPERTY_NAME, PROPERTY_VALUE
-        FROM information_schema.database_properties
-        WHERE CATALOG_NAME = 'internal'
-            AND SCHEMA_NAME = 'test_changelog_property_keys_db'
-            AND PROPERTY_NAME IN ('binlog.enable', 'changelog.enable')
-    """
+    qt_altered_db_format "SHOW CREATE DATABASE test_changelog_property_keys_db"
 
     // The table that inherited the changelog keeps the database from turning on CCR binlog.
     test {
