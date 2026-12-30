@@ -767,8 +767,8 @@ Status SegmentWriter::append_block(const vectorized::Block* block, size_t row_po
     return Status::OK();
 }
 
-Status SegmentWriter::build_key_index(std::vector<IOlapColumnDataAccessor*>& key_columns,
-                                      IOlapColumnDataAccessor* seq_column, size_t num_rows) {
+Status SegmentWriter::build_key_index(std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
+                                      vectorized::IOlapColumnDataAccessor* seq_column, size_t num_rows) {
     if (!_has_key) {
         return Status::OK();
     }

@@ -2101,6 +2101,7 @@ Status VTabletWriter::_generate_one_index_channel_payload(
             }
         }
     }
+    return Status::OK();
 }
 
 Status VTabletWriter::_generate_index_channels_payloads(

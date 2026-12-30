@@ -1231,7 +1231,6 @@ void TabletSchema::shawdow_copy_without_columns(const TabletSchema& tablet_schem
     _sequence_col_idx = -1;
     _version_col_idx = -1;
     _skip_bitmap_col_idx = -1;
-    _commit_tso_col_idx = -1;
     _binlog_tso_col_idx = -1;
     _binlog_lsn_col_idx = -1;
     _binlog_op_col_idx = -1;
@@ -1870,7 +1869,6 @@ bool operator==(const TabletSchema& a, const TabletSchema& b) {
     if (a._sequence_col_idx != b._sequence_col_idx) return false;
     if (a._version_col_idx != b._version_col_idx) return false;
     if (a._skip_bitmap_col_idx != b._skip_bitmap_col_idx) return false;
-    if (a._commit_tso_col_idx != b._commit_tso_col_idx) return false;
     if (a._binlog_tso_col_idx != b._binlog_tso_col_idx) return false;
     if (a._binlog_lsn_col_idx != b._binlog_lsn_col_idx) return false;
     if (a._binlog_op_col_idx != b._binlog_op_col_idx) return false;

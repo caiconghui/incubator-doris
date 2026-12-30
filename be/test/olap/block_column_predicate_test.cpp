@@ -2746,10 +2746,10 @@ TEST_F(BlockColumnPredicateTest, tso_whole_segment_prune_by_commit_tso) {
     constexpr int64_t kCommitTso = 466872251335573505L;
 
     auto make_tso_zone_map = [](int64_t commit_tso) {
-        return segment_v2::ZoneMap {.min_value = Field::create_field<TYPE_BIGINT>(commit_tso),
-                                    .max_value = Field::create_field<TYPE_BIGINT>(commit_tso),
+        return ZoneMapInfo {.min_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso),
+                                    .max_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso),
                                     .has_null = false,
-                                    .has_not_null = true};
+                                    .is_all_null = false};
     };
     // Mirrors _can_prune_segment_by_tso: returns true if the segment can be pruned.
     auto can_prune = [&](const AndBlockColumnPredicate& preds) {
@@ -2759,13 +2759,13 @@ TEST_F(BlockColumnPredicateTest, tso_whole_segment_prune_by_commit_tso) {
     auto make_gt = [](int64_t value) {
         std::shared_ptr<ColumnPredicate> pred(
                 new ComparisonPredicateBase<TYPE_BIGINT, PredicateType::GT>(
-                        0, "", Field::create_field<TYPE_BIGINT>(value)));
+                        0, "", vectorized::Field::create_field<TYPE_BIGINT>(value)));
         return SingleColumnBlockPredicate::create_unique(pred);
     };
     auto make_le = [](int64_t value) {
         std::shared_ptr<ColumnPredicate> pred(
                 new ComparisonPredicateBase<TYPE_BIGINT, PredicateType::LE>(
-                        0, "", Field::create_field<TYPE_BIGINT>(value)));
+                        0, "", vectorized::Field::create_field<TYPE_BIGINT>(value)));
         return SingleColumnBlockPredicate::create_unique(pred);
     };
 

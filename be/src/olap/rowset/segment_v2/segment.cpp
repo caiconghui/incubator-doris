@@ -346,10 +346,9 @@ Status Segment::new_iterator(SchemaSPtr schema, const StorageReadOptions& read_o
             is_tso_placeholder_col(column_id, *schema, read_options)) {
             const vectorized::Int64 commit_tso =
                     read_options.commit_tso.end_tso() == -1 ? 0 : read_options.commit_tso.end_tso();
-            ZoneMap zone_map;
-            zone_map.min_value = Field::create_field<TYPE_BIGINT>(commit_tso);
-            zone_map.max_value = Field::create_field<TYPE_BIGINT>(commit_tso);
-            zone_map.has_not_null = true;
+            ZoneMapInfo zone_map;
+            zone_map.min_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso);
+            zone_map.max_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso);
             if (!entry.second->evaluate_and(zone_map)) {
                 // any condition not satisfied, return.
                 *iter = std::make_unique<EmptySegmentIterator>(*schema);
