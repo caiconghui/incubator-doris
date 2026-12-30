@@ -404,7 +404,7 @@ Status MemTable::_sort_by_cluster_keys() {
     for (size_t i = 0; i < mutable_block.rows(); i++) {
         row_in_blocks.emplace_back(
                 _need_changelog_lsn ? std::make_shared<RowInBlock>(i, _output_changelog_lsns[i])
-                                     : std::make_shared<RowInBlock>(i));
+                                    : std::make_shared<RowInBlock>(i));
     }
     if (_need_changelog_lsn) {
         _output_changelog_lsns.clear();

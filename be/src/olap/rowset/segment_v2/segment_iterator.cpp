@@ -41,11 +41,11 @@
 #include "common/logging.h"
 #include "common/object_pool.h"
 #include "common/status.h"
-#include "vec/columns/predicate_column.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
 #include "olap/bloom_filter_predicate.h"
+#include "olap/changelog.h"
 #include "olap/collection_similarity.h"
 #include "olap/column_predicate.h"
 #include "olap/field.h"
@@ -71,6 +71,7 @@
 #include "olap/rowset/segment_v2/segment_prefetcher.h"
 #include "olap/rowset/segment_v2/variant/variant_column_reader.h"
 #include "olap/rowset/segment_v2/virtual_column_iterator.h"
+#include "olap/rowset/segment_v2/zone_map_index.h"
 #include "olap/schema.h"
 #include "olap/short_key_index.h"
 #include "olap/tablet_schema.h"
@@ -81,8 +82,6 @@
 #include "runtime/runtime_predicate.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
-#include "olap/changelog.h"
-#include "olap/rowset/segment_v2/zone_map_index.h"
 #include "util/concurrency_stats.h"
 #include "util/defer_op.h"
 #include "util/doris_metrics.h"
@@ -95,6 +94,7 @@
 #include "vec/columns/column_string.h"
 #include "vec/columns/column_variant.h"
 #include "vec/columns/column_vector.h"
+#include "vec/columns/predicate_column.h"
 #include "vec/common/assert_cast.h"
 #include "vec/common/schema_util.h"
 #include "vec/common/string_ref.h"
@@ -1259,7 +1259,8 @@ bool SegmentIterator::_need_read_data(ColumnId cid) {
     // (e.g. produced by changelog LMax quick-merge) the TSO zonemap can be always-true, so the
     // pruning below would skip reading it and fill placeholder zeros, breaking the merge
     // ordering. The TSO column carries real values on disk, so force it to be read.
-    if (_opts.read_changelog && static_cast<int32_t>(cid) == _opts.tablet_schema->changelog_tso_col_idx()) {
+    if (_opts.read_changelog &&
+        static_cast<int32_t>(cid) == _opts.tablet_schema->changelog_tso_col_idx()) {
         return true;
     }
     // Check the following conditions:
@@ -2262,12 +2263,13 @@ void SegmentIterator::_update_tso_col_if_needed(const std::vector<ColumnId>& col
     }
 
     DCHECK_EQ(_opts.commit_tso.start_tso(), _opts.commit_tso.end_tso());
-    vectorized::Int64 commit_tso = _opts.commit_tso.end_tso() == -1 ? 0 : _opts.commit_tso.end_tso();
+    vectorized::Int64 commit_tso =
+            _opts.commit_tso.end_tso() == -1 ? 0 : _opts.commit_tso.end_tso();
 
     if (_is_pred_column[tso_col_idx]) {
         // Nullable predicate column is represented as ColumnNullable(predicate_col)
-        if (auto* tso_nullable =
-                    typeid_cast<vectorized::ColumnNullable*>(_current_return_columns[tso_col_idx].get())) {
+        if (auto* tso_nullable = typeid_cast<vectorized::ColumnNullable*>(
+                    _current_return_columns[tso_col_idx].get())) {
             _current_return_columns[tso_col_idx]->clear();
             auto value = commit_tso;
             for (size_t j = 0; j < num_rows; j++) {

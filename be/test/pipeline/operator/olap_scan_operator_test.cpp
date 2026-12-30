@@ -22,11 +22,11 @@
 #include <memory>
 
 #include "common/object_pool.h"
-#include "vec/data_types/data_type_number.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "gen_cpp/QueryCache_types.h"
 #include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "vec/data_types/data_type_number.h"
 
 namespace doris::pipeline {
 

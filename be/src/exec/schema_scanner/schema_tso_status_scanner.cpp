@@ -19,13 +19,13 @@
 
 #include <gen_cpp/FrontendService_types.h>
 
-#include "vec/core/block.h"
-#include "vec/data_types/data_type_factory.hpp"
+#include "runtime/client_cache.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/client_cache.h"
 #include "util/thrift_rpc_helper.h"
+#include "vec/core/block.h"
+#include "vec/data_types/data_type_factory.hpp"
 
 namespace doris {
 
@@ -76,10 +76,10 @@ Status SchemaTsoStatusScanner::_process_tso_status_result(
 
     _tso_status_block = vectorized::Block::create_unique();
     for (int i = 0; i < _s_tso_status_columns.size(); ++i) {
-        auto data_type =
-                vectorized::DataTypeFactory::instance().create_data_type(_s_tso_status_columns[i].type, true);
-        _tso_status_block->insert(vectorized::ColumnWithTypeAndName(data_type->create_column(), data_type,
-                                                        _s_tso_status_columns[i].name));
+        auto data_type = vectorized::DataTypeFactory::instance().create_data_type(
+                _s_tso_status_columns[i].type, true);
+        _tso_status_block->insert(vectorized::ColumnWithTypeAndName(
+                data_type->create_column(), data_type, _s_tso_status_columns[i].name));
     }
 
     for (const TRow& row : result.data_batch) {

@@ -32,8 +32,8 @@
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/exception.h"
 #include "common/status.h"
-#include "vec/columns/column_string.h"
 #include "exprs/function_filter.h"
+#include "olap/changelog.h"
 #include "olap/like_column_predicate.h"
 #include "olap/olap_common.h"
 #include "olap/olap_define.h"
@@ -42,9 +42,9 @@
 #include "olap/tablet.h"
 #include "olap/tablet_schema.h"
 #include "runtime/runtime_state.h"
-#include "olap/changelog.h"
 #include "vec/aggregate_functions/aggregate_function_reader.h"
 #include "vec/columns/column_nullable.h"
+#include "vec/columns/column_string.h"
 #include "vec/columns/column_vector.h"
 #include "vec/core/column_with_type_and_name.h"
 #include "vec/data_types/data_type_number.h"
@@ -329,7 +329,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
                 int target_col_idx = _return_columns_loc[idx];
                 if (idx == _changelog_op_pos) {
                     RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
-                                                     changelog::STREAM_CHANGE_INSERT));
+                                                        changelog::STREAM_CHANGE_INSERT));
                 } else {
                     // insert should use most recent value
                     target_columns[target_col_idx]->insert_from(*_stored_data_columns[idx],
@@ -343,7 +343,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
                 int target_col_idx = _return_columns_loc[idx];
                 if (idx == _changelog_op_pos) {
                     RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
-                                                     changelog::STREAM_CHANGE_DELETE));
+                                                        changelog::STREAM_CHANGE_DELETE));
                 } else if (idx == _changelog_lsn_pos || idx == _changelog_tso_pos) {
                     target_columns[target_col_idx]->insert_from(*_stored_data_columns[idx],
                                                                 group_size - 1);
@@ -366,7 +366,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
                 int target_col_idx = _return_columns_loc[idx];
                 if (idx == _changelog_op_pos) {
                     RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
-                                                     changelog::STREAM_CHANGE_UPDATE_BEFORE));
+                                                        changelog::STREAM_CHANGE_UPDATE_BEFORE));
                 } else {
                     int source_idx = _resolve_source_column_index(idx, true);
                     target_columns[target_col_idx]->insert_from(*_stored_data_columns[source_idx],
@@ -379,7 +379,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
                     int target_col_idx = _return_columns_loc[idx];
                     if (idx == _changelog_op_pos) {
                         RETURN_IF_ERROR(_write_changelog_op(*_pending_row_columns[target_col_idx],
-                                                         changelog::STREAM_CHANGE_UPDATE_AFTER));
+                                                            changelog::STREAM_CHANGE_UPDATE_AFTER));
                     } else {
                         _pending_row_columns[target_col_idx]->insert_from(
                                 *_stored_data_columns[idx], group_size - 1);
@@ -391,7 +391,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
                     int target_col_idx = _return_columns_loc[idx];
                     if (idx == _changelog_op_pos) {
                         RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
-                                                         changelog::STREAM_CHANGE_UPDATE_AFTER));
+                                                            changelog::STREAM_CHANGE_UPDATE_AFTER));
                     } else {
                         target_columns[target_col_idx]->insert_from(*_stored_data_columns[idx],
                                                                     group_size - 1);
@@ -435,7 +435,8 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
         }
         const Block& source_block = *_next_row.block;
         const size_t row = _next_row.row_pos;
-        int64_t op = _read_changelog_op(*source_block.get_by_position(_changelog_op_pos).column, row);
+        int64_t op =
+                _read_changelog_op(*source_block.get_by_position(_changelog_op_pos).column, row);
         if (op == CHANGELOG_OP_UPDATE) {
             RETURN_IF_ERROR(_append_change_row(target_columns, source_block, row,
                                                changelog::STREAM_CHANGE_UPDATE_BEFORE, true));

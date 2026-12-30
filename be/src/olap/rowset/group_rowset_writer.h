@@ -67,7 +67,8 @@ public:
     // note that `add_row` could also trigger flush when certain conditions are met
     Status flush() override { return flush_rowsets(); }
 
-    Status flush_memtable(vectorized::Block* block, int32_t segment_id, int64_t* flush_size) override;
+    Status flush_memtable(vectorized::Block* block, int32_t segment_id,
+                          int64_t* flush_size) override;
 
     Status flush_single_block(const vectorized::Block* block) override;
 

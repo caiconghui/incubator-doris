@@ -29,9 +29,9 @@
 #include <vector>
 
 #include "common/object_pool.h"
-#include "vec/core/block.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "vec/core/block.h"
 
 namespace doris {
 namespace {

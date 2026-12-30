@@ -19,10 +19,9 @@
 
 #include <fmt/format.h>
 
+#include "common/logging.h"
 #include "gen_cpp/AgentService_types.h"
 #include "gen_cpp/olap_file.pb.h"
-
-#include "common/logging.h"
 #include "olap/changelog.h"
 #include "olap/rowset/rowset_meta.h"
 

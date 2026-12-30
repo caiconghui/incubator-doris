@@ -29,10 +29,10 @@
 #include <utility>
 #include <vector>
 
+#include "olap/tablet_schema.h"
 #include "vec/columns/column_array.h"
 #include "vec/data_types/data_type_nullable.h"
 #include "vec/data_types/data_type_number.h"
-#include "olap/tablet_schema.h"
 
 namespace doris {
 namespace {
@@ -60,14 +60,16 @@ NumericSource<T> create_numeric_source(std::vector<CppType<T>> values,
     const CppType<T>* source_values = nested_column->get_data().data();
     const vectorized::IColumn* source_nested_column = nested_column.get();
 
-    vectorized::DataTypePtr data_type = std::make_shared<typename PrimitiveTypeTraits<T>::DataType>();
+    vectorized::DataTypePtr data_type =
+            std::make_shared<typename PrimitiveTypeTraits<T>::DataType>();
     vectorized::ColumnPtr column;
     if (null_map.empty()) {
         column = std::move(nested_column);
     } else {
         auto null_map_column = vectorized::ColumnUInt8::create();
         null_map_column->get_data().assign(null_map.begin(), null_map.end());
-        column = vectorized::ColumnNullable::create(std::move(nested_column), std::move(null_map_column));
+        column = vectorized::ColumnNullable::create(std::move(nested_column),
+                                                    std::move(null_map_column));
         data_type = std::make_shared<vectorized::DataTypeNullable>(data_type);
     }
     return {{std::move(column), std::move(data_type), "value"},
@@ -104,9 +106,9 @@ SimpleConvertor<T>* get_simple_convertor(vectorized::OlapBlockDataConvertor& con
 }
 
 template <PrimitiveType T>
-std::pair<Status, vectorized::IOlapColumnDataAccessor*> convert(vectorized::OlapBlockDataConvertor& convertor,
-                                                    const NumericSource<T>& source, size_t row_pos,
-                                                    size_t num_rows) {
+std::pair<Status, vectorized::IOlapColumnDataAccessor*> convert(
+        vectorized::OlapBlockDataConvertor& convertor, const NumericSource<T>& source,
+        size_t row_pos, size_t num_rows) {
     auto status = convertor.set_source_content_with_specifid_column(source.typed_column, row_pos,
                                                                     num_rows, 0);
     if (!status.ok()) {
@@ -359,15 +361,17 @@ TEST(OlapDataConvertorTest, ArrayWithNullableDoubleLeafDoesNotMutateSource) {
     const std::vector<UInt8> null_map = {0, 1, 0};
     auto nested_null_map = vectorized::ColumnUInt8::create();
     nested_null_map->get_data().assign(null_map.begin(), null_map.end());
-    auto nullable_values =
-            vectorized::ColumnNullable::create(std::move(nested_values), std::move(nested_null_map));
+    auto nullable_values = vectorized::ColumnNullable::create(std::move(nested_values),
+                                                              std::move(nested_null_map));
     const std::vector<UInt64> array_offsets = {2, 3};
     auto offsets = ColumnOffset64::create();
     offsets->get_data().assign(array_offsets.begin(), array_offsets.end());
-    vectorized::ColumnPtr array_column = ColumnArray::create(std::move(nullable_values), std::move(offsets));
+    vectorized::ColumnPtr array_column =
+            ColumnArray::create(std::move(nullable_values), std::move(offsets));
     vectorized::DataTypePtr array_type = std::make_shared<DataTypeArray>(
             std::make_shared<vectorized::DataTypeNullable>(std::make_shared<DataTypeFloat64>()));
-    vectorized::ColumnWithTypeAndName typed_array {std::move(array_column), std::move(array_type), "array"};
+    vectorized::ColumnWithTypeAndName typed_array {std::move(array_column), std::move(array_type),
+                                                   "array"};
 
     TabletColumn item_column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                              FieldType::OLAP_FIELD_TYPE_DOUBLE, true);

@@ -650,7 +650,8 @@ public class SchemaChangeHandler extends AlterHandler {
         return lightSchemaChange;
     }
 
-    private void dropColumnFromChangelog(List<Column> changelogSchema, DropColumnClause alterClause) throws DdlException {
+    private void dropColumnFromChangelog(List<Column> changelogSchema, DropColumnClause alterClause)
+            throws DdlException {
         String dropColName = alterClause.getColName();
         Iterator<Column> changelogIter = changelogSchema.iterator();
         boolean foundKey = false;

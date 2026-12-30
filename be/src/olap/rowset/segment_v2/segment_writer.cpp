@@ -49,6 +49,7 @@
 #include "olap/rowset/segment_creator.h"
 #include "olap/rowset/segment_v2/column_writer.h" // ColumnWriter
 #include "olap/rowset/segment_v2/external_col_meta_util.h"
+#include "olap/rowset/segment_v2/historical_row_retriever.h"
 #include "olap/rowset/segment_v2/index_file_writer.h"
 #include "olap/rowset/segment_v2/index_writer.h"
 #include "olap/rowset/segment_v2/page_io.h"
@@ -63,7 +64,6 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
 #include "service/point_query_executor.h"
-#include "olap/rowset/segment_v2/historical_row_retriever.h"
 #include "util/coding.h"
 #include "util/faststring.h"
 #include "util/key_util.h"
@@ -767,8 +767,9 @@ Status SegmentWriter::append_block(const vectorized::Block* block, size_t row_po
     return Status::OK();
 }
 
-Status SegmentWriter::build_key_index(std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
-                                      vectorized::IOlapColumnDataAccessor* seq_column, size_t num_rows) {
+Status SegmentWriter::build_key_index(
+        std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
+        vectorized::IOlapColumnDataAccessor* seq_column, size_t num_rows) {
     if (!_has_key) {
         return Status::OK();
     }

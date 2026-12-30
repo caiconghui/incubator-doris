@@ -30,25 +30,25 @@
 #include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/PaloInternalService_types.h"
 #include "gen_cpp/Types_types.h"
-#include "vec/sink/autoinc_buffer.h"
 #include "io/fs/local_file_system.h"
 #include "olap/delta_writer.h"
 #include "olap/field.h"
 #include "olap/memtable.h"
 #include "olap/options.h"
+#include "olap/rowset/group_rowset_writer.h"
+#include "olap/rowset/rowset_writer.h"
 #include "olap/schema.h"
 #include "olap/storage_engine.h"
 #include "olap/tablet.h"
+#include "olap/tablet_manager.h"
 #include "olap/tablet_meta_manager.h"
 #include "olap/utils.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
-#include "olap/rowset/group_rowset_writer.h"
-#include "olap/rowset/rowset_writer.h"
-#include "olap/tablet_manager.h"
 #include "runtime/thread_context.h"
 #include "testutil/creators.h"
+#include "vec/sink/autoinc_buffer.h"
 
 namespace doris {
 
@@ -75,7 +75,8 @@ public:
 
     Status flush() override { return Status::OK(); }
 
-    Status flush_memtable(vectorized::Block* block, int32_t segment_id, int64_t* flush_size) override {
+    Status flush_memtable(vectorized::Block* block, int32_t segment_id,
+                          int64_t* flush_size) override {
         EXPECT_GT(block->rows(), 0);
         if (_flush_delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(_flush_delay_ms));
@@ -248,8 +249,8 @@ protected:
                 ctx->tuple_desc, false, nullptr, thread_context()->resource_ctx(), true);
         vectorized::Block block;
         for (const auto& slot : ctx->tuple_desc->slots()) {
-            block.insert(vectorized::ColumnWithTypeAndName(slot->get_empty_mutable_column(), slot->type(),
-                                               slot->col_name()));
+            block.insert(vectorized::ColumnWithTypeAndName(slot->get_empty_mutable_column(),
+                                                           slot->type(), slot->col_name()));
         }
         {
             auto cols = block.mutate_columns();
@@ -466,9 +467,10 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushToken) {
         EXPECT_EQ(1, data_flush_cnt.load());
         EXPECT_EQ(1, changelog_flush_cnt.load());
         EXPECT_EQ(data_writer->last_segment_id(), changelog_writer->last_segment_id());
-        auto seg_lsn =
-                changelog_writer->context().write_changelog_opt().write_changelog_config().get_seg_lsn(
-                        changelog_writer->last_segment_id());
+        auto seg_lsn = changelog_writer->context()
+                               .write_changelog_opt()
+                               .write_changelog_config()
+                               .get_seg_lsn(changelog_writer->last_segment_id());
         ASSERT_NE(seg_lsn, nullptr);
         ASSERT_EQ(ctx.memtable->raw_rows(), seg_lsn->size());
         EXPECT_EQ(1000, (*seg_lsn)[0]);

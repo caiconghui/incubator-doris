@@ -35,8 +35,8 @@ public:
                                    std::vector<uint32_t>& partial_source_cids,
                                    vectorized::Block* full_block = nullptr);
 
-    Status prepare_seq_column(const vectorized::ColumnWithTypeAndName& col, int32_t seq_col_id_in_schema,
-                              size_t row_pos, size_t num_rows);
+    Status prepare_seq_column(const vectorized::ColumnWithTypeAndName& col,
+                              int32_t seq_col_id_in_schema, size_t row_pos, size_t num_rows);
 
     Status fill_normal_columns(std::vector<std::unique_ptr<ColumnWriter>>& column_writers,
                                size_t start, size_t end,
@@ -46,10 +46,14 @@ public:
 
     bool need_before() const { return _opt.write_before; }
 
-    const std::vector<vectorized::IOlapColumnDataAccessor*>& source_key_columns() const { return _key_columns; }
+    const std::vector<vectorized::IOlapColumnDataAccessor*>& source_key_columns() const {
+        return _key_columns;
+    }
     const vectorized::IOlapColumnDataAccessor* seq_column() const { return _seq_column; }
 
-    std::unique_ptr<vectorized::OlapBlockDataConvertor>& olap_data_convertor() { return _olap_data_convertor; }
+    std::unique_ptr<vectorized::OlapBlockDataConvertor>& olap_data_convertor() {
+        return _olap_data_convertor;
+    }
 
     size_t normal_column_count() const { return _normal_column_ids.size(); }
 

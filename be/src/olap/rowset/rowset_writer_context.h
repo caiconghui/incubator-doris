@@ -32,14 +32,14 @@
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/packed_file_system.h"
+#include "olap/changelog.h"
 #include "olap/olap_define.h"
 #include "olap/partial_update_info.h"
+#include "olap/rowset/segment_v2/historical_row_retriever.h"
 #include "olap/storage_policy.h"
 #include "olap/tablet.h"
 #include "olap/tablet_schema.h"
 #include "runtime/exec_env.h"
-#include "olap/changelog.h"
-#include "olap/rowset/segment_v2/historical_row_retriever.h"
 
 namespace doris {
 

@@ -27,19 +27,19 @@
 #include "common/logging.h"
 #include "common/signal_handler.h"
 #include "exec/tablet_info.h"
+#include "olap/changelog.h"
 #include "olap/memtable.h"
 #include "olap/rowset/group_rowset_writer.h"
 #include "olap/rowset/rowset_writer.h"
 #include "olap/storage_engine.h"
 #include "runtime/thread_context.h"
-#include "olap/changelog.h"
-#include "vec/sink/autoinc_buffer.h"
 #include "util/debug_points.h"
 #include "util/doris_metrics.h"
 #include "util/metrics.h"
 #include "util/pretty_printer.h"
 #include "util/stopwatch.hpp"
 #include "util/time.h"
+#include "vec/sink/autoinc_buffer.h"
 
 namespace doris {
 using namespace ErrorCode;

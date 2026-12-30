@@ -35,7 +35,8 @@ namespace segment_v2 {
 
 namespace {
 
-vectorized::ColumnWithTypeAndName make_nullable_changelog_value_column(const vectorized::ColumnWithTypeAndName& source) {
+vectorized::ColumnWithTypeAndName make_nullable_changelog_value_column(
+        const vectorized::ColumnWithTypeAndName& source) {
     auto result = source;
     result.column = vectorized::make_nullable(source.column);
     result.type = vectorized::make_nullable(source.type);
@@ -55,7 +56,8 @@ ChangelogSegmentWriter::ChangelogSegmentWriter(
           _changelog_opts(changelog_opts) {
     if (_opts.write_type == DataWriteType::TYPE_DIRECT) {
         _source_data_writer = std::make_unique<ChangelogSourceDataWriter>(changelog_opts);
-        _lsn_ids = const_cast<SegmentWriteChangelogOptions&>(changelog_opts).get_seg_lsn(_segment_id);
+        _lsn_ids =
+                const_cast<SegmentWriteChangelogOptions&>(changelog_opts).get_seg_lsn(_segment_id);
         const_cast<SegmentWriteChangelogOptions&>(changelog_opts).remove_seg(segment_id);
     }
 }
@@ -99,8 +101,9 @@ Status ChangelogSegmentWriter::init() {
         _write_before = true;
     }
 
-    auto base_tablet =
-            _changelog_opts.source.base_tablet == nullptr ? _tablet : _changelog_opts.source.base_tablet;
+    auto base_tablet = _changelog_opts.source.base_tablet == nullptr
+                               ? _tablet
+                               : _changelog_opts.source.base_tablet;
     HistoricalRowRetrieverContext historical_row_retriever_context = {
             .tablet = base_tablet,
             .tablet_schema = source_schema,
@@ -117,7 +120,8 @@ Status ChangelogSegmentWriter::init() {
     return Status::OK();
 }
 
-Status ChangelogSegmentWriter::append_block(const vectorized::Block* block, size_t row_pos, size_t num_rows) {
+Status ChangelogSegmentWriter::append_block(const vectorized::Block* block, size_t row_pos,
+                                            size_t num_rows) {
     if (_opts.write_type != DataWriteType::TYPE_DIRECT) {
         // append block directly because binlog data is completed
         RETURN_IF_ERROR(_append_direct_block(block, row_pos, num_rows));
@@ -130,11 +134,13 @@ Status ChangelogSegmentWriter::append_block(const vectorized::Block* block, size
     }
     const size_t normal_column_count = _source_data_writer->normal_column_count();
 
-    bool is_partial_update = _changelog_opts.source.partial_update_info &&
-                             _changelog_opts.source.partial_update_info->is_partial_update() &&
-                             _changelog_opts.source.source_write_type == DataWriteType::TYPE_DIRECT &&
-                             !_changelog_opts.source.is_transient_rowset_writer;
-    if (is_partial_update && _changelog_opts.source.partial_update_info->is_flexible_partial_update()) {
+    bool is_partial_update =
+            _changelog_opts.source.partial_update_info &&
+            _changelog_opts.source.partial_update_info->is_partial_update() &&
+            _changelog_opts.source.source_write_type == DataWriteType::TYPE_DIRECT &&
+            !_changelog_opts.source.is_transient_rowset_writer;
+    if (is_partial_update &&
+        _changelog_opts.source.partial_update_info->is_flexible_partial_update()) {
         return Status::NotSupported("changelog does not support flexible partial update");
     }
     std::vector<uint32_t> partial_cids =
@@ -180,7 +186,8 @@ Status ChangelogSegmentWriter::append_block(const vectorized::Block* block, size
         const vectorized::ColumnWithTypeAndName& delete_sign_column =
                 block->get_by_position(delete_sign_column_id);
 
-        auto& delete_sign_col = reinterpret_cast<const vectorized::ColumnInt8&>(*(delete_sign_column.column));
+        auto& delete_sign_col =
+                reinterpret_cast<const vectorized::ColumnInt8&>(*(delete_sign_column.column));
         if (delete_sign_col.size() >= row_pos + num_rows) {
             delete_sign_column_data = delete_sign_col.get_data().data();
         }
@@ -332,8 +339,9 @@ Status ChangelogSegmentWriter::_append_direct_block(const vectorized::Block* blo
 }
 
 Status ChangelogSegmentWriter::_fill_changelog_columns(size_t num_rows,
-                                                    const std::vector<int64_t>& op_types) {
-    std::vector<uint32_t> changelog_cids = {_changelog_tso_col_id, _changelog_lsn_col_id, _changelog_op_col_id};
+                                                       const std::vector<int64_t>& op_types) {
+    std::vector<uint32_t> changelog_cids = {_changelog_tso_col_id, _changelog_lsn_col_id,
+                                            _changelog_op_col_id};
     vectorized::Block changelog_prefix_block = _tablet_schema->create_block_by_cids(changelog_cids);
     vectorized::MutableColumns changelog_prefix_columns = changelog_prefix_block.mutate_columns();
     // We can't get the real commit tso here (only known after publish). The tso column

@@ -18,11 +18,11 @@
 #pragma once
 
 #include "common/status.h"
-#include "vec/core/block.h"
-#include "olap/olap_define.h"
 #include "exec/olap_utils.h"
+#include "olap/olap_define.h"
 #include "olap/partial_update_info.h"
 #include "olap/tablet_fwd.h"
+#include "vec/core/block.h"
 
 namespace doris {
 struct RowsetWriterContext;
@@ -47,12 +47,13 @@ public:
 
     virtual Status init(const HistoricalRowRetrieverContext& rowset_writer_context) = 0;
 
-    virtual Status retrieve_historical_row(const vectorized::Int8* delete_sign_column_data, size_t row_pos,
-                                           size_t num_rows) = 0;
+    virtual Status retrieve_historical_row(const vectorized::Int8* delete_sign_column_data,
+                                           size_t row_pos, size_t num_rows) = 0;
 
     virtual Status build_after_block(vectorized::Block* block, size_t row_pos, size_t num_rows) = 0;
-    virtual Status build_before_block(vectorized::Block* before_block, const std::vector<uint32_t>& value_cids,
-                                      size_t row_pos, size_t num_rows) = 0;
+    virtual Status build_before_block(vectorized::Block* before_block,
+                                      const std::vector<uint32_t>& value_cids, size_t row_pos,
+                                      size_t num_rows) = 0;
     virtual void clear() = 0;
 
     virtual std::vector<int64_t>& get_operators() = 0;
@@ -67,7 +68,8 @@ public:
 
     Status prepare_lookup_plan_from_source_columns(
             const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
-            const vectorized::IOlapColumnDataAccessor* seq_column, std::shared_ptr<MowContext> mow_context) {
+            const vectorized::IOlapColumnDataAccessor* seq_column,
+            std::shared_ptr<MowContext> mow_context) {
         _key_columns = key_columns;
         _seq_column = seq_column;
         _mow_context = mow_context;
@@ -79,8 +81,9 @@ public:
 
     Status build_after_block(vectorized::Block* block, size_t row_pos, size_t num_rows) override;
 
-    Status build_before_block(vectorized::Block* before_block, const std::vector<uint32_t>& value_cids,
-                              size_t /*row_pos*/, size_t num_rows) override;
+    Status build_before_block(vectorized::Block* before_block,
+                              const std::vector<uint32_t>& value_cids, size_t /*row_pos*/,
+                              size_t num_rows) override;
 
     Status revise_operators_by_old_delete_sign(size_t num_rows);
 
@@ -104,12 +107,14 @@ private:
     void _maybe_invalid_row_cache(const std::string& key);
 
     // used for unique-key with merge on write and segment min_max key
-    std::string _full_encode_keys(const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
-                                  size_t pos, bool null_first = true);
+    std::string _full_encode_keys(
+            const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos,
+            bool null_first = true);
 
-    std::string _full_encode_keys(const std::vector<const KeyCoder*>& key_coders,
-                                  const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns,
-                                  size_t pos, bool null_first = true);
+    std::string _full_encode_keys(
+            const std::vector<const KeyCoder*>& key_coders,
+            const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos,
+            bool null_first = true);
 
     // used for unique-key with merge on write
     void _encode_seq_column(const vectorized::IOlapColumnDataAccessor* seq_column, size_t pos,

@@ -901,7 +901,8 @@ Status BaseBetaRowsetWriter::flush_single_block(const vectorized::Block* block) 
     return _segment_creator.flush_single_block(block);
 }
 
-Status BaseBetaRowsetWriter::flush_single_block(const vectorized::Block* block, int32_t segment_id) {
+Status BaseBetaRowsetWriter::flush_single_block(const vectorized::Block* block,
+                                                int32_t segment_id) {
     return _segment_creator.flush_single_block(block, segment_id);
 }
 

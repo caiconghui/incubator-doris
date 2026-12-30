@@ -30,6 +30,7 @@
 #include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
+#include "olap/changelog.h"
 #include "olap/compaction.h"
 #include "olap/cumulative_compaction_changelog_policy.h"
 #include "olap/cumulative_compaction_policy.h"
@@ -40,7 +41,6 @@
 #include "olap/tablet_manager.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
-#include "olap/changelog.h"
 #include "util/threadpool.h"
 
 namespace doris {

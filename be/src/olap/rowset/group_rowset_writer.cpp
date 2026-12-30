@@ -60,7 +60,8 @@ Status GroupRowsetWriter::build_rowsets(std::vector<RowsetSharedPtr>& rowsets) {
     return Status::OK();
 }
 
-Status GroupRowsetWriter::flush_memtable(vectorized::Block* block, int32_t segment_id, int64_t* flush_size) {
+Status GroupRowsetWriter::flush_memtable(vectorized::Block* block, int32_t segment_id,
+                                         int64_t* flush_size) {
     RETURN_IF_ERROR(_txn_rowset_writer->flush_memtable(block, segment_id, flush_size));
     RETURN_IF_ERROR(_changelog_rowset_writer->flush_memtable(block, segment_id, flush_size));
     return Status::OK();

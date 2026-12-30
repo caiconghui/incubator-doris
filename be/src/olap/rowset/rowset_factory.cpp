@@ -21,17 +21,17 @@
 
 #include <memory>
 
-#include "olap/rowset/beta_rowset.h"
 #include "cloud/cloud_rowset_writer.h"
 #include "cloud/config.h"
 #include "io/fs/file_writer.h" // IWYU pragma: keep
+#include "olap/rowset/beta_rowset.h"
 #include "olap/rowset/beta_rowset_writer.h"
+#include "olap/rowset/group_rowset_writer.h"
 #include "olap/rowset/rowset_writer.h"
 #include "olap/rowset/rowset_writer_context.h"
 #include "olap/rowset/vertical_beta_rowset_writer.h"
 #include "olap/storage_engine.h"
 #include "runtime/exec_env.h"
-#include "olap/rowset/group_rowset_writer.h"
 
 namespace doris {
 using namespace ErrorCode;

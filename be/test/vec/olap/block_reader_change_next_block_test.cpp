@@ -44,14 +44,14 @@
 
 #include "common/config.h"
 #include "common/status.h"
-#include "vec/common/assert_cast.h"
-#include "vec/core/block.h"
-#include "vec/columns/column_vector.h"
-#include "vec/data_types/data_type_number.h"
 #include "olap/changelog.h"
-#include "vec/olap/changelog_block_reader_utils.h"
 #include "olap/tablet_schema.h"
 #include "olap/utils.h"
+#include "vec/columns/column_vector.h"
+#include "vec/common/assert_cast.h"
+#include "vec/core/block.h"
+#include "vec/data_types/data_type_number.h"
+#include "vec/olap/changelog_block_reader_utils.h"
 
 namespace doris {
 
@@ -161,7 +161,8 @@ private:
 
 // Wire a BlockReader as if init() had already completed for a changelog change
 // scan over the fixed 6-column schema, then plug in the fake merge iterator.
-void configure_reader(vectorized::BlockReader& reader, std::shared_ptr<vectorized::Block> source, size_t batch_size) {
+void configure_reader(vectorized::BlockReader& reader, std::shared_ptr<vectorized::Block> source,
+                      size_t batch_size) {
     config::enable_adaptive_batch_size = false;
     reader._reader_context.batch_size = batch_size;
 
@@ -188,7 +189,8 @@ vectorized::Block make_output_block() {
     auto type = std::make_shared<vectorized::DataTypeInt64>();
     block.insert({vectorized::ColumnInt64::create(), type, "key"});
     block.insert({vectorized::ColumnInt64::create(), type, "val"});
-    block.insert({vectorized::ColumnInt64::create(), type, changelog::build_before_column_name("val")});
+    block.insert(
+            {vectorized::ColumnInt64::create(), type, changelog::build_before_column_name("val")});
     block.insert({vectorized::ColumnInt64::create(), type, CHANGELOG_TSO_COL});
     block.insert({vectorized::ColumnInt64::create(), type, CHANGELOG_LSN_COL});
     block.insert({vectorized::ColumnInt64::create(), type, CHANGELOG_OP_COL});
@@ -196,7 +198,8 @@ vectorized::Block make_output_block() {
 }
 
 int64_t out_i64(const vectorized::Block& block, int col, int row) {
-    return assert_cast<const vectorized::ColumnInt64&>(*block.get_by_position(col).column).get_element(row);
+    return assert_cast<const vectorized::ColumnInt64&>(*block.get_by_position(col).column)
+            .get_element(row);
 }
 
 struct OutRow {
@@ -207,7 +210,8 @@ struct OutRow {
 
 // Drain the reader across as many next_block calls as needed and collect the
 // (key, val, op) triples in output order.
-std::vector<OutRow> drain(vectorized::BlockReader& reader, Status (vectorized::BlockReader::*fn)(vectorized::Block*, bool*)) {
+std::vector<OutRow> drain(vectorized::BlockReader& reader,
+                          Status (vectorized::BlockReader::*fn)(vectorized::Block*, bool*)) {
     std::vector<OutRow> result;
     bool eof = false;
     int guard = 0;

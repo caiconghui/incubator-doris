@@ -28,13 +28,13 @@
 
 #include "common/logging.h" // DCHECK
 #include "common/status.h"
-#include "vec/sink/autoinc_buffer.h"
 #include "olap/olap_common.h"
 #include "olap/olap_define.h" // DataWriteType
 #include "olap/rowset/rowset_fwd.h"
 #include "olap/tablet_fwd.h"    // BaseTabletSPtr
 #include "olap/tablet_schema.h" // TabletSchemaSPtr
-#include "olap/utils.h"                // CHANGELOG_*_COL
+#include "olap/utils.h"         // CHANGELOG_*_COL
+#include "vec/sink/autoinc_buffer.h"
 
 namespace doris {
 
@@ -64,7 +64,7 @@ constexpr int64_t kChangelogLsnAutoIncId = -1;
 // Allocate per-row LSNs for changelog data.
 // The caller must provide a valid auto-inc buffer (typically from GlobalAutoIncBuffers).
 inline Status allocate_changelog_lsn(const std::shared_ptr<vectorized::AutoIncIDBuffer>& lsn_buffer,
-                                  size_t num_rows, std::vector<int64_t>& lsn_ids) {
+                                     size_t num_rows, std::vector<int64_t>& lsn_ids) {
     if (lsn_buffer == nullptr) {
         return Status::InternalError("changelog try to get lsn buffer but null");
     }

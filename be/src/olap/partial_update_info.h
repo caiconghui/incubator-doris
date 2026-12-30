@@ -46,7 +46,7 @@ class BitmapValue;
 namespace segment_v2 {
 struct HistoricalRowRetrieverContext;
 class VerticalSegmentWriter;
-}
+} // namespace segment_v2
 
 class SegmentCacheHandle;
 

@@ -31,6 +31,7 @@
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/status.h"
 #include "io/io_common.h"
+#include "olap/changelog.h"
 #include "olap/olap_common.h"
 #include "olap/olap_define.h"
 #include "olap/rowset/rowset.h"
@@ -40,7 +41,6 @@
 #include "runtime/query_context.h"
 #include "runtime/runtime_predicate.h"
 #include "runtime/runtime_state.h"
-#include "olap/changelog.h"
 #include "util/runtime_profile.h"
 #include "vec/columns/column.h"
 #include "vec/core/column_with_type_and_name.h"

@@ -34,6 +34,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "olap/calc_delete_bitmap_executor.h"
+#include "olap/changelog.h"
 #include "olap/cumulative_compaction_time_series_policy.h"
 #include "olap/delete_bitmap_calculator.h"
 #include "olap/iterators.h"
@@ -52,18 +53,17 @@
 #include "olap/txn_manager.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
-#include "vec/columns/column_vector.h"
 #include "service/point_query_executor.h"
-#include "olap/changelog.h"
-#include "vec/sink/autoinc_buffer.h" // GlobalAutoIncBuffers
 #include "util/bvar_helper.h"
 #include "util/debug_points.h"
 #include "util/doris_metrics.h"
 #include "util/key_util.h"
+#include "vec/columns/column_vector.h"
 #include "vec/common/assert_cast.h"
 #include "vec/common/schema_util.h"
 #include "vec/data_types/data_type_factory.hpp"
 #include "vec/jsonb/serialize.h"
+#include "vec/sink/autoinc_buffer.h" // GlobalAutoIncBuffers
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -898,9 +898,8 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
             std::map<RowsetId, RowsetSharedPtr> rsid_to_changelog {
                     {changelog_rowset->rowset_id(), changelog_rowset}};
             std::map<uint32_t, uint32_t> read_index;
-            RETURN_IF_ERROR(read_plan_lsn.read_columns_by_plan(*changelog_schema, lsn_cids,
-                                                               rsid_to_changelog, lsn_block,
-                                                               &read_index, false));
+            RETURN_IF_ERROR(read_plan_lsn.read_columns_by_plan(
+                    *changelog_schema, lsn_cids, rsid_to_changelog, lsn_block, &read_index, false));
         }
 
         std::vector<uint32_t> sort_perm;
@@ -915,8 +914,8 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
             auto changelog_writer = group_writer->changelog_writer();
             auto& changelog_ctx = const_cast<RowsetWriterContext&>(changelog_writer->context());
             if (changelog_ctx.write_changelog_opt().enable) {
-                const auto& src =
-                        assert_cast<const vectorized::ColumnInt64&>(*lsn_block.get_by_position(0).column);
+                const auto& src = assert_cast<const vectorized::ColumnInt64&>(
+                        *lsn_block.get_by_position(0).column);
                 auto lsn_ids = std::make_shared<std::vector<int64_t>>();
                 lsn_ids->reserve(sort_perm.size());
                 for (auto p : sort_perm) {

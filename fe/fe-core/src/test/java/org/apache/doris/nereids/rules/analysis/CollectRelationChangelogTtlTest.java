@@ -29,7 +29,6 @@ import org.apache.doris.utframe.TestWithFeService;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-
 class CollectRelationChangelogTtlTest extends TestWithFeService {
     private boolean originalEnableFeatureChangelog;
     private boolean originalEnableTableStream;

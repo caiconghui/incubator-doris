@@ -54,8 +54,8 @@ Status prepare_changelog_ttl(StorageEngine& engine, int64_t tablet_id) {
         config::min_compaction_failure_interval_ms) {
         return Status::OK();
     }
-    RETURN_IF_ERROR(engine.submit_compaction_task(tablet, CompactionType::CHANGELOG_COMPACTION,
-                                                  false));
+    RETURN_IF_ERROR(
+            engine.submit_compaction_task(tablet, CompactionType::CHANGELOG_COMPACTION, false));
     ttl_submitted << 1;
     return Status::OK();
 }

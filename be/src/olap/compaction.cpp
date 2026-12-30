@@ -51,6 +51,7 @@
 #include "io/io_common.h"
 #include "olap/compaction_task_tracker.h"
 #include "olap/cumulative_compaction.h"
+#include "olap/cumulative_compaction_changelog_policy.h"
 #include "olap/cumulative_compaction_policy.h"
 #include "olap/cumulative_compaction_time_series_policy.h"
 #include "olap/data_dir.h"
@@ -81,7 +82,6 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
-#include "olap/cumulative_compaction_changelog_policy.h"
 #include "util/doris_metrics.h"
 #include "util/pretty_printer.h"
 #include "util/time.h"
@@ -392,12 +392,13 @@ Status Compaction::merge_input_rowsets() {
                 }
                 auto progress_cb = [compaction_id = this->_compaction_id](int64_t total,
                                                                           int64_t completed) {
-                    CompactionTaskTracker::instance()->update_progress(compaction_id, total, completed);
+                    CompactionTaskTracker::instance()->update_progress(compaction_id, total,
+                                                                       completed);
                 };
-                res = Merger::vertical_merge_rowsets(_tablet, compaction_type(), *_cur_tablet_schema,
-                                                     input_rs_readers, _output_rs_writer.get(),
-                                                     cast_set<uint32_t>(get_avg_segment_rows()),
-                                                     way_num, &_stats, progress_cb);
+                res = Merger::vertical_merge_rowsets(
+                        _tablet, compaction_type(), *_cur_tablet_schema, input_rs_readers,
+                        _output_rs_writer.get(), cast_set<uint32_t>(get_avg_segment_rows()),
+                        way_num, &_stats, progress_cb);
             } else {
                 if (!_tablet->tablet_schema()->cluster_key_uids().empty()) {
                     return Status::InternalError(

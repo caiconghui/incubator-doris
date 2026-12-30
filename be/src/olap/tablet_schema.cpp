@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "olap/changelog.h"
 #include "olap/tablet_schema.h"
 
 #include <gen_cpp/Descriptors_types.h>
@@ -27,6 +26,8 @@
 
 #include <algorithm>
 #include <cctype>
+
+#include "olap/changelog.h"
 // IWYU pragma: no_include <bits/std_abs.h>
 #include <cmath> // IWYU pragma: keep
 #include <memory>

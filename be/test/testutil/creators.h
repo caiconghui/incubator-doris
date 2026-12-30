@@ -30,14 +30,14 @@
 #include <utility>
 #include <vector>
 
+#include "exec/tablet_info.h"
+#include "olap/changelog.h"
 #include "pipeline/exec/operator.h"
 #include "pipeline/exec/spill_utils.h"
 #include "pipeline/pipeline.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/query_context.h"
-#include "exec/tablet_info.h"
-#include "olap/changelog.h"
 #include "runtime/types.h"
 #include "util/uid_util.h"
 

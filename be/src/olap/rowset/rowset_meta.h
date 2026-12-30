@@ -506,9 +506,7 @@ public:
         commit_tso_pb->set_end_tso(commit_tso.end_tso());
     }
 
-    void set_commit_tso(int64_t commit_tso) {
-        set_commit_tso(TsoRange(commit_tso, commit_tso));
-    }
+    void set_commit_tso(int64_t commit_tso) { set_commit_tso(TsoRange(commit_tso, commit_tso)); }
 
 private:
     bool _deserialize_from_pb(std::string_view value);

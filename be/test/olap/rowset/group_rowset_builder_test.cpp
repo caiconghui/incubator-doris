@@ -29,20 +29,20 @@
 #include <vector>
 
 #include "common/config.h"
-#include "io/fs/local_file_system.h"
-#include "olap/memtable_memory_limiter.h"
-#include "runtime/descriptor_helper.h"
-#include "runtime/descriptors.h"
-#include "runtime/exec_env.h"
 #include "exec/tablet_info.h"
+#include "io/fs/local_file_system.h"
 #include "olap/changelog.h"
 #include "olap/data_dir.h"
+#include "olap/memtable_memory_limiter.h"
 #include "olap/rowset/segment_v2/segment_writer.h"
 #include "olap/rowset_builder.h"
 #include "olap/storage_engine.h"
 #include "olap/tablet.h"
 #include "olap/tablet_manager.h"
 #include "olap/tablet_meta_manager.h"
+#include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
+#include "runtime/exec_env.h"
 #include "testutil/creators.h"
 
 namespace doris {

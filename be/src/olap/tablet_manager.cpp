@@ -842,9 +842,8 @@ std::vector<TabletCompactionContext> TabletManager::find_best_tablets_to_compact
                                                            cumulative_compaction_policy);
             if (ret) {
                 single_compact_highest_score = current_compaction_score;
-                best_single_compact_tablet_context = {
-                        .tablet_ptr = tablet_ptr,
-                        .score = current_compaction_score};
+                best_single_compact_tablet_context = {.tablet_ptr = tablet_ptr,
+                                                      .score = current_compaction_score};
             }
         }
 

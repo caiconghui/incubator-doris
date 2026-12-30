@@ -19,16 +19,16 @@
 
 #include <cstddef>
 
-#include "vec/core/block.h"
-#include "vec/data_types/data_type_factory.hpp"
-#include "runtime/define_primitive_type.h"
-#include "vec/common/string_ref.h"
-#include "gen_cpp/FrontendService_types.h"
 #include "exec/schema_scanner/schema_helper.h"
+#include "gen_cpp/FrontendService_types.h"
+#include "runtime/client_cache.h"
+#include "runtime/define_primitive_type.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/client_cache.h"
 #include "util/thrift_rpc_helper.h"
+#include "vec/common/string_ref.h"
+#include "vec/core/block.h"
+#include "vec/data_types/data_type_factory.hpp"
 
 namespace doris {
 
@@ -85,7 +85,7 @@ Status SchemaTableStreamConsumptionScanner::_get_table_stream_consumption_block_
                 _s_table_stream_consumption_columns[i].type, true);
         _table_stream_consumption_block->insert(
                 vectorized::ColumnWithTypeAndName(data_type->create_column(), data_type,
-                                      _s_table_stream_consumption_columns[i].name));
+                                                  _s_table_stream_consumption_columns[i].name));
     }
 
     _table_stream_consumption_block->reserve(_block_rows_limit);
@@ -109,7 +109,8 @@ Status SchemaTableStreamConsumptionScanner::_get_table_stream_consumption_block_
     return Status::OK();
 }
 
-Status SchemaTableStreamConsumptionScanner::get_next_block_internal(vectorized::Block* block, bool* eos) {
+Status SchemaTableStreamConsumptionScanner::get_next_block_internal(vectorized::Block* block,
+                                                                    bool* eos) {
     if (!_is_init) {
         return Status::InternalError("Used before initialized.");
     }

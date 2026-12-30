@@ -19,16 +19,16 @@
 
 #include <cstddef>
 
-#include "vec/core/block.h"
-#include "vec/data_types/data_type_factory.hpp"
-#include "runtime/define_primitive_type.h"
-#include "vec/common/string_ref.h"
-#include "gen_cpp/FrontendService_types.h"
 #include "exec/schema_scanner/schema_helper.h"
+#include "gen_cpp/FrontendService_types.h"
+#include "runtime/client_cache.h"
+#include "runtime/define_primitive_type.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/client_cache.h"
 #include "util/thrift_rpc_helper.h"
+#include "vec/common/string_ref.h"
+#include "vec/core/block.h"
+#include "vec/data_types/data_type_factory.hpp"
 
 namespace doris {
 
@@ -87,8 +87,8 @@ Status SchemaTableStreamsScanner::_get_table_streams_block_from_fe() {
     for (int i = 0; i < _s_table_streams_columns.size(); ++i) {
         auto data_type = vectorized::DataTypeFactory::instance().create_data_type(
                 _s_table_streams_columns[i].type, true);
-        _table_streams_block->insert(vectorized::ColumnWithTypeAndName(data_type->create_column(), data_type,
-                                                           _s_table_streams_columns[i].name));
+        _table_streams_block->insert(vectorized::ColumnWithTypeAndName(
+                data_type->create_column(), data_type, _s_table_streams_columns[i].name));
     }
 
     _table_streams_block->reserve(_block_rows_limit);

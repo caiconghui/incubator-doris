@@ -77,8 +77,8 @@ public:
     explicit VerticalChangelogRowsetWriter(StorageEngine& engine)
             : VerticalBetaRowsetWriter<T>(engine) {}
 
-    Status add_columns(const vectorized::Block* block, const std::vector<uint32_t>& col_ids, bool is_key,
-                       uint32_t max_rows_per_segment, bool has_cluster_key) override {
+    Status add_columns(const vectorized::Block* block, const std::vector<uint32_t>& col_ids,
+                       bool is_key, uint32_t max_rows_per_segment, bool has_cluster_key) override {
         return Status::NotSupported("VerticalChangelogRowsetWriter::add_columns not implemented");
     }
 

@@ -23,11 +23,11 @@
 #include <string>
 #include <vector>
 
-#include "olap/field.h"
-#include "runtime/decimalv2_value.h"
 #include "olap/changelog.h"
-#include "vec/olap/olap_data_convertor.h"
+#include "olap/field.h"
 #include "olap/tablet_schema.h"
+#include "runtime/decimalv2_value.h"
+#include "vec/olap/olap_data_convertor.h"
 
 namespace doris::segment_v2 {
 
@@ -62,7 +62,8 @@ vectorized::Block create_source_block(const TabletSchemaSPtr& schema) {
     auto columns = block.mutate_columns();
     for (int i = 0; i < 2; ++i) {
         columns[0]->insert(vectorized::Field::create_field<TYPE_INT>(10 + i));
-        columns[1]->insert(vectorized::Field::create_field<TYPE_LARGEINT>(static_cast<int128_t>(1000 + i)));
+        columns[1]->insert(
+                vectorized::Field::create_field<TYPE_LARGEINT>(static_cast<int128_t>(1000 + i)));
         columns[2]->insert(vectorized::Field::create_field<TYPE_INT>(100 + i));
         columns[3]->insert(vectorized::Field::create_field<TYPE_INT>(10000 + i));
     }

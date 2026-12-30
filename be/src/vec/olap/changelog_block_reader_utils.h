@@ -36,7 +36,8 @@ constexpr int64_t STREAM_CHANGE_UPDATE_BEFORE = 2;
 constexpr int64_t STREAM_CHANGE_UPDATE_AFTER = 3;
 
 // Resolve the before-image column index for a base column when present.
-inline int resolve_before_column_index(const doris::vectorized::Block& block, int idx, int changelog_op_pos) {
+inline int resolve_before_column_index(const doris::vectorized::Block& block, int idx,
+                                       int changelog_op_pos) {
     if (idx == changelog_op_pos) {
         return idx;
     }

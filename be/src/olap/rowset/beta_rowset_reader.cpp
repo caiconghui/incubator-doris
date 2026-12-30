@@ -31,12 +31,13 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "io/cache/file_cache_expiration.h"
-#include "vec/data_types/data_type_number.h"
 #include "io/io_common.h"
 #include "olap/block_column_predicate.h"
+#include "olap/changelog.h"
 #include "olap/column_predicate.h"
 #include "olap/delete_handler.h"
 #include "olap/olap_define.h"
+#include "olap/predicate_creator.h"
 #include "olap/row_cursor.h"
 #include "olap/rowset/rowset_meta.h"
 #include "olap/rowset/rowset_reader_context.h"
@@ -46,10 +47,9 @@
 #include "olap/tablet_meta.h"
 #include "olap/tablet_schema.h"
 #include "runtime/descriptors.h"
-#include "olap/changelog.h"
-#include "olap/predicate_creator.h"
 #include "util/runtime_profile.h"
 #include "vec/core/block.h"
+#include "vec/data_types/data_type_number.h"
 #include "vec/olap/vgeneric_iterators.h"
 
 namespace doris {
@@ -197,7 +197,8 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
         if (_read_context->start_tso.has_value()) {
             add_tso_predicate(create_comparison_predicate<PredicateType::GE>(
                     tso_cid, tso_col_name, tso_data_type,
-                    vectorized::Field::create_field<TYPE_BIGINT>(*_read_context->start_tso), false));
+                    vectorized::Field::create_field<TYPE_BIGINT>(*_read_context->start_tso),
+                    false));
         }
         if (_read_context->end_tso.has_value()) {
             add_tso_predicate(create_comparison_predicate<PredicateType::LT>(

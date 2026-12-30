@@ -2747,9 +2747,9 @@ TEST_F(BlockColumnPredicateTest, tso_whole_segment_prune_by_commit_tso) {
 
     auto make_tso_zone_map = [](int64_t commit_tso) {
         return ZoneMapInfo {.min_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso),
-                                    .max_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso),
-                                    .has_null = false,
-                                    .is_all_null = false};
+                            .max_value = vectorized::Field::create_field<TYPE_BIGINT>(commit_tso),
+                            .has_null = false,
+                            .is_all_null = false};
     };
     // Mirrors _can_prune_segment_by_tso: returns true if the segment can be pruned.
     auto can_prune = [&](const AndBlockColumnPredicate& preds) {

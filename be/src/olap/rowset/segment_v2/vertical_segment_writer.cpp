@@ -52,6 +52,7 @@
 #include "olap/rowset/segment_creator.h"
 #include "olap/rowset/segment_v2/column_writer.h" // ColumnWriter
 #include "olap/rowset/segment_v2/external_col_meta_util.h"
+#include "olap/rowset/segment_v2/historical_row_retriever.h"
 #include "olap/rowset/segment_v2/index_file_writer.h"
 #include "olap/rowset/segment_v2/inverted_index_desc.h"
 #include "olap/rowset/segment_v2/page_io.h"
@@ -64,7 +65,6 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
 #include "service/point_query_executor.h"
-#include "olap/rowset/segment_v2/historical_row_retriever.h"
 #include "util/coding.h"
 #include "util/debug_points.h"
 #include "util/faststring.h"

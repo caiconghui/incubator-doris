@@ -31,12 +31,9 @@
 #include <vector>
 
 #include "common/config.h"
-#include "vec/core/block.h"
-#include "olap/field.h"
-#include "vec/sink/autoinc_buffer.h"
 #include "io/fs/local_file_system.h"
-#include "runtime/exec_env.h"
 #include "olap/changelog.h"
+#include "olap/field.h"
 #include "olap/olap_define.h"
 #include "olap/partial_update_info.h"
 #include "olap/rowset/rowset_reader.h"
@@ -44,9 +41,12 @@
 #include "olap/storage_engine.h"
 #include "olap/tablet.h"
 #include "olap/tablet_manager.h"
-#include "util/runtime_profile.h"
+#include "runtime/exec_env.h"
 #include "testutil/creators.h"
 #include "util/debug_points.h"
+#include "util/runtime_profile.h"
+#include "vec/core/block.h"
+#include "vec/sink/autoinc_buffer.h"
 
 namespace doris {
 
@@ -130,13 +130,14 @@ protected:
         {
             auto columns = block.mutate_columns();
             for (int i = 0; i < num_rows; ++i) {
-                columns[0]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_INT>(start_key + i));
+                columns[0]->insert(
+                        vectorized::Field::create_field<PrimitiveType::TYPE_INT>(start_key + i));
                 columns[1]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_BIGINT>(
                         static_cast<int64_t>(1000 + start_key + i)));
                 columns[2]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_INT>(
                         static_cast<int32_t>(10000 + start_key + i)));
-                columns[3]->insert(
-                        vectorized::Field::create_field<PrimitiveType::TYPE_INT>((start_key + i) * 10));
+                columns[3]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_INT>(
+                        (start_key + i) * 10));
                 columns[4]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_BIGINT>(
                         static_cast<int64_t>((start_key + i) * 100)));
                 columns[5]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_TINYINT>(0));
@@ -433,13 +434,15 @@ TEST_F(GroupRowsetWriterTest, keyOnlyFixedPartialUpdatePreservesNarrowBlock) {
     ASSERT_TRUE(group_writer_result.has_value()) << group_writer_result.error();
     auto group_writer = std::move(group_writer_result.value());
 
-    vectorized::Block block = _tablet->tablet_schema()->create_block_by_cids(partial_update_info->update_cids);
+    vectorized::Block block =
+            _tablet->tablet_schema()->create_block_by_cids(partial_update_info->update_cids);
     {
         auto columns = block.mutate_columns();
         for (const auto& [key, hidden_key] :
              std::array<std::pair<int32_t, int64_t>, 2> {{{1, 1001}, {4, 1004}}}) {
             columns[0]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_INT>(key));
-            columns[1]->insert(vectorized::Field::create_field<PrimitiveType::TYPE_BIGINT>(hidden_key));
+            columns[1]->insert(
+                    vectorized::Field::create_field<PrimitiveType::TYPE_BIGINT>(hidden_key));
         }
         block.set_columns(std::move(columns));
     }

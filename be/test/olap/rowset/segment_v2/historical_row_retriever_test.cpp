@@ -23,11 +23,11 @@
 #include <memory>
 #include <vector>
 
-#include "vec/columns/column_vector.h"
-#include "vec/data_types/data_type_number.h"
 #include "olap/changelog.h"
 #include "olap/olap_common.h"
 #include "olap/utils.h"
+#include "vec/columns/column_vector.h"
+#include "vec/data_types/data_type_number.h"
 
 namespace doris::segment_v2 {
 

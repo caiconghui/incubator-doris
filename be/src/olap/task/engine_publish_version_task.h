@@ -31,8 +31,8 @@
 #include "olap/rowset/rowset_fwd.h"
 #include "olap/tablet_fwd.h"
 #include "olap/task/engine_task.h"
-#include "runtime/memory/mem_tracker_limiter.h"
 #include "olap/txn_manager.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "util/time.h"
 
 namespace doris {

@@ -23,20 +23,9 @@
 #include "common/consts.h"
 #include "common/logging.h" // LOG
 #include "common/status.h"
-#include "vec/core/block.h"
-#include "vec/core/column_with_type_and_name.h"
-#include "vec/columns/column_nullable.h"
-#include "vec/columns/column_string.h"
-#include "vec/columns/column_vector.h"
-#include "vec/data_types/data_type.h"
-#include "vec/common/string_ref.h"
-#include "runtime/exec_env.h"
-#include "service/point_query_executor.h"
 #include "olap/changelog.h"
 #include "olap/data_dir.h"
-#include "vec/olap/olap_data_convertor.h"
 #include "olap/key_coder.h"
-#include "util/key_util.h"
 #include "olap/rowset/beta_rowset.h"
 #include "olap/rowset/rowset.h"
 #include "olap/rowset/rowset_reader_context.h"
@@ -46,6 +35,17 @@
 #include "olap/tablet.h"
 #include "olap/tablet_meta.h"
 #include "olap/tablet_schema.h"
+#include "runtime/exec_env.h"
+#include "service/point_query_executor.h"
+#include "util/key_util.h"
+#include "vec/columns/column_nullable.h"
+#include "vec/columns/column_string.h"
+#include "vec/columns/column_vector.h"
+#include "vec/common/string_ref.h"
+#include "vec/core/block.h"
+#include "vec/core/column_with_type_and_name.h"
+#include "vec/data_types/data_type.h"
+#include "vec/olap/olap_data_convertor.h"
 
 namespace doris {
 
@@ -55,7 +55,8 @@ using namespace ErrorCode;
 
 namespace {
 
-void insert_value_to_nullable_column(vectorized::IColumn* dst_column, const vectorized::IColumn& src_column, size_t pos) {
+void insert_value_to_nullable_column(vectorized::IColumn* dst_column,
+                                     const vectorized::IColumn& src_column, size_t pos) {
     auto* nullable_column = assert_cast<vectorized::ColumnNullable*>(dst_column);
     if (src_column.is_nullable()) {
         nullable_column->insert_from(src_column, pos);
@@ -84,8 +85,8 @@ Status PrimaryKeyModelRowRetriever::init(const HistoricalRowRetrieverContext& co
     return Status::OK();
 }
 
-Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::Int8* delete_sign_column_data,
-                                                            size_t row_pos, size_t num_rows) {
+Status PrimaryKeyModelRowRetriever::retrieve_historical_row(
+        const vectorized::Int8* delete_sign_column_data, size_t row_pos, size_t num_rows) {
     auto* tablet = static_cast<Tablet*>(_context.tablet.get());
     auto& tablet_schema = _context.tablet_schema;
 
@@ -130,8 +131,9 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::In
         }
 
         CHECK(_context.rowset_writer_ctx != nullptr);
-        bool write_before =
-                _context.rowset_writer_ctx->write_changelog_opt().write_changelog_config().write_before;
+        bool write_before = _context.rowset_writer_ctx->write_changelog_opt()
+                                    .write_changelog_config()
+                                    .write_before;
         // 1. if the delete sign is marked, it means that the value columns of the row will not
         //    be read. So we don't need to read the missing values from the previous rows.
         // 2. the one exception is when there are sequence columns in the table, we need to read
@@ -257,13 +259,15 @@ Status PrimaryKeyModelRowRetriever::_fill_old_delete_signs(
 }
 
 std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
-        const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos, bool null_first) {
+        const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos,
+        bool null_first) {
     return _full_encode_keys(_key_coders, key_columns, pos, null_first);
 }
 
 std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
         const std::vector<const KeyCoder*>& key_coders,
-        const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos, bool null_first) {
+        const std::vector<vectorized::IOlapColumnDataAccessor*>& key_columns, size_t pos,
+        bool null_first) {
     assert(key_columns.size() == key_coders.size());
 
     std::string encoded_keys;
@@ -287,8 +291,9 @@ std::string PrimaryKeyModelRowRetriever::_full_encode_keys(
     return encoded_keys;
 }
 
-void PrimaryKeyModelRowRetriever::_encode_seq_column(const vectorized::IOlapColumnDataAccessor* seq_column,
-                                                     size_t pos, std::string* encoded_keys) {
+void PrimaryKeyModelRowRetriever::_encode_seq_column(
+        const vectorized::IOlapColumnDataAccessor* seq_column, size_t pos,
+        std::string* encoded_keys) {
     auto field = seq_column->get_data_at(pos);
     // To facilitate the use of the primary key index, encode the seq column
     // to the minimum value of the corresponding length when the seq column

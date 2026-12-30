@@ -25,6 +25,7 @@
 #include "common/config.h"
 #include "gtest/gtest_pred_impl.h"
 #include "json2pb/json_to_pb.h"
+#include "olap/changelog.h"
 #include "olap/olap_common.h"
 #include "olap/rowset/rowset_meta.h"
 #include "olap/storage_engine.h"
@@ -32,7 +33,6 @@
 #include "olap/tablet_meta.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
-#include "olap/changelog.h"
 #include "util/uid_util.h"
 
 namespace doris {

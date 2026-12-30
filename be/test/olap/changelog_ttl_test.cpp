@@ -28,12 +28,12 @@
 #include "agent/heartbeat_server.h"
 #include "common/config.h"
 #include "olap/binlog_config.h"
+#include "olap/changelog.h"
 #include "olap/rowset/rowset_meta.h"
 #include "olap/storage_engine.h"
 #include "olap/tablet.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
-#include "olap/changelog.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 

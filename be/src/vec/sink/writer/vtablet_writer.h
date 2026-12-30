@@ -674,11 +674,11 @@ private:
     Status _init(RuntimeState* state, RuntimeProfile* profile);
 
     Status _generate_one_index_channel_payload(RowPartTabletIds& row_part_tablet_tuple,
-                                             int32_t index_idx,
-                                             ChannelDistributionPayload& channel_payload);
+                                               int32_t index_idx,
+                                               ChannelDistributionPayload& channel_payload);
 
     Status _generate_index_channels_payloads(std::vector<RowPartTabletIds>& row_part_tablet_ids,
-                                           ChannelDistributionPayloadVec& payload);
+                                             ChannelDistributionPayloadVec& payload);
 
     void _cancel_all_channel(Status status);
 

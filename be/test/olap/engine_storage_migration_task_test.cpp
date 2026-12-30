@@ -45,6 +45,7 @@
 #include "olap/olap_common.h"
 #include "olap/olap_define.h"
 #include "olap/options.h"
+#include "olap/rowset_builder.h"
 #include "olap/storage_engine.h"
 #include "olap/tablet.h"
 #include "olap/tablet_manager.h"
@@ -54,7 +55,6 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
-#include "olap/rowset_builder.h"
 #include "testutil/creators.h"
 
 namespace doris {
