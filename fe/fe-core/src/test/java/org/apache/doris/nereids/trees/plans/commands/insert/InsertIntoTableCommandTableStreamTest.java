@@ -263,7 +263,6 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
 
     @Test
     public void testUnprotectedUpdateMovesHistoryToOffset() throws Exception {
-        // Consuming the initial rows leaves the stream at the TSO they were captured at.
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
         OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
         createTable("create stream if not exists test_stream.s_history on table test_stream.tbl_stream_base\n"
@@ -273,7 +272,7 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
 
         Map<Long, PartitionUpdate> updates = new HashMap<>();
         for (Partition partition : baseTable.getPartitions()) {
-            PartitionStreamState history = PartitionStreamState.initial().atHistory(8000L + partition.getId(), 7000L);
+            PartitionStreamState history = PartitionStreamState.initial().atHistoricalTso(8000L + partition.getId());
             states.put(partition.getId(), history);
             Assertions.assertTrue(stream.hasHistoricalData(partition.getId()));
             updates.put(partition.getId(), new PartitionUpdate(-history.getHistoricalTso(),
@@ -292,7 +291,6 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         for (Long pid : updates.keySet()) {
             Assertions.assertFalse(stream.hasHistoricalData(pid));
             Assertions.assertEquals(8000L + pid, stream.getPartitionState(pid).getOffset());
-            Assertions.assertNull(stream.getPartitionState(pid).getHistoricalVersion());
             Assertions.assertEquals(ts, stream.getPartitionState(pid).getConsumptionTime());
         }
     }
@@ -301,8 +299,8 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
     public void testInsertProducedStreamUpdateNextMatchesHistoryAndVisibleTime() throws Exception {
         // (C) End-to-end FE-side contract: the OlapTableStreamUpdate produced by the insert
         // path's planner must carry, for each selected partition,
-        //   next == the TSO of the initial rows when they are not consumed yet,
-        //        else partition.getTso() (the dedicated commit-tso field).
+        //   next == partition.getTso() (the dedicated commit-tso field), also when the initial
+        //        rows are not consumed yet, because they are read at the current version.
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
         OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
         // s1 was created with show_initial_rows=true. At creation time partitions had
@@ -331,9 +329,8 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         // Pick the first partition to fall on the history path.
         Partition historyPartition = baseTable.getPartitions().iterator().next();
         long historyPid = historyPartition.getId();
-        long historyVersion = 4242L;
         long historyTso = 6789L;
-        states.put(historyPid, PartitionStreamState.initial().atHistory(historyTso, historyVersion));
+        states.put(historyPid, PartitionStreamState.initial().atHistoricalTso(historyTso));
 
         String sql = "insert into test_stream.tbl_target select * from test_stream.s1";
         LogicalPlan logicalPlan = parser.parseSingle(sql);
@@ -356,14 +353,10 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         for (Map.Entry<Long, PartitionUpdate> entry : producedUpdates.entrySet()) {
             long pid = entry.getKey();
             long actualNext = entry.getValue().getNextState().getOffset();
+            Assertions.assertEquals(baseTable.getPartition(pid).getTso(), actualNext,
+                    "next must equal partition.tso (commit tso)");
             if (pid == historyPid) {
-                Assertions.assertEquals(historyTso, actualNext,
-                        "next of history partition must equal the TSO of its initial rows");
-            } else {
-                // Incremental path: next equals partition.getTso() (commit tso).
-                long expected = baseTable.getPartition(pid).getTso();
-                Assertions.assertEquals(expected, actualNext,
-                        "next of incremental partition must equal partition.tso (commit tso)");
+                Assertions.assertEquals(-historyTso, entry.getValue().getPreviousOffset());
             }
         }
     }

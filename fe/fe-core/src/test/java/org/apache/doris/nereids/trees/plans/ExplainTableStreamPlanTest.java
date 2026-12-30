@@ -275,7 +275,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         for (Long pid : expectedPartitionIds) {
             Long historicalTso = stream.getPartitionState(pid).getHistoricalTso();
             Assertions.assertEquals(-historicalTso, updates.get(pid).getPreviousOffset());
-            Assertions.assertEquals(historicalTso, updates.get(pid).getNextState().getOffset());
+            Assertions.assertEquals(baseTable.getPartition(pid).getTso(), updates.get(pid).getNextState().getOffset());
         }
 
         Map<Long, Long> tabletIdToPartitionId = new java.util.HashMap<>();
@@ -291,7 +291,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         for (TScanRangeLocations loc : locations) {
             long tabletId = loc.getScanRange().getPaloScanRange().getTabletId();
             long partitionId = tabletIdToPartitionId.get(tabletId);
-            String expectedVersion = String.valueOf(stream.getPartitionState(partitionId).getHistoricalVersion());
+            String expectedVersion = String.valueOf(baseTable.getPartition(partitionId).getVisibleVersion());
             String version = loc.getScanRange().getPaloScanRange().getVersion();
             Assertions.assertEquals(expectedVersion, version);
         }

@@ -503,11 +503,8 @@ public class OlapScanNode extends ScanNode {
             visibleVersion = partition.getVisibleVersion();
         }
         if (olapTable instanceof OlapTableStreamWrapper) {
-            // The initial rows of a stream are those of the version captured when it was created.
-            Long historicalVersion = getStreamWrapper().getPartitionState(partition.getId()).getHistoricalVersion();
-            if (historicalVersion != null) {
-                visibleVersion = historicalVersion;
-            }
+            // The stream moves to the TSO captured together with this version.
+            visibleVersion = getStreamWrapper().getPartitionVersion(partition.getId());
         }
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
         maxVersion = Math.max(maxVersion, visibleVersion);

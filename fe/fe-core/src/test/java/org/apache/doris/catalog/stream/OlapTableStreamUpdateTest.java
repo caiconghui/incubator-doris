@@ -48,8 +48,10 @@ public class OlapTableStreamUpdateTest {
 
     @Test
     public void testCheckHistoricalConsume() throws Exception {
-        PartitionStreamState history = PartitionStreamState.initial().atHistory(100L, 5L);
+        PartitionStreamState history = PartitionStreamState.initial().atHistoricalTso(100L);
         check(update(-100L, 100L), history);
+        // The initial rows include the changes made after the stream was created.
+        check(update(-100L, 150L), history);
         assertConflict("history offset not consumed", update(-101L, 101L), history);
         // Another transaction consumed the initial rows first.
         assertConflict("target offset already consumed", update(-100L, 100L), history.atOffset(100L));
@@ -74,10 +76,9 @@ public class OlapTableStreamUpdateTest {
         Assertions.assertEquals(update.getPartitionUpdates(),
                 GsonUtils.GSON.fromJson(json, OlapTableStreamUpdate.class).getPartitionUpdates());
 
-        PartitionStreamState history = PartitionStreamState.initial().atHistory(100L, 5L).committedAt(7L);
+        PartitionStreamState history = PartitionStreamState.initial().atHistoricalTso(100L).committedAt(7L);
         PartitionStreamState restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(history),
                 PartitionStreamState.class);
         Assertions.assertEquals(history, restored);
-        Assertions.assertEquals(5L, restored.getHistoricalVersion());
     }
 }

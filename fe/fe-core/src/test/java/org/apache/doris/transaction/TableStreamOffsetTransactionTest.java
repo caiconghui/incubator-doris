@@ -89,7 +89,7 @@ public class TableStreamOffsetTransactionTest extends TestWithFeService {
         Map<Long, PartitionStreamState> states = Deencapsulation.getField(stream, "partitionStates");
         Map<Long, PartitionUpdate> updates = new HashMap<>();
         for (Long partitionId : partitionIds) {
-            PartitionStreamState history = PartitionStreamState.initial().atHistory(1000L + partitionId, 100L);
+            PartitionStreamState history = PartitionStreamState.initial().atHistoricalTso(1000L + partitionId);
             states.put(partitionId, history);
             updates.put(partitionId, new PartitionUpdate(-history.getHistoricalTso(),
                     history.atOffset(history.getHistoricalTso())));

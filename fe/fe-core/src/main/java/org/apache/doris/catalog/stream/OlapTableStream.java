@@ -55,29 +55,26 @@ public class OlapTableStream extends BaseTableStream {
         private static final long UNKNOWN_ROW_COUNT = -1;
 
         private static final PartitionStreamState INITIAL_STATE =
-                new PartitionStreamState(null, -1, null, null);
+                new PartitionStreamState(null, -1, null);
 
         // TSO of the last consumed change, null if nothing was consumed yet.
         @SerializedName("o")
         private final Long offset;
         @SerializedName("ct")
         private final long consumptionTime;
-        // TSO of the initial rows that show_initial_rows still has to return, null once they are consumed.
+        // TSO of the partition when the stream was created, null once the initial rows are consumed.
+        // Only show_initial_rows sets it.
         @SerializedName("ht")
         private final Long historicalTso;
-        // Partition version of the initial rows, set together with historicalTso.
-        @SerializedName("hv")
-        private final Long historicalVersion;
         @SerializedName("brc")
         private final long baseRowCount = UNKNOWN_ROW_COUNT;
         @SerializedName("crc")
         private final long changelogRowCount = UNKNOWN_ROW_COUNT;
 
-        private PartitionStreamState(Long offset, long consumptionTime, Long historicalTso, Long historicalVersion) {
+        private PartitionStreamState(Long offset, long consumptionTime, Long historicalTso) {
             this.offset = offset;
             this.consumptionTime = consumptionTime;
             this.historicalTso = historicalTso;
-            this.historicalVersion = historicalVersion;
         }
 
         public static PartitionStreamState initial() {
@@ -96,20 +93,16 @@ public class OlapTableStream extends BaseTableStream {
             return historicalTso;
         }
 
-        public Long getHistoricalVersion() {
-            return historicalVersion;
-        }
-
         public PartitionStreamState atOffset(Long nextOffset) {
-            return new PartitionStreamState(nextOffset, consumptionTime, null, null);
+            return new PartitionStreamState(nextOffset, consumptionTime, null);
         }
 
-        public PartitionStreamState atHistory(Long tso, Long version) {
-            return new PartitionStreamState(null, consumptionTime, tso, version);
+        public PartitionStreamState atHistoricalTso(Long tso) {
+            return new PartitionStreamState(null, consumptionTime, tso);
         }
 
         public PartitionStreamState committedAt(long timestamp) {
-            return new PartitionStreamState(offset, timestamp, historicalTso, historicalVersion);
+            return new PartitionStreamState(offset, timestamp, historicalTso);
         }
 
         @Override
@@ -119,13 +112,12 @@ public class OlapTableStream extends BaseTableStream {
             }
             PartitionStreamState state = (PartitionStreamState) other;
             return Objects.equals(offset, state.offset) && consumptionTime == state.consumptionTime
-                    && Objects.equals(historicalTso, state.historicalTso)
-                    && Objects.equals(historicalVersion, state.historicalVersion);
+                    && Objects.equals(historicalTso, state.historicalTso);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(offset, consumptionTime, historicalTso, historicalVersion);
+            return Objects.hash(offset, consumptionTime, historicalTso);
         }
     }
 
@@ -202,7 +194,7 @@ public class OlapTableStream extends BaseTableStream {
                     .stream()
                     .filter(p -> p.getVisibleVersion() > Partition.PARTITION_INIT_VERSION)
                     .forEach(p -> partitionStates.put(p.getId(),
-                            PartitionStreamState.initial().atHistory(p.getTso(), p.getVisibleVersion())));
+                            PartitionStreamState.initial().atHistoricalTso(p.getTso())));
         }
     }
 

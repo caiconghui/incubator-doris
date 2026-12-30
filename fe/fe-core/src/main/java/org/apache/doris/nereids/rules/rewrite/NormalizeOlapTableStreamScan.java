@@ -124,13 +124,17 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             LogicalOlapTableStreamScan newScan = scan.withSelectedPartitionIds(historicalPartitionIds, true)
                     .withCachedOutput(new ArrayList<>(scanSlots))
                     .withNormalized(true);
+            // SetPreAggStatus skips stream scans, so set here what it sets for the base table. The backend
+            // reads the rows of a duplicate key or merge-on-write table as they are only when it is on.
+            if (((OlapTableStreamWrapper) scan.getTable()).getBaseTable().isDupKeysOrMergeOnWrite()) {
+                newScan = newScan.withPreAggStatus(PreAggStatus.on());
+            } else if (deleteSlot != null) {
+                newScan = newScan.withPreAggStatus(PreAggStatus.off(
+                        Column.DELETE_SIGN + " is used as conjuncts."));
+            }
             Plan plan = newScan;
             if (deleteSlot != null) {
                 Expression conjunct = new EqualTo(deleteSlot, new TinyIntLiteral((byte) 0));
-                if (!scan.getTable().getEnableUniqueKeyMergeOnWrite()) {
-                    newScan = newScan.withPreAggStatus(PreAggStatus.off(
-                            Column.DELETE_SIGN + " is used as conjuncts."));
-                }
                 plan = new LogicalFilter<>(ImmutableSet.of(conjunct), newScan);
             }
             // replace virtual column with constant projection

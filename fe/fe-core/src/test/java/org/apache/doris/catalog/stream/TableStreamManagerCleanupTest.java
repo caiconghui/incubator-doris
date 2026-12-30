@@ -376,7 +376,7 @@ public class TableStreamManagerCleanupTest extends TestWithFeService {
     private void setPartitionState(OlapTableStream stream, long keptPartitionId, long removedPartitionId) {
         Map<Long, PartitionStreamState> states = new HashMap<>();
         states.put(keptPartitionId, PartitionStreamState.initial().atOffset(11L).committedAt(111L));
-        states.put(removedPartitionId, PartitionStreamState.initial().atHistory(2002L, 202L));
+        states.put(removedPartitionId, PartitionStreamState.initial().atHistoricalTso(2002L));
         Deencapsulation.setField(stream, "partitionStates", states);
     }
 
