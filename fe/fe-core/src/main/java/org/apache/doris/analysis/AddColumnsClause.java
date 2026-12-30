@@ -89,6 +89,12 @@ public class AddColumnsClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Add columns is considered safe for row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

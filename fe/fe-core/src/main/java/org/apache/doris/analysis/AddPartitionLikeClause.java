@@ -57,6 +57,12 @@ public class AddPartitionLikeClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Adding partition like is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public String toSql() {
         StringBuilder sb = new StringBuilder();
         sb.append("ADD PARTITION ").append(partitionName).append(" LIKE ");

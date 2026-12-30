@@ -408,6 +408,22 @@ public class ModifyTablePropertiesClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Only allow table property changes that are not related to bloom filter
+        // when row binlog is enabled.
+        if (properties == null || properties.isEmpty()) {
+            return true;
+        }
+        // BF related properties are forbidden on row binlog tables.
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BF_COLUMNS)
+                || properties.containsKey(PropertyAnalyzer.PROPERTIES_BF_FPP)) {
+            return false;
+        }
+        // Other properties are allowed.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return true;
     }

@@ -87,6 +87,11 @@ public class ReplaceTableClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

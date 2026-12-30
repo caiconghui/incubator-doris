@@ -61,6 +61,12 @@ public class AddPartitionClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Adding partition is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

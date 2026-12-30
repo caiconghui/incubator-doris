@@ -90,6 +90,12 @@ public class AddRollupClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Adding rollup index is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return true;
     }

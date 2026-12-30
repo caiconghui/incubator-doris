@@ -41,6 +41,12 @@ public class ModifyDistributionClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Changing distribution is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return true;
     }

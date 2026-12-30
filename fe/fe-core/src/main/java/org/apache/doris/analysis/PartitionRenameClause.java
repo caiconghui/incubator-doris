@@ -64,6 +64,12 @@ public class PartitionRenameClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Renaming partition does not change schema, allow on row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

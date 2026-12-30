@@ -529,6 +529,16 @@ public class Tablet extends MetaObject {
         return singleReplica && replicaNum > 0 ? rowCount / replicaNum : rowCount;
     }
 
+    public long getBinlogDataSize() {
+        long binlogDataSize = 0;
+        for (Replica replica : getReplicas()) {
+            if (replica.getState() == ReplicaState.NORMAL) {
+                binlogDataSize += replica.getBinlogSize();
+            }
+        }
+        return binlogDataSize;
+    }
+
     // Get the least row count among all valid replicas.
     // The replica with the least row count is the most accurate one. Because it performs most compaction.
     public long getMinReplicaRowCount(long version) {

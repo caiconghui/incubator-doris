@@ -101,6 +101,8 @@ public class Replica {
     private volatile long dataSize = 0;
     @SerializedName(value = "rds", alternate = {"remoteDataSize"})
     private volatile long remoteDataSize = 0;
+    @SerializedName(value = "bs", alternate = {"binlogSize"})
+    private volatile long binlogSize = 0;
     @SerializedName(value = "rc", alternate = {"rowCount"})
     private volatile long rowCount = 0;
     @SerializedName(value = "st", alternate = {"state"})
@@ -191,6 +193,10 @@ public class Replica {
     private long scaleInDropTime = -1;
 
     private long lastReportVersion = 0;
+
+    // Number of binlog files retained on this replica.
+    @SerializedName(value = "bfn", alternate = {"binlogFileNum"})
+    private volatile long binlogFileNum = -1;
 
     public Replica() {
     }
@@ -293,6 +299,22 @@ public class Replica {
 
     public void setDataSize(long dataSize) {
         this.dataSize = dataSize;
+    }
+
+    public long getBinlogSize() {
+        return binlogSize;
+    }
+
+    public void setBinlogSize(long binlogSize) {
+        this.binlogSize = binlogSize;
+    }
+
+    public long getBinlogFileNum() {
+        return binlogFileNum;
+    }
+
+    public void setBinlogFileNum(long binlogFileNum) {
+        this.binlogFileNum = binlogFileNum;
     }
 
     public long getRemoteDataSize() {

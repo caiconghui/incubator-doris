@@ -47,4 +47,11 @@ public abstract class AlterClause implements ParseNode {
     public boolean needChangeMTMVState() {
         return false;
     }
+
+    // Whether this alter operation is allowed on tables that enable row binlog.
+    // Default is false, and only operations that are explicitly marked as safe
+    // for row binlog should override this to return true.
+    public boolean allowOpRowBinlog() {
+        return false;
+    }
 }

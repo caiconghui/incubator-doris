@@ -66,6 +66,13 @@ public class DropColumnClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Drop column is considered safe for row binlog tables after whitelist
+        // check in schema change job.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

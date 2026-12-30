@@ -1059,6 +1059,10 @@ public class ReportHandler extends Daemon {
                                                             ? olapTable.getCopiedIndexes() : null;
                                     List<String> rowStoreColumns =
                                                 olapTable.getTableProperty().getCopiedRowStoreColumns();
+                                    MaterializedIndexMeta rowBinlogIndexMeta = null;
+                                    if (olapTable.needRowBinlog() && indexId == olapTable.getBaseIndexId()) {
+                                        rowBinlogIndexMeta = olapTable.getRowBinlogMeta();
+                                    }
                                     CreateReplicaTask createReplicaTask = new CreateReplicaTask(backendId, dbId,
                                             tableId, partitionId, indexId, tabletId, replica.getId(),
                                             indexMeta.getShortKeyColumnCount(),
@@ -1087,7 +1091,7 @@ public class ReportHandler extends Daemon {
                                             olapTable.rowStorePageSize(),
                                             olapTable.variantEnableFlattenNested(),
                                             olapTable.storagePageSize(), olapTable.getTDEAlgorithm(),
-                                            olapTable.storageDictPageSize());
+                                            olapTable.storageDictPageSize(), rowBinlogIndexMeta);
                                     createReplicaTask.setIsRecoverTask(true);
                                     createReplicaTask.setInvertedIndexFileStorageFormat(olapTable
                                                                 .getInvertedIndexFileStorageFormat());

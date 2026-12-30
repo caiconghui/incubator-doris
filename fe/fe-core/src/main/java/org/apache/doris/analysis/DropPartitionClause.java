@@ -72,6 +72,12 @@ public class DropPartitionClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Dropping partition is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

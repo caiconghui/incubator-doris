@@ -142,6 +142,12 @@ public class ReplacePartitionClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Replacing partition does not change schema, allow on row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

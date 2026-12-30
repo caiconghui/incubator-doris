@@ -49,6 +49,12 @@ public class DropRollupClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Dropping rollup index is allowed for row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return true;
     }

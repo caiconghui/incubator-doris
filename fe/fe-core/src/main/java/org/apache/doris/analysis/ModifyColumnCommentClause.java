@@ -60,6 +60,12 @@ public class ModifyColumnCommentClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Modifying column comment does not change schema, allow on row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return false;
     }

@@ -111,7 +111,12 @@ public class BinlogManagerTest {
             }
 
             @Mock
-            public boolean isEnable() {
+            public boolean getEnable() {
+                return enableDbBinlog;
+            }
+
+            @Mock
+            public boolean isEnableForCCR() {
                 return enableDbBinlog;
             }
         };

@@ -64,6 +64,12 @@ public class RollupRenameClause extends AlterTableClause {
     }
 
     @Override
+    public boolean allowOpRowBinlog() {
+        // Renaming rollup does not change schema, allow on row binlog tables.
+        return true;
+    }
+
+    @Override
     public boolean allowOpMTMV() {
         return true;
     }
