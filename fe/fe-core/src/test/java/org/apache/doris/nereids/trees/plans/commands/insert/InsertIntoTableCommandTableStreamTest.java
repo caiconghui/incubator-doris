@@ -361,6 +361,17 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testInsertValuesConsumesNoStream() throws Exception {
+        // INSERT INTO ... VALUES is planned without an analyzed plan.
+        String sql = "insert into test_stream.tbl_target values (1, 2)";
+        resetQueryContext();
+        InsertIntoTableCommand command = (InsertIntoTableCommand) parser.parseSingle(sql);
+        AbstractInsertExecutor insertExecutor =
+                command.initPlan(connectContext, new StmtExecutor(connectContext, sql), true);
+        Assertions.assertTrue(insertExecutor.getStreamUpdateInfos().isEmpty());
+    }
+
     private void resetQueryContext() {
         connectContext.setStartTime();
         UUID uuid = UUID.randomUUID();

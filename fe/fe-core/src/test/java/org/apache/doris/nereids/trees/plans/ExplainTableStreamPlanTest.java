@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.plans;
 import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -373,6 +374,79 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         }
         Assertions.assertTrue(assertedAtLeastOne,
                 "expected at least one incremental scan range to assert changelog TSO bounds against");
+    }
+
+    @Test
+    public void testFilterKeepsTabletsOfTheScannedIndex() throws Exception {
+        Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
+        OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
+        // s1 reads the base index, s2 reads the changelog index.
+        assertScansTabletsOfIndex(baseTable, "select * from test_stream.s1 where k2 = 1",
+                baseTable.getBaseIndexId());
+        assertScansTabletsOfIndex(baseTable, "select * from test_stream.s2 where k2 = 1",
+                baseTable.getChangelogIndexMeta().getIndexId());
+        assertScansTabletsOfIndex(baseTable, "select * from test_stream.s2 where k1 < 200 and "
+                + "__DORIS_STREAM_CHANGE_TYPE_COL__ = 'APPEND'", baseTable.getChangelogIndexMeta().getIndexId());
+    }
+
+    private void assertScansTabletsOfIndex(OlapTable table, String sql, long indexId) throws Exception {
+        List<Long> expectedTabletIds = new ArrayList<>();
+        for (Partition partition : table.getPartitions()) {
+            expectedTabletIds.addAll(partition.getIndex(indexId).getTabletIdsInOrder());
+        }
+        OlapScanNode scanNode = getOnlyOlapScanNode("explain " + sql);
+        List<Long> tabletIds = new ArrayList<>();
+        for (TScanRangeLocations location : scanNode.getScanRangeLocations(Long.MAX_VALUE)) {
+            tabletIds.add(location.getScanRange().getPaloScanRange().getTabletId());
+        }
+        expectedTabletIds.sort(null);
+        tabletIds.sort(null);
+        Assertions.assertEquals(expectedTabletIds, tabletIds);
+        // The backend returns the requested columns at their positions only when pre-aggregation is on.
+        Assertions.assertTrue(scanNode.isPreAggregation());
+    }
+
+    @Test
+    public void testIncrementalScanReadsChangelogColumnsAfterAddColumn() throws Exception {
+        createTable("create table test_stream.tbl_stream_add_column (k1 int, v1 int) unique key(k1) "
+                + "distributed by hash(k1) buckets 1 properties(\"replication_num\"=\"1\","
+                + "\"enable_unique_key_merge_on_write\"=\"true\",\"changelog.enable\"=\"true\","
+                + "\"changelog.need_historical_value\"=\"true\")");
+        createTable("create stream test_stream.s_add_column on table test_stream.tbl_stream_add_column\n"
+                + "properties('show_initial_rows' = 'false')");
+        alterTableSync("alter table test_stream.tbl_stream_add_column add column v2 varchar(32) default 'x'");
+        Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("tbl_stream_add_column");
+        bumpPartitionsAndReplicas(table, 3003L);
+
+        OlapScanNode scanNode = getOnlyOlapScanNode("explain select k1, v1, v2 from test_stream.s_add_column");
+        List<Column> changelogSchema = table.getChangelogIndexMeta().getSchema();
+        for (SlotDescriptor slot : scanNode.getTupleDesc().getSlots()) {
+            Column expected = changelogSchema.stream()
+                    .filter(column -> column.getName().equals(slot.getColumn().getName())).findFirst().get();
+            Assertions.assertEquals(expected.getUniqueId(), slot.getColumn().getUniqueId(), expected.getName());
+        }
+        // The new column has different unique ids in the two schemas, so the check above can fail.
+        Column newColumn = changelogSchema.stream()
+                .filter(column -> column.getName().equals("v2")).findFirst().get();
+        Assertions.assertNotEquals(table.getColumn("v2").getUniqueId(), newColumn.getUniqueId());
+    }
+
+    @Test
+    public void testChangelogTableFunctionPlan() throws Exception {
+        Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
+        OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
+        OlapScanNode scanNode = getOnlyOlapScanNode(
+                "explain select * from changelog(\"table\" = \"tbl_stream_base\")");
+        Assertions.assertEquals(baseTable.getChangelogIndexMeta().getIndexId(), scanNode.getSelectedIndexId());
+    }
+
+    private OlapScanNode getOnlyOlapScanNode(String sql) throws Exception {
+        StatementScopeIdGenerator.clear();
+        List<OlapScanNode> scanNodes = new ArrayList<>();
+        collectOlapScanNodes(getFragment(sql).getPlanRoot(), scanNodes);
+        Assertions.assertEquals(1, scanNodes.size());
+        return scanNodes.get(0);
     }
 
     @Test
