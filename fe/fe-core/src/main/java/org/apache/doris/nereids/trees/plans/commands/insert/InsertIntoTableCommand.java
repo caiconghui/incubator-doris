@@ -22,7 +22,7 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.AbstractTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
@@ -298,9 +298,9 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                             .collect(Collectors.toList());
 
             if (!tableStreamScanNodes.isEmpty()) {
-                if (!Config.enable_feature_binlog) {
+                if (!Config.enable_feature_changelog) {
                     throw new AnalysisException("Insert plan with Table stream failed."
-                            + " should enable binlog feature in FE config.");
+                            + " should enable changelog feature in FE config.");
                 }
                 // stream id -> <partition id, offset>
                 Map<Pair<Long, Long>, AbstractTableStreamUpdate> distinctUpdate =
@@ -313,11 +313,11 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                     if (scanNode.getTableIf() instanceof OlapTableStreamWrapper) {
                         wrapper = (OlapTableStreamWrapper) scanNode.getTableIf();
                     } else {
-                        Preconditions.checkArgument(scanNode.getTableIf() instanceof RowBinlogTableWrapper,
-                                "RowBinlogTableWrapper expected");
-                        Preconditions.checkArgument(((RowBinlogTableWrapper) scanNode.getTableIf())
-                                .getParent().isPresent(), "RowBinlogTableWrapper parent expected");
-                        wrapper = ((RowBinlogTableWrapper) scanNode.getTableIf()).getParent().get();
+                        Preconditions.checkArgument(scanNode.getTableIf() instanceof OlapChangelogTableWrapper,
+                                "OlapChangelogTableWrapper expected");
+                        Preconditions.checkArgument(((OlapChangelogTableWrapper) scanNode.getTableIf())
+                                .getParent().isPresent(), "OlapChangelogTableWrapper parent expected");
+                        wrapper = ((OlapChangelogTableWrapper) scanNode.getTableIf()).getParent().get();
                     }
                     if (!distinctUpdate.containsKey(
                             Pair.of(wrapper.getStreamDbId(), wrapper.getStreamId()))) {

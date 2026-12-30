@@ -38,7 +38,7 @@
 #include "olap/tablet.h"
 #include "olap/tablet_schema.h"
 #include "runtime/exec_env.h"
-#include "olap/binlog.h"
+#include "olap/changelog.h"
 #include "olap/rowset/segment_v2/historical_row_retriever.h"
 
 namespace doris {
@@ -276,31 +276,31 @@ struct RowsetWriterContext {
         return opts;
     }
 
-    struct BinlogOptions {
+    struct ChangelogOptions {
     public:
         bool enable = false;
 
         void set_need_before(bool need_before) {
             this->_need_before = need_before;
-            _segment_write_binlog_opt.write_before = need_before;
+            _segment_write_changelog_opt.write_before = need_before;
         }
 
-        segment_v2::SegmentWriteBinlogOptions& write_binlog_config() {
-            return _segment_write_binlog_opt;
+        segment_v2::SegmentWriteChangelogOptions& write_changelog_config() {
+            return _segment_write_changelog_opt;
         }
 
-        const segment_v2::SegmentWriteBinlogOptions& write_binlog_config() const {
-            return _segment_write_binlog_opt;
+        const segment_v2::SegmentWriteChangelogOptions& write_changelog_config() const {
+            return _segment_write_changelog_opt;
         }
 
     private:
         bool _need_before = false;
-        segment_v2::SegmentWriteBinlogOptions _segment_write_binlog_opt;
-    } _write_binlog_opt;
+        segment_v2::SegmentWriteChangelogOptions _segment_write_changelog_opt;
+    } _write_changelog_opt;
 
-    BinlogOptions& write_binlog_opt() { return _write_binlog_opt; }
+    ChangelogOptions& write_changelog_opt() { return _write_changelog_opt; }
 
-    const BinlogOptions& write_binlog_opt() const { return _write_binlog_opt; }
+    const ChangelogOptions& write_changelog_opt() const { return _write_changelog_opt; }
 };
 
 inline segment_v2::HistoricalRowRetrieverContext

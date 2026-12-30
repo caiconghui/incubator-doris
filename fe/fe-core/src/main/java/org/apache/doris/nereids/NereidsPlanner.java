@@ -402,8 +402,8 @@ public class NereidsPlanner extends Planner {
             LOG.debug("Start collect and lock table");
         }
         keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector(true).collect());
-        if (statementContext.isRowBinlogReferenceTsoRequired()) {
-            statementContext.getOrRegisterRowBinlogReferenceTso(
+        if (statementContext.isChangelogReferenceTsoRequired()) {
+            statementContext.getOrRegisterChangelogReferenceTso(
                     () -> MasterTsoProvider.getCurrentTso(statementContext.getConnectContext()));
         }
         if (waitForChangeVisible) {

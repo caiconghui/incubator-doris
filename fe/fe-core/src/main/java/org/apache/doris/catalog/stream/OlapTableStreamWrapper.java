@@ -17,7 +17,7 @@
 
 package org.apache.doris.catalog.stream;
 
-import org.apache.doris.binlog.BinlogUtils;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
@@ -43,8 +43,8 @@ public class OlapTableStreamWrapper extends OlapTable {
     private OlapTable baseTable;
     protected Map<Long, Pair<Long, Long>> outputUpdateMap = Maps.newHashMap();
     private final KeysType keysType;
-    // Changes at or before this TSO have expired. Null if the row binlog of the base table never expires.
-    private Long rowBinlogCutoffTso;
+    // Changes at or before this TSO have expired. Null if the changelog of the base table never expires.
+    private Long changelogCutoffTso;
 
     public OlapTableStreamWrapper(OlapTableStream stream, OlapTable baseTable) {
         super(stream.getId(), stream.getName(), stream.getFullSchema(), baseTable.getKeysType(),
@@ -139,8 +139,8 @@ public class OlapTableStreamWrapper extends OlapTable {
         return stream.getStreamUpdate(partitionId);
     }
 
-    public void setRowBinlogCutoffTso(long rowBinlogCutoffTso) {
-        this.rowBinlogCutoffTso = rowBinlogCutoffTso;
+    public void setChangelogCutoffTso(long changelogCutoffTso) {
+        this.changelogCutoffTso = changelogCutoffTso;
     }
 
     /**
@@ -151,10 +151,10 @@ public class OlapTableStreamWrapper extends OlapTable {
     public Long getIncrementalStartTso(Long partitionId) {
         // The offset is the last consumed TSO, so the next read starts right after it.
         Long startTso = TSOTimestamp.toExclusiveBound(getStreamUpdate(partitionId).first);
-        if (rowBinlogCutoffTso == null) {
+        if (changelogCutoffTso == null) {
             return startTso;
         }
-        return BinlogUtils.effectiveStartTso(startTso, rowBinlogCutoffTso,
+        return ChangelogUtils.effectiveStartTso(startTso, changelogCutoffTso,
                 startTso != null && getStreamScanType() == BaseTableStream.StreamScanType.MIN_DELTA);
     }
 
@@ -192,8 +192,8 @@ public class OlapTableStreamWrapper extends OlapTable {
         return nonEmptyIds;
     }
 
-    public List<Column> getRowBinlogSchema() {
-        return baseTable.getRowBinlogMeta().getSchema();
+    public List<Column> getChangelogSchema() {
+        return baseTable.getChangelogIndexMeta().getSchema();
     }
 
     public List<Long> filterHistoryPartitionIds(List<Long> partitionIds) {

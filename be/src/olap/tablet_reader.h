@@ -126,7 +126,7 @@ public:
         BaseTabletSPtr tablet;
         TabletSchemaSPtr tablet_schema;
         ReaderType reader_type = ReaderType::READER_QUERY;
-        bool read_row_binlog = false;
+        bool read_changelog = false;
         bool direct_mode = false;
         bool aggregation = false;
         // for compaction, schema_change, check_sum: we don't use page cache
@@ -178,7 +178,7 @@ public:
         // For rows with the same key, use ascending order (small-to-large) for tie-breakers.
         // For example, use lower rowset version / segment id first.
         bool use_insert_order_when_same = false;
-        // Force globally key-ordered reading for row-binlog scans (e.g. so MIN_DELTA can
+        // Force globally key-ordered reading for changelog scans (e.g. so MIN_DELTA can
         // group consecutive same-key changes across segments). Overlapping segments use the
         // merge iterator; segments proven non-overlapping use an ordered union.
         // See BetaRowsetReader::is_merge_iterator() in beta_rowset_reader.h:62.
@@ -215,7 +215,7 @@ public:
         std::shared_ptr<vectorized::ScoreRuntime> score_runtime;
         CollectionStatisticsPtr collection_statistics;
         std::shared_ptr<segment_v2::AnnTopNRuntime> ann_topn_runtime;
-        TBinlogScanType::type binlog_scan_type = TBinlogScanType::NONE;
+        TChangelogScanType::type changelog_scan_type = TChangelogScanType::NONE;
         // Binlog/snapshot incremental read TSO range [start_tso, end_tso). Forced down to
         // BetaRowsetReader, which builds the tso predicates directly on read options,
         // bypassing the value/key predicate split in _init_conditions_param.

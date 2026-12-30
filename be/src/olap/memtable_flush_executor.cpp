@@ -27,12 +27,12 @@
 #include "common/logging.h"
 #include "common/signal_handler.h"
 #include "exec/tablet_info.h"
-#include "olap/binlog.h"
 #include "olap/memtable.h"
 #include "olap/rowset/group_rowset_writer.h"
 #include "olap/rowset/rowset_writer.h"
 #include "olap/storage_engine.h"
 #include "runtime/thread_context.h"
+#include "olap/changelog.h"
 #include "vec/sink/autoinc_buffer.h"
 #include "util/debug_points.h"
 #include "util/doris_metrics.h"
@@ -131,7 +131,7 @@ Status FlushToken::_submit_sub_tasks(ThreadPool* pool,
             std::shared_lock rdlk(_flush_status_lock);
             DBUG_EXECUTE_IF("FlushToken.submit_sub_task_error", {
                 if (i != 0) {
-                    // only affect flush binlog task
+                    // only affect flush changelog task
                     _flush_status = Status::IOError<false>("dbug_be_memtable_submit_flush_error");
                 }
             });
@@ -175,22 +175,22 @@ Status FlushToken::submit(std::shared_ptr<MemTable> mem_table) {
     std::vector<std::shared_ptr<Runnable>> tasks;
     if (group_rowset_writer != nullptr) {
         auto data_writer = group_rowset_writer->data_writer();
-        auto binlog_writer = group_rowset_writer->row_binlog_writer();
+        auto changelog_writer = group_rowset_writer->changelog_writer();
         DCHECK(data_writer != nullptr);
-        DCHECK(binlog_writer != nullptr);
+        DCHECK(changelog_writer != nullptr);
 
         shared_memtable = std::make_shared<SharedMemtable>();
         shared_memtable->memtable = mem_table;
-        // Keep data/binlog segment_id allocators in sync.
+        // Keep data/changelog segment_id allocators in sync.
         auto segment_id = data_writer->allocate_segment_id();
-        auto binlog_segment_id = binlog_writer->allocate_segment_id();
-        DCHECK_EQ(segment_id, binlog_segment_id);
+        auto changelog_segment_id = changelog_writer->allocate_segment_id();
+        DCHECK_EQ(segment_id, changelog_segment_id);
         shared_memtable->segment_id = segment_id;
 
         tasks.emplace_back(PartOfGroupMemtableFlushTask::create_shared(
                 shared_from_this(), shared_memtable, WriteRequestType::DATA, submit_task_time));
         tasks.emplace_back(PartOfGroupMemtableFlushTask::create_shared(
-                shared_from_this(), shared_memtable, WriteRequestType::ROW_BINLOG,
+                shared_from_this(), shared_memtable, WriteRequestType::CHANGELOG,
                 submit_task_time));
     } else {
         tasks.emplace_back(MemtableFlushTask::create_shared(shared_from_this(), mem_table,
@@ -215,13 +215,13 @@ void FlushToken::_flush_group_memtable(std::shared_ptr<SharedMemtable> shared_me
     DCHECK(shared_memtable != nullptr);
     DCHECK(shared_memtable->memtable != nullptr);
     DCHECK(write_req_type == WriteRequestType::DATA ||
-           write_req_type == WriteRequestType::ROW_BINLOG);
+           write_req_type == WriteRequestType::CHANGELOG);
 
     auto* group_rowset_writer = typeid_cast<GroupRowsetWriter*>(_rowset_writer.get());
     DCHECK(group_rowset_writer != nullptr);
     auto flush_writer = write_req_type == WriteRequestType::DATA
                                 ? group_rowset_writer->data_writer()
-                                : group_rowset_writer->row_binlog_writer();
+                                : group_rowset_writer->changelog_writer();
     DCHECK(flush_writer != nullptr);
     _flush_memtable_impl(flush_writer.get(), shared_memtable->memtable.get(),
                          shared_memtable->segment_id, submit_task_time, shared_memtable.get());
@@ -390,14 +390,14 @@ void FlushToken::_flush_memtable_impl(RowsetWriter* flush_writer, MemTable* memt
             // }};
             std::shared_ptr<vectorized::Block> flush_block;
             RETURN_IF_ERROR(_memtable2block(memtable, shared_memtable, flush_block));
-            if (flush_writer->context().write_binlog_opt().enable && flush_block->rows() > 0) {
-                const auto& memtable_lsns = memtable->row_binlog_lsns();
+            if (flush_writer->context().write_changelog_opt().enable && flush_block->rows() > 0) {
+                const auto& memtable_lsns = memtable->changelog_lsns();
                 DCHECK_EQ(memtable_lsns.size(), flush_block->rows());
                 auto lsn_ids = std::make_shared<std::vector<int64_t>>(memtable_lsns.begin(),
                                                                       memtable_lsns.end());
                 const_cast<RowsetWriterContext&>(flush_writer->context())
-                        .write_binlog_opt()
-                        .write_binlog_config()
+                        .write_changelog_opt()
+                        .write_changelog_config()
                         .insert_seg_lsn(segment_id, std::move(lsn_ids));
             }
             RETURN_IF_ERROR(

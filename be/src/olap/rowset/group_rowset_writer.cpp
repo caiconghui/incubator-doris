@@ -27,14 +27,13 @@ void GroupRowsetWriter::set_data_writer(const RowsetWriterSharedPtr& txn_rowset_
     _txn_rowset_writer = txn_rowset_writer;
 }
 
-void GroupRowsetWriter::set_row_binlog_writer(
-        const RowsetWriterSharedPtr& row_binlog_rowset_writer) {
-    _row_binlog_rowset_writer = row_binlog_rowset_writer;
+void GroupRowsetWriter::set_changelog_writer(const RowsetWriterSharedPtr& changelog_rowset_writer) {
+    _changelog_rowset_writer = changelog_rowset_writer;
 }
 
 Status GroupRowsetWriter::flush_rowsets() {
     RETURN_IF_ERROR(_txn_rowset_writer->flush());
-    RETURN_IF_ERROR(_row_binlog_rowset_writer->flush());
+    RETURN_IF_ERROR(_changelog_rowset_writer->flush());
     return Status::OK();
 }
 
@@ -43,13 +42,13 @@ Status GroupRowsetWriter::build_rowsets(std::vector<RowsetSharedPtr>& rowsets) {
     rowsets.reserve(2);
 
     RowsetSharedPtr txn_rowset;
-    RowsetSharedPtr row_binlog_rowset;
+    RowsetSharedPtr changelog_rowset;
     RETURN_IF_ERROR(_txn_rowset_writer->build(txn_rowset));
     Status st = Status::OK();
-    DBUG_EXECUTE_IF("GroupRowsetWriter::build_rowsets.row_binlog_build_failed",
-                    { st = Status::InternalError("debug row binlog build failed"); });
+    DBUG_EXECUTE_IF("GroupRowsetWriter::build_rowsets.changelog_build_failed",
+                    { st = Status::InternalError("debug changelog build failed"); });
     if (st.ok()) {
-        st = _row_binlog_rowset_writer->build(row_binlog_rowset);
+        st = _changelog_rowset_writer->build(changelog_rowset);
     }
     if (!st.ok()) {
         RETURN_IF_ERROR(_txn_rowset_writer->force_rollback());
@@ -57,13 +56,13 @@ Status GroupRowsetWriter::build_rowsets(std::vector<RowsetSharedPtr>& rowsets) {
     }
 
     rowsets.emplace_back(std::move(txn_rowset));
-    rowsets.emplace_back(std::move(row_binlog_rowset));
+    rowsets.emplace_back(std::move(changelog_rowset));
     return Status::OK();
 }
 
 Status GroupRowsetWriter::flush_memtable(vectorized::Block* block, int32_t segment_id, int64_t* flush_size) {
     RETURN_IF_ERROR(_txn_rowset_writer->flush_memtable(block, segment_id, flush_size));
-    RETURN_IF_ERROR(_row_binlog_rowset_writer->flush_memtable(block, segment_id, flush_size));
+    RETURN_IF_ERROR(_changelog_rowset_writer->flush_memtable(block, segment_id, flush_size));
     return Status::OK();
 }
 
@@ -73,16 +72,16 @@ Status GroupRowsetWriter::flush_single_block(const vectorized::Block* block) {
 
 Status GroupRowsetWriter::flush_single_block(const vectorized::Block* block, int32_t segment_id) {
     RETURN_IF_ERROR(_txn_rowset_writer->flush_single_block(block, segment_id));
-    RETURN_IF_ERROR(_row_binlog_rowset_writer->flush_single_block(block, segment_id));
+    RETURN_IF_ERROR(_changelog_rowset_writer->flush_single_block(block, segment_id));
     return Status::OK();
 }
 
 int32_t GroupRowsetWriter::allocate_segment_id() {
     DCHECK(_txn_rowset_writer != nullptr);
-    DCHECK(_row_binlog_rowset_writer != nullptr);
+    DCHECK(_changelog_rowset_writer != nullptr);
     auto segment_id = _txn_rowset_writer->allocate_segment_id();
-    auto binlog_segment_id = _row_binlog_rowset_writer->allocate_segment_id();
-    DCHECK_EQ(segment_id, binlog_segment_id);
+    auto changelog_segment_id = _changelog_rowset_writer->allocate_segment_id();
+    DCHECK_EQ(segment_id, changelog_segment_id);
     return segment_id;
 }
 

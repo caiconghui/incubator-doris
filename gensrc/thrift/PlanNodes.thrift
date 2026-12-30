@@ -77,7 +77,8 @@ struct TKeyRange {
 // - T<subclass>: all other operational parameters that are the same across
 //   all plan fragments
 
-enum TBinlogScanType {
+// ATTN(changelog-rename): formerly "TBinlogScanType"
+enum TChangelogScanType {
   NONE = 0,
   APPEND_ONLY = 1,
   MIN_DELTA = 2,
@@ -97,7 +98,8 @@ struct TPaloScanRange {
   9: optional string table_name
   10: optional i64 start_tso
   11: optional i64 end_tso
-  12: optional TBinlogScanType binlog_scan_type
+  // ATTN(changelog-rename): formerly "binlog_scan_type"
+  12: optional TChangelogScanType changelog_scan_type
 }
 
 enum TFileFormatType {
@@ -866,8 +868,9 @@ struct TOlapScanNode {
   21: optional TSortInfo ann_sort_info
   22: optional i64 ann_sort_limit
   23: optional TScoreRangeInfo score_range_info
-  // Read row binlog index instead of base index
-  26: optional bool read_row_binlog
+  // Read changelog index instead of base index
+  // ATTN(changelog-rename): formerly "read_row_binlog"
+  26: optional bool read_changelog
 }
 
 struct TEqJoinCondition {

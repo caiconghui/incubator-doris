@@ -132,7 +132,7 @@ private:
     std::vector<bool> _use_default_or_null_flag;
     bool _has_default_or_nullable = false;
 
-    // cache operator for fill_binlog_columns
+    // cache operator for fill_changelog_columns
     std::vector<int64_t> _operators;
     // Aligned by row position in the current append batch.
     std::vector<signed char> _old_delete_signs;

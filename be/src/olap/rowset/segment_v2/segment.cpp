@@ -301,7 +301,7 @@ bool Segment::is_tso_placeholder_col(int cid, const Schema& schema,
     if (read_options.version.first != read_options.version.second) {
         return false;
     }
-    if (!read_options.read_row_binlog) {
+    if (!read_options.read_changelog) {
         return false;
     }
     // tso_col_idx() is -1 for non-binlog schemas, so this returns false there.

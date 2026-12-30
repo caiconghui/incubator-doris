@@ -48,8 +48,8 @@
 #include "vec/core/block.h"
 #include "vec/columns/column_vector.h"
 #include "vec/data_types/data_type_number.h"
-#include "olap/binlog.h"
-#include "vec/olap/binlog_block_reader_utils.h"
+#include "olap/changelog.h"
+#include "vec/olap/changelog_block_reader_utils.h"
 #include "olap/tablet_schema.h"
 #include "olap/utils.h"
 
@@ -60,13 +60,13 @@ using namespace ErrorCode;
 namespace {
 
 // Merged binlog block schema used across the tests. Column layout mirrors what a
-// row-binlog scan produces after merge:
+// changelog scan produces after merge:
 //   0: key         (Int64, the primary key used to group same-key rows)
 //   1: val         (Int64, the "after" value of a data column)
-//   2: __BEFORE__val__ (Int64, the "before" value mirror of `val`)
-//   3: __DORIS_BINLOG_TSO__ (Int64)
-//   4: __DORIS_BINLOG_LSN__ (Int64)
-//   5: __DORIS_BINLOG_OP__  (Int64, one of ROW_BINLOG_APPEND/UPDATE/DELETE)
+//   2: __DORIS_CHANGELOG_BEFORE_val__ (Int64, the "before" value mirror of `val`)
+//   3: __DORIS_CHANGELOG_TSO__ (Int64)
+//   4: __DORIS_CHANGELOG_LSN__ (Int64)
+//   5: __DORIS_CHANGELOG_OP__  (Int64, one of CHANGELOG_OP_APPEND/UPDATE/DELETE)
 constexpr int KEY_IDX = 0;
 constexpr int VAL_IDX = 1;
 constexpr int BEFORE_VAL_IDX = 2;
@@ -103,10 +103,10 @@ std::shared_ptr<vectorized::Block> make_source_block(const std::vector<Row>& row
     }
     block->insert({std::move(key_col), type, "key"});
     block->insert({std::move(val_col), type, "val"});
-    block->insert({std::move(before_col), type, binlog::build_before_column_name("val")});
-    block->insert({std::move(tso_col), type, BINLOG_TSO_COL});
-    block->insert({std::move(lsn_col), type, BINLOG_LSN_COL});
-    block->insert({std::move(op_col), type, BINLOG_OP_COL});
+    block->insert({std::move(before_col), type, changelog::build_before_column_name("val")});
+    block->insert({std::move(tso_col), type, CHANGELOG_TSO_COL});
+    block->insert({std::move(lsn_col), type, CHANGELOG_LSN_COL});
+    block->insert({std::move(op_col), type, CHANGELOG_OP_COL});
     return block;
 }
 
@@ -159,7 +159,7 @@ private:
     std::shared_ptr<vectorized::Block> _source;
 };
 
-// Wire a BlockReader as if init() had already completed for a row-binlog change
+// Wire a BlockReader as if init() had already completed for a changelog change
 // scan over the fixed 6-column schema, then plug in the fake merge iterator.
 void configure_reader(vectorized::BlockReader& reader, std::shared_ptr<vectorized::Block> source, size_t batch_size) {
     config::enable_adaptive_batch_size = false;
@@ -188,10 +188,10 @@ vectorized::Block make_output_block() {
     auto type = std::make_shared<vectorized::DataTypeInt64>();
     block.insert({vectorized::ColumnInt64::create(), type, "key"});
     block.insert({vectorized::ColumnInt64::create(), type, "val"});
-    block.insert({vectorized::ColumnInt64::create(), type, binlog::build_before_column_name("val")});
-    block.insert({vectorized::ColumnInt64::create(), type, BINLOG_TSO_COL});
-    block.insert({vectorized::ColumnInt64::create(), type, BINLOG_LSN_COL});
-    block.insert({vectorized::ColumnInt64::create(), type, BINLOG_OP_COL});
+    block.insert({vectorized::ColumnInt64::create(), type, changelog::build_before_column_name("val")});
+    block.insert({vectorized::ColumnInt64::create(), type, CHANGELOG_TSO_COL});
+    block.insert({vectorized::ColumnInt64::create(), type, CHANGELOG_LSN_COL});
+    block.insert({vectorized::ColumnInt64::create(), type, CHANGELOG_OP_COL});
     return block;
 }
 
@@ -243,8 +243,8 @@ protected:
 // APPEND then DELETE within the window folds to SKIP: nothing is emitted.
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaSkip) {
     auto source = make_source_block({
-            {/*key=*/1, /*val=*/10, /*before=*/0, /*tso=*/1, /*lsn=*/1, ROW_BINLOG_APPEND},
-            {/*key=*/1, /*val=*/10, /*before=*/10, /*tso=*/2, /*lsn=*/2, ROW_BINLOG_DELETE},
+            {/*key=*/1, /*val=*/10, /*before=*/0, /*tso=*/1, /*lsn=*/1, CHANGELOG_OP_APPEND},
+            {/*key=*/1, /*val=*/10, /*before=*/10, /*tso=*/2, /*lsn=*/2, CHANGELOG_OP_DELETE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, /*batch_size=*/16);
@@ -256,15 +256,15 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaSkip) {
 // APPEND (+ later UPDATE) folds to a single INSERT carrying the most recent value.
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaInsert) {
     auto source = make_source_block({
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
-            {1, 20, 10, 2, 2, ROW_BINLOG_UPDATE},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
+            {1, 20, 10, 2, 2, CHANGELOG_OP_UPDATE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_min_delta_next_block);
     ASSERT_EQ(out.size(), 1);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_INSERT);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_INSERT);
     EXPECT_EQ(out[0].key, 1);
     EXPECT_EQ(out[0].val, 20); // most recent value
 }
@@ -272,15 +272,15 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaInsert) {
 // UPDATE then DELETE folds to a single DELETE carrying the first op's before value.
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaDelete) {
     auto source = make_source_block({
-            {1, 20, 10, 1, 1, ROW_BINLOG_UPDATE},
-            {1, 20, 20, 2, 2, ROW_BINLOG_DELETE},
+            {1, 20, 10, 1, 1, CHANGELOG_OP_UPDATE},
+            {1, 20, 20, 2, 2, CHANGELOG_OP_DELETE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_min_delta_next_block);
     ASSERT_EQ(out.size(), 1);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_DELETE);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_DELETE);
     EXPECT_EQ(out[0].key, 1);
     // delete uses the first op's before value (val's __BEFORE__ mirror of row 0).
     EXPECT_EQ(out[0].val, 10);
@@ -289,17 +289,17 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaDelete) {
 // UPDATE then UPDATE folds to a BEFORE + AFTER pair.
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUpdateBeforeAfter) {
     auto source = make_source_block({
-            {1, 20, 10, 1, 1, ROW_BINLOG_UPDATE},
-            {1, 30, 20, 2, 2, ROW_BINLOG_UPDATE},
+            {1, 20, 10, 1, 1, CHANGELOG_OP_UPDATE},
+            {1, 30, 20, 2, 2, CHANGELOG_OP_UPDATE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_min_delta_next_block);
     ASSERT_EQ(out.size(), 2);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_UPDATE_BEFORE);
     EXPECT_EQ(out[0].val, 10); // before value from the first op
-    EXPECT_EQ(out[1].op, binlog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out[1].op, changelog::STREAM_CHANGE_UPDATE_AFTER);
     EXPECT_EQ(out[1].val, 30); // after value from the last op
 }
 
@@ -307,13 +307,13 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUpdateBeforeAfter) {
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaMultipleKeys) {
     auto source = make_source_block({
             // key 1: APPEND -> INSERT(val=10)
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
             // key 2: APPEND + DELETE -> SKIP
-            {2, 20, 0, 2, 2, ROW_BINLOG_APPEND},
-            {2, 20, 20, 3, 3, ROW_BINLOG_DELETE},
+            {2, 20, 0, 2, 2, CHANGELOG_OP_APPEND},
+            {2, 20, 20, 3, 3, CHANGELOG_OP_DELETE},
             // key 3: UPDATE + DELETE -> DELETE(before=30)
-            {3, 40, 30, 4, 4, ROW_BINLOG_UPDATE},
-            {3, 40, 40, 5, 5, ROW_BINLOG_DELETE},
+            {3, 40, 30, 4, 4, CHANGELOG_OP_UPDATE},
+            {3, 40, 40, 5, 5, CHANGELOG_OP_DELETE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
@@ -321,10 +321,10 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaMultipleKeys) {
     auto out = drain(reader, &vectorized::BlockReader::_min_delta_next_block);
     ASSERT_EQ(out.size(), 2);
     EXPECT_EQ(out[0].key, 1);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_INSERT);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_INSERT);
     EXPECT_EQ(out[0].val, 10);
     EXPECT_EQ(out[1].key, 3);
-    EXPECT_EQ(out[1].op, binlog::STREAM_CHANGE_DELETE);
+    EXPECT_EQ(out[1].op, changelog::STREAM_CHANGE_DELETE);
     EXPECT_EQ(out[1].val, 30);
 }
 
@@ -333,11 +333,11 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaMultipleKeys) {
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUpdatePendingRowAcrossBatch) {
     auto source = make_source_block({
             // key 1: single INSERT fills row 0 of the first batch.
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
             // key 2: UPDATE+UPDATE -> BEFORE lands on row 1 (== batch_size), so
             // AFTER must be parked and flushed on the next call.
-            {2, 20, 15, 2, 2, ROW_BINLOG_UPDATE},
-            {2, 30, 20, 3, 3, ROW_BINLOG_UPDATE},
+            {2, 20, 15, 2, 2, CHANGELOG_OP_UPDATE},
+            {2, 30, 20, 3, 3, CHANGELOG_OP_UPDATE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, /*batch_size=*/2);
@@ -346,8 +346,8 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUpdatePendingRowAcrossBatch) {
     vectorized::Block block1 = make_output_block();
     ASSERT_TRUE(reader._min_delta_next_block(&block1, &eof).ok());
     ASSERT_EQ(block1.rows(), 2);
-    EXPECT_EQ(out_i64(block1, OP_IDX, 0), binlog::STREAM_CHANGE_INSERT);
-    EXPECT_EQ(out_i64(block1, OP_IDX, 1), binlog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out_i64(block1, OP_IDX, 0), changelog::STREAM_CHANGE_INSERT);
+    EXPECT_EQ(out_i64(block1, OP_IDX, 1), changelog::STREAM_CHANGE_UPDATE_BEFORE);
     EXPECT_EQ(out_i64(block1, VAL_IDX, 1), 15); // before value
     EXPECT_FALSE(eof);
     EXPECT_TRUE(reader._has_pending_row);
@@ -355,7 +355,7 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUpdatePendingRowAcrossBatch) {
     vectorized::Block block2 = make_output_block();
     ASSERT_TRUE(reader._min_delta_next_block(&block2, &eof).ok());
     ASSERT_EQ(block2.rows(), 1);
-    EXPECT_EQ(out_i64(block2, OP_IDX, 0), binlog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out_i64(block2, OP_IDX, 0), changelog::STREAM_CHANGE_UPDATE_AFTER);
     EXPECT_EQ(out_i64(block2, VAL_IDX, 0), 30); // after value
     EXPECT_TRUE(eof);
 }
@@ -367,14 +367,14 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUpdatePendingRowAcrossBatch) {
 // APPEND -> a single INSERT row with the row's value.
 TEST_F(BlockReaderChangeNextBlockTest, DetailInsert) {
     auto source = make_source_block({
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_detail_change_next_block);
     ASSERT_EQ(out.size(), 1);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_INSERT);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_INSERT);
     EXPECT_EQ(out[0].key, 1);
     EXPECT_EQ(out[0].val, 10);
 }
@@ -382,14 +382,14 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailInsert) {
 // DELETE -> a single DELETE row that uses the before value.
 TEST_F(BlockReaderChangeNextBlockTest, DetailDelete) {
     auto source = make_source_block({
-            {1, 10, 99, 1, 1, ROW_BINLOG_DELETE},
+            {1, 10, 99, 1, 1, CHANGELOG_OP_DELETE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_detail_change_next_block);
     ASSERT_EQ(out.size(), 1);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_DELETE);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_DELETE);
     EXPECT_EQ(out[0].key, 1);
     EXPECT_EQ(out[0].val, 99); // delete uses __BEFORE__ mirror
 }
@@ -397,38 +397,38 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailDelete) {
 // UPDATE -> a BEFORE (before value) + AFTER (after value) pair.
 TEST_F(BlockReaderChangeNextBlockTest, DetailUpdatePair) {
     auto source = make_source_block({
-            {1, 20, 10, 1, 1, ROW_BINLOG_UPDATE},
+            {1, 20, 10, 1, 1, CHANGELOG_OP_UPDATE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_detail_change_next_block);
     ASSERT_EQ(out.size(), 2);
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_UPDATE_BEFORE);
     EXPECT_EQ(out[0].val, 10); // before
-    EXPECT_EQ(out[1].op, binlog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out[1].op, changelog::STREAM_CHANGE_UPDATE_AFTER);
     EXPECT_EQ(out[1].val, 20); // after
 }
 
 // Mixed ops emitted verbatim in order.
 TEST_F(BlockReaderChangeNextBlockTest, DetailMixedOps) {
     auto source = make_source_block({
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
-            {2, 25, 20, 2, 2, ROW_BINLOG_UPDATE},
-            {3, 30, 30, 3, 3, ROW_BINLOG_DELETE},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
+            {2, 25, 20, 2, 2, CHANGELOG_OP_UPDATE},
+            {3, 30, 30, 3, 3, CHANGELOG_OP_DELETE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);
 
     auto out = drain(reader, &vectorized::BlockReader::_detail_change_next_block);
     ASSERT_EQ(out.size(), 4); // INSERT + (BEFORE,AFTER) + DELETE
-    EXPECT_EQ(out[0].op, binlog::STREAM_CHANGE_INSERT);
+    EXPECT_EQ(out[0].op, changelog::STREAM_CHANGE_INSERT);
     EXPECT_EQ(out[0].val, 10);
-    EXPECT_EQ(out[1].op, binlog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out[1].op, changelog::STREAM_CHANGE_UPDATE_BEFORE);
     EXPECT_EQ(out[1].val, 20);
-    EXPECT_EQ(out[2].op, binlog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out[2].op, changelog::STREAM_CHANGE_UPDATE_AFTER);
     EXPECT_EQ(out[2].val, 25);
-    EXPECT_EQ(out[3].op, binlog::STREAM_CHANGE_DELETE);
+    EXPECT_EQ(out[3].op, changelog::STREAM_CHANGE_DELETE);
     EXPECT_EQ(out[3].val, 30);
 }
 
@@ -436,8 +436,8 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailMixedOps) {
 // and flushed at the start of the next call.
 TEST_F(BlockReaderChangeNextBlockTest, DetailUpdatePendingRowAcrossBatch) {
     auto source = make_source_block({
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
-            {2, 25, 20, 2, 2, ROW_BINLOG_UPDATE},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
+            {2, 25, 20, 2, 2, CHANGELOG_OP_UPDATE},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, /*batch_size=*/2);
@@ -446,8 +446,8 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailUpdatePendingRowAcrossBatch) {
     vectorized::Block block1 = make_output_block();
     ASSERT_TRUE(reader._detail_change_next_block(&block1, &eof).ok());
     ASSERT_EQ(block1.rows(), 2);
-    EXPECT_EQ(out_i64(block1, OP_IDX, 0), binlog::STREAM_CHANGE_INSERT);
-    EXPECT_EQ(out_i64(block1, OP_IDX, 1), binlog::STREAM_CHANGE_UPDATE_BEFORE);
+    EXPECT_EQ(out_i64(block1, OP_IDX, 0), changelog::STREAM_CHANGE_INSERT);
+    EXPECT_EQ(out_i64(block1, OP_IDX, 1), changelog::STREAM_CHANGE_UPDATE_BEFORE);
     EXPECT_EQ(out_i64(block1, VAL_IDX, 1), 20); // before
     EXPECT_FALSE(eof);
     EXPECT_TRUE(reader._has_pending_row);
@@ -455,7 +455,7 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailUpdatePendingRowAcrossBatch) {
     vectorized::Block block2 = make_output_block();
     ASSERT_TRUE(reader._detail_change_next_block(&block2, &eof).ok());
     ASSERT_EQ(block2.rows(), 1);
-    EXPECT_EQ(out_i64(block2, OP_IDX, 0), binlog::STREAM_CHANGE_UPDATE_AFTER);
+    EXPECT_EQ(out_i64(block2, OP_IDX, 0), changelog::STREAM_CHANGE_UPDATE_AFTER);
     EXPECT_EQ(out_i64(block2, VAL_IDX, 0), 25); // after
     EXPECT_TRUE(eof);
 }
@@ -463,7 +463,7 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailUpdatePendingRowAcrossBatch) {
 // Already-at-EOF with no pending row returns eof immediately with no output.
 TEST_F(BlockReaderChangeNextBlockTest, DetailEofImmediately) {
     auto source = make_source_block({
-            {1, 10, 0, 1, 1, ROW_BINLOG_APPEND},
+            {1, 10, 0, 1, 1, CHANGELOG_OP_APPEND},
     });
     vectorized::BlockReader reader;
     configure_reader(reader, source, 16);

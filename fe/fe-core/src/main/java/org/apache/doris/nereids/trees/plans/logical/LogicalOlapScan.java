@@ -756,15 +756,15 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
             return getOutputByIndex(selectedIndexId);
         }
         List<Column> baseSchema = table.getBaseSchema(true);
-        boolean skipBinlogBeforeColumn = scanParams.isPresent() && scanParams.get().incrementalRead();
-        List<SlotReference> slotFromColumn = createSlotsVectorized(baseSchema, skipBinlogBeforeColumn);
+        boolean skipChangelogBeforeColumn = scanParams.isPresent() && scanParams.get().incrementalRead();
+        List<SlotReference> slotFromColumn = createSlotsVectorized(baseSchema, skipChangelogBeforeColumn);
 
         Builder<Slot> slots = ImmutableList.builder();
         IdGenerator<ExprId> exprIdGenerator = StatementScopeIdGenerator.getExprIdGenerator();
         for (int i = 0; i < baseSchema.size(); i++) {
             final int index = i;
             Column col = baseSchema.get(i);
-            if (skipBinlogBeforeColumn && col.getName().startsWith(Column.BINLOG_BEFORE_PREFIX)) {
+            if (skipChangelogBeforeColumn && col.getName().startsWith(Column.CHANGELOG_BEFORE_PREFIX)) {
                 continue;
             }
             Pair<Long, String> key = Pair.of(selectedIndexId, col.getName());
@@ -884,12 +884,12 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
         return scoreRangeInfo;
     }
 
-    private List<SlotReference> createSlotsVectorized(List<Column> columns, boolean skipBinlogBeforeColumn) {
+    private List<SlotReference> createSlotsVectorized(List<Column> columns, boolean skipChangelogBeforeColumn) {
         List<String> qualified = qualified();
         SlotReference[] slots = new SlotReference[columns.size()];
         IdGenerator<ExprId> exprIdGenerator = StatementScopeIdGenerator.getExprIdGenerator();
         for (int i = 0; i < columns.size(); i++) {
-            if (skipBinlogBeforeColumn && columns.get(i).getName().startsWith(Column.BINLOG_BEFORE_PREFIX)) {
+            if (skipChangelogBeforeColumn && columns.get(i).getName().startsWith(Column.CHANGELOG_BEFORE_PREFIX)) {
                 continue;
             }
             ExprId nextId = exprIdGenerator.getNextId();

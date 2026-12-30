@@ -51,8 +51,8 @@ public class ModifyTableCommentClause extends AlterTableClause {
     }
 
     @Override
-    public boolean allowOpRowBinlog() {
-        // Modifying table comment does not change schema, allow on row binlog tables.
+    public boolean allowOnChangelogTable() {
+        // Modifying table comment does not change schema, allow on changelog tables.
         return true;
     }
 

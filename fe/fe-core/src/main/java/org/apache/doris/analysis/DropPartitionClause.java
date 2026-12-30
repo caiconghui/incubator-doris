@@ -72,8 +72,8 @@ public class DropPartitionClause extends AlterTableClause {
     }
 
     @Override
-    public boolean allowOpRowBinlog() {
-        // Dropping partition is allowed for row binlog tables.
+    public boolean allowOnChangelogTable() {
+        // Dropping partition is allowed for changelog tables.
         return true;
     }
 

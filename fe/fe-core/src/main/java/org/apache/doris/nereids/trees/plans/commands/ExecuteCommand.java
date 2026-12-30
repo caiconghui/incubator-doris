@@ -70,8 +70,8 @@ public class ExecuteCommand extends Command {
         StatementContext statementContext = ctx.getStatementContext();
         statementContext.setPrepareStage(false);
         statementContext.setIsInsert(false);
-        // A prepared statement reuses the context, but each execution needs its own row binlog TTL reference.
-        statementContext.resetRowBinlogReferenceTso();
+        // A prepared statement reuses the context, but each execution needs its own changelog TTL reference.
+        statementContext.resetChangelogReferenceTso();
         PreparedStatementContext preparedStmtCtx = ctx.getPreparedStementContext(stmtName);
         if (null == preparedStmtCtx) {
             throw new AnalysisException(

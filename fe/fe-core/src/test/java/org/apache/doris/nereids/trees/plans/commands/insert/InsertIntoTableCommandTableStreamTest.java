@@ -57,7 +57,7 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         FeConstants.runningUnitTest = true;
         Config.allow_replica_on_same_host = true;
         Config.enable_table_stream = true;
-        Config.enable_feature_binlog = true;
+        Config.enable_feature_changelog = true;
 
         createDatabase("test_stream");
         connectContext.setDatabase("test_stream");
@@ -73,8 +73,8 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
                 + "distributed by hash(k1) buckets 1\n"
                 + "properties(\"replication_num\"=\"1\","
                 + "\"enable_unique_key_merge_on_write\"=\"true\","
-                + "\"binlog.enable\"=\"true\",\"binlog.format\"=\"ROW\","
-                + "\"binlog.need_historical_value\"=\"true\")";
+                + "\"changelog.enable\"=\"true\","
+                + "\"changelog.need_historical_value\"=\"true\")";
         createTable(createBaseTable);
 
         String createTargetTable = "create table test_stream.tbl_target (\n"

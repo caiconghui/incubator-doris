@@ -30,7 +30,7 @@
 
 namespace doris::pipeline {
 
-class OlapScanOperatorBinlogPushDownTest : public testing::Test {
+class OlapScanOperatorChangelogPushDownTest : public testing::Test {
 protected:
     void SetUp() override {
         _state = std::make_shared<MockRuntimeState>();
@@ -66,9 +66,9 @@ protected:
         _local_state = OlapScanLocalState::create_shared(_state.get(), _parent.get());
 
         auto range = std::make_unique<TPaloScanRange>();
-        range->__set_binlog_scan_type(TBinlogScanType::MIN_DELTA);
+        range->__set_changelog_scan_type(TChangelogScanType::MIN_DELTA);
         _local_state->_scan_ranges.push_back(std::move(range));
-        ASSERT_TRUE(_local_state->_is_binlog_merge_scan());
+        ASSERT_TRUE(_local_state->_is_changelog_merge_scan());
     }
 
     ObjectPool _pool;
@@ -80,14 +80,14 @@ protected:
     std::shared_ptr<OlapScanLocalState> _local_state;
 };
 
-TEST_F(OlapScanOperatorBinlogPushDownTest, MergeScanPushesDownOnlyKeyColumns) {
+TEST_F(OlapScanOperatorChangelogPushDownTest, MergeScanPushesDownOnlyKeyColumns) {
     EXPECT_TRUE(_local_state->can_push_down_column_predicate(_key_slot));
     EXPECT_FALSE(_local_state->can_push_down_column_predicate(_value_slot));
 }
 
-TEST_F(OlapScanOperatorBinlogPushDownTest, AppendOnlyKeepsValuePredicatePushDown) {
-    _local_state->_scan_ranges[0]->__set_binlog_scan_type(TBinlogScanType::APPEND_ONLY);
-    ASSERT_FALSE(_local_state->_is_binlog_merge_scan());
+TEST_F(OlapScanOperatorChangelogPushDownTest, AppendOnlyKeepsValuePredicatePushDown) {
+    _local_state->_scan_ranges[0]->__set_changelog_scan_type(TChangelogScanType::APPEND_ONLY);
+    ASSERT_FALSE(_local_state->_is_changelog_merge_scan());
 
     EXPECT_TRUE(_local_state->can_push_down_column_predicate(_key_slot));
     EXPECT_TRUE(_local_state->can_push_down_column_predicate(_value_slot));

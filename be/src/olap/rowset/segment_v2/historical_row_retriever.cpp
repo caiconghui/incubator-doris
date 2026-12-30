@@ -32,7 +32,7 @@
 #include "vec/common/string_ref.h"
 #include "runtime/exec_env.h"
 #include "service/point_query_executor.h"
-#include "olap/binlog.h"
+#include "olap/changelog.h"
 #include "olap/data_dir.h"
 #include "vec/olap/olap_data_convertor.h"
 #include "olap/key_coder.h"
@@ -121,7 +121,7 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::In
             // it's an insert row
             _has_default_or_nullable = true;
             _use_default_or_null_flag.emplace_back(true);
-            _operators.emplace_back(have_delete_sign ? ROW_BINLOG_DELETE : ROW_BINLOG_APPEND);
+            _operators.emplace_back(have_delete_sign ? CHANGELOG_OP_DELETE : CHANGELOG_OP_APPEND);
             continue;
         }
         if (!st.ok() && !st.is<KEY_ALREADY_EXISTS>()) {
@@ -131,18 +131,18 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::In
 
         CHECK(_context.rowset_writer_ctx != nullptr);
         bool write_before =
-                _context.rowset_writer_ctx->write_binlog_opt().write_binlog_config().write_before;
+                _context.rowset_writer_ctx->write_changelog_opt().write_changelog_config().write_before;
         // 1. if the delete sign is marked, it means that the value columns of the row will not
         //    be read. So we don't need to read the missing values from the previous rows.
         // 2. the one exception is when there are sequence columns in the table, we need to read
         //    the sequence columns, otherwise it may cause the merge-on-read based compaction
         //    policy to produce incorrect results.
-        // 3. if row binlog needs BEFORE image, delete rows must still read historical values so
+        // 3. if changelog needs BEFORE image, delete rows must still read historical values so
         //    __BEFORE__* columns can be populated.
         if (have_delete_sign && !tablet_schema->has_sequence_col() && !write_before) {
             _has_default_or_nullable = true;
             _use_default_or_null_flag.emplace_back(true);
-            _operators.emplace_back(ROW_BINLOG_DELETE);
+            _operators.emplace_back(CHANGELOG_OP_DELETE);
         } else {
             // partial update should not contain invisible columns
             _use_default_or_null_flag.emplace_back(false);
@@ -150,7 +150,7 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const vectorized::In
             // currently we think row_pos must be zero, so we won't consider row_pos > 0
             DCHECK(row_pos == 0);
             _rssid_to_rid.prepare_to_read(loc, delta_pos);
-            _operators.emplace_back(have_delete_sign ? ROW_BINLOG_DELETE : ROW_BINLOG_UPDATE);
+            _operators.emplace_back(have_delete_sign ? CHANGELOG_OP_DELETE : CHANGELOG_OP_UPDATE);
         }
     }
 
@@ -242,8 +242,8 @@ Status PrimaryKeyModelRowRetriever::revise_operators_by_old_delete_sign(size_t n
     DCHECK_EQ(_old_delete_signs.size(), num_rows);
 
     for (size_t idx = 0; idx < num_rows; ++idx) {
-        if (_operators[idx] == ROW_BINLOG_UPDATE && _old_delete_signs[idx] != 0) {
-            _operators[idx] = ROW_BINLOG_APPEND;
+        if (_operators[idx] == CHANGELOG_OP_UPDATE && _old_delete_signs[idx] != 0) {
+            _operators[idx] = CHANGELOG_OP_APPEND;
         }
     }
     return Status::OK();

@@ -74,13 +74,13 @@ private:
 
     Status _detail_change_next_block(Block* block, bool* eof);
 
-    Status _ensure_binlog_column_pos(const Block& src_block);
+    Status _ensure_changelog_column_pos(const Block& src_block);
 
-    int64_t _read_binlog_op(const IColumn& col, size_t row) const;
+    int64_t _read_changelog_op(const IColumn& col, size_t row) const;
 
-    Status _write_binlog_op(IColumn& col, int64_t op) const;
+    Status _write_changelog_op(IColumn& col, int64_t op) const;
 
-    bool _is_binlog_meta_column(int idx) const;
+    bool _is_changelog_meta_column(int idx) const;
 
     int _resolve_source_column_index(int idx, bool use_before) const;
 
@@ -148,13 +148,13 @@ private:
 
     bool _is_rowsets_overlapping = true;
 
-    int _binlog_tso_pos = -1;
-    int _binlog_lsn_pos = -1;
-    int _binlog_op_pos = -1;
-    bool _binlog_column_pos_inited = false;
+    int _changelog_tso_pos = -1;
+    int _changelog_lsn_pos = -1;
+    int _changelog_op_pos = -1;
+    bool _changelog_column_pos_inited = false;
 
     // For each src column index in the binlog block, the index of its companion __BEFORE__
-    // column (or itself if no BEFORE mirror exists). Built lazily by _ensure_binlog_column_pos
+    // column (or itself if no BEFORE mirror exists). Built lazily by _ensure_changelog_column_pos
     // and consulted via _resolve_source_column_index when emitting BEFORE rows.
     std::vector<int> _before_column_idx;
     Arena _arena;

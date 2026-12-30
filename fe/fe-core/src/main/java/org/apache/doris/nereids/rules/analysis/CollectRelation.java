@@ -199,7 +199,7 @@ public class CollectRelation implements AnalysisRuleFactory {
             StatementContext statementContext = cascadesContext.getStatementContext();
             table = statementContext.getAndCacheTable(tableQualifier, tableFrom, unboundRelation);
             if (tableFrom == TableFrom.QUERY && unboundRelation.isPresent()) {
-                registerRowBinlogTtl(table, unboundRelation.get(), statementContext);
+                registerChangelogTtl(table, unboundRelation.get(), statementContext);
             }
             if (firstLevel) {
                 statementContext.getOneLevelTables().put(tableQualifier, table);
@@ -307,19 +307,19 @@ public class CollectRelation implements AnalysisRuleFactory {
         statementContext.getAndCacheTable(tableQualifier, tableFrom, unboundRelation);
     }
 
-    private void registerRowBinlogTtl(TableIf table, UnboundRelation relation,
+    private void registerChangelogTtl(TableIf table, UnboundRelation relation,
             StatementContext statementContext) {
         boolean needReference = false;
         if (table instanceof OlapTable) {
             TableScanParams scanParams = relation.getScanParams();
             needReference = scanParams != null && scanParams.incrementalRead()
-                    && ((OlapTable) table).hasRowBinlogTtl();
+                    && ((OlapTable) table).hasChangelogTtl();
         } else if (table instanceof BaseTableStream) {
             TableIf baseTable = ((BaseTableStream) table).getBaseTableNullable();
-            needReference = baseTable instanceof OlapTable && ((OlapTable) baseTable).hasRowBinlogTtl();
+            needReference = baseTable instanceof OlapTable && ((OlapTable) baseTable).hasChangelogTtl();
         }
         if (needReference) {
-            statementContext.requireRowBinlogReferenceTso();
+            statementContext.requireChangelogReferenceTso();
         }
     }
 }

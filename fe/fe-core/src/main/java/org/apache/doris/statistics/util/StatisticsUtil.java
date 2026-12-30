@@ -1169,9 +1169,10 @@ public class StatisticsUtil {
             return false;
         }
 
-        // Support OLAP table
+        // Support OLAP table, except one that still enables changelog through "binlog.format" = "ROW": it can only
+        // be dropped.
         if (table instanceof OlapTable) {
-            return true;
+            return !((OlapTable) table).isLegacyChangelog();
         }
 
         // Support Iceberg table

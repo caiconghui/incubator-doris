@@ -41,13 +41,13 @@
 #include "olap/tablet.h"
 #include "olap/tablet_schema.h"
 #include "runtime/runtime_state.h"
-#include "olap/binlog.h"
+#include "olap/changelog.h"
 #include "vec/aggregate_functions/aggregate_function_reader.h"
 #include "vec/columns/column_nullable.h"
 #include "vec/columns/column_vector.h"
 #include "vec/core/column_with_type_and_name.h"
 #include "vec/data_types/data_type_number.h"
-#include "vec/olap/binlog_block_reader_utils.h"
+#include "vec/olap/changelog_block_reader_utils.h"
 #include "vec/olap/vcollect_iterator.h"
 
 namespace doris {
@@ -78,44 +78,44 @@ Status BlockReader::next_block_with_aggregation(Block* block, bool* eof) {
 // Lazily resolves the positions of the binlog meta columns (tso / lsn / op) inside the
 // merged source block, and builds _before_column_idx mapping each non-meta column to its
 // __BEFORE__ mirror. The resolved positions are reused across blocks; if the column
-// layout changes (detected via _binlog_op_pos sanity check), they are re-resolved.
-Status BlockReader::_ensure_binlog_column_pos(const Block& src_block) {
-    if (_binlog_column_pos_inited) {
-        if (_binlog_op_pos >= 0 && _binlog_op_pos < src_block.columns() &&
-            src_block.get_by_position(_binlog_op_pos).name == BINLOG_OP_COL) {
+// layout changes (detected via _changelog_op_pos sanity check), they are re-resolved.
+Status BlockReader::_ensure_changelog_column_pos(const Block& src_block) {
+    if (_changelog_column_pos_inited) {
+        if (_changelog_op_pos >= 0 && _changelog_op_pos < src_block.columns() &&
+            src_block.get_by_position(_changelog_op_pos).name == CHANGELOG_OP_COL) {
             return Status::OK();
         }
-        _binlog_tso_pos = -1;
-        _binlog_lsn_pos = -1;
-        _binlog_op_pos = -1;
-        _binlog_column_pos_inited = false;
+        _changelog_tso_pos = -1;
+        _changelog_lsn_pos = -1;
+        _changelog_op_pos = -1;
+        _changelog_column_pos_inited = false;
     }
 
     const uint32_t col_num = src_block.columns();
     _before_column_idx.resize(col_num);
     for (uint32_t i = 0; i < col_num; ++i) {
         const auto& name = src_block.get_by_position(i).name;
-        if (name == BINLOG_TSO_COL) {
-            _binlog_tso_pos = static_cast<int>(i);
-        } else if (name == BINLOG_LSN_COL) {
-            _binlog_lsn_pos = static_cast<int>(i);
-        } else if (name == BINLOG_OP_COL) {
-            _binlog_op_pos = static_cast<int>(i);
+        if (name == CHANGELOG_TSO_COL) {
+            _changelog_tso_pos = static_cast<int>(i);
+        } else if (name == CHANGELOG_LSN_COL) {
+            _changelog_lsn_pos = static_cast<int>(i);
+        } else if (name == CHANGELOG_OP_COL) {
+            _changelog_op_pos = static_cast<int>(i);
         } else {
-            std::string before_name = binlog::build_before_column_name(name);
+            std::string before_name = changelog::build_before_column_name(name);
             int tmp_idx = src_block.get_position_by_name(before_name);
             _before_column_idx[i] = tmp_idx < 0 ? i : tmp_idx;
         }
     }
-    _binlog_column_pos_inited = true;
+    _changelog_column_pos_inited = true;
     return Status::OK();
 }
 
-int64_t BlockReader::_read_binlog_op(const IColumn& col, size_t row) const {
+int64_t BlockReader::_read_changelog_op(const IColumn& col, size_t row) const {
     const IColumn* cur = &col;
     if (const auto* nullable = check_and_get_column<ColumnNullable>(*cur)) {
         if (nullable->is_null_at(row)) {
-            return binlog::ROW_BINLOG_UNKNOWN;
+            return changelog::CHANGELOG_OP_UNKNOWN;
         }
         cur = &nullable->get_nested_column();
     }
@@ -124,10 +124,10 @@ int64_t BlockReader::_read_binlog_op(const IColumn& col, size_t row) const {
         return int64_col->get_element(row);
     }
 
-    return binlog::ROW_BINLOG_UNKNOWN;
+    return changelog::CHANGELOG_OP_UNKNOWN;
 }
 
-Status BlockReader::_write_binlog_op(IColumn& col, int64_t op) const {
+Status BlockReader::_write_changelog_op(IColumn& col, int64_t op) const {
     IColumn* cur = &col;
     ColumnNullable* nullable = nullptr;
     if (auto* n = typeid_cast<ColumnNullable*>(cur)) {
@@ -147,8 +147,8 @@ Status BlockReader::_write_binlog_op(IColumn& col, int64_t op) const {
     return Status::OK();
 }
 
-bool BlockReader::_is_binlog_meta_column(int idx) const {
-    return idx == _binlog_tso_pos || idx == _binlog_lsn_pos || idx == _binlog_op_pos;
+bool BlockReader::_is_changelog_meta_column(int idx) const {
+    return idx == _changelog_tso_pos || idx == _changelog_lsn_pos || idx == _changelog_op_pos;
 }
 
 // Resolves which source-block column to read from for a given binlog row position.
@@ -156,7 +156,7 @@ bool BlockReader::_is_binlog_meta_column(int idx) const {
 // __BEFORE__ mirror (built in _before_column_idx); otherwise return idx itself.
 // Binlog meta columns (tso / lsn / op) have no BEFORE mirror, so they always pass through.
 int BlockReader::_resolve_source_column_index(int idx, bool use_before) const {
-    if (!use_before || _is_binlog_meta_column(idx)) {
+    if (!use_before || _is_changelog_meta_column(idx)) {
         return idx;
     }
 
@@ -195,8 +195,8 @@ Status BlockReader::_append_change_row(MutableColumns& target_columns, const Blo
         if (target_col_idx < 0) {
             continue;
         }
-        if (idx == _binlog_op_pos) {
-            RETURN_IF_ERROR(_write_binlog_op(*target_columns[target_col_idx], output_op));
+        if (idx == _changelog_op_pos) {
+            RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx], output_op));
             continue;
         }
         int source_idx = _resolve_source_column_index(idx, use_before);
@@ -222,8 +222,8 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
     auto target_columns = block->mutate_columns();
     size_t output_row_count = 0;
     _init_pending_row_columns(*block);
-    RETURN_IF_ERROR(_ensure_binlog_column_pos(*_next_row.block));
-    // A group is a run of consecutive rows sharing the same user key. Row-binlog reads are
+    RETURN_IF_ERROR(_ensure_changelog_column_pos(*_next_row.block));
+    // A group is a run of consecutive rows sharing the same user key. Changelog reads are
     // globally key-ordered (ReaderParams::force_key_ordered_read), and the key columns are the
     // leading num_key_columns() columns of every read block, so a group boundary is exactly
     // where the user key changes. _stored_data_columns keeps the group's first row at index 0.
@@ -273,18 +273,18 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             }
         }
         size_t group_size = _stored_data_columns[0]->size();
-        auto first_op = _read_binlog_op(*_stored_data_columns[_binlog_op_pos], 0);
-        auto last_op = _read_binlog_op(*_stored_data_columns[_binlog_op_pos], group_size - 1);
-        auto result = binlog::AggregateFunctionMinDelta::calculate_result(first_op, last_op);
+        auto first_op = _read_changelog_op(*_stored_data_columns[_changelog_op_pos], 0);
+        auto last_op = _read_changelog_op(*_stored_data_columns[_changelog_op_pos], group_size - 1);
+        auto result = changelog::AggregateFunctionMinDelta::calculate_result(first_op, last_op);
         switch (result) {
-        case binlog::AggregateFunctionMinDelta::ResultType::SKIP:
+        case changelog::AggregateFunctionMinDelta::ResultType::SKIP:
             break;
-        case binlog::AggregateFunctionMinDelta::ResultType::INSERT:
+        case changelog::AggregateFunctionMinDelta::ResultType::INSERT:
             for (auto idx : _normal_columns_idx) {
                 int target_col_idx = _return_columns_loc[idx];
-                if (idx == _binlog_op_pos) {
-                    RETURN_IF_ERROR(_write_binlog_op(*target_columns[target_col_idx],
-                                                     binlog::STREAM_CHANGE_INSERT));
+                if (idx == _changelog_op_pos) {
+                    RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
+                                                     changelog::STREAM_CHANGE_INSERT));
                 } else {
                     // insert should use most recent value
                     target_columns[target_col_idx]->insert_from(*_stored_data_columns[idx],
@@ -293,13 +293,13 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             }
             output_row_count++;
             break;
-        case binlog::AggregateFunctionMinDelta::ResultType::DELETE:
+        case changelog::AggregateFunctionMinDelta::ResultType::DELETE:
             for (auto idx : _normal_columns_idx) {
                 int target_col_idx = _return_columns_loc[idx];
-                if (idx == _binlog_op_pos) {
-                    RETURN_IF_ERROR(_write_binlog_op(*target_columns[target_col_idx],
-                                                     binlog::STREAM_CHANGE_DELETE));
-                } else if (idx == _binlog_lsn_pos || idx == _binlog_tso_pos) {
+                if (idx == _changelog_op_pos) {
+                    RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
+                                                     changelog::STREAM_CHANGE_DELETE));
+                } else if (idx == _changelog_lsn_pos || idx == _changelog_tso_pos) {
                     target_columns[target_col_idx]->insert_from(*_stored_data_columns[idx],
                                                                 group_size - 1);
                 } else {
@@ -311,12 +311,12 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             }
             output_row_count++;
             break;
-        case binlog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
+        case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
             for (auto idx : _normal_columns_idx) {
                 int target_col_idx = _return_columns_loc[idx];
-                if (idx == _binlog_op_pos) {
-                    RETURN_IF_ERROR(_write_binlog_op(*target_columns[target_col_idx],
-                                                     binlog::STREAM_CHANGE_UPDATE_BEFORE));
+                if (idx == _changelog_op_pos) {
+                    RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
+                                                     changelog::STREAM_CHANGE_UPDATE_BEFORE));
                 } else {
                     int source_idx = _resolve_source_column_index(idx, true);
                     target_columns[target_col_idx]->insert_from(*_stored_data_columns[source_idx],
@@ -327,9 +327,9 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             if (output_row_count >= _reader_context.batch_size) {
                 for (auto idx : _normal_columns_idx) {
                     int target_col_idx = _return_columns_loc[idx];
-                    if (idx == _binlog_op_pos) {
-                        RETURN_IF_ERROR(_write_binlog_op(*_pending_row_columns[target_col_idx],
-                                                         binlog::STREAM_CHANGE_UPDATE_AFTER));
+                    if (idx == _changelog_op_pos) {
+                        RETURN_IF_ERROR(_write_changelog_op(*_pending_row_columns[target_col_idx],
+                                                         changelog::STREAM_CHANGE_UPDATE_AFTER));
                     } else {
                         _pending_row_columns[target_col_idx]->insert_from(
                                 *_stored_data_columns[idx], group_size - 1);
@@ -339,9 +339,9 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             } else {
                 for (auto idx : _normal_columns_idx) {
                     int target_col_idx = _return_columns_loc[idx];
-                    if (idx == _binlog_op_pos) {
-                        RETURN_IF_ERROR(_write_binlog_op(*target_columns[target_col_idx],
-                                                         binlog::STREAM_CHANGE_UPDATE_AFTER));
+                    if (idx == _changelog_op_pos) {
+                        RETURN_IF_ERROR(_write_changelog_op(*target_columns[target_col_idx],
+                                                         changelog::STREAM_CHANGE_UPDATE_AFTER));
                     } else {
                         target_columns[target_col_idx]->insert_from(*_stored_data_columns[idx],
                                                                     group_size - 1);
@@ -361,7 +361,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
     return Status::OK();
 }
 
-// DETAIL reader: emits every recorded binlog change verbatim. APPEND -> single INSERT row,
+// DETAIL reader: emits every recorded changelog change verbatim. APPEND -> single INSERT row,
 // DELETE -> single DELETE row, UPDATE -> a BEFORE+AFTER pair. When the AFTER row would
 // overflow _reader_context.batch_size, it is parked in _pending_row_columns and flushed next call.
 Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
@@ -372,7 +372,7 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
     auto target_columns = block->mutate_columns();
     size_t output_row_count = 0;
     _init_pending_row_columns(*block);
-    RETURN_IF_ERROR(_ensure_binlog_column_pos(*_next_row.block));
+    RETURN_IF_ERROR(_ensure_changelog_column_pos(*_next_row.block));
     while (output_row_count < _reader_context.batch_size) {
         if (_emit_pending_row(target_columns, output_row_count)) {
             continue;
@@ -385,27 +385,27 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
         }
         const Block& source_block = *_next_row.block;
         const size_t row = _next_row.row_pos;
-        int64_t op = _read_binlog_op(*source_block.get_by_position(_binlog_op_pos).column, row);
-        if (op == ROW_BINLOG_UPDATE) {
+        int64_t op = _read_changelog_op(*source_block.get_by_position(_changelog_op_pos).column, row);
+        if (op == CHANGELOG_OP_UPDATE) {
             RETURN_IF_ERROR(_append_change_row(target_columns, source_block, row,
-                                               binlog::STREAM_CHANGE_UPDATE_BEFORE, true));
+                                               changelog::STREAM_CHANGE_UPDATE_BEFORE, true));
             output_row_count++;
             if (output_row_count >= _reader_context.batch_size) {
                 RETURN_IF_ERROR(_append_change_row(_pending_row_columns, source_block, row,
-                                                   binlog::STREAM_CHANGE_UPDATE_AFTER, false));
+                                                   changelog::STREAM_CHANGE_UPDATE_AFTER, false));
                 _has_pending_row = true;
             } else {
                 RETURN_IF_ERROR(_append_change_row(target_columns, source_block, row,
-                                                   binlog::STREAM_CHANGE_UPDATE_AFTER, false));
+                                                   changelog::STREAM_CHANGE_UPDATE_AFTER, false));
                 output_row_count++;
             }
-        } else if (op == ROW_BINLOG_APPEND) {
+        } else if (op == CHANGELOG_OP_APPEND) {
             RETURN_IF_ERROR(_append_change_row(target_columns, source_block, row,
-                                               binlog::STREAM_CHANGE_INSERT, false));
+                                               changelog::STREAM_CHANGE_INSERT, false));
             output_row_count++;
-        } else if (op == ROW_BINLOG_DELETE) {
+        } else if (op == CHANGELOG_OP_DELETE) {
             RETURN_IF_ERROR(_append_change_row(target_columns, source_block, row,
-                                               binlog::STREAM_CHANGE_DELETE, true));
+                                               changelog::STREAM_CHANGE_DELETE, true));
             output_row_count++;
         }
 
@@ -465,7 +465,8 @@ Status BlockReader::_init_collect_iter(const ReaderParams& read_params) {
     {
         SCOPED_RAW_TIMER(&_stats.block_reader_vcollect_iter_init_timer_ns);
         _is_rowsets_overlapping = _rowsets_not_mono_asc_disjoint(read_params);
-        const bool is_min_delta_stream = read_params.binlog_scan_type == TBinlogScanType::MIN_DELTA;
+        const bool is_min_delta_stream =
+                read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA;
         const bool force_merge = read_params.read_orderby_key || is_min_delta_stream;
         const bool is_reverse = !is_min_delta_stream && read_params.read_orderby_key_reverse;
         _vcollect_iter.init(this, _is_rowsets_overlapping, force_merge, is_reverse);
@@ -584,13 +585,13 @@ Status BlockReader::init(const ReaderParams& read_params) {
 
     // MIN_DELTA: collapse consecutive same-key changes to the minimum equivalent change set
     // (e.g. INSERT+DELETE -> SKIP, INSERT+UPDATE -> INSERT). Reduces downstream traffic.
-    if (read_params.binlog_scan_type == TBinlogScanType::MIN_DELTA) {
+    if (read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA) {
         _next_block_func = &BlockReader::_min_delta_next_block;
         return Status::OK();
     }
     // DETAIL: emit every recorded change as-is, with BEFORE+AFTER rows for UPDATE.
     // Used when the consumer needs full change history rather than the net delta.
-    if (read_params.binlog_scan_type == TBinlogScanType::DETAIL) {
+    if (read_params.changelog_scan_type == TChangelogScanType::DETAIL) {
         _next_block_func = &BlockReader::_detail_change_next_block;
         return Status::OK();
     }

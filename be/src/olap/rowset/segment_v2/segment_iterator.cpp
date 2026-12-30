@@ -81,7 +81,7 @@
 #include "runtime/runtime_predicate.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
-#include "olap/binlog.h"
+#include "olap/changelog.h"
 #include "olap/rowset/segment_v2/zone_map_index.h"
 #include "util/concurrency_stats.h"
 #include "util/defer_op.h"
@@ -1253,13 +1253,13 @@ bool SegmentIterator::_need_read_data(ColumnId cid) {
         // occurring, return true here that column data needs to be read
         return true;
     }
-    // Row-binlog incremental reads force-push the TSO range predicate (see
+    // Changelog incremental reads force-push the TSO range predicate (see
     // OlapScanner::_init_tso_predicate), and the merge iterator uses the TSO column as its
-    // sequence sort key (BetaRowsetReader sets binlog_tso_idx). On a cross-version rowset
-    // (e.g. produced by binlog LMax quick-merge) the TSO zonemap can be always-true, so the
+    // sequence sort key (BetaRowsetReader sets changelog_tso_idx). On a cross-version rowset
+    // (e.g. produced by changelog LMax quick-merge) the TSO zonemap can be always-true, so the
     // pruning below would skip reading it and fill placeholder zeros, breaking the merge
     // ordering. The TSO column carries real values on disk, so force it to be read.
-    if (_opts.read_row_binlog && static_cast<int32_t>(cid) == _opts.tablet_schema->binlog_tso_col_idx()) {
+    if (_opts.read_changelog && static_cast<int32_t>(cid) == _opts.tablet_schema->changelog_tso_col_idx()) {
         return true;
     }
     // Check the following conditions:
@@ -2252,7 +2252,7 @@ void SegmentIterator::_update_tso_col_if_needed(const std::vector<ColumnId>& col
         return;
     }
 
-    if (!_opts.read_row_binlog) {
+    if (!_opts.read_changelog) {
         return;
     }
 

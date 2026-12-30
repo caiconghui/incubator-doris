@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -63,10 +64,6 @@ import java.util.stream.Collectors;
  * 2. add delete sign column if unique base table
  */
 public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
-    private static final long ROW_BINLOG_APPEND = 0;
-    private static final long ROW_BINLOG_DELETE = 1;
-    private static final long ROW_BINLOG_UPDATE_BEFORE = 2;
-    private static final long ROW_BINLOG_UPDATE_AFTER = 3;
 
     @Override
     public Rule build() {
@@ -78,13 +75,13 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
 
     private static Expression buildChangeTypeExpr(Slot opSlot) {
         return new CaseWhen(ImmutableList.of(
-                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ROW_BINLOG_APPEND)),
+                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_APPEND)),
                         new VarcharLiteral("APPEND")),
-                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ROW_BINLOG_DELETE)),
+                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_DELETE)),
                         new VarcharLiteral("DELETE")),
-                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ROW_BINLOG_UPDATE_BEFORE)),
+                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_UPDATE_BEFORE)),
                         new VarcharLiteral("UPDATE_BEFORE")),
-                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ROW_BINLOG_UPDATE_AFTER)),
+                new WhenClause(new EqualTo(opSlot, new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_UPDATE_AFTER)),
                         new VarcharLiteral("UPDATE_AFTER"))), new VarcharLiteral("UNKNOWN"));
     }
 
@@ -163,15 +160,15 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             // reject expired offsets while planning
             incrementalPartitionIds.forEach(((OlapTableStreamWrapper) scan.getTable())::getIncrementalStartTso);
             List<Slot> scanSlots = new ArrayList<>(newSlots);
-            // add slot from binlog
+            // add slot from changelog
             Slot opSlot = null;
             Slot seqSlot = null;
-            for (Column column : ((OlapTableStreamWrapper) scan.getTable()).getRowBinlogSchema()) {
-                if (column.getName().equals(Column.BINLOG_TSO_COL)) {
+            for (Column column : ((OlapTableStreamWrapper) scan.getTable()).getChangelogSchema()) {
+                if (column.getName().equals(Column.CHANGELOG_TSO_COL)) {
                     seqSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
                             column, scan.qualified());
                     scanSlots.add(seqSlot);
-                } else if (column.getName().equals(Column.BINLOG_OPERATION_COL)) {
+                } else if (column.getName().equals(Column.CHANGELOG_OP_COL)) {
                     opSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), scan.getTable(),
                             column, scan.qualified());
                     scanSlots.add(opSlot);

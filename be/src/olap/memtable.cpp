@@ -53,14 +53,14 @@ using namespace ErrorCode;
 MemTable::MemTable(int64_t tablet_id, std::shared_ptr<TabletSchema> tablet_schema,
                    const std::vector<SlotDescriptor*>* slot_descs, TupleDescriptor* tuple_desc,
                    bool enable_unique_key_mow, PartialUpdateInfo* partial_update_info,
-                   const std::shared_ptr<ResourceContext>& resource_ctx, bool need_row_binlog_lsn)
+                   const std::shared_ptr<ResourceContext>& resource_ctx, bool need_changelog_lsn)
         : _mem_type(MemType::ACTIVE),
           _tablet_id(tablet_id),
           _enable_unique_key_mow(enable_unique_key_mow),
           _keys_type(tablet_schema->keys_type()),
           _tablet_schema(tablet_schema),
           _resource_ctx(resource_ctx),
-          _need_row_binlog_lsn(need_row_binlog_lsn),
+          _need_changelog_lsn(need_changelog_lsn),
           _is_first_insertion(true),
           _agg_functions(tablet_schema->num_columns()),
           _offsets_of_aggregate_states(tablet_schema->num_columns()),
@@ -182,7 +182,7 @@ MemTable::~MemTable() {
         _input_mutable_block.clear();
         _output_mutable_block.clear();
         // Reset the LSN sidecar to release its capacity tracked by the memtable tracker.
-        _output_row_binlog_lsns = DorisVector<int64_t>();
+        _output_changelog_lsns = DorisVector<int64_t>();
     }
     if (_is_flush_success) {
         // If the memtable is flush success, then its memtracker's consumption should be 0
@@ -203,19 +203,19 @@ Status MemTable::insert(const vectorized::Block* input_block, const TabletAddRow
             _resource_ctx->memory_context()->mem_tracker()->write_tracker());
     SCOPED_CONSUME_MEM_TRACKER(_mem_tracker);
     const auto& row_idxs = rows.row_idxs;
-    const auto& row_binlog_lsns = rows.row_binlog_lsns;
+    const auto& changelog_lsns = rows.changelog_lsns;
 
-    if (_need_row_binlog_lsn) {
-        if (row_binlog_lsns.empty()) {
+    if (_need_changelog_lsn) {
+        if (changelog_lsns.empty()) {
             return Status::InternalError(
-                    "row binlog lsn is missing for memtable insert, "
+                    "changelog lsn is missing for memtable insert, "
                     "tablet_id={}",
                     _tablet_id);
         }
-        DCHECK_EQ(row_binlog_lsns.size(), row_idxs.size());
-    } else if (!row_binlog_lsns.empty()) {
+        DCHECK_EQ(changelog_lsns.size(), row_idxs.size());
+    } else if (!changelog_lsns.empty()) {
         return Status::InternalError(
-                "row binlog lsn is unexpectedly provided for memtable insert, tablet_id={}",
+                "changelog lsn is unexpectedly provided for memtable insert, tablet_id={}",
                 _tablet_id);
     }
 
@@ -262,29 +262,29 @@ Status MemTable::insert(const vectorized::Block* input_block, const TabletAddRow
                                                   row_idxs.data() + num_rows, &_column_offset));
     for (int i = 0; i < num_rows; i++) {
         _row_in_blocks->emplace_back(std::make_shared<RowInBlock>(
-                cursor_in_mutableblock + i, _need_row_binlog_lsn ? row_binlog_lsns[i] : 0));
+                cursor_in_mutableblock + i, _need_changelog_lsn ? changelog_lsns[i] : 0));
     }
 
     _stat.raw_rows += num_rows;
     return Status::OK();
 }
 
-void MemTable::_merge_row_binlog_lsn(RowInBlock* src_row, RowInBlock* dst_row) {
-    if (_need_row_binlog_lsn) {
-        dst_row->_row_binlog_lsn = std::max(dst_row->_row_binlog_lsn, src_row->_row_binlog_lsn);
+void MemTable::_merge_changelog_lsn(RowInBlock* src_row, RowInBlock* dst_row) {
+    if (_need_changelog_lsn) {
+        dst_row->_changelog_lsn = std::max(dst_row->_changelog_lsn, src_row->_changelog_lsn);
     }
 }
 
-void MemTable::_append_output_row_binlog_lsn(RowInBlock* row) {
-    if (_need_row_binlog_lsn) {
-        _output_row_binlog_lsns.emplace_back(row->_row_binlog_lsn);
+void MemTable::_append_output_changelog_lsn(RowInBlock* row) {
+    if (_need_changelog_lsn) {
+        _output_changelog_lsns.emplace_back(row->_changelog_lsn);
     }
 }
 
 template <bool has_skip_bitmap_col>
 void MemTable::_aggregate_two_row_in_block(vectorized::MutableBlock& mutable_block,
                                            RowInBlock* src_row, RowInBlock* dst_row) {
-    _merge_row_binlog_lsn(src_row, dst_row);
+    _merge_changelog_lsn(src_row, dst_row);
     // for flexible partial update, the caller must guarantees that either src_row and dst_row
     // both specify the sequence column, or src_row and dst_row both don't specify the
     // sequence column
@@ -333,12 +333,12 @@ Status MemTable::_put_into_output(vectorized::Block& in_block) {
     DorisVector<uint32_t> row_pos_vec;
     DCHECK(in_block.rows() <= std::numeric_limits<int>::max());
     row_pos_vec.reserve(in_block.rows());
-    if (_need_row_binlog_lsn) {
-        _output_row_binlog_lsns.reserve(_output_row_binlog_lsns.size() + in_block.rows());
+    if (_need_changelog_lsn) {
+        _output_changelog_lsns.reserve(_output_changelog_lsns.size() + in_block.rows());
     }
     for (int i = 0; i < _row_in_blocks->size(); i++) {
         row_pos_vec.emplace_back((*_row_in_blocks)[i]->_row_pos);
-        _append_output_row_binlog_lsn((*_row_in_blocks)[i].get());
+        _append_output_changelog_lsn((*_row_in_blocks)[i].get());
     }
     return _output_mutable_block.add_rows(&in_block, row_pos_vec.data(),
                                           row_pos_vec.data() + in_block.rows());
@@ -398,17 +398,17 @@ Status MemTable::_sort_by_cluster_keys() {
 
     DorisVector<std::shared_ptr<RowInBlock>> row_in_blocks;
     row_in_blocks.reserve(mutable_block.rows());
-    if (_need_row_binlog_lsn) {
-        DCHECK_EQ(_output_row_binlog_lsns.size(), mutable_block.rows());
+    if (_need_changelog_lsn) {
+        DCHECK_EQ(_output_changelog_lsns.size(), mutable_block.rows());
     }
     for (size_t i = 0; i < mutable_block.rows(); i++) {
         row_in_blocks.emplace_back(
-                _need_row_binlog_lsn ? std::make_shared<RowInBlock>(i, _output_row_binlog_lsns[i])
+                _need_changelog_lsn ? std::make_shared<RowInBlock>(i, _output_changelog_lsns[i])
                                      : std::make_shared<RowInBlock>(i));
     }
-    if (_need_row_binlog_lsn) {
-        _output_row_binlog_lsns.clear();
-        _output_row_binlog_lsns.reserve(mutable_block.rows());
+    if (_need_changelog_lsn) {
+        _output_changelog_lsns.clear();
+        _output_changelog_lsns.reserve(mutable_block.rows());
     }
     Tie tie = Tie(0, mutable_block.rows());
 
@@ -440,7 +440,7 @@ Status MemTable::_sort_by_cluster_keys() {
     row_pos_vec.reserve(in_block.rows());
     for (int i = 0; i < row_in_blocks.size(); i++) {
         row_pos_vec.emplace_back(row_in_blocks[i]->_row_pos);
-        _append_output_row_binlog_lsn(row_in_blocks[i].get());
+        _append_output_changelog_lsn(row_in_blocks[i].get());
     }
     std::vector<int> column_offset;
     for (int i = 0; i < _column_offset.size(); ++i) {
@@ -506,7 +506,7 @@ void MemTable::_finalize_one_row(RowInBlock* row,
                     *block_data[i].column.get(), row->_row_pos);
         }
     }
-    _append_output_row_binlog_lsn(row);
+    _append_output_changelog_lsn(row);
     if constexpr (!is_final) {
         row->_row_pos = row_pos;
     }
@@ -596,7 +596,7 @@ void MemTable::_aggregate() {
         _output_mutable_block =
                 vectorized::MutableBlock::build_mutable_block(empty_input_block.get());
         _output_mutable_block.clear_column_data();
-        _output_row_binlog_lsns.clear();
+        _output_changelog_lsns.clear();
         *_row_in_blocks = temp_row_in_blocks;
         _last_sorted_pos = _row_in_blocks->size();
     }
@@ -652,7 +652,7 @@ void MemTable::_aggregate_for_flexible_partial_update_without_seq_col(
             if (cur_row_has_delete_sign) {
                 if (row_without_delete_sign != nullptr) {
                     // if there exits row without delete sign, remove it first
-                    _merge_row_binlog_lsn(row_without_delete_sign.get(), cur_row);
+                    _merge_changelog_lsn(row_without_delete_sign.get(), cur_row);
                     _clear_row_agg(row_without_delete_sign.get());
                     _stat.merged_rows++;
                     row_without_delete_sign = nullptr;
@@ -765,15 +765,15 @@ size_t MemTable::get_flush_reserve_memory_size() const {
 }
 
 Status MemTable::_to_block(std::unique_ptr<vectorized::Block>* res) {
-    _output_row_binlog_lsns.clear();
+    _output_changelog_lsns.clear();
     size_t same_keys_num = _sort();
     if (_keys_type == KeysType::DUP_KEYS || same_keys_num == 0) {
         if (_keys_type == KeysType::DUP_KEYS && _tablet_schema->num_key_columns() == 0) {
             _output_mutable_block.swap(_input_mutable_block);
-            if (_need_row_binlog_lsn) {
-                _output_row_binlog_lsns.reserve(_row_in_blocks->size());
+            if (_need_changelog_lsn) {
+                _output_changelog_lsns.reserve(_row_in_blocks->size());
                 for (const auto& row : *_row_in_blocks) {
-                    _append_output_row_binlog_lsn(row.get());
+                    _append_output_changelog_lsn(row.get());
                 }
             }
         } else {
@@ -791,8 +791,8 @@ Status MemTable::_to_block(std::unique_ptr<vectorized::Block>* res) {
         }
         RETURN_IF_ERROR(_sort_by_cluster_keys());
     }
-    if (_need_row_binlog_lsn) {
-        DCHECK_EQ(_output_row_binlog_lsns.size(), _output_mutable_block.rows());
+    if (_need_changelog_lsn) {
+        DCHECK_EQ(_output_changelog_lsns.size(), _output_mutable_block.rows());
     }
     _input_mutable_block.clear();
     *res = vectorized::Block::create_unique(_output_mutable_block.to_block());

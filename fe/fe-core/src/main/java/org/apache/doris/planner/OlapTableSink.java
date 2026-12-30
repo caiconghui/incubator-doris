@@ -150,6 +150,11 @@ public class OlapTableSink extends DataSink {
 
     public void init(TUniqueId loadId, long txnId, long dbId, long loadChannelTimeoutS, int sendBatchParallelism,
             boolean loadToSingleTablet, boolean isStrictMode, long txnExpirationS) throws AnalysisException {
+        // Every load reaches here. A table that still enables changelog through "binlog.format" = "ROW"
+        // can only be dropped.
+        if (dstTable.isLegacyChangelog()) {
+            throw new AnalysisException(dstTable.getLegacyChangelogMessage());
+        }
         TOlapTableSink tSink = new TOlapTableSink();
         tSink.setLoadId(loadId);
         tSink.setTxnId(txnId);
@@ -204,10 +209,10 @@ public class OlapTableSink extends DataSink {
                 LOG.debug("Single replica load not supported by merge-on-write table: {}", dstTable.getName());
             }
         }
-        if (singleReplicaLoad && dstTable.needRowBinlog()) {
-            // Single replica load not supported by table with row binlog
+        if (singleReplicaLoad && dstTable.hasChangelog()) {
+            // Single replica load not supported by table with changelog
             singleReplicaLoad = false;
-            LOG.warn("Single replica load not supported by table with row binlog: {}", dstTable.getName());
+            LOG.warn("Single replica load not supported by table with changelog: {}", dstTable.getName());
         }
     }
 
@@ -440,7 +445,7 @@ public class OlapTableSink extends DataSink {
             }
             TOlapTableIndexSchema indexSchema = new TOlapTableIndexSchema(pair.getKey(), columns,
                     indexMeta.getSchemaHash());
-            indexSchema.setRowBinlogId(indexMeta.getRowBinlogIndexId());
+            indexSchema.setChangelogIndexId(indexMeta.getChangelogIndexId());
             Expr whereClause = indexMeta.getWhereClause();
             if (whereClause != null) {
                 Expr expr = syncMvWhereClauses.getOrDefault(pair.getKey(), null);
@@ -454,19 +459,19 @@ public class OlapTableSink extends DataSink {
             schemaParam.addToIndexes(indexSchema);
         }
 
-        if (table.needRowBinlog()) {
-            MaterializedIndexMeta rowBinlogMeta = table.getRowBinlogMeta();
-            List<String> binlogColumns = Lists.newArrayList();
-            List<TColumn> binlogColumnsDesc = Lists.newArrayList();
-            for (Column column : rowBinlogMeta.getSchema(true)) {
+        if (table.hasChangelog()) {
+            MaterializedIndexMeta changelogIndexMeta = table.getChangelogIndexMeta();
+            List<String> changelogColumns = Lists.newArrayList();
+            List<TColumn> changelogColumnsDesc = Lists.newArrayList();
+            for (Column column : changelogIndexMeta.getSchema(true)) {
                 TColumn tColumn = column.toThrift();
-                binlogColumnsDesc.add(tColumn);
-                binlogColumns.add(column.getName());
+                changelogColumnsDesc.add(tColumn);
+                changelogColumns.add(column.getName());
             }
-            TOlapTableIndexSchema rowBinlogIndexSchema = new TOlapTableIndexSchema(
-                    rowBinlogMeta.getIndexId(), binlogColumns, rowBinlogMeta.getSchemaHash());
-            rowBinlogIndexSchema.setColumnsDesc(binlogColumnsDesc);
-            schemaParam.addToRowBinlogIndexSchemas(rowBinlogIndexSchema);
+            TOlapTableIndexSchema changelogIndexSchema = new TOlapTableIndexSchema(
+                    changelogIndexMeta.getIndexId(), changelogColumns, changelogIndexMeta.getSchemaHash());
+            changelogIndexSchema.setColumnsDesc(changelogColumnsDesc);
+            schemaParam.addToChangelogIndexSchemas(changelogIndexSchema);
         }
 
         setPartialUpdateInfoForParam(schemaParam, table, uniqueKeyUpdateMode);
@@ -780,16 +785,16 @@ public class OlapTableSink extends DataSink {
         return Arrays.asList(locationParam, slaveLocationParam);
     }
 
-    // In non-cloud mode the binlog tablet must be on the same disk as its base tablet (cloud mode
+    // In non-cloud mode the changelog tablet must be on the same disk as its base tablet (cloud mode
     // does not need this), so keep only the (backend, pathHash) entries shared by both tablets.
-    public static Multimap<Long, Long> getBinlogColocatedReplicaBackendPathMap(
-            Tablet baseTablet, Tablet rowBinlogTablet)
+    public static Multimap<Long, Long> getChangelogColocatedReplicaBackendPathMap(
+            Tablet baseTablet, Tablet changelogTablet)
             throws UserException {
         Multimap<Long, Long> baseBePathsMap = baseTablet.getNormalReplicaBackendPathMap();
-        Multimap<Long, Long> binlogBePathsMap = rowBinlogTablet.getNormalReplicaBackendPathMap();
-        binlogBePathsMap.entries().removeIf(
+        Multimap<Long, Long> changelogBePathsMap = changelogTablet.getNormalReplicaBackendPathMap();
+        changelogBePathsMap.entries().removeIf(
                 entry -> !baseBePathsMap.containsEntry(entry.getKey(), entry.getValue()));
-        return binlogBePathsMap;
+        return changelogBePathsMap;
     }
 
     private List<TOlapTableLocationParam> createLocation(long dbId, OlapTable table) throws UserException {
@@ -820,13 +825,13 @@ public class OlapTableSink extends DataSink {
                             }
                             bePathsMap = ((CloudTablet) tablet)
                                     .getNormalReplicaBackendPathMapByClusterId(cachedClusterId);
-                        } else if (index.isRowBinlog()) {
-                            long baseTabletId = tablet.getRowBinlogBaseTabletId();
+                        } else if (index.isChangelog()) {
+                            long baseTabletId = tablet.getChangelogBaseTabletId();
                             Tablet baseTablet = partition.getBaseIndex().getTablet(baseTabletId);
                             Preconditions.checkNotNull(baseTablet,
-                                    "row binlog tablet %s's base tablet %s can not be found in partition %s",
+                                    "changelog tablet %s's base tablet %s can not be found in partition %s",
                                     tablet.getId(), baseTabletId, partition.getId());
-                            bePathsMap = getBinlogColocatedReplicaBackendPathMap(baseTablet, tablet);
+                            bePathsMap = getChangelogColocatedReplicaBackendPathMap(baseTablet, tablet);
                         } else {
                             bePathsMap = tablet.getNormalReplicaBackendPathMap();
                         }
@@ -842,12 +847,12 @@ public class OlapTableSink extends DataSink {
                                 // and each cluster has only one replica, no need to detail the replicas in cloud mode.
                                 errMsgBuilder.append(", detail: ")
                                         .append(tablet.getDetailsStatusForQuery(partition.getVisibleVersion()));
-                                if (index.isRowBinlog()) {
+                                if (index.isChangelog()) {
                                     // replica num is counted after intersecting with the base tablet for same-disk
                                     // co-location, so also surface the base tablet status for diagnosis.
                                     Tablet baseTablet = partition.getBaseIndex()
-                                            .getTablet(tablet.getRowBinlogBaseTabletId());
-                                    errMsgBuilder.append(", base tablet ").append(tablet.getRowBinlogBaseTabletId())
+                                            .getTablet(tablet.getChangelogBaseTabletId());
+                                    errMsgBuilder.append(", base tablet ").append(tablet.getChangelogBaseTabletId())
                                             .append(" detail: ")
                                             .append(baseTablet.getDetailsStatusForQuery(partition.getVisibleVersion()));
                                 }
@@ -884,18 +889,18 @@ public class OlapTableSink extends DataSink {
                                 Lists.newArrayList(Sets.newHashSet(masterNode)));
                         TTabletLocation slaveLocation = new TTabletLocation(tablet.getId(),
                                 Lists.newArrayList(slaveBePathsMap.keySet()));
-                        if (index.isRowBinlog()) {
-                            location.setBaseTabletId(tablet.getRowBinlogBaseTabletId());
-                            slaveLocation.setBaseTabletId(tablet.getRowBinlogBaseTabletId());
+                        if (index.isChangelog()) {
+                            location.setBaseTabletId(tablet.getChangelogBaseTabletId());
+                            slaveLocation.setBaseTabletId(tablet.getChangelogBaseTabletId());
                         }
                         locationParam.addToTablets(location);
                         slaveLocationParam.addToTablets(slaveLocation);
                     } else {
                         TTabletLocation location = new TTabletLocation(tablet.getId(),
                                 Lists.newArrayList(bePathsMap.keySet()));
-                        if (index.isRowBinlog()) {
-                            // BE pairs the binlog tablet with its base tablet via base_tablet_id.
-                            location.setBaseTabletId(tablet.getRowBinlogBaseTabletId());
+                        if (index.isChangelog()) {
+                            // BE pairs the changelog tablet with its base tablet via base_tablet_id.
+                            location.setBaseTabletId(tablet.getChangelogBaseTabletId());
                         }
                         locationParam.addToTablets(location);
                     }

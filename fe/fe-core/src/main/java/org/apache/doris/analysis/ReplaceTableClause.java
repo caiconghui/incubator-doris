@@ -87,7 +87,7 @@ public class ReplaceTableClause extends AlterTableClause {
     }
 
     @Override
-    public boolean allowOpRowBinlog() {
+    public boolean allowOnChangelogTable() {
         return true;
     }
 

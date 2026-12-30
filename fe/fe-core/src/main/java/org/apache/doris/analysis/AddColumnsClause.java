@@ -89,8 +89,8 @@ public class AddColumnsClause extends AlterTableClause {
     }
 
     @Override
-    public boolean allowOpRowBinlog() {
-        // Add columns is considered safe for row binlog tables.
+    public boolean allowOnChangelogTable() {
+        // Add columns is considered safe for changelog tables.
         return true;
     }
 

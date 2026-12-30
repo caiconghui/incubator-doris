@@ -70,8 +70,8 @@ public:
         TabletReadSource read_source;
         int64_t limit;
         bool aggregation;
-        bool read_row_binlog = false;
-        TBinlogScanType::type binlog_scan_type = TBinlogScanType::NONE;
+        bool read_changelog = false;
+        TChangelogScanType::type changelog_scan_type = TChangelogScanType::NONE;
         std::optional<int64_t> start_tso;
         std::optional<int64_t> end_tso;
     };

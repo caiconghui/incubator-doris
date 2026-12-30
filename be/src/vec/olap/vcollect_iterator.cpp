@@ -40,7 +40,7 @@
 #include "runtime/query_context.h"
 #include "runtime/runtime_predicate.h"
 #include "runtime/runtime_state.h"
-#include "olap/binlog.h"
+#include "olap/changelog.h"
 #include "util/runtime_profile.h"
 #include "vec/columns/column.h"
 #include "vec/core/column_with_type_and_name.h"
@@ -78,7 +78,7 @@ void VCollectIterator::init(TabletReader* reader, bool ori_data_overlapping, boo
         _merge = false;
     }
 
-    if (_reader->_reader_context.read_row_binlog) {
+    if (_reader->_reader_context.read_changelog) {
         _merge = false;
     }
 
@@ -225,7 +225,7 @@ bool VCollectIterator::LevelIteratorComparator::operator()(LevelIterator* lhs, L
     // for AGG_KEYS if a version is deleted, the lower version no need to agg_update
     // Tie-break direction depends on `_small_seq_first`:
     //   - false (UNIQUE_KEYS sequence column): larger value sorts first (cmp_res < 0 => lhs sorts first).
-    //   - true  (row binlog TSO column):       smaller value sorts first (cmp_res > 0 => lhs sorts first).
+    //   - true  (changelog TSO column):       smaller value sorts first (cmp_res > 0 => lhs sorts first).
     bool lower = (cmp_res != 0) ? (_small_seq_first ? (cmp_res > 0) : (cmp_res < 0))
                                 : (_use_insert_order_when_same ? (lhs->version() > rhs->version())
                                                                : (lhs->version() < rhs->version()));
@@ -696,7 +696,7 @@ Status VCollectIterator::Level1Iterator::init(bool get_data_by_ref) {
             }
         }
 
-        int32_t tso_col_id = _reader->_tablet_schema->binlog_tso_col_idx();
+        int32_t tso_col_id = _reader->_tablet_schema->changelog_tso_col_idx();
         if (tso_col_id >= 0) {
             DCHECK(sequence_loc == -1);
             for (int loc = 0; loc < _reader->_return_columns.size(); ++loc) {

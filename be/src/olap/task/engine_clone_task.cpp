@@ -60,7 +60,6 @@
 #include "runtime/client_cache.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
-#include "olap/binlog.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/network_util.h"

@@ -19,6 +19,7 @@ package org.apache.doris.transaction;
 
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.CatalogTestUtil;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FakeEditLog;
@@ -600,26 +601,32 @@ public class DatabaseTransactionMgrTest {
     }
 
     /**
-     * Sets table binlog format so tests can control table-level TSO without the legacy enable_tso property.
+     * Enables changelog on the table so tests can control table-level TSO without the legacy enable_tso property.
      */
-    private void setTableBinlogFormat(OlapTable table, BinlogConfig.BinlogFormat binlogFormat) {
+    private void enableChangelog(OlapTable table) {
+        table.setChangelogConfig(new ChangelogConfig(true, ChangelogConfig.TTL_SECONDS, false));
+    }
+
+    /**
+     * Enables CCR binlog on the table, which does not give it table-level TSO.
+     */
+    private void enableCcrBinlog(OlapTable table) {
         BinlogConfig binlogConfig = new BinlogConfig(table.getBinlogConfig());
         binlogConfig.setEnable(true);
-        binlogConfig.setBinlogFormat(binlogFormat);
         table.setBinlogConfig(binlogConfig);
     }
 
     @Test
     public void testCommitTransactionSetsCommitTSOWhenEnableTso() throws Exception {
-        boolean originalEnableFeatureBinlog = Config.enable_feature_binlog;
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
         try {
-            Config.enable_feature_binlog = true;
+            Config.enable_feature_changelog = true;
             FakeEnv.setEnv(masterEnv);
 
             OlapTable table = (OlapTable) masterEnv.getInternalCatalog()
                     .getDbOrMetaException(CatalogTestUtil.testDbId1)
                     .getTableOrMetaException(CatalogTestUtil.testTableId1);
-            setTableBinlogFormat(table, BinlogConfig.BinlogFormat.ROW);
+            enableChangelog(table);
 
             long expectedCommitTSO = 12345L;
             TSOService tsoService = Mockito.mock(TSOService.class);
@@ -643,15 +650,15 @@ public class DatabaseTransactionMgrTest {
             Assert.assertNotNull(tableCommitInfo);
             Assert.assertEquals(expectedCommitTSO, tableCommitInfo.getCommitTSO());
         } finally {
-            Config.enable_feature_binlog = originalEnableFeatureBinlog;
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
         }
     }
 
     @Test
     public void testCommitTransactionCommitTSORemainsMinusOneWhenTableDisableTso() throws Exception {
-        boolean originalEnableFeatureBinlog = Config.enable_feature_binlog;
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
         try {
-            Config.enable_feature_binlog = true;
+            Config.enable_feature_changelog = true;
             FakeEnv.setEnv(masterEnv);
 
             OlapTable table = (OlapTable) masterEnv.getInternalCatalog()
@@ -680,21 +687,21 @@ public class DatabaseTransactionMgrTest {
             Assert.assertNotNull(tableCommitInfo);
             Assert.assertEquals(-1L, tableCommitInfo.getCommitTSO());
         } finally {
-            Config.enable_feature_binlog = originalEnableFeatureBinlog;
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
         }
     }
 
     @Test
     public void testCommitTransactionFailsWhenGetTSOInvalid() throws Exception {
-        boolean originalEnableFeatureBinlog = Config.enable_feature_binlog;
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
         try {
-            Config.enable_feature_binlog = true;
+            Config.enable_feature_changelog = true;
             FakeEnv.setEnv(masterEnv);
 
             OlapTable table = (OlapTable) masterEnv.getInternalCatalog()
                     .getDbOrMetaException(CatalogTestUtil.testDbId1)
                     .getTableOrMetaException(CatalogTestUtil.testTableId1);
-            setTableBinlogFormat(table, BinlogConfig.BinlogFormat.ROW);
+            enableChangelog(table);
 
             TSOService tsoService = Mockito.mock(TSOService.class);
             Mockito.when(tsoService.getTSO()).thenReturn(-1L);
@@ -715,7 +722,7 @@ public class DatabaseTransactionMgrTest {
                 Assert.assertTrue(e.getMessage().contains("failed to get TSO"));
             }
         } finally {
-            Config.enable_feature_binlog = originalEnableFeatureBinlog;
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
         }
     }
 
@@ -724,24 +731,24 @@ public class DatabaseTransactionMgrTest {
     }
 
     @Test
-    public void testRowBinlogCommitBoundaries() throws Exception {
-        boolean originalEnableFeatureBinlog = Config.enable_feature_binlog;
+    public void testChangelogCommitBoundaries() throws Exception {
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
         try {
             for (String mode : new String[] {"normal", "2pc", "subtxn"}) {
                 for (boolean abortDuringTso : new boolean[] {false, true}) {
                     setUp();
-                    checkRowBinlogCommitBoundary(mode, abortDuringTso);
+                    checkChangelogCommitBoundary(mode, abortDuringTso);
                 }
             }
         } finally {
-            Config.enable_feature_binlog = originalEnableFeatureBinlog;
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
         }
     }
 
-    private void checkRowBinlogCommitBoundary(String mode, boolean abortDuringTso) throws Exception {
+    private void checkChangelogCommitBoundary(String mode, boolean abortDuringTso) throws Exception {
         final boolean twoPhase = mode.equals("2pc");
         final boolean multiTable = mode.equals("subtxn");
-        Config.enable_feature_binlog = false;
+        Config.enable_feature_changelog = false;
         FakeEnv.setEnv(masterEnv);
         Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
         OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
@@ -749,7 +756,7 @@ public class DatabaseTransactionMgrTest {
         setEnvTSOService(masterEnv, new TSOService());
 
         long txnId = masterTransMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
-                "disabled_row_binlog", transactionSource, TransactionState.LoadJobSourceType.FRONTEND,
+                "disabled_changelog", transactionSource, TransactionState.LoadJobSourceType.FRONTEND,
                 Config.stream_load_default_timeout_second);
         TransactionState transactionState = masterTransMgr.getTransactionState(db.getId(), txnId);
         List<Table> tables = Lists.newArrayList(table);
@@ -787,14 +794,14 @@ public class DatabaseTransactionMgrTest {
         // The feature is off, so an existing ROW table must not commit without a TSO.
         TransactionCommitFailedException failure = Assert.assertThrows(
                 TransactionCommitFailedException.class, commit::run);
-        Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("enable_feature_binlog"));
+        Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("enable_feature_changelog"));
         Mockito.verify(callback, Mockito.never()).beforeCommitted(Mockito.any());
         Assert.assertEquals(twoPhase ? TransactionStatus.PRECOMMITTED : TransactionStatus.PREPARE,
                 transactionState.getTransactionStatus());
         Assert.assertEquals(-1L, transactionState.getCommitTSO());
         Assert.assertEquals(nextVersion, table.getPartition(CatalogTestUtil.testPartitionId1).getNextVersion());
 
-        Config.enable_feature_binlog = true;
+        Config.enable_feature_changelog = true;
         TSOService tsoService = Mockito.mock(TSOService.class);
         setEnvTSOService(masterEnv, tsoService);
         if (abortDuringTso) {

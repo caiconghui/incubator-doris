@@ -178,7 +178,7 @@ protected:
 
     Status create_group_rowset_writer(const GroupFlushTestContext& ctx, int64_t load_id,
                                       const std::shared_ptr<RowsetWriter>& data_writer,
-                                      const std::shared_ptr<RowsetWriter>& binlog_writer,
+                                      const std::shared_ptr<RowsetWriter>& changelog_writer,
                                       std::shared_ptr<GroupRowsetWriter>* group_writer) {
         RowsetWriterContext data_ctx;
         data_ctx.tablet_schema = ctx.tablet->tablet_schema();
@@ -186,13 +186,13 @@ protected:
         data_ctx.load_id.set_lo(load_id);
         RETURN_IF_ERROR(data_writer->init(data_ctx));
 
-        RowsetWriterContext binlog_ctx = data_ctx;
-        binlog_ctx.write_binlog_opt().enable = true;
-        RETURN_IF_ERROR(binlog_writer->init(binlog_ctx));
+        RowsetWriterContext changelog_ctx = data_ctx;
+        changelog_ctx.write_changelog_opt().enable = true;
+        RETURN_IF_ERROR(changelog_writer->init(changelog_ctx));
 
         auto writer = std::make_shared<GroupRowsetWriter>();
         writer->set_data_writer(data_writer);
-        writer->set_row_binlog_writer(binlog_writer);
+        writer->set_changelog_writer(changelog_writer);
         RETURN_IF_ERROR(writer->init(data_ctx));
         *group_writer = std::move(writer);
         return Status::OK();
@@ -229,7 +229,7 @@ protected:
                                                         {"k2", TPrimitiveType::SMALLINT, true},
                                                         {"k3", TPrimitiveType::INT, true}});
         ctx->request.__set_enable_unique_key_merge_on_write(true);
-        testutil::enable_row_binlog(&ctx->request);
+        testutil::enable_changelog(&ctx->request);
         auto profile = std::make_unique<RuntimeProfile>("CreateTablet");
         ASSERT_TRUE(storage_engine()->create_tablet(ctx->request, profile.get()).ok());
 
@@ -265,7 +265,7 @@ protected:
         TabletAddRowsPayload rows;
         for (size_t i = 0; i < lsns.size(); ++i) {
             rows.row_idxs.emplace_back(i);
-            rows.row_binlog_lsns.emplace_back(lsns[i]);
+            rows.changelog_lsns.emplace_back(lsns[i]);
         }
         ASSERT_TRUE(ctx->memtable->insert(&block, rows).ok());
     }
@@ -452,23 +452,23 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushToken) {
         prepare_group_flush_test_context(10001, 270068373, {1000, 1001}, &ctx);
 
         std::atomic<int> data_flush_cnt = 0;
-        std::atomic<int> binlog_flush_cnt = 0;
+        std::atomic<int> changelog_flush_cnt = 0;
         auto data_writer = std::make_shared<MockRowsetWriter>(&data_flush_cnt);
-        auto binlog_writer = std::make_shared<MockRowsetWriter>(&binlog_flush_cnt);
+        auto changelog_writer = std::make_shared<MockRowsetWriter>(&changelog_flush_cnt);
         std::shared_ptr<GroupRowsetWriter> group_writer;
-        ASSERT_TRUE(
-                create_group_rowset_writer(ctx, 1, data_writer, binlog_writer, &group_writer).ok());
+        ASSERT_TRUE(create_group_rowset_writer(ctx, 1, data_writer, changelog_writer, &group_writer)
+                            .ok());
 
         std::shared_ptr<FlushToken> flush_token;
         ASSERT_TRUE(create_group_flush_token(ctx, group_writer, &flush_token).ok());
         ASSERT_TRUE(flush_token->submit(ctx.memtable).ok());
         ASSERT_TRUE(flush_token->wait().ok());
         EXPECT_EQ(1, data_flush_cnt.load());
-        EXPECT_EQ(1, binlog_flush_cnt.load());
-        EXPECT_EQ(data_writer->last_segment_id(), binlog_writer->last_segment_id());
+        EXPECT_EQ(1, changelog_flush_cnt.load());
+        EXPECT_EQ(data_writer->last_segment_id(), changelog_writer->last_segment_id());
         auto seg_lsn =
-                binlog_writer->context().write_binlog_opt().write_binlog_config().get_seg_lsn(
-                        binlog_writer->last_segment_id());
+                changelog_writer->context().write_changelog_opt().write_changelog_config().get_seg_lsn(
+                        changelog_writer->last_segment_id());
         ASSERT_NE(seg_lsn, nullptr);
         ASSERT_EQ(ctx.memtable->raw_rows(), seg_lsn->size());
         EXPECT_EQ(1000, (*seg_lsn)[0]);
@@ -484,13 +484,13 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushToken) {
         prepare_group_flush_test_context(10002, 270068374, {2000, 2001}, &ctx);
 
         std::atomic<int> data_flush_cnt = 0;
-        std::atomic<int> binlog_flush_cnt = 0;
+        std::atomic<int> changelog_flush_cnt = 0;
         auto data_writer = std::make_shared<MockRowsetWriter>(&data_flush_cnt);
-        auto binlog_writer =
-                std::make_shared<MockRowsetWriter>(&binlog_flush_cnt, true, "binlog flush failed");
+        auto changelog_writer = std::make_shared<MockRowsetWriter>(&changelog_flush_cnt, true,
+                                                                   "changelog flush failed");
         std::shared_ptr<GroupRowsetWriter> group_writer;
-        ASSERT_TRUE(
-                create_group_rowset_writer(ctx, 2, data_writer, binlog_writer, &group_writer).ok());
+        ASSERT_TRUE(create_group_rowset_writer(ctx, 2, data_writer, changelog_writer, &group_writer)
+                            .ok());
 
         std::shared_ptr<FlushToken> flush_token;
         ASSERT_TRUE(create_group_flush_token(ctx, group_writer, &flush_token).ok());
@@ -498,9 +498,9 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushToken) {
 
         Status wait_st = flush_token->wait();
         EXPECT_FALSE(wait_st.ok());
-        EXPECT_NE(wait_st.to_string().find("binlog flush failed"), std::string::npos);
-        EXPECT_EQ(1, binlog_flush_cnt.load());
-        // Data and binlog flush tasks run concurrently. If binlog fails first,
+        EXPECT_NE(wait_st.to_string().find("changelog flush failed"), std::string::npos);
+        EXPECT_EQ(1, changelog_flush_cnt.load());
+        // Data and changelog flush tasks run concurrently. If changelog fails first,
         // data flush may be skipped by the failed flush status.
         EXPECT_LE(flush_token->get_stats().flush_finish_count.load(), 1);
         EXPECT_EQ(0, flush_token->get_stats().flush_submit_count.load());
@@ -516,12 +516,13 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushTokenPartialSuccess) {
     prepare_group_flush_test_context(10003, 270068375, {3000, 3001}, &ctx);
 
     std::atomic<int> data_flush_cnt = 0;
-    std::atomic<int> binlog_flush_cnt = 0;
+    std::atomic<int> changelog_flush_cnt = 0;
     auto data_writer = std::make_shared<MockRowsetWriter>(&data_flush_cnt);
-    auto binlog_writer =
-            std::make_shared<MockRowsetWriter>(&binlog_flush_cnt, true, "binlog flush failed", 100);
+    auto changelog_writer = std::make_shared<MockRowsetWriter>(&changelog_flush_cnt, true,
+                                                               "changelog flush failed", 100);
     std::shared_ptr<GroupRowsetWriter> group_writer;
-    ASSERT_TRUE(create_group_rowset_writer(ctx, 3, data_writer, binlog_writer, &group_writer).ok());
+    ASSERT_TRUE(
+            create_group_rowset_writer(ctx, 3, data_writer, changelog_writer, &group_writer).ok());
 
     std::unique_ptr<ThreadPool> pool;
     ASSERT_TRUE(ThreadPoolBuilder("MemTableGroupFlushTestPool")
@@ -536,9 +537,9 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushTokenPartialSuccess) {
 
     Status wait_st = flush_token->wait();
     EXPECT_FALSE(wait_st.ok());
-    EXPECT_NE(wait_st.to_string().find("binlog flush failed"), std::string::npos);
+    EXPECT_NE(wait_st.to_string().find("changelog flush failed"), std::string::npos);
     EXPECT_EQ(1, data_flush_cnt.load());
-    EXPECT_EQ(1, binlog_flush_cnt.load());
+    EXPECT_EQ(1, changelog_flush_cnt.load());
     EXPECT_EQ(1, flush_token->get_stats().flush_finish_count.load());
     EXPECT_EQ(0, flush_token->get_stats().flush_submit_count.load());
 

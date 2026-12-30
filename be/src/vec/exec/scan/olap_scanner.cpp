@@ -73,7 +73,7 @@ OlapScanner::OlapScanner(pipeline::ScanLocalStateBase* parent, OlapScanner::Para
           _tablet_reader_params({.tablet = std::move(params.tablet),
                                  .tablet_schema {},
                                  .reader_type = ReaderType::READER_QUERY,
-                                 .read_row_binlog = params.read_row_binlog,
+                                 .read_changelog = params.read_changelog,
                                  .aggregation = params.aggregation,
                                  .version = {0, params.version},
                                  .start_key {},
@@ -98,7 +98,7 @@ OlapScanner::OlapScanner(pipeline::ScanLocalStateBase* parent, OlapScanner::Para
                                  .score_runtime {},
                                  .collection_statistics {},
                                  .ann_topn_runtime {},
-                                 .binlog_scan_type = params.binlog_scan_type,
+                                 .changelog_scan_type = params.changelog_scan_type,
                                  .start_tso = std::nullopt,
                                  .end_tso = std::nullopt}),
           _start_tso(params.start_tso),
@@ -316,8 +316,8 @@ Status OlapScanner::_init_tso_pushdown() {
     }
 
     auto& tablet_schema = _tablet_reader_params.tablet_schema;
-    int32_t tso_index = tablet_schema->binlog_tso_col_idx();
-    const std::string& column_name = BINLOG_TSO_COL;
+    int32_t tso_index = tablet_schema->changelog_tso_col_idx();
+    const std::string& column_name = CHANGELOG_TSO_COL;
     if (tso_index < 0) {
         return Status::InternalError("Column {} not found in tablet schema after append",
                                      column_name);
@@ -335,7 +335,7 @@ Status OlapScanner::_init_tso_pushdown() {
     // predicate injected above is row-level, so the fast path would both miscount
     // (ignoring commit_tso <= snapshot_tso) and crash on a column-count DCHECK when
     // the tso predicate column is not in return_columns. Disable it here, matching
-    // the binlog DETAIL/MIN_DELTA handling.
+    // the changelog DETAIL/MIN_DELTA handling.
     _tablet_reader_params.push_down_agg_type_opt = TPushAggOp::NONE;
 
     // Always carry the tso column id so BetaRowsetReader can build predicates on it.
@@ -382,16 +382,16 @@ Status OlapScanner::_init_tablet_reader_params(
         }
     }
 
-    // Binlog DETAIL/MIN_DELTA scans widen `return_columns` with key/tso/op/before
+    // Changelog DETAIL/MIN_DELTA scans widen `return_columns` with key/tso/op/before
     // columns to drive the row-level merge in BlockReader. The storage-layer
     // statistics fast path (VStatisticsIterator, picked when push_down_agg_type
     // is COUNT/MINMAX) bypasses SegmentIterator entirely, returning raw segment
-    // row counts without binlog op filtering and with a schema that does not
+    // row counts without changelog op filtering and with a schema that does not
     // match the widened read schema. The result is both wrong (raw segment
-    // count != binlog row count) and unsafe (column-count DCHECK fires inside
+    // count != changelog row count) and unsafe (column-count DCHECK fires inside
     // VStatisticsIterator::next_batch). Disable the fast path for these scans.
-    if (_tablet_reader_params.binlog_scan_type == TBinlogScanType::DETAIL ||
-        _tablet_reader_params.binlog_scan_type == TBinlogScanType::MIN_DELTA) {
+    if (_tablet_reader_params.changelog_scan_type == TChangelogScanType::DETAIL ||
+        _tablet_reader_params.changelog_scan_type == TChangelogScanType::MIN_DELTA) {
         _tablet_reader_params.push_down_agg_type_opt = TPushAggOp::NONE;
     }
 
@@ -460,14 +460,14 @@ Status OlapScanner::_init_tablet_reader_params(
         }
     };
 
-    // MIN_DELTA / DETAIL row-binlog scans reconstruct change rows in BlockReader through a
+    // MIN_DELTA / DETAIL changelog scans reconstruct change rows in BlockReader through a
     // key-ordered merge. They must read every key column, every requested value column, the
     // binlog meta columns (tso / op) and their __BEFORE__ mirrors. APPEND_ONLY streams rows
     // as-is and stays on the plain projection paths below.
-    const bool is_binlog_merge_scan =
-            _tablet_reader_params.binlog_scan_type == TBinlogScanType::MIN_DELTA ||
-            _tablet_reader_params.binlog_scan_type == TBinlogScanType::DETAIL;
-    if (is_binlog_merge_scan) {
+    const bool is_changelog_merge_scan =
+            _tablet_reader_params.changelog_scan_type == TChangelogScanType::MIN_DELTA ||
+            _tablet_reader_params.changelog_scan_type == TChangelogScanType::DETAIL;
+    if (is_changelog_merge_scan) {
         for (size_t i = 0; i < tablet_schema->num_key_columns(); ++i) {
             add_return_column_if_absent(static_cast<uint32_t>(i));
         }
@@ -475,10 +475,10 @@ Status OlapScanner::_init_tablet_reader_params(
             add_return_column_if_absent(cid);
         }
 
-        if (int32_t tso_idx = tablet_schema->binlog_tso_col_idx(); tso_idx >= 0) {
+        if (int32_t tso_idx = tablet_schema->changelog_tso_col_idx(); tso_idx >= 0) {
             add_return_column_if_absent(static_cast<uint32_t>(tso_idx));
         }
-        if (int32_t op_idx = tablet_schema->binlog_op_col_idx(); op_idx >= 0) {
+        if (int32_t op_idx = tablet_schema->changelog_op_col_idx(); op_idx >= 0) {
             add_return_column_if_absent(static_cast<uint32_t>(op_idx));
         }
 
@@ -528,8 +528,8 @@ Status OlapScanner::_init_tablet_reader_params(
 
     RETURN_IF_ERROR(_init_tso_pushdown());
 
-    // Row-binlog scans must not be re-ordered or truncated by ORDER BY / TopN pushdowns,
-    // so reset every reorder-related param for all binlog scan types.
+    // Changelog scans must not be re-ordered or truncated by ORDER BY / TopN pushdowns,
+    // so reset every reorder-related param for all changelog scan types.
     //
     // Only MIN_DELTA / DETAIL additionally force the storage layer to deliver rows strictly
     // in primary-key order, so the BlockReader can group consecutive same-key changes
@@ -542,9 +542,9 @@ Status OlapScanner::_init_tablet_reader_params(
     // some or even all key columns. Forcing a key-ordered merge would make the fallback
     // comparator read key positions that do not exist in the projected blocks and crash
     // the BE (issue #66390), so it reads unordered like a plain scan.
-    if (_tablet_reader_params.binlog_scan_type != TBinlogScanType::NONE) {
-        _tablet_reader_params.read_orderby_key = is_binlog_merge_scan;
-        _tablet_reader_params.force_key_ordered_read = is_binlog_merge_scan;
+    if (_tablet_reader_params.changelog_scan_type != TChangelogScanType::NONE) {
+        _tablet_reader_params.read_orderby_key = is_changelog_merge_scan;
+        _tablet_reader_params.force_key_ordered_read = is_changelog_merge_scan;
         _tablet_reader_params.read_orderby_key_reverse = false;
         _tablet_reader_params.read_orderby_key_num_prefix_columns = 0;
         _tablet_reader_params.read_orderby_key_limit = 0;

@@ -45,7 +45,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Function.NullableMode;
 import org.apache.doris.catalog.OdbcTable;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
@@ -97,6 +97,7 @@ import org.apache.doris.nereids.rules.rewrite.MergeLimits;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.UnaryNode;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -857,7 +858,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         List<Slot> slots = olapScan.getOutput();
         OlapTable olapTable = olapScan.getTable();
         if (olapScan.isIncrementalScan()) {
-            olapTable = new RowBinlogTableWrapper(((OlapTableStreamWrapper) olapTable).getBaseTable(),
+            olapTable = new OlapChangelogTableWrapper(((OlapTableStreamWrapper) olapTable).getBaseTable(),
                     (OlapTableStreamWrapper) olapTable);
         }
         // generate real output tuple
@@ -959,7 +960,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         if (olapScan.isIncrementalScan()) {
-            olapScanNode.setSelectedIndexInfo(olapTable.getBaseIndexId(), false, "binlog<row> read");
+            olapScanNode.setSelectedIndexInfo(olapTable.getBaseIndexId(), false, "changelog read");
         } else {
             // TODO:  remove this switch?
             switch (olapScan.getTable().getKeysType()) {
@@ -3177,8 +3178,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      * refer pr: optimize topn query if order by columns is prefix of sort keys of table (#10694)
      */
     private boolean checkPushSort(SortNode sortNode, OlapTable olapTable) {
-        // The storage layer returns row binlog in its own key order, which change reads depend on.
-        if (olapTable instanceof RowBinlogTableWrapper) {
+        // The storage layer returns changelog in its own key order, which change reads depend on.
+        if (olapTable instanceof OlapChangelogTableWrapper) {
             return false;
         }
         // Ensure limit is less than threshold

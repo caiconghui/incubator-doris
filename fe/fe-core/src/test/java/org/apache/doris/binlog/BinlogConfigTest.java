@@ -26,36 +26,32 @@ import org.junit.Test;
 public class BinlogConfigTest {
     @Test
     public void testBinlogConfigEquals() {
-        BinlogConfig c1 = new BinlogConfig(true, 10L, 20L, 30L, BinlogConfig.BinlogFormat.ROW, true);
-        BinlogConfig c2 = new BinlogConfig(true, 10L, 20L, 30L, BinlogConfig.BinlogFormat.ROW, true);
-        BinlogConfig c3 = new BinlogConfig(true, 10L, 20L, 30L, BinlogConfig.BinlogFormat.ROW, false);
+        BinlogConfig c1 = new BinlogConfig(true, 10L, 20L, 30L);
+        BinlogConfig c2 = new BinlogConfig(true, 10L, 20L, 30L);
+        BinlogConfig c3 = new BinlogConfig(true, 10L, 20L, 31L);
 
         Assert.assertEquals(c1, c2);
         Assert.assertNotEquals(c1, c3);
         Assert.assertNotEquals(c1, "not_binlog");
+        Assert.assertEquals(c1, new BinlogConfig(c1));
+        Assert.assertEquals(c1, BinlogConfig.fromProperties(c1.toProperties()));
+        Assert.assertTrue(c1.isEnableForCCR());
+        c1.setEnable(false);
+        Assert.assertFalse(c1.isEnableForCCR());
     }
 
     @Test
     public void testBinlogConfigShowDDL() {
-        BinlogConfig rowCfg = new BinlogConfig(true, 11L, 22L, 33L, BinlogConfig.BinlogFormat.ROW, true);
+        BinlogConfig ccrCfg = new BinlogConfig(true, 11L, 22L, 33L);
         StringBuilder sb = new StringBuilder();
-        rowCfg.appendToShowCreateTable(sb);
+        ccrCfg.appendToShowCreateTable(sb);
         String out = sb.toString();
         Assert.assertTrue(out.contains("\"" + PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE + "\" = \"true\""));
         Assert.assertTrue(out.contains("\"" + PropertyAnalyzer.PROPERTIES_BINLOG_TTL_SECONDS + "\" = \"11\""));
         Assert.assertTrue(out.contains("\"" + PropertyAnalyzer.PROPERTIES_BINLOG_MAX_BYTES + "\" = \"22\""));
         Assert.assertTrue(out.contains("\"" + PropertyAnalyzer.PROPERTIES_BINLOG_MAX_HISTORY_NUMS
                 + "\" = \"33\""));
-        Assert.assertTrue(out.contains("\"" + PropertyAnalyzer.PROPERTIES_BINLOG_FORMAT + "\" = \"ROW\""));
-        Assert.assertTrue(out.contains(PropertyAnalyzer.PROPERTIES_BINLOG_NEED_HISTORICAL_VALUE));
-
-        BinlogConfig stmtCfg = new BinlogConfig(true, 11L, 22L, 33L,
-                BinlogConfig.BinlogFormat.STATEMENT_AND_SNAPSHOT, true);
-        sb = new StringBuilder();
-        stmtCfg.appendToShowCreateTable(sb);
-        out = sb.toString();
-        Assert.assertTrue(out.contains("\"" + PropertyAnalyzer.PROPERTIES_BINLOG_FORMAT
-                + "\" = \"STATEMENT_AND_SNAPSHOT\""));
-        Assert.assertFalse(out.contains(PropertyAnalyzer.PROPERTIES_BINLOG_NEED_HISTORICAL_VALUE));
+        // Only the four CCR keys: the format keys belonged to the configuration changelog.* replaced.
+        Assert.assertEquals(4, out.split("\"binlog\\.", -1).length - 1);
     }
 }

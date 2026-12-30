@@ -31,6 +31,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -188,7 +189,7 @@ public class TSOService extends MasterDaemon {
      */
     public long getTSO() {
         if (!isTsoEnabled()) {
-            throw new RuntimeException("TSO feature is disabled, please check enable_feature_binlog");
+            throw new RuntimeException("TSO feature is disabled, please check enable_feature_changelog");
         }
         if (!isInitialized.get()) {
             throw new RuntimeException("TSO timestamp is not calibrated, please check");
@@ -422,7 +423,7 @@ public class TSOService extends MasterDaemon {
     private void writeTimestampToBDBJE(long timestamp) {
         if (!isTsoEnabled()) {
             LOG.debug("TSO timestamp {} is not persisted to journal, "
-                    + "please check if enable_feature_binlog is set to true",
+                    + "please check if enable_feature_changelog is set to true",
                     new TSOTimestamp(timestamp, 0));
             return;
         }
@@ -567,9 +568,9 @@ public class TSOService extends MasterDaemon {
     }
 
     /**
-     * Returns whether TSO is globally enabled by the binlog feature switch.
+     * Returns whether TSO is globally enabled by the changelog feature switch.
      */
     private boolean isTsoEnabled() {
-        return Config.enable_feature_binlog;
+        return Config.enable_feature_changelog;
     }
 }

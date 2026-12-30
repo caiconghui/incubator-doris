@@ -125,7 +125,7 @@ public class AddColumnClause extends AlterTableClause {
     }
 
     @Override
-    public boolean allowOpRowBinlog() {
+    public boolean allowOnChangelogTable() {
         return true;
     }
 

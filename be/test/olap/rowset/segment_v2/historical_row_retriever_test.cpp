@@ -25,7 +25,7 @@
 
 #include "vec/columns/column_vector.h"
 #include "vec/data_types/data_type_number.h"
-#include "olap/binlog.h"
+#include "olap/changelog.h"
 #include "olap/olap_common.h"
 #include "olap/utils.h"
 
@@ -51,17 +51,17 @@ TEST(HistoricalRowRetrieverTest, ReviseOperatorWithOldDeleteSign) {
     ASSERT_TRUE(retriever._fill_old_delete_signs(old_value_block, read_index, 4).ok());
     ASSERT_EQ((std::vector<signed char> {1, 0, 0, 1}), retriever._old_delete_signs);
 
-    retriever._operators = {ROW_BINLOG_UPDATE, ROW_BINLOG_UPDATE, ROW_BINLOG_UPDATE,
-                            ROW_BINLOG_DELETE};
+    retriever._operators = {CHANGELOG_OP_UPDATE, CHANGELOG_OP_UPDATE, CHANGELOG_OP_UPDATE,
+                            CHANGELOG_OP_DELETE};
     RowsetId rowset_id;
     rowset_id.init(1);
     retriever._rssid_to_rid.prepare_to_read(RowLocation(rowset_id, 0, 0), 0);
     ASSERT_TRUE(retriever.revise_operators_by_old_delete_sign(4).ok());
 
-    EXPECT_EQ(ROW_BINLOG_APPEND, retriever._operators[0]);
-    EXPECT_EQ(ROW_BINLOG_UPDATE, retriever._operators[1]);
-    EXPECT_EQ(ROW_BINLOG_UPDATE, retriever._operators[2]);
-    EXPECT_EQ(ROW_BINLOG_DELETE, retriever._operators[3]);
+    EXPECT_EQ(CHANGELOG_OP_APPEND, retriever._operators[0]);
+    EXPECT_EQ(CHANGELOG_OP_UPDATE, retriever._operators[1]);
+    EXPECT_EQ(CHANGELOG_OP_UPDATE, retriever._operators[2]);
+    EXPECT_EQ(CHANGELOG_OP_DELETE, retriever._operators[3]);
 }
 
 } // namespace doris::segment_v2

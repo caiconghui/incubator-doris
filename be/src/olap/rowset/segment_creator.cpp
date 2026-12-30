@@ -35,7 +35,7 @@
 #include "io/fs/file_writer.h"
 #include "olap/olap_define.h"
 #include "olap/rowset/beta_rowset_writer.h" // SegmentStatistics
-#include "olap/rowset/segment_v2/row_binlog_segment_writer.h"
+#include "olap/rowset/segment_v2/changelog_segment_writer.h"
 #include "olap/rowset/segment_v2/segment_index_file_cache_loader.h"
 #include "olap/rowset/segment_v2/segment_writer.h"
 #include "olap/rowset/segment_v2/vertical_segment_writer.h"
@@ -76,7 +76,7 @@ Status SegmentFlusher::flush_single_block(const vectorized::Block* block, int32_
     }
     bool no_compression = flush_block.bytes() <= config::segment_compression_threshold_kb * 1024;
     bool use_vertical_segment_writer =
-            config::enable_vertical_segment_writer && !_context.write_binlog_opt().enable;
+            config::enable_vertical_segment_writer && !_context.write_changelog_opt().enable;
     if (use_vertical_segment_writer) {
         std::unique_ptr<segment_v2::VerticalSegmentWriter> writer;
         RETURN_IF_ERROR(_create_segment_writer(writer, segment_id, no_compression));
@@ -177,11 +177,11 @@ Status SegmentFlusher::_create_segment_writer(std::unique_ptr<segment_v2::Segmen
         writer_options.compression_type = NO_COMPRESSION;
     }
 
-    if (_context.write_binlog_opt().enable) {
-        writer = std::make_unique<segment_v2::RowBinlogSegmentWriter>(
+    if (_context.write_changelog_opt().enable) {
+        writer = std::make_unique<segment_v2::ChangelogSegmentWriter>(
                 segment_file_writer.get(), segment_id, _context.tablet_schema, _context.tablet,
                 _context.data_dir, writer_options,
-                _context.write_binlog_opt().write_binlog_config());
+                _context.write_changelog_opt().write_changelog_config());
     } else {
         writer = std::make_unique<segment_v2::SegmentWriter>(
                 segment_file_writer.get(), segment_id, _context.tablet_schema, _context.tablet,

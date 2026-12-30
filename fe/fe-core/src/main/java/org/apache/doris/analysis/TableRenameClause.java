@@ -54,8 +54,8 @@ public class TableRenameClause extends AlterTableClause {
     }
 
     @Override
-    public boolean allowOpRowBinlog() {
-        // Renaming table does not change schema, allow on row binlog tables.
+    public boolean allowOnChangelogTable() {
+        // Renaming table does not change schema, allow on changelog tables.
         return true;
     }
 

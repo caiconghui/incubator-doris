@@ -133,12 +133,14 @@ public class Tablet extends MetaObject {
     // is REPLICA_MISSING. But since no other backend can held the new replica, then sched always fail.
     // So don't increase this tablet's sched priority if it has no path for new replica.
     private long lastTimeNoPathForNewReplica = -1;
-    // Set only on a row binlog tablet. It points to the corresponding base tablet.
+    // Set only on a changelog tablet. It points to the corresponding base tablet.
+    // ATTN(changelog-rename): formerly "rowBinlogBaseTabletId"; SerializedName "rbbti" kept on purpose
     @SerializedName(value = "rbbti")
-    protected Long rowBinlogBaseTabletId;
-    // Set only on a base tablet. It points to the corresponding row binlog tablet.
+    protected Long changelogBaseTabletId;
+    // Set only on a base tablet. It points to the corresponding changelog tablet.
+    // ATTN(changelog-rename): formerly "rowBinlogTabletId"; SerializedName "rbti" kept on purpose
     @SerializedName(value = "rbti")
-    protected Long rowBinlogTabletId;
+    protected Long changelogTabletId;
 
     public Tablet() {
         this(0L, new ArrayList<>());
@@ -164,28 +166,28 @@ public class Tablet extends MetaObject {
         return this.id;
     }
 
-    public long getRowBinlogBaseTabletId() {
-        return rowBinlogBaseTabletId;
+    public long getChangelogBaseTabletId() {
+        return changelogBaseTabletId;
     }
 
-    public boolean hasRowBinlogBaseTabletId() {
-        return rowBinlogBaseTabletId != null;
+    public boolean hasChangelogBaseTabletId() {
+        return changelogBaseTabletId != null;
     }
 
-    public void setRowBinlogBaseTabletId(long rowBinlogBaseTabletId) {
-        this.rowBinlogBaseTabletId = rowBinlogBaseTabletId;
+    public void setChangelogBaseTabletId(long changelogBaseTabletId) {
+        this.changelogBaseTabletId = changelogBaseTabletId;
     }
 
-    public long getRowBinlogTabletId() {
-        return rowBinlogTabletId;
+    public long getChangelogTabletId() {
+        return changelogTabletId;
     }
 
-    public boolean hasRowBinlogTabletId() {
-        return rowBinlogTabletId != null;
+    public boolean hasChangelogTabletId() {
+        return changelogTabletId != null;
     }
 
-    public void setRowBinlogTabletId(long rowBinlogTabletId) {
-        this.rowBinlogTabletId = rowBinlogTabletId;
+    public void setChangelogTabletId(long changelogTabletId) {
+        this.changelogTabletId = changelogTabletId;
     }
 
     public long getCheckedVersion() {
@@ -293,7 +295,7 @@ public class Tablet extends MetaObject {
                 continue;
             }
 
-            if (replica.isBinlogMissing()) {
+            if (replica.isChangelogMissing()) {
                 continue;
             }
 

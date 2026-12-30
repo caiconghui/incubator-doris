@@ -26,7 +26,7 @@ import org.apache.doris.analysis.KeysDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.AggregateType;
-import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -288,12 +288,12 @@ public class CreateTableInfo {
         this.clusterKeysColumnNames = clusterKeysColumnNames;
     }
 
-    private boolean isEffectiveRowBinlogEnabled() throws org.apache.doris.common.AnalysisException {
+    private boolean isEffectiveChangelogEnabled() throws org.apache.doris.common.AnalysisException {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
-        BinlogConfig binlogConfig = db == null
-                ? BinlogConfig.fromProperties(properties)
-                : db.getBinlogConfigsForCreateTable(properties).second;
-        return binlogConfig.isEnableForStreaming();
+        ChangelogConfig changelogConfig = db == null
+                ? ChangelogConfig.fromProperties(properties)
+                : db.getChangelogConfigForCreateTable(properties);
+        return changelogConfig.isEnable();
     }
 
     public void setRollups(List<RollupDefinition> rollups) {
@@ -602,7 +602,7 @@ public class CreateTableInfo {
 
             try {
                 if (Config.random_add_cluster_keys_for_mow && isEnableMergeOnWrite && clusterKeysColumnNames.isEmpty()
-                        && !isEffectiveRowBinlogEnabled()
+                        && !isEffectiveChangelogEnabled()
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be cluster key, see {@link ColumnDefinition#validate}
                     List<ColumnDefinition> clusterKeysCandidates = columns.stream().filter(c -> {

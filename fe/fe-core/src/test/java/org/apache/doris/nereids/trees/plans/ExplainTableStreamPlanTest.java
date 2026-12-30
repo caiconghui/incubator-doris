@@ -20,20 +20,20 @@ package org.apache.doris.nereids.trees.plans;
 import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.binlog.BinlogUtils;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -61,7 +61,7 @@ import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
 import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.thrift.TBinlogScanType;
+import org.apache.doris.thrift.TChangelogScanType;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.tso.TSOTimestamp;
@@ -87,7 +87,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         FeConstants.runningUnitTest = true;
         Config.allow_replica_on_same_host = true;
         Config.enable_table_stream = true;
-        Config.enable_feature_binlog = true;
+        Config.enable_feature_changelog = true;
 
         createDatabase("test_stream");
         connectContext.setDatabase("test_stream");
@@ -103,10 +103,10 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                 + "distributed by hash(k1) buckets 1\n"
                 + "properties(\"replication_num\"=\"1\","
                 + "\"enable_unique_key_merge_on_write\"=\"true\","
-                + "\"binlog.enable\"=\"true\",\"binlog.format\"=\"ROW\","
+                + "\"changelog.enable\"=\"true\","
                 // Offset/plan tests below deliberately use historical timestamps.
-                + "\"binlog.ttl_seconds\"=\"9223372036854775807\","
-                + "\"binlog.need_historical_value\"=\"true\")";
+                + "\"changelog.ttl_seconds\"=\"9223372036854775807\","
+                + "\"changelog.need_historical_value\"=\"true\")";
         createTable(createBaseTable);
 
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
@@ -128,8 +128,8 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         bumpPartitionsAndReplicas(baseTable, 2002L);
         createTable("create table test_stream.tbl_dup_stream_ttl (k1 int, k2 int) "
                 + "duplicate key(k1) distributed by hash(k1) buckets 1 properties("
-                + "\"replication_num\"=\"1\",\"binlog.enable\"=\"true\","
-                + "\"binlog.format\"=\"ROW\",\"binlog.ttl_seconds\"=\"10\")");
+                + "\"replication_num\"=\"1\",\"changelog.enable\"=\"true\","
+                + "\"changelog.ttl_seconds\"=\"10\")");
     }
 
     private static void bumpPartitionsAndReplicas(OlapTable table, long newVersion) {
@@ -344,7 +344,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         collectOlapScanNodes(fragment.getPlanRoot(), scanNodes);
         Assertions.assertFalse(scanNodes.isEmpty());
 
-        TBinlogScanType expectedScanType = BaseTableStream.StreamScanType.toThrift(stream.getStreamScanType());
+        TChangelogScanType expectedScanType = BaseTableStream.StreamScanType.toThrift(stream.getStreamScanType());
         Map<Long, Long> tabletIdToPartitionId = buildTabletIdToPartitionId(baseTable);
 
         boolean assertedAtLeastOne = false;
@@ -360,15 +360,15 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                 long pid = tabletIdToPartitionId.get(tabletId);
                 // BE reads [startTso, endTso), so the recorded offset is shifted to its next TSO.
                 long expectedStart = TSOTimestamp.nextTso(stream.getStreamUpdate(pid).first);
-                Assertions.assertEquals(expectedScanType, range.getBinlogScanType(),
-                        "binlog scan type should match stream consume type");
+                Assertions.assertEquals(expectedScanType, range.getChangelogScanType(),
+                        "changelog scan type should match stream consume type");
                 Assertions.assertEquals(expectedStart, range.getStartTso(),
-                        "startTSO should equal stream partitionOffset (last committed binlog TSO) + 1");
+                        "startTSO should equal stream partitionOffset (last committed changelog TSO) + 1");
                 assertedAtLeastOne = true;
             }
         }
         Assertions.assertTrue(assertedAtLeastOne,
-                "expected at least one incremental scan range to assert binlog TSO bounds against");
+                "expected at least one incremental scan range to assert changelog TSO bounds against");
     }
 
     @Test
@@ -473,7 +473,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     public void testIncrementalStreamScanForcesValueColumnsNullable() throws Exception {
         // s2 is an incremental (INCREMENTAL read mode) stream over a unique-key table
         // (k1 key, k2 value). computeOutput must force non-key value columns to nullable so the
-        // scan output stays consistent with the row-binlog after/before value columns, while key
+        // scan output stays consistent with the changelog after/before value columns, while key
         // columns keep their original nullability (forceNullable is skipped for keys).
         Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
         OlapTable base = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
@@ -511,7 +511,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     public void testIncrTimestampRangePropagatesToScanRangeTso() throws Exception {
         // An @incr('startTimestamp'=..., 'endTimestamp'=...) query on the MOW base table goes
         // through makeUniformedTimestampRangeMap in BindRelation, which seeds a per-partition
-        // (start, end) offset on the RowBinlogTableWrapper. OlapScanNode.getScanRangeLocations then
+        // (start, end) offset on the OlapChangelogTableWrapper. OlapScanNode.getScanRangeLocations then
         // stamps those offsets onto every scan range as startTso/endTso. Verify the whole chain by
         // asserting every incremental scan range carries the composed start/end TSO for its partition.
         String startTs = "2026-05-25 20:51:28";
@@ -534,7 +534,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
 
         boolean assertedAtLeastOne = false;
         for (OlapScanNode scanNode : scanNodes) {
-            if (!(scanNode.getOlapTable() instanceof RowBinlogTableWrapper)) {
+            if (!(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper)) {
                 continue;
             }
             List<TScanRangeLocations> locations = scanNode.getScanRangeLocations(Long.MAX_VALUE);
@@ -553,7 +553,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     }
 
     @Test
-    public void testRowBinlogTtlCutoffPropagatesToScanRanges() throws Exception {
+    public void testChangelogTtlCutoffPropagatesToScanRanges() throws Exception {
         ConnectContext ctx = createDefaultCtx();
         ctx.setDatabase("test_stream");
         String sql = "explain select * from test_stream.tbl_dup_stream_ttl"
@@ -562,7 +562,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         long expectedStartTso = TSOTimestamp.nextTso(TSOTimestamp.calculateCutoff(referenceTso, 10));
 
         StatementContext statementContext = MemoTestUtils.createStatementContext(ctx, sql);
-        statementContext.getOrRegisterRowBinlogReferenceTso(() -> referenceTso);
+        statementContext.getOrRegisterChangelogReferenceTso(() -> referenceTso);
         NereidsPlanner planner = new NereidsPlanner(statementContext);
         LogicalPlan logicalPlan = (LogicalPlan) ((Explainable) (((ExplainCommand) parser.parseSingle(sql))
                 .getLogicalPlan())).getExplainPlan(ctx);
@@ -573,7 +573,7 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         List<OlapScanNode> scanNodes = new ArrayList<>();
         collectOlapScanNodes(fragment.getPlanRoot(), scanNodes);
         List<TPaloScanRange> ranges = scanNodes.stream()
-                .filter(scan -> scan.getOlapTable() instanceof RowBinlogTableWrapper)
+                .filter(scan -> scan.getOlapTable() instanceof OlapChangelogTableWrapper)
                 .flatMap(scan -> scan.getScanRangeLocations(Long.MAX_VALUE).stream())
                 .map(location -> location.getScanRange().getPaloScanRange())
                 .collect(java.util.stream.Collectors.toList());
@@ -582,13 +582,13 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     }
 
     @Test
-    public void testRowBinlogTtlRejectsExpiredMinDeltaOffset() throws Exception {
+    public void testChangelogTtlRejectsExpiredMinDeltaOffset() throws Exception {
         ConnectContext ctx = createDefaultCtx();
         ctx.setDatabase("test_stream");
         String sql = "explain select * from test_stream.tbl_dup_stream_ttl@incr("
                 + "'startTimestamp' = '1971-01-01 00:00:00', 'incrementType' = 'MIN_DELTA')";
         StatementContext statementContext = MemoTestUtils.createStatementContext(ctx, sql);
-        statementContext.getOrRegisterRowBinlogReferenceTso(
+        statementContext.getOrRegisterChangelogReferenceTso(
                 () -> TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis()));
         NereidsPlanner planner = new NereidsPlanner(statementContext);
         LogicalPlan logicalPlan = (LogicalPlan) ((Explainable) (((ExplainCommand) parser.parseSingle(sql))
@@ -597,11 +597,11 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         org.apache.doris.nereids.exceptions.AnalysisException exception = Assertions.assertThrows(
                 org.apache.doris.nereids.exceptions.AnalysisException.class,
                 () -> planner.planWithLock(logicalPlan, PhysicalProperties.ANY));
-        Assertions.assertTrue(exception.getMessage().contains(BinlogUtils.ROW_BINLOG_OFFSET_EXPIRED));
+        Assertions.assertTrue(exception.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED));
     }
 
     @Test
-    public void testRowBinlogTtlDisablesQueryCache() throws Exception {
+    public void testChangelogTtlDisablesQueryCache() throws Exception {
         ConnectContext ctx = createDefaultCtx();
         ctx.setDatabase("test_stream");
         PlanFragment fragment = getFragment(ctx, "explain select count(*) "

@@ -4483,22 +4483,22 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private static TTabletLocation createTabletLocation(MaterializedIndex index, Tablet tablet, List<Long> nodeIds) {
         TTabletLocation location = new TTabletLocation(tablet.getId(), nodeIds);
-        if (index.isRowBinlog()) {
-            location.setBaseTabletId(tablet.getRowBinlogBaseTabletId());
+        if (index.isChangelog()) {
+            location.setBaseTabletId(tablet.getChangelogBaseTabletId());
         }
         return location;
     }
 
     private static Multimap<Long, Long> getLocalReplicaBackendPathMap(Partition partition, MaterializedIndex index,
             Tablet tablet) throws UserException {
-        if (!index.isRowBinlog()) {
+        if (!index.isChangelog()) {
             return tablet.getNormalReplicaBackendPathMap();
         }
-        Tablet baseTablet = partition.getBaseIndex().getTablet(tablet.getRowBinlogBaseTabletId());
+        Tablet baseTablet = partition.getBaseIndex().getTablet(tablet.getChangelogBaseTabletId());
         Preconditions.checkNotNull(baseTablet,
-                "row binlog tablet %s's base tablet %s can not be found in partition %s",
-                tablet.getId(), tablet.getRowBinlogBaseTabletId(), partition.getId());
-        return OlapTableSink.getBinlogColocatedReplicaBackendPathMap(baseTablet, tablet);
+                "changelog tablet %s's base tablet %s can not be found in partition %s",
+                tablet.getId(), tablet.getChangelogBaseTabletId(), partition.getId());
+        return OlapTableSink.getChangelogColocatedReplicaBackendPathMap(baseTablet, tablet);
     }
 
     public TGetMetaResult getMeta(TGetMetaRequest request) throws TException {

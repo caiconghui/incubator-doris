@@ -63,7 +63,8 @@ message PTransmitDataResult {
 message PTabletWithPartition {
     required int64 partition_id = 1;
     required int64 tablet_id = 2;
-    optional int64 binlog_tablet_id = 3;
+    // ATTN(changelog-rename): formerly "binlog_tablet_id"
+    optional int64 changelog_tablet_id = 3;
 }
 
 message PTabletLoadRowsetInfo {
@@ -168,9 +169,9 @@ message PTabletWriterAddBlockRequest {
     optional bool is_single_tablet_block = 14 [default = false];
     // for auto-partition first stage close, we should hang.
     optional bool hang_wait = 15 [default = false];
-    // Per-row row-binlog LSNs allocated by olap table sink. The order is the same
+    // Per-row changelog LSNs allocated by olap table sink. The order is the same
     // as rows in block/tablet_ids.
-    repeated int64 row_binlog_lsns = 17;
+    repeated int64 changelog_lsns = 17;
 };
 
 message PSlaveTabletNodes {

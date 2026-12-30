@@ -19,7 +19,6 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
-import org.apache.doris.binlog.BinlogUtils;
 import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
@@ -27,9 +26,9 @@ import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.SchemaTable.SchemaColumn;
 import org.apache.doris.catalog.TableIf;
@@ -39,6 +38,7 @@ import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.BaseTableStream.StreamScanType;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
@@ -135,7 +135,6 @@ import java.util.stream.Collectors;
  */
 public class BindRelation extends OneAnalysisRuleFactory {
     private static final Logger LOG = LogManager.getLogger(StatementContext.class);
-    private static final long ROW_BINLOG_APPEND_OP = 0L;
 
     @Override
     public Rule build() {
@@ -213,17 +212,18 @@ public class BindRelation extends OneAnalysisRuleFactory {
 
     private LogicalPlan makeOlapScan(TableIf table, UnboundRelation unboundRelation, List<String> qualifier,
             CascadesContext cascadesContext) {
+        checkNotLegacyChangelog((OlapTable) table);
         LogicalOlapScan scan;
         List<Long> partIds = getPartitionIds(table, unboundRelation, qualifier);
         List<Long> tabletIds = unboundRelation.getTabletIds();
         StreamScanType changeScanType = checkChangeScanCondition((OlapTable) table, unboundRelation.getScanParams());
         if (changeScanType != null) {
             OlapTable originTable = (OlapTable) table;
-            Pair<Long, Long> timestampRange = applyRowBinlogTtl(
+            Pair<Long, Long> timestampRange = applyChangelogTtl(
                     parseTimestampRange(unboundRelation.getScanParams()), originTable, changeScanType,
                     unboundRelation.getScanParams().getMapParams().containsKey(OlapScanNode.OLAP_START_TIMESTAMP),
                     cascadesContext.getStatementContext());
-            table = new RowBinlogTableWrapper(originTable, makeUniformedTimestampRangeMap(
+            table = new OlapChangelogTableWrapper(originTable, makeUniformedTimestampRangeMap(
                     CollectionUtils.isEmpty(partIds) ? originTable.getPartitionIds() : partIds, timestampRange));
         }
         if (!CollectionUtils.isEmpty(partIds) && !unboundRelation.getIndexName().isPresent()) {
@@ -305,6 +305,13 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
         // for olap table stream scan we filter delete sign in rewrite phase
         return scan;
+    }
+
+    // A table that still enables changelog through "binlog.format" = "ROW" can only be dropped.
+    private static void checkNotLegacyChangelog(OlapTable table) {
+        if (table.isLegacyChangelog()) {
+            throw new AnalysisException(table.getLegacyChangelogMessage());
+        }
     }
 
     private boolean needGenerateLogicalAggForRandomDistAggTable(LogicalOlapScan olapScan) {
@@ -447,8 +454,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         if (scanParams == null || !scanParams.incrementalRead()) {
             return null;
         }
-        if (!olapTable.needRowBinlog()) {
-            throw new AnalysisException("INCR query requires ROW binlog enabled on base table.");
+        if (!olapTable.hasChangelog()) {
+            throw new AnalysisException("INCR query requires changelog enabled on base table.");
         }
         HashSet<String> keys = new HashSet(scanParams.getMapParams().keySet());
         keys.remove(OlapScanNode.OLAP_INCREMENT_TYPE);
@@ -471,10 +478,10 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         + "enable_unique_key_merge_on_write=true. Table " + olapTable.getQualifiedName()
                         + " is " + olapTable.getKeysType() + ".");
             }
-            if (!olapTable.getBinlogConfig().getNeedHistoricalValue()) {
+            if (!olapTable.getChangelogConfig().getNeedHistoricalValue()) {
                 throw new AnalysisException("MIN_DELTA INCR query requires base table to enable "
-                        + "binlog.need_historical_value=true. Table " + olapTable.getQualifiedName()
-                        + " doesn't enable historical value in row binlog.");
+                        + "changelog.need_historical_value=true. Table " + olapTable.getQualifiedName()
+                        + " doesn't enable historical value in changelog.");
             }
         }
         return streamScanType;
@@ -498,14 +505,14 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return Pair.of(startTimestamp, endTimestamp);
     }
 
-    private Pair<Long, Long> applyRowBinlogTtl(Pair<Long, Long> range, OlapTable table,
+    private Pair<Long, Long> applyChangelogTtl(Pair<Long, Long> range, OlapTable table,
             StreamScanType scanType, boolean explicitStart, StatementContext statementContext) {
-        if (!table.hasRowBinlogTtl()) {
+        if (!table.hasChangelogTtl()) {
             return Pair.of(range.first == null ? TSOTimestamp.composePhysicalTimestamp(0) : range.first, range.second);
         }
-        long cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getRowBinlogReferenceTso(),
-                table.getBinlogConfig().getTtlSeconds());
-        return Pair.of(BinlogUtils.effectiveStartTso(range.first, cutoffTso,
+        long cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getChangelogReferenceTso(),
+                table.getChangelogConfig().getTtlSeconds());
+        return Pair.of(ChangelogUtils.effectiveStartTso(range.first, cutoffTso,
                 explicitStart && scanType == StreamScanType.MIN_DELTA), range.second);
     }
 
@@ -833,10 +840,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
             OlapTableStreamWrapper olapTableStreamWrapper = new OlapTableStreamWrapper(olapTableStream,
                     (OlapTable) olapTableStream.getBaseTableOrNereidsAnalysisException());
             OlapTable baseTable = olapTableStreamWrapper.getBaseTable();
-            if (baseTable.hasRowBinlogTtl()) {
-                olapTableStreamWrapper.setRowBinlogCutoffTso(TSOTimestamp.calculateCutoff(
-                        cascadesContext.getStatementContext().getRowBinlogReferenceTso(),
-                        baseTable.getBinlogConfig().getTtlSeconds()));
+            checkNotLegacyChangelog(baseTable);
+            if (baseTable.hasChangelogTtl()) {
+                olapTableStreamWrapper.setChangelogCutoffTso(TSOTimestamp.calculateCutoff(
+                        cascadesContext.getStatementContext().getChangelogReferenceTso(),
+                        baseTable.getChangelogConfig().getTtlSeconds()));
             }
             LogicalOlapScan scan = makeOlapTableStreamScan(olapTableStreamWrapper, unboundRelation, qualifier);
             if (isScanAppendOnlyTableStream(olapTableStreamWrapper)) {
@@ -857,14 +865,14 @@ public class BindRelation extends OneAnalysisRuleFactory {
         if (scanType.equals(StreamScanType.APPEND_ONLY)) {
             Slot opSlot = null;
             for (Slot slot : scan.getOutput()) {
-                if (slot.getName().equals(Column.BINLOG_OPERATION_COL)) {
+                if (slot.getName().equals(Column.CHANGELOG_OP_COL)) {
                     opSlot = slot;
                     break;
                 }
             }
             Preconditions.checkArgument(opSlot != null, "opSlot is null");
             return new LogicalFilter<>(ImmutableSet.of(new EqualTo(opSlot,
-                    new BigIntLiteral(ROW_BINLOG_APPEND_OP))), plan);
+                    new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_APPEND))), plan);
         }
         return plan;
     }

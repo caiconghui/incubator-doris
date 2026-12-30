@@ -22,9 +22,10 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.annotation.DependsRules;
 import org.apache.doris.nereids.rules.Rule;
@@ -706,8 +707,8 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             // over the length: https://github.com/apache/doris/pull/6293
             if (mergeOp == PushDownAggOp.MIN_MAX || mergeOp == PushDownAggOp.MIX) {
                 if (logicalScan instanceof LogicalOlapScan
-                        && ((LogicalOlapScan) logicalScan).getTable() instanceof RowBinlogTableWrapper
-                        && RowBinlogTableWrapper.isRowBinlogSyntheticColumn(column)) {
+                        && ((LogicalOlapScan) logicalScan).getTable() instanceof OlapChangelogTableWrapper
+                        && OlapChangelogTableWrapper.isChangelogSyntheticColumn(column)) {
                     return canNotPush;
                 }
                 PrimitiveType colType = column.getType().getPrimitiveType();

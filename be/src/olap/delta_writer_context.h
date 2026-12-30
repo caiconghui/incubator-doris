@@ -32,9 +32,9 @@ class SlotDescriptor;
 class OlapTableSchemaParam;
 
 enum class WriteRequestType {
-    DATA = 0,       // data write
-    ROW_BINLOG = 1, // row binlog write
-    GROUP = 2,      // group write for data and binlog<row>
+    DATA = 0,      // data write
+    CHANGELOG = 1, // changelog write
+    GROUP = 2,     // group write for data and changelog
 };
 
 struct WriteRequest {
@@ -44,8 +44,8 @@ struct WriteRequest {
     int64_t txn_expiration = 0; // For cloud mode
     int64_t index_id = 0;
     int64_t partition_id = 0;
-    // the row binlog tablet id written together with this base tablet, 0 means no binlog.
-    int64_t binlog_tablet_id = 0;
+    // the changelog tablet id written together with this base tablet, 0 means no changelog.
+    int64_t changelog_tablet_id = 0;
     PUniqueId load_id;
     TupleDescriptor* tuple_desc = nullptr;
     // slots are in order of tablet's schema
@@ -59,7 +59,7 @@ struct WriteRequest {
 
 struct TabletAddRowsPayload {
     DorisVector<uint32_t> row_idxs;
-    DorisVector<int64_t> row_binlog_lsns = {};
+    DorisVector<int64_t> changelog_lsns = {};
 };
 
 } // namespace doris

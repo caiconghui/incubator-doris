@@ -117,10 +117,10 @@ public class ShowDataCommandTest {
         ShowDataCommand command = new ShowDataCommand(tableNameInfo, keys, properties, false);
         Assertions.assertDoesNotThrow(() -> command.validate(connectContext));
 
-        // Ensure show data result includes binlog columns in metadata.
+        // Ensure show data result includes changelog columns in metadata.
         Assertions.assertTrue(command.getMetaData().getColumns().stream()
-                        .anyMatch(c -> c.getName().equalsIgnoreCase("BinlogSize")),
-                "SHOW DATA should contain BinlogSize column");
+                        .anyMatch(c -> c.getName().equalsIgnoreCase("ChangelogSize")),
+                "SHOW DATA should contain ChangelogSize column");
     }
 
     @Test

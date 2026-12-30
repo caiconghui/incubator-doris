@@ -173,8 +173,8 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testWithRowBinlogSchemaChangeNoHistoricalValue() throws Exception {
-        String tableName = "binlog_no_hist";
+    public void testWithChangelogSchemaChangeNoHistoricalValue() throws Exception {
+        String tableName = "changelog_no_hist";
         String create = "CREATE TABLE IF NOT EXISTS test." + tableName + " (\n"
                 + "k1 INT NOT NULL,\n"
                 + "v1 INT\n"
@@ -183,13 +183,13 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
-                + "'binlog.enable'='true','binlog.format'='ROW','binlog.need_historical_value'='false');";
-        createTableWithRowBinlog(create);
+                + "'changelog.enable'='true','changelog.need_historical_value'='false');";
+        createTableWithChangelog(create);
 
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
 
-        List<String> cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName)
+        List<String> cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName)
                 .collect(Collectors.toList());
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v1")));
 
@@ -198,10 +198,10 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertEquals(2, cols.indexOf("v2"));
-        Assert.assertEquals(3, cols.indexOf(Column.BINLOG_TSO_COL));
-        Assert.assertEquals(4, cols.indexOf(Column.BINLOG_LSN_COL));
+        Assert.assertEquals(3, cols.indexOf(Column.CHANGELOG_TSO_COL));
+        Assert.assertEquals(4, cols.indexOf(Column.CHANGELOG_LSN_COL));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v2")));
 
         // multiple add column clauses in one ALTER
@@ -210,11 +210,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertEquals(3, cols.indexOf("v3"));
         Assert.assertEquals(4, cols.indexOf("v4"));
-        Assert.assertEquals(5, cols.indexOf(Column.BINLOG_TSO_COL));
-        Assert.assertEquals(6, cols.indexOf(Column.BINLOG_LSN_COL));
+        Assert.assertEquals(5, cols.indexOf(Column.CHANGELOG_TSO_COL));
+        Assert.assertEquals(6, cols.indexOf(Column.CHANGELOG_LSN_COL));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v3")));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v4")));
 
@@ -223,11 +223,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertEquals(5, cols.indexOf("v5"));
         Assert.assertEquals(6, cols.indexOf("v6"));
-        Assert.assertEquals(7, cols.indexOf(Column.BINLOG_TSO_COL));
-        Assert.assertEquals(8, cols.indexOf(Column.BINLOG_LSN_COL));
+        Assert.assertEquals(7, cols.indexOf(Column.CHANGELOG_TSO_COL));
+        Assert.assertEquals(8, cols.indexOf(Column.CHANGELOG_LSN_COL));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v5")));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v6")));
 
@@ -236,15 +236,15 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertFalse(cols.contains("v6"));
-        Assert.assertEquals(6, cols.indexOf(Column.BINLOG_TSO_COL));
-        Assert.assertEquals(7, cols.indexOf(Column.BINLOG_LSN_COL));
+        Assert.assertEquals(6, cols.indexOf(Column.CHANGELOG_TSO_COL));
+        Assert.assertEquals(7, cols.indexOf(Column.CHANGELOG_LSN_COL));
     }
 
     @Test
-    public void testWithRowBinlogSchemaChangeWithHistoricalValue() throws Exception {
-        String tableName = "binlog_hist";
+    public void testWithChangelogSchemaChangeWithHistoricalValue() throws Exception {
+        String tableName = "changelog_hist";
         String create = "CREATE TABLE IF NOT EXISTS test." + tableName + " (\n"
                 + "k1 INT NOT NULL,\n"
                 + "v1 INT\n"
@@ -253,13 +253,13 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
-                + "'binlog.enable'='true','binlog.format'='ROW','binlog.need_historical_value'='true');";
-        createTableWithRowBinlog(create);
+                + "'changelog.enable'='true','changelog.need_historical_value'='true');";
+        createTableWithChangelog(create);
 
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
 
-        List<String> cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName)
+        List<String> cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName)
                 .collect(Collectors.toList());
         Assert.assertTrue(cols.contains(Column.generateBeforeColName("v1")));
 
@@ -268,7 +268,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertEquals(2, cols.indexOf("v2"));
         Assert.assertTrue(cols.contains(Column.generateBeforeColName("v2")));
         Assert.assertEquals(cols.indexOf(Column.generateBeforeColName("v1")) + 1,
@@ -280,7 +280,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertEquals(3, cols.indexOf("v3"));
         Assert.assertEquals(4, cols.indexOf("v4"));
         Assert.assertTrue(cols.contains(Column.generateBeforeColName("v3")));
@@ -295,7 +295,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertEquals(5, cols.indexOf("v5"));
         Assert.assertEquals(6, cols.indexOf("v6"));
         Assert.assertTrue(cols.contains(Column.generateBeforeColName("v5")));
@@ -309,11 +309,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         alterTable("ALTER TABLE test." + tableName + " DROP COLUMN v6", connectContext);
         jobSize++;
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertFalse(cols.contains("v6"));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName("v6")));
 
-        // enable hidden sequence column should not pollute row binlog schema
+        // enable hidden sequence column should not pollute changelog schema
         alterTable("ALTER TABLE test." + tableName
                 + " ENABLE FEATURE \"SEQUENCE_LOAD\" WITH PROPERTIES (\"function_column.sequence_type\" = \"int\")",
                 connectContext);
@@ -321,34 +321,34 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
 
         Assert.assertTrue(tbl.getBaseSchema(true).stream().anyMatch(Column::isSequenceColumn));
-        cols = tbl.getRowBinlogMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assert.assertFalse(cols.contains(Column.SEQUENCE_COL));
         Assert.assertFalse(cols.contains(Column.generateBeforeColName(Column.SEQUENCE_COL)));
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    public void testAlterCompactionSettingSkipsRowBinlogTablets() throws Exception {
-        String tableName = "binlog_compaction_setting";
+    public void testAlterCompactionSettingSkipsChangelogTablets() throws Exception {
+        String tableName = "changelog_compaction_setting";
         String create = "CREATE TABLE IF NOT EXISTS test." + tableName + " (\n"
                 + "k1 INT NOT NULL,\n"
                 + "v1 INT\n"
                 + ")\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES('replication_num'='1','binlog.enable'='true','binlog.format'='ROW');";
-        createTableWithRowBinlog(create);
+                + "PROPERTIES('replication_num'='1','changelog.enable'='true');";
+        createTableWithChangelog(create);
 
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
         Set<Long> dataTabletIds = Sets.newHashSet();
-        Set<Long> rowBinlogTabletIds = Sets.newHashSet();
+        Set<Long> changelogTabletIds = Sets.newHashSet();
         for (Partition partition : tbl.getPartitions()) {
             for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
-                (index.isRowBinlog() ? rowBinlogTabletIds : dataTabletIds).addAll(index.getTabletIdsInOrder());
+                (index.isChangelog() ? changelogTabletIds : dataTabletIds).addAll(index.getTabletIdsInOrder());
             }
         }
-        Assert.assertFalse(rowBinlogTabletIds.isEmpty());
+        Assert.assertFalse(changelogTabletIds.isEmpty());
 
         // Build the update tasks without sending them, and record the tablets they are for.
         Set<Long> updatedTabletIds = Sets.newHashSet();
@@ -369,20 +369,20 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                     connectContext);
             Assert.assertEquals(dataTabletIds, updatedTabletIds);
 
-            // Other tablet meta still goes to the row binlog tablets.
+            // Other tablet meta still goes to the changelog tablets.
             updatedTabletIds.clear();
             alterTable("ALTER TABLE test." + tableName + " SET ('disable_auto_compaction' = 'true')",
                     connectContext);
-            Assert.assertEquals(Sets.union(dataTabletIds, rowBinlogTabletIds), updatedTabletIds);
+            Assert.assertEquals(Sets.union(dataTabletIds, changelogTabletIds), updatedTabletIds);
         } finally {
             FeConstants.runningUnitTest = originalRunningUnitTest;
         }
     }
 
     @Test
-    public void testWithRowBinlogOpNotSupported() throws Exception {
+    public void testWithChangelogOpNotSupported() throws Exception {
         // 1) MODIFY COLUMN not supported
-        String tableName = "binlog_mod";
+        String tableName = "changelog_mod";
         String create = "CREATE TABLE IF NOT EXISTS test." + tableName + " (\n"
                 + "k1 INT NOT NULL,\n"
                 + "v1 INT\n"
@@ -391,40 +391,45 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
-                + "'binlog.enable'='true','binlog.format'='ROW','binlog.need_historical_value'='false');";
-        createTableWithRowBinlog(create);
-        expectException("ALTER TABLE test." + tableName + " MODIFY COLUMN v1 BIGINT", "Table With binlog<row>");
+                + "'changelog.enable'='true','changelog.need_historical_value'='false');";
+        createTableWithChangelog(create);
+        expectException("ALTER TABLE test." + tableName + " MODIFY COLUMN v1 BIGINT", "Table With changelog");
+
+        // 1b) RENAME COLUMN / REORDER COLUMNS are not allowed on changelog tables either.
+        expectException("ALTER TABLE test." + tableName + " RENAME COLUMN v1 TO v1_renamed",
+                "Table With changelog");
+        expectException("ALTER TABLE test." + tableName + " ORDER BY (k1, v1)", "Table With changelog");
 
         // 2) VARIANT not supported
-        String createVariant = "CREATE TABLE test.binlog_variant (k1 INT NOT NULL, v1 VARIANT) "
+        String createVariant = "CREATE TABLE test.changelog_variant (k1 INT NOT NULL, v1 VARIANT) "
                 + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
-                + "'binlog.enable'='true','binlog.format'='ROW');";
+                + "'changelog.enable'='true');";
         try {
-            createTableWithRowBinlog(createVariant);
+            createTableWithChangelog(createVariant);
             Assertions.fail("Expected exception for VARIANT column");
         } catch (Exception e) {
             Assert.assertTrue(e.getMessage().toLowerCase().contains("variant"));
         }
 
-        String tableName2 = "binlog_add_variant";
+        String tableName2 = "changelog_add_variant";
         String create2 = "CREATE TABLE test." + tableName2 + " (k1 INT NOT NULL, v1 INT) "
                 + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
-                + "'binlog.enable'='true','binlog.format'='ROW');";
-        createTableWithRowBinlog(create2);
+                + "'changelog.enable'='true');";
+        createTableWithChangelog(create2);
         expectException("ALTER TABLE test." + tableName2 + " ADD COLUMN v2 VARIANT", "VARIANT");
 
         // 3) AUTO_INCREMENT not supported
-        String createAutoinc = "CREATE TABLE test.binlog_autoinc (k1 BIGINT NOT NULL AUTO_INCREMENT, v1 INT) "
+        String createAutoinc = "CREATE TABLE test.changelog_autoinc (k1 BIGINT NOT NULL AUTO_INCREMENT, v1 INT) "
                 + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
-                + "'binlog.enable'='true','binlog.format'='ROW');";
+                + "'changelog.enable'='true');";
         try {
-            createTableWithRowBinlog(createAutoinc);
+            createTableWithChangelog(createAutoinc);
             Assertions.fail("Expected exception for AUTO_INCREMENT column");
         } catch (Exception e) {
             Assert.assertTrue(e.getMessage().toLowerCase().contains("auto"));
@@ -432,8 +437,8 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testWithRowBinlogPartitionOps() throws Exception {
-        String tableName = "row_binlog_part";
+    public void testWithChangelogPartitionOps() throws Exception {
+        String tableName = "changelog_part";
         String create = "CREATE TABLE IF NOT EXISTS test." + tableName + " (\n"
                 + "k1 INT NOT NULL\n"
                 + ")\n"
@@ -443,8 +448,8 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "PARTITION p2 VALUES LESS THAN (\"20\")\n"
                 + ")\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES('replication_num'='1','binlog.enable'='true','binlog.format'='ROW');";
-        createTableWithRowBinlog(create);
+                + "PROPERTIES('replication_num'='1','changelog.enable'='true');";
+        createTableWithChangelog(create);
 
         alterTable("ALTER TABLE test." + tableName + " ADD PARTITION p3 VALUES LESS THAN (\"30\")",
                 connectContext);
@@ -458,17 +463,17 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testReplaceTableWithRowBinlog() throws Exception {
-        String target = "CREATE TABLE test.row_binlog_replace_target (k1 INT) "
+    public void testReplaceTableWithChangelog() throws Exception {
+        String target = "CREATE TABLE test.changelog_replace_target (k1 INT) "
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
-                + "PROPERTIES('replication_num'='1','binlog.enable'='true','binlog.format'='ROW');";
-        String source = "CREATE TABLE test.row_binlog_replace_source (k1 INT) "
+                + "PROPERTIES('replication_num'='1','changelog.enable'='true');";
+        String source = "CREATE TABLE test.changelog_replace_source (k1 INT) "
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1');";
-        createTableWithRowBinlog(target);
+        createTableWithChangelog(target);
         createTable(source);
-        String alterStmt = "ALTER TABLE test.row_binlog_replace_target REPLACE WITH TABLE "
-                + "row_binlog_replace_source PROPERTIES('swap' = 'true')";
+        String alterStmt = "ALTER TABLE test.changelog_replace_target REPLACE WITH TABLE "
+                + "changelog_replace_source PROPERTIES('swap' = 'true')";
         alterTable(alterStmt, connectContext);
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
     }
@@ -953,38 +958,38 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testRowBinlogSchemaChangeKeepsHiddenKeyColumn() throws Exception {
+    public void testChangelogSchemaChangeKeepsHiddenKeyColumn() throws Exception {
         SchemaChangeHandler schemaChangeHandler = new SchemaChangeHandler();
-        List<Column> rowBinlogSchema = Lists.newArrayList();
+        List<Column> changelogSchema = Lists.newArrayList();
         Column key = new Column("k1", PrimitiveType.INT);
         key.setIsKey(true);
-        rowBinlogSchema.add(Column.generateRowBinlogKeyColumn(key));
-        rowBinlogSchema.add(new Column(Column.BINLOG_LSN_COL, PrimitiveType.LARGEINT));
-        rowBinlogSchema.add(new Column(Column.BINLOG_OPERATION_COL, PrimitiveType.BIGINT));
-        rowBinlogSchema.add(new Column(Column.BINLOG_TIMESTAMP_COL, PrimitiveType.BIGINT));
+        changelogSchema.add(Column.generateChangelogKeyColumn(key));
+        changelogSchema.add(new Column(Column.CHANGELOG_LSN_COL, PrimitiveType.LARGEINT));
+        changelogSchema.add(new Column(Column.CHANGELOG_OP_COL, PrimitiveType.BIGINT));
+        changelogSchema.add(new Column(Column.CHANGELOG_TIMESTAMP_COL, PrimitiveType.BIGINT));
 
         Column hiddenKey = new Column("__DORIS_TEST_HIDDEN_KEY__", PrimitiveType.BIGINT);
         hiddenKey.setIsKey(true);
         hiddenKey.setIsVisible(false);
         AtomicInteger uniqueId = new AtomicInteger(10);
         IntSupplier uniqueIdSupplier = uniqueId::getAndIncrement;
-        Method addColumnRowBinlog = SchemaChangeHandler.class.getDeclaredMethod(
-                "addColumnRowBinlog", List.class, Column.class, ColumnPosition.class,
+        Method addColumnToChangelog = SchemaChangeHandler.class.getDeclaredMethod(
+                "addColumnToChangelog", List.class, Column.class, ColumnPosition.class,
                 java.util.Set.class, boolean.class, IntSupplier.class);
-        addColumnRowBinlog.setAccessible(true);
-        addColumnRowBinlog.invoke(schemaChangeHandler, rowBinlogSchema, hiddenKey, null,
+        addColumnToChangelog.setAccessible(true);
+        addColumnToChangelog.invoke(schemaChangeHandler, changelogSchema, hiddenKey, null,
                 Sets.newHashSet(hiddenKey.getName()), false, uniqueIdSupplier);
 
-        List<String> columnNames = rowBinlogSchema.stream().map(Column::getName).collect(Collectors.toList());
+        List<String> columnNames = changelogSchema.stream().map(Column::getName).collect(Collectors.toList());
         Assertions.assertEquals(1, columnNames.indexOf("__DORIS_TEST_HIDDEN_KEY__"));
-        Assertions.assertEquals(2, columnNames.indexOf(Column.BINLOG_LSN_COL));
+        Assertions.assertEquals(2, columnNames.indexOf(Column.CHANGELOG_LSN_COL));
 
         Column hiddenValue = new Column("__DORIS_TEST_HIDDEN_VALUE__", PrimitiveType.INT);
         hiddenValue.setIsKey(false);
         hiddenValue.setIsVisible(false);
-        addColumnRowBinlog.invoke(schemaChangeHandler, rowBinlogSchema, hiddenValue, null,
+        addColumnToChangelog.invoke(schemaChangeHandler, changelogSchema, hiddenValue, null,
                 Sets.newHashSet(hiddenValue.getName()), false, uniqueIdSupplier);
-        columnNames = rowBinlogSchema.stream().map(Column::getName).collect(Collectors.toList());
+        columnNames = changelogSchema.stream().map(Column::getName).collect(Collectors.toList());
         Assertions.assertFalse(columnNames.contains("__DORIS_TEST_HIDDEN_VALUE__"));
     }
 

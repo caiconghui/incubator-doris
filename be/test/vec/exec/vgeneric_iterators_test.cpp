@@ -405,19 +405,19 @@ TEST(VGenericIteratorsTest, MergeWithSeqColumnSmallSeqFirst) {
     EXPECT_EQ(0, actual_value);
 }
 
-// Models the row-binlog quick-merge read path: the merge output rowset holds the
+// Models the changelog quick-merge read path: the merge output rowset holds the
 // same user key across multiple segments, each carrying a distinct binlog event
-// (distinct TSO). A row-binlog scan reads it with is_unique=false and the TSO as
+// (distinct TSO). A changelog scan reads it with is_unique=false and the TSO as
 // the sequence column with small_seq_first=true. Unlike the is_unique=true cases
 // above (which collapse same-key rows to one), the merge iterator must keep EVERY
 // event and emit them ordered by ascending TSO, so a table-stream query over a
 // quick-merge rowset returns the complete, ordered change chain without dropping
 // any event.
-TEST(VGenericIteratorsTest, MergeKeepsAllBinlogEventsOrderedByTso) {
+TEST(VGenericIteratorsTest, MergeKeepsAllChangelogEventsOrderedByTso) {
     auto schema = create_schema();
     std::vector<RowwiseIteratorUPtr> inputs;
 
-    int seq_column_id = 2; // BIGINT column stands in for __DORIS_BINLOG_TSO__.
+    int seq_column_id = 2; // BIGINT column stands in for __DORIS_CHANGELOG_TSO__.
     int num_rows = 1;
     int rows_begin = 0;
     // Same key in every segment, each carrying a distinct TSO. The children are fed in a
@@ -433,7 +433,7 @@ TEST(VGenericIteratorsTest, MergeKeepsAllBinlogEventsOrderedByTso) {
     }
 
     // is_unique=false keeps every same-key event; small_seq_first=true orders by
-    // ascending TSO. This mirrors beta_rowset_reader's row-binlog merge setup.
+    // ascending TSO. This mirrors beta_rowset_reader's changelog merge setup.
     auto iter = new_merge_iterator(std::move(inputs), seq_column_id, /*is_unique=*/false,
                                    /*is_reverse=*/false, /*merged_rows=*/nullptr, output_schema,
                                    /*small_seq_first=*/true);
@@ -520,7 +520,7 @@ private:
 // explicit compare columns are given, and num_key_columns counts the key columns of the
 // WHOLE tablet schema. A projection narrower than the key prefix must be rejected at
 // init time with an error instead of crashing inside std::push_heap (issue #66390: a
-// ROW-binlog APPEND_ONLY scan projected value columns only).
+// changelog APPEND_ONLY scan projected value columns only).
 TEST(VGenericIteratorsTest, MergeRejectsProjectionMissingKeyPrefix) {
     // Full tablet schema: k0(smallint), k1(int), v2(bigint); project only v2.
     Schema projected(create_col_schemas(), std::vector<ColumnId> {2});

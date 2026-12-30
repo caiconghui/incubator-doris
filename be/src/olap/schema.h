@@ -77,13 +77,13 @@ public:
             if (column.name() == VERSION_COL) {
                 _version_col_idx = cid;
             }
-            if (column.name() == BINLOG_TSO_COL) {
+            if (column.name() == CHANGELOG_TSO_COL) {
                 _tso_col_idx = cid;
             }
-            if (column.name() == BINLOG_LSN_COL) {
+            if (column.name() == CHANGELOG_LSN_COL) {
                 _lsn_col_idx = cid;
             }
-            if (column.name() == BINLOG_OP_COL) {
+            if (column.name() == CHANGELOG_OP_COL) {
                 _op_col_idx = cid;
             }
             columns.push_back(std::make_shared<TabletColumn>(column));
@@ -113,13 +113,13 @@ public:
             if (columns[i]->name() == VERSION_COL) {
                 _version_col_idx = i;
             }
-            if (columns[i]->name() == BINLOG_TSO_COL) {
+            if (columns[i]->name() == CHANGELOG_TSO_COL) {
                 _tso_col_idx = i;
             }
-            if (columns[i]->name() == BINLOG_LSN_COL) {
+            if (columns[i]->name() == CHANGELOG_LSN_COL) {
                 _lsn_col_idx = i;
             }
-            if (columns[i]->name() == BINLOG_OP_COL) {
+            if (columns[i]->name() == CHANGELOG_OP_COL) {
                 _op_col_idx = i;
             }
             _unique_ids[i] = columns[i]->unique_id();

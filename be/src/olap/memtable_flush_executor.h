@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "olap/changelog.h"
 #include "olap/delta_writer_context.h"
 #include "olap/memtable.h"
 #include "util/threadpool.h"
@@ -66,7 +67,7 @@ struct SharedMemtable {
     std::shared_ptr<vectorized::Block> block;
 
     std::atomic<int> finished_sub_task_count {0};
-    // data + binlog
+    // data + changelog
     std::atomic<int> total_sub_task_count {2};
 
     int add_finished_sub_task() { return finished_sub_task_count.fetch_add(1); }

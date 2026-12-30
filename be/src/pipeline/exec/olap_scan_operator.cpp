@@ -407,9 +407,9 @@ bool OlapScanLocalState::_is_key_column(const std::string& key_name) {
 
 bool OlapScanLocalState::can_push_down_column_predicate(const SlotDescriptor* slot) {
     // The Operator-level method handles static column capabilities. The LocalState-level
-    // condition additionally handles the current scan range's binlog merge mode.
+    // condition additionally handles the current scan range's changelog merge mode.
     return Base::can_push_down_column_predicate(slot) &&
-           (!_is_binlog_merge_scan() || _is_key_column(slot->col_name()));
+           (!_is_changelog_merge_scan() || _is_key_column(slot->col_name()));
 }
 
 Status OlapScanLocalState::_should_push_down_function_filter(vectorized::VectorizedFnCall* fn_call,
@@ -461,12 +461,13 @@ bool OlapScanLocalState::_should_push_down_common_expr() {
 
 bool OlapScanLocalState::_storage_no_merge() {
     auto& p = _parent->cast<OlapScanOperatorX>();
-    // MIN_DELTA / DETAIL binlog scans read through BlockReader, which aggregates and splits one
-    // stored UPDATE into BEFORE/AFTER rows, synthesizing the op column and the before-image
-    // values above the storage layer. That is a merge, so predicates must not be pushed to the
-    // SegmentIterator (they would see meaningless pre-merge values); they are kept as residual
-    // conjuncts evaluated above the reader. APPEND_ONLY / NONE do not split rows and keep pushdown.
-    if (_is_binlog_merge_scan()) {
+    // MIN_DELTA / DETAIL changelog scans read through BlockReader, which aggregates and splits one
+    // stored UPDATE into BEFORE/AFTER rows, synthesizing __DORIS_CHANGELOG_OP__ and the
+    // before-image values above the storage layer. That is a merge, so predicates must not be
+    // pushed to the SegmentIterator (they would see meaningless pre-merge values); they are kept
+    // as residual conjuncts evaluated above the reader. APPEND_ONLY / NONE do not split rows and
+    // keep pushdown.
+    if (_is_changelog_merge_scan()) {
         return false;
     }
     return (p._olap_scan_node.keyType == TKeysType::DUP_KEYS ||
@@ -475,14 +476,14 @@ bool OlapScanLocalState::_storage_no_merge() {
              p._olap_scan_node.enable_unique_key_merge_on_write));
 }
 
-bool OlapScanLocalState::_is_binlog_merge_scan() const {
-    // All ranges of one scan node share the same binlog scan type. Only MIN_DELTA / DETAIL go
+bool OlapScanLocalState::_is_changelog_merge_scan() const {
+    // All ranges of one scan node share the same changelog scan type. Only MIN_DELTA / DETAIL go
     // through BlockReader's merge (op synthesis + BEFORE/AFTER split).
-    if (_scan_ranges.empty() || !_scan_ranges[0]->__isset.binlog_scan_type) {
+    if (_scan_ranges.empty() || !_scan_ranges[0]->__isset.changelog_scan_type) {
         return false;
     }
-    auto scan_type = _scan_ranges[0]->binlog_scan_type;
-    return scan_type == TBinlogScanType::MIN_DELTA || scan_type == TBinlogScanType::DETAIL;
+    auto scan_type = _scan_ranges[0]->changelog_scan_type;
+    return scan_type == TChangelogScanType::MIN_DELTA || scan_type == TChangelogScanType::DETAIL;
 }
 
 Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* scanners) {
@@ -506,14 +507,14 @@ Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* sc
     }
 
     bool enable_parallel_scan = state()->enable_parallel_scan();
-    auto resolve_binlog_scan_type = [](const TPaloScanRange& scan_range) {
-        if (scan_range.__isset.binlog_scan_type) {
-            return scan_range.binlog_scan_type;
+    auto resolve_changelog_scan_type = [](const TPaloScanRange& scan_range) {
+        if (scan_range.__isset.changelog_scan_type) {
+            return scan_range.changelog_scan_type;
         }
-        return TBinlogScanType::NONE;
+        return TChangelogScanType::NONE;
     };
-    bool read_row_binlog =
-            p._olap_scan_node.__isset.read_row_binlog && p._olap_scan_node.read_row_binlog;
+    bool read_changelog =
+            p._olap_scan_node.__isset.read_changelog && p._olap_scan_node.read_changelog;
 
     // The flag of preagg's meaning is whether return pre agg data(or partial agg data)
     // PreAgg ON: The storage layer returns partially aggregated data without additional processing. (Fast data reading)
@@ -524,8 +525,8 @@ Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* sc
     if (enable_parallel_scan && !p._should_run_serial &&
         p._push_down_agg_type == TPushAggOp::NONE &&
         (_storage_no_merge() || p._olap_scan_node.is_preaggregation)
-        // binlog<row> need to be read in order
-        && !read_row_binlog) {
+        // changelog need to be read in order
+        && !read_changelog) {
         std::vector<OlapScanRange*> key_ranges;
         for (auto& range : _cond_ranges) {
             if (range->begin_scan_range.size() == 1 &&
@@ -623,8 +624,8 @@ Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* sc
                                   _read_sources[scan_range_idx],
                                   p._limit,
                                   p._olap_scan_node.is_preaggregation,
-                                  read_row_binlog,
-                                  resolve_binlog_scan_type(palo_scan_range),
+                                  read_changelog,
+                                  resolve_changelog_scan_type(palo_scan_range),
                                   palo_scan_range.__isset.start_tso
                                           ? std::make_optional(palo_scan_range.start_tso)
                                           : std::nullopt,
@@ -874,8 +875,8 @@ void OlapScanLocalState::set_scan_ranges(RuntimeState* state,
                                          const std::vector<TScanRangeParams>& scan_ranges) {
     const auto& cache_param = _parent->cast<OlapScanOperatorX>()._cache_param;
     bool hit_cache = false;
-    // read binlog<row> scan should not participate in query cache.
-    if (olap_scan_node().__isset.read_row_binlog && olap_scan_node().read_row_binlog) {
+    // read changelog scan should not participate in query cache.
+    if (olap_scan_node().__isset.read_changelog && olap_scan_node().read_changelog) {
         hit_cache = false;
     } else if (!cache_param.digest.empty() && !cache_param.force_refresh_query_cache) {
         std::string cache_key;

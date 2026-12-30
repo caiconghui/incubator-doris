@@ -187,27 +187,27 @@ public class TabletTest {
     }
 
     @Test
-    public void testRowBinlogTabletIdsGsonUpgradeCompatibility() {
+    public void testChangelogTabletIdsGsonUpgradeCompatibility() {
         Tablet baseTablet = new Tablet(10L);
-        baseTablet.setRowBinlogTabletId(20L);
+        baseTablet.setChangelogTabletId(20L);
         JsonObject baseTabletJson = JsonParser.parseString(GsonUtils.GSON.toJson(baseTablet)).getAsJsonObject();
         Tablet deserializedBaseTablet = GsonUtils.GSON.fromJson(baseTabletJson, Tablet.class);
-        Assert.assertEquals(20L, deserializedBaseTablet.getRowBinlogTabletId());
-        Assert.assertNull(deserializedBaseTablet.rowBinlogBaseTabletId);
+        Assert.assertEquals(20L, deserializedBaseTablet.getChangelogTabletId());
+        Assert.assertNull(deserializedBaseTablet.changelogBaseTabletId);
 
-        Tablet rowBinlogTablet = new Tablet(20L);
-        rowBinlogTablet.setRowBinlogBaseTabletId(10L);
-        JsonObject rowBinlogTabletJson = JsonParser.parseString(GsonUtils.GSON.toJson(rowBinlogTablet))
+        Tablet changelogTablet = new Tablet(20L);
+        changelogTablet.setChangelogBaseTabletId(10L);
+        JsonObject changelogTabletJson = JsonParser.parseString(GsonUtils.GSON.toJson(changelogTablet))
                 .getAsJsonObject();
-        Tablet deserializedRowBinlogTablet = GsonUtils.GSON.fromJson(rowBinlogTabletJson, Tablet.class);
-        Assert.assertEquals(10L, deserializedRowBinlogTablet.getRowBinlogBaseTabletId());
-        Assert.assertNull(deserializedRowBinlogTablet.rowBinlogTabletId);
+        Tablet deserializedChangelogTablet = GsonUtils.GSON.fromJson(changelogTabletJson, Tablet.class);
+        Assert.assertEquals(10L, deserializedChangelogTablet.getChangelogBaseTabletId());
+        Assert.assertNull(deserializedChangelogTablet.changelogTabletId);
 
         baseTabletJson.remove("rbti");
         baseTabletJson.remove("rbbti");
         Tablet deserializedLegacyTablet = GsonUtils.GSON.fromJson(baseTabletJson, Tablet.class);
-        Assert.assertNull(deserializedLegacyTablet.rowBinlogTabletId);
-        Assert.assertNull(deserializedLegacyTablet.rowBinlogBaseTabletId);
+        Assert.assertNull(deserializedLegacyTablet.changelogTabletId);
+        Assert.assertNull(deserializedLegacyTablet.changelogBaseTabletId);
     }
 
     /**

@@ -881,6 +881,12 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 throw new DdlException("Can not recover materialized view '" + tableName + "' or table id '"
                         + tableId + "' in " + db.getFullName());
             }
+            // CCR binlog and changelog are mutually exclusive, and the database may have enabled binlog since the
+            // table was dropped.
+            if (table.isManagedTable() && ((OlapTable) table).hasChangelog() && db.getBinlogConfig().isEnableForCCR()) {
+                throw new DdlException("Can not recover table " + tableName + " with changelog in database "
+                        + db.getFullName() + " because the database enables binlog");
+            }
 
             innerRecoverTable(db, table, tableName, newTableName, null, false);
             LOG.info("recover db[{}] with table[{}]: {}", dbId, table.getId(), table.getName());
@@ -1328,7 +1334,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                     int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                     for (Tablet tablet : index.getTablets()) {
                         TabletMeta tabletMeta = new TabletMeta(
-                                dbId, tableId, partitionId, indexId, schemaHash, medium, index.isRowBinlog());
+                                dbId, tableId, partitionId, indexId, schemaHash, medium, index.isChangelog());
                         long tabletId = tablet.getId();
                         invertedIndex.addTablet(tabletId, tabletMeta);
                         for (Replica replica : tablet.getReplicas()) {
@@ -1381,7 +1387,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                 for (Tablet tablet : index.getTablets()) {
                     TabletMeta tabletMeta = new TabletMeta(
-                            dbId, tableId, partitionId, indexId, schemaHash, medium, index.isRowBinlog());
+                            dbId, tableId, partitionId, indexId, schemaHash, medium, index.isChangelog());
                     long tabletId = tablet.getId();
                     invertedIndex.addTablet(tabletId, tabletMeta);
                     for (Replica replica : tablet.getReplicas()) {

@@ -133,15 +133,15 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
         ImmutableList.Builder<Slot> slots = ImmutableList.builder();
         IdGenerator<ExprId> exprIdGenerator = StatementScopeIdGenerator.getExprIdGenerator();
         for (int i = 0; i < baseSchema.size(); i++) {
-            // skip binlog before column
+            // skip changelog before column
             final int index = i;
             Column col = baseSchema.get(i);
-            if (col.getName().startsWith(Column.BINLOG_BEFORE_PREFIX)) {
+            if (Column.isChangelogBeforeColumn(col.getName())) {
                 continue;
             }
             Pair<Long, String> key = Pair.of(selectedIndexId, col.getName());
             // Non-key value columns of incremental partitions are materialized from the base table
-            // row-binlog whose after/before value columns are always nullable (see
+            // changelog whose after/before value columns are always nullable (see
             // Column.generateAfterValueColumn / generateBeforeValueColumn). Declare these value
             // columns as nullable here so the stream scan output stays consistent with the plan
             // expanded in NormalizeOlapTableStreamScan, otherwise AdjustNullable reports a

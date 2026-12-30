@@ -41,7 +41,7 @@ namespace doris {
 // and returns after the injection logic, which is exactly the code path under test.
 class BetaRowsetReaderTsoInjectionTest : public testing::Test {
 protected:
-    // Schema: (k1 int key, __binlog_tso__ bigint). Column index 1 is used as the tso column.
+    // Schema: (k1 int key, __changelog_tso__ bigint). Column index 1 is used as the tso column.
     static constexpr ColumnId kTsoColumnId = 1;
 
     void SetUp() override {
@@ -63,7 +63,7 @@ protected:
 
         ColumnPB* tso = schema_pb.add_column();
         tso->set_unique_id(2);
-        tso->set_name("__binlog_tso__");
+        tso->set_name("__changelog_tso__");
         tso->set_type("BIGINT");
         tso->set_is_key(false);
         tso->set_length(8);
