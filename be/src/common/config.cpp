@@ -343,6 +343,8 @@ DEFINE_mInt32(doris_scanner_row_num, "16384");
 DEFINE_mInt32(doris_scanner_row_bytes, "10485760");
 // Whether the scanners do the first phase of an aggregation that is directly above an olap scan.
 DEFINE_mBool(enable_aggregate_in_scan, "true");
+// Whether an aggregation with many groups and several group by columns numbers the values of each column.
+DEFINE_mBool(enable_numbered_group_keys, "true");
 // single read execute fragment max run time millseconds
 DEFINE_mInt32(doris_scanner_max_run_time_ms, "1000");
 // (Advanced) Maximum size of per-query receive-side buffer

@@ -102,6 +102,45 @@ Status AggLocalState::_create_agg_status(vectorized::AggregateDataPtr data) {
     return Status::OK();
 }
 
+template <typename AggMethod>
+uint32_t AggLocalState::_read_groups(AggMethod& agg_method, size_t max_rows,
+                                     vectorized::MutableColumns& key_columns) {
+    auto& shared_state = *_shared_state;
+    auto& container = *shared_state.aggregate_data_container;
+    container.init_once();
+    auto& iter = container.iterator;
+    // A null key is not in the container, and its value may be added to the values.
+    if (shared_state.values.size() < max_rows + 1) {
+        shared_state.values.resize(max_rows + 1);
+    }
+    uint32_t num_rows = 0;
+    if (shared_state.numbered_group_keys) {
+        const auto first_group = iter.position();
+        {
+            SCOPED_TIMER(_hash_table_iterate_timer);
+            for (; iter != container.end() && num_rows < max_rows; ++iter, ++num_rows) {
+                shared_state.values[num_rows] = iter.get_aggregate_data();
+            }
+        }
+        SCOPED_TIMER(_insert_keys_to_column_timer);
+        shared_state.numbered_group_keys->decode(first_group, num_rows, key_columns);
+        return num_rows;
+    }
+
+    using KeyType = typename AggMethod::Key;
+    std::vector<KeyType> keys(std::min(agg_method.hash_table->size(), max_rows));
+    {
+        SCOPED_TIMER(_hash_table_iterate_timer);
+        for (; iter != container.end() && num_rows < max_rows; ++iter, ++num_rows) {
+            keys[num_rows] = iter.template get_key<KeyType>();
+            shared_state.values[num_rows] = iter.get_aggregate_data();
+        }
+    }
+    SCOPED_TIMER(_insert_keys_to_column_timer);
+    agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
+    return num_rows;
+}
+
 Status AggLocalState::_get_results_with_serialized_key(RuntimeState* state,
                                                        vectorized::Block* block, bool* eos) {
     SCOPED_TIMER(_get_results_timer);
@@ -131,33 +170,9 @@ Status AggLocalState::_get_results_with_serialized_key(RuntimeState* state,
                     },
                     [&](auto& agg_method) -> void {
                         agg_method.init_iterator();
-                        auto& data = *agg_method.hash_table;
-                        const auto size = std::min(data.size(), size_t(state->batch_size()));
-                        using KeyType = std::decay_t<decltype(agg_method)>::Key;
-                        std::vector<KeyType> keys(size);
-                        if (shared_state.values.size() < size + 1) {
-                            shared_state.values.resize(size + 1);
-                        }
-
-                        uint32_t num_rows = 0;
-                        shared_state.aggregate_data_container->init_once();
+                        uint32_t num_rows =
+                                _read_groups(agg_method, state->batch_size(), key_columns);
                         auto& iter = shared_state.aggregate_data_container->iterator;
-
-                        {
-                            SCOPED_TIMER(_hash_table_iterate_timer);
-                            while (iter != shared_state.aggregate_data_container->end() &&
-                                   num_rows < state->batch_size()) {
-                                keys[num_rows] = iter.template get_key<KeyType>();
-                                shared_state.values[num_rows] = iter.get_aggregate_data();
-                                ++iter;
-                                ++num_rows;
-                            }
-                        }
-
-                        {
-                            SCOPED_TIMER(_insert_keys_to_column_timer);
-                            agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                        }
 
                         if (iter == shared_state.aggregate_data_container->end()) {
                             if (agg_method.hash_table->has_null_key_data()) {
@@ -254,34 +269,10 @@ Status AggLocalState::_get_with_serialized_key_result(RuntimeState* state, vecto
                         throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                     },
                     [&](auto& agg_method) -> void {
-                        auto& data = *agg_method.hash_table;
                         agg_method.init_iterator();
-                        const auto size = std::min(data.size(), size_t(state->batch_size()));
-                        using KeyType = std::decay_t<decltype(agg_method)>::Key;
-                        std::vector<KeyType> keys(size);
-                        if (shared_state.values.size() < size) {
-                            shared_state.values.resize(size);
-                        }
-
-                        uint32_t num_rows = 0;
-                        shared_state.aggregate_data_container->init_once();
+                        uint32_t num_rows =
+                                _read_groups(agg_method, state->batch_size(), key_columns);
                         auto& iter = shared_state.aggregate_data_container->iterator;
-
-                        {
-                            SCOPED_TIMER(_hash_table_iterate_timer);
-                            while (iter != shared_state.aggregate_data_container->end() &&
-                                   num_rows < state->batch_size()) {
-                                keys[num_rows] = iter.template get_key<KeyType>();
-                                shared_state.values[num_rows] = iter.get_aggregate_data();
-                                ++iter;
-                                ++num_rows;
-                            }
-                        }
-
-                        {
-                            SCOPED_TIMER(_insert_keys_to_column_timer);
-                            agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                        }
 
                         for (size_t i = 0; i < shared_state.aggregate_evaluators.size(); ++i) {
                             shared_state.aggregate_evaluators[i]->insert_result_info_vec(

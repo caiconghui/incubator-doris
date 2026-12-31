@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
 #include <memory>
 
 #include "pipeline/exec/aggregation_sink_operator.h"
@@ -407,6 +408,119 @@ TEST_F(StreamingAggOperatorTest, test4) {
     }
 
     { EXPECT_TRUE(local_state->close(state.get()).ok()); }
+}
+
+/// The rows of the child are groups of the scanners with serialized states. They are merged, or returned as they are.
+TEST_F(StreamingAggOperatorTest, groups_of_scan) {
+    op->_aggregate_evaluators.push_back(vectorized::create_mock_agg_fn_evaluator(
+            pool, MockSlotRef::create_mock_contexts(1, std::make_shared<DataTypeInt64>()), false,
+            false));
+    op->_pool = &pool;
+    op->_needs_finalize = false;
+    op->_is_merge = false;
+    EXPECT_TRUE(op->set_child(child_op));
+    EXPECT_TRUE(op->prepare(state.get()).ok());
+    EXPECT_FALSE(op->_is_aggregated_in_scan);
+    op->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(0, std::make_shared<DataTypeInt64>());
+    {
+        auto new_state = std::make_unique<MockStreamingAggLocalState>(state.get(), op.get());
+        LocalStateInfo info {.parent_profile = &profile,
+                             .scan_ranges = {},
+                             .shared_state = nullptr,
+                             .shared_state_map = {},
+                             .task_idx = 0};
+        EXPECT_TRUE(new_state->init(state.get(), info).ok());
+        state->resize_op_id_to_local_state(-100);
+        state->emplace_local_state(op->operator_id(), std::move(new_state));
+        local_state =
+                static_cast<MockStreamingAggLocalState*>(state->get_local_state(op->operator_id()));
+        EXPECT_TRUE(local_state->open(state.get()).ok());
+    }
+
+    const auto sums = [&](const Block& block) {
+        const auto& function = local_state->_aggregate_evaluators[0]->function();
+        std::map<Int64, Int64> result;
+        for (size_t i = 0; i != block.rows(); ++i) {
+            Arena arena;
+            auto* data = arena.aligned_alloc(function->size_of_data(), function->align_of_data());
+            function->create(data);
+            function->deserialize_and_merge_from_column_range(
+                    data, *block.get_by_position(1).column, i, i, arena);
+            auto value = ColumnInt64::create();
+            function->insert_result_into(data, *value);
+            function->destroy(data);
+            result[block.get_by_position(0).column->get_int(i)] += value->get_element(0);
+        }
+        return result;
+    };
+    const auto pull = [&](bool* eos) {
+        Block block;
+        const auto st = op->pull(state.get(), &block, eos);
+        EXPECT_TRUE(st.ok()) << st;
+        return block;
+    };
+
+    // The states of single rows play the role of the groups of a scanner.
+    local_state->should_not_do_pre_agg = true;
+    std::vector<Block> groups;
+    for (Int64 factor : {1, 10, 100}) {
+        Block block {ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3}),
+                     ColumnHelper::create_column_with_name<DataTypeInt64>(
+                             {factor, 2 * factor, 3 * factor})};
+        ASSERT_TRUE(op->push(state.get(), &block, false).ok());
+        bool eos = false;
+        groups.push_back(pull(&eos));
+    }
+
+    op->_is_aggregated_in_scan = true;
+    local_state->should_not_do_pre_agg = false;
+    ASSERT_TRUE(op->push(state.get(), &groups[0], false).ok());
+    ASSERT_TRUE(op->push(state.get(), &groups[1], false).ok());
+    EXPECT_TRUE(op->need_more_input_data(state.get()));
+    EXPECT_EQ(local_state->_get_hash_table_size(), 3);
+
+    local_state->should_not_do_pre_agg = true;
+    ASSERT_TRUE(op->push(state.get(), &groups[2], true).ok());
+    EXPECT_FALSE(op->need_more_input_data(state.get()));
+    bool eos = false;
+    EXPECT_EQ(sums(pull(&eos)), (std::map<Int64, Int64> {{1, 100}, {2, 200}, {3, 300}}));
+    EXPECT_FALSE(eos);
+    EXPECT_EQ(sums(pull(&eos)), (std::map<Int64, Int64> {{1, 11}, {2, 22}, {3, 33}}));
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
+/// The rows of a tablet must stay together for a local distinct count, unless the scanners have counted them.
+TEST_F(StreamingAggOperatorTest, local_distinct_count_is_not_passed_on) {
+    op->_aggregate_evaluators.push_back(vectorized::create_mock_agg_fn_evaluator(
+            pool, MockSlotRef::create_mock_contexts(1, std::make_shared<DataTypeInt64>()), false,
+            false));
+    op->_pool = &pool;
+    op->_needs_finalize = false;
+    op->_is_merge = false;
+    // Every block uses too much memory.
+    op->_spill_streaming_agg_mem_limit = 1;
+    EXPECT_TRUE(op->set_child(child_op));
+    EXPECT_TRUE(op->prepare(state.get()).ok());
+    op->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(0, std::make_shared<DataTypeInt64>());
+    StreamingAggLocalState agg_state(state.get(), op.get());
+    LocalStateInfo info {.parent_profile = &profile,
+                         .scan_ranges = {},
+                         .shared_state = nullptr,
+                         .shared_state_map = {},
+                         .task_idx = 0};
+    ASSERT_TRUE(agg_state.init(state.get(), info).ok());
+    ASSERT_TRUE(agg_state.open(state.get()).ok());
+    Block block {ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3}),
+                 ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3})};
+    Block output;
+    ASSERT_TRUE(agg_state.do_pre_agg(state.get(), &block, &output).ok());
+    EXPECT_TRUE(agg_state._should_not_do_pre_agg(3));
+    op->_has_local_distinct_count = true;
+    EXPECT_FALSE(agg_state._should_not_do_pre_agg(3));
+    op->_is_aggregated_in_scan = true;
+    EXPECT_TRUE(agg_state._should_not_do_pre_agg(3));
+    EXPECT_TRUE(agg_state.close(state.get()).ok());
 }
 
 } // namespace doris::pipeline

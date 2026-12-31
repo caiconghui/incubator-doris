@@ -19,6 +19,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -43,6 +44,7 @@
 #include "vec/exec/scan/olap_scanner.h"
 #include "vec/exec/scan/scan_aggregator.h"
 #include "vec/exprs/score_runtime.h"
+#include "vec/exprs/vectorized_agg_fn.h"
 #include "vec/exprs/vectorized_fn_call.h"
 #include "vec/exprs/vexpr.h"
 #include "vec/exprs/vexpr_context.h"
@@ -1060,18 +1062,44 @@ OlapScanOperatorX::OlapScanOperatorX(ObjectPool* pool, const TPlanNode& tnode, i
     }
 }
 
-bool OlapScanOperatorX::aggregate_in_scan(
-        std::shared_ptr<const vectorized::ScanAggregation> aggregation) {
+bool OlapScanOperatorX::has_local_distinct_count(const TPlanNode& aggregation) {
+    return std::ranges::any_of(aggregation.agg_node.aggregate_functions, [](const TExpr& expr) {
+        return is_local_distinct_count(expr.nodes[0].fn.name.function_name);
+    });
+}
+
+bool OlapScanOperatorX::is_local_distinct_count(const std::string& function_name) {
+    return function_name == "multi_distinct_count_clustered" ||
+           function_name == "multi_distinct_count_segmented" ||
+           function_name == "multi_distinct_count_distribute_key";
+}
+
+bool OlapScanOperatorX::aggregate_in_scan(vectorized::ScanAggregation aggregation) {
+    if (!config::enable_aggregate_in_scan) {
+        return false;
+    }
+    // Other aggregations are only done here if the group by columns contain the distribution columns, or without a first
+    // phase that reduces the rows. There are too many groups then to build them twice.
+    if (std::ranges::any_of(aggregation.functions, [](vectorized::AggFnEvaluator* evaluator) {
+            return is_local_distinct_count(evaluator->fn().name.function_name);
+        })) {
+        // The counts of the scanners are added, so the rows of a tablet must not be divided among them.
+        if (!_read_tablet_in_key_order) {
+            return false;
+        }
+    } else if (!aggregation.key_exprs.empty()) {
+        return false;
+    }
     const bool rows_are_not_merged = _olap_scan_node.keyType == TKeysType::DUP_KEYS ||
                                      (_olap_scan_node.keyType == TKeysType::UNIQUE_KEYS &&
                                       _olap_scan_node.__isset.enable_unique_key_merge_on_write &&
                                       _olap_scan_node.enable_unique_key_merge_on_write);
     if (!rows_are_not_merged || output_row_descriptor() == nullptr || _limit != -1 ||
         _olap_scan_node.__isset.sort_limit || _push_down_agg_type != TPushAggOp::NONE ||
-        !vectorized::ScanAggregator::is_supported(*aggregation)) {
+        !vectorized::ScanAggregator::is_supported(aggregation)) {
         return false;
     }
-    _scan_aggregation = std::move(aggregation);
+    _scan_aggregation = std::make_shared<const vectorized::ScanAggregation>(std::move(aggregation));
     if (_read_tablet_in_key_order) {
         // The order matters inside a tablet only, and a scanner reads and aggregates a whole tablet. So the tablets
         // can be read at the same time.

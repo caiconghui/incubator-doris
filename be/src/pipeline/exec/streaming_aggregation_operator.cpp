@@ -19,13 +19,16 @@
 
 #include <gen_cpp/Metrics_types.h>
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
+#include "pipeline/exec/olap_scan_operator.h"
 #include "pipeline/exec/operator.h"
 #include "vec/aggregate_functions/aggregate_function_simple_factory.h"
+#include "vec/exec/scan/scan_aggregator.h"
 #include "vec/exprs/vectorized_agg_fn.h"
 #include "vec/exprs/vslot_ref.h"
 
@@ -210,7 +213,11 @@ Status StreamingAggLocalState::do_pre_agg(RuntimeState* state, vectorized::Block
         auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
         p.set_low_memory_mode(state);
     }
-    RETURN_IF_ERROR(_pre_agg_with_serialized_key(input_block, output_block));
+    if (Base::_parent->template cast<StreamingAggOperatorX>()._is_aggregated_in_scan) {
+        RETURN_IF_ERROR(_merge_scan_aggregation(input_block, output_block));
+    } else {
+        RETURN_IF_ERROR(_pre_agg_with_serialized_key(input_block, output_block));
+    }
 
     // pre stream agg need use _num_row_return to decide whether to do pre stream agg
     _cur_num_rows_returned += output_block->rows();
@@ -312,6 +319,9 @@ bool StreamingAggLocalState::_should_not_do_pre_agg(size_t rows) {
     // to avoid wasting memory.
     // But for fixed hash map, it never need to expand
     auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
+    if (p._has_local_distinct_count && !p._is_aggregated_in_scan) {
+        return false;
+    }
     bool ret_flag = false;
     const auto spill_streaming_agg_mem_limit = p._spill_streaming_agg_mem_limit;
     const bool used_too_much_memory =
@@ -413,6 +423,36 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::vectorized::B
         }
     }
 
+    return Status::OK();
+}
+
+Status StreamingAggLocalState::_merge_scan_aggregation(vectorized::Block* in_block,
+                                                       vectorized::Block* out_block) {
+    SCOPED_TIMER(_build_timer);
+    const auto rows = static_cast<uint32_t>(in_block->rows());
+    if (_should_not_do_pre_agg(rows)) {
+        // The rows have the format of the output already.
+        out_block->swap(*in_block);
+        return Status::OK();
+    }
+
+    auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
+    const size_t key_size = _probe_expr_ctxs.size();
+    vectorized::ColumnRawPtrs key_columns(key_size);
+    for (size_t i = 0; i != key_size; ++i) {
+        key_columns[i] = in_block->get_by_position(i).column.get();
+    }
+    _places.resize(rows);
+    _emplace_into_hash_table(_places.data(), key_columns, rows);
+    SCOPED_TIMER(_deserialize_data_timer);
+    for (size_t i = 0; i != _aggregate_evaluators.size(); ++i) {
+        const auto& function = _aggregate_evaluators[i]->function();
+        _deserialize_buffer.resize(
+                std::max(_deserialize_buffer.size(), function->size_of_data() * rows));
+        function->deserialize_and_merge_vec(
+                _places.data(), p._offsets_of_aggregate_states[i], _deserialize_buffer.data(),
+                in_block->get_by_position(key_size + i).column.get(), _agg_arena_pool, rows);
+    }
     return Status::OK();
 }
 
@@ -675,6 +715,7 @@ Status StreamingAggOperatorX::init(const TPlanNode& tnode, RuntimeState* state) 
     const auto& agg_functions = tnode.agg_node.aggregate_functions;
     _is_merge = std::any_of(agg_functions.cbegin(), agg_functions.cend(),
                             [](const auto& e) { return e.nodes[0].agg_expr.is_merge_agg; });
+    _has_local_distinct_count = OlapScanOperatorX::has_local_distinct_count(tnode);
     _op_name = "STREAMING_AGGREGATION_OPERATOR";
     return Status::OK();
 }
@@ -688,6 +729,13 @@ Status StreamingAggOperatorX::prepare(RuntimeState* state) {
 
     RETURN_IF_ERROR(_calc_aggregate_evaluators());
 
+    auto* scan = dynamic_cast<OlapScanOperatorX*>(_child.get());
+    _is_aggregated_in_scan = scan != nullptr && _has_local_distinct_count &&
+                             scan->aggregate_in_scan({.key_exprs = _probe_expr_ctxs,
+                                                      .functions = _aggregate_evaluators,
+                                                      .state_offsets = _offsets_of_aggregate_states,
+                                                      .state_size = _total_size_of_aggregate_states,
+                                                      .state_alignment = _align_aggregate_states});
     return Status::OK();
 }
 

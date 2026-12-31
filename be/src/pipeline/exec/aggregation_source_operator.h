@@ -50,6 +50,10 @@ protected:
     Status _get_results_without_key(RuntimeState* state, vectorized::Block* block, bool* eos);
     Status _get_with_serialized_key_result(RuntimeState* state, vectorized::Block* block,
                                            bool* eos);
+    /// Read the keys and the aggregate data of up to max_rows groups. Returns the number of groups.
+    template <typename AggMethod>
+    uint32_t _read_groups(AggMethod& agg_method, size_t max_rows,
+                          vectorized::MutableColumns& key_columns);
     Status _get_results_with_serialized_key(RuntimeState* state, vectorized::Block* block,
                                             bool* eos);
     Status _create_agg_status(vectorized::AggregateDataPtr data);

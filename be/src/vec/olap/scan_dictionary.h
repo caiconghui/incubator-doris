@@ -91,11 +91,21 @@ public:
     void decode(const Int32* ids, size_t rows, IColumn& to) const {
         auto* nullable = is_column_nullable(to) ? assert_cast<ColumnNullable*>(&to) : nullptr;
         IColumn& values = nullable == nullptr ? to : nullable->get_nested_column();
-        for (size_t i = 0; i != rows; ++i) {
-            if (ids[i] == NULL_ID) {
-                values.insert_default();
-            } else {
-                values.insert_data(_values[ids[i]].data, _values[ids[i]].size);
+        if (values.is_column_string()) {
+            std::vector<StringRef> strings(rows, StringRef("", 0));
+            for (size_t i = 0; i != rows; ++i) {
+                if (ids[i] != NULL_ID) {
+                    strings[i] = _values[ids[i]];
+                }
+            }
+            values.insert_many_strings(strings.data(), rows);
+        } else {
+            for (size_t i = 0; i != rows; ++i) {
+                if (ids[i] == NULL_ID) {
+                    values.insert_default();
+                } else {
+                    values.insert_data(_values[ids[i]].data, _values[ids[i]].size);
+                }
             }
         }
         if (nullable != nullptr) {

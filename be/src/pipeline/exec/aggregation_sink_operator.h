@@ -89,6 +89,9 @@ protected:
     bool _emplace_into_hash_table_limit(vectorized::AggregateDataPtr* places,
                                         vectorized::Block* block, const std::vector<int>& key_locs,
                                         vectorized::ColumnRawPtrs& key_columns, uint32_t num_rows);
+    void _emplace_into_numbered_groups(vectorized::AggregateDataPtr* places,
+                                       const vectorized::ColumnRawPtrs& key_columns,
+                                       uint32_t num_rows);
     size_t _get_hash_table_size() const;
 
     /// Merge a block of a scan that has done the first phase: the group by columns, then the serialized states.
@@ -118,6 +121,12 @@ protected:
     RuntimeProfile::Counter* _memory_usage_arena = nullptr;
 
     bool _should_limit_output = false;
+
+    /// The number of groups at which it is checked whether to number the group by columns, see NumberedGroupKeys.
+    /// A small hash table is fast enough.
+    static constexpr size_t MIN_GROUPS_TO_NUMBER_KEYS = 1 << 16;
+    size_t _groups_to_number_keys = std::numeric_limits<size_t>::max();
+    std::vector<vectorized::UInt32> _row_groups;
 
     vectorized::PODArray<vectorized::AggregateDataPtr> _places;
     std::vector<char> _deserialize_buffer;
@@ -193,8 +202,6 @@ protected:
     MOCK_FUNCTION Status _calc_aggregate_evaluators();
 
     MOCK_FUNCTION Status _check_agg_fn_output();
-
-    bool _aggregate_in_scan();
 
     using LocalState = AggSinkLocalState;
     friend class AggSinkLocalState;

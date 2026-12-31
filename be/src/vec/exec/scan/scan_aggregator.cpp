@@ -34,134 +34,6 @@
 namespace doris::vectorized {
 #include "common/compile_check_begin.h"
 
-void PackedGroupIndex::_rebuild(const std::vector<size_t>& cardinalities) {
-    _capacities.clear();
-    _stages.clear();
-    _stages.push_back({.first_key = 0, .shifts = {}, .ids = {}});
-    size_t bits = 0;
-    for (size_t key = 0; key != _group_keys.size(); ++key) {
-        // The packed value is one more than the number, because NULL is -1. One more bit leaves room for the values
-        // that follow.
-        size_t key_bits = std::bit_width(cardinalities[key]) + 1;
-        if (bits + key_bits > 64) {
-            _stages.push_back({.first_key = key, .shifts = {}, .ids = {}});
-            bits = 32;
-        }
-        _stages.back().shifts.push_back(bits);
-        bits += key_bits;
-        _capacities.push_back((size_t(1) << key_bits) - 1);
-    }
-    _group_of_packed.clear();
-    if (_stages.size() == 1 && bits <= MAX_ARRAY_BITS) {
-        _group_of_packed.resize_fill(size_t(1) << bits, NO_GROUP);
-    }
-    if (_num_groups == 0) {
-        return;
-    }
-
-    std::vector<const Int32*> keys;
-    for (const auto& group_keys : _group_keys) {
-        keys.push_back(group_keys.data());
-    }
-    std::vector<UInt32> groups(_num_groups);
-    _pack_all(keys, _num_groups, groups.data());
-    for (UInt32 group = 0; group != _num_groups; ++group) {
-        if (_group_of_packed.empty()) {
-            _stages.back().ids.emplace(_packed[group], group);
-        } else {
-            _group_of_packed[_packed[group]] = group;
-        }
-    }
-}
-
-void PackedGroupIndex::_pack(size_t stage, const std::vector<const Int32*>& keys, size_t rows,
-                             const UInt32* groups) {
-    _packed.resize(rows);
-    UInt64* packed = _packed.data();
-    if (stage == 0) {
-        std::fill_n(packed, rows, 0);
-    } else {
-        std::copy_n(groups, rows, packed);
-    }
-    for (size_t i = 0; i != _stages[stage].shifts.size(); ++i) {
-        const Int32* values = keys[_stages[stage].first_key + i];
-        const size_t shift = _stages[stage].shifts[i];
-        for (size_t row = 0; row != rows; ++row) {
-            packed[row] |= static_cast<UInt64>(static_cast<UInt32>(values[row] + 1)) << shift;
-        }
-    }
-}
-
-void PackedGroupIndex::_pack_all(const std::vector<const Int32*>& keys, size_t rows,
-                                 UInt32* groups) {
-    for (size_t stage = 0; stage + 1 < _stages.size(); ++stage) {
-        _pack(stage, keys, rows, groups);
-        auto& ids = _stages[stage].ids;
-        for (size_t row = 0; row != rows; ++row) {
-            groups[row] = ids.emplace(_packed[row], static_cast<UInt32>(ids.size())).first->second;
-        }
-    }
-    _pack(_stages.size() - 1, keys, rows, groups);
-}
-
-const std::vector<UInt32>& PackedGroupIndex::find_or_insert(
-        const std::vector<const Int32*>& keys, const std::vector<size_t>& cardinalities,
-        size_t rows, UInt32* groups) {
-    bool fits = !_stages.empty();
-    for (size_t key = 0; fits && key != keys.size(); ++key) {
-        fits = cardinalities[key] <= _capacities[key];
-    }
-    if (!fits) {
-        _rebuild(cardinalities);
-    }
-    _pack_all(keys, rows, groups);
-
-    _new_rows.clear();
-    const auto add_group = [&](size_t row) {
-        _new_rows.push_back(static_cast<UInt32>(row));
-        return static_cast<UInt32>(_num_groups++);
-    };
-    const UInt64* packed = _packed.data();
-    if (!_group_of_packed.empty()) {
-        UInt32* group_of_packed = _group_of_packed.data();
-        for (size_t row = 0; row != rows; ++row) {
-            UInt32& group = group_of_packed[packed[row]];
-            if (group == NO_GROUP) [[unlikely]] {
-                group = add_group(row);
-            }
-            groups[row] = group;
-        }
-    } else {
-        auto& ids = _stages.back().ids;
-        for (size_t row = 0; row != rows; ++row) {
-            if (row != 0 && packed[row] == packed[row - 1]) {
-                groups[row] = groups[row - 1];
-                continue;
-            }
-            groups[row] = ids.lazy_emplace(packed[row], [&](const auto& ctor) {
-                                 ctor(packed[row], add_group(row));
-                             })->second;
-        }
-    }
-    for (size_t key = 0; key != keys.size(); ++key) {
-        for (UInt32 row : _new_rows) {
-            _group_keys[key].push_back(keys[key][row]);
-        }
-    }
-    return _new_rows;
-}
-
-size_t PackedGroupIndex::allocated_bytes() const {
-    size_t bytes = _group_of_packed.allocated_bytes() + _packed.allocated_bytes();
-    for (const auto& group_keys : _group_keys) {
-        bytes += group_keys.allocated_bytes();
-    }
-    for (const auto& stage : _stages) {
-        bytes += stage.ids.capacity() * sizeof(std::pair<UInt64, UInt32>);
-    }
-    return bytes;
-}
-
 ScanAggregator::~ScanAggregator() {
     _destroy_states();
 }
@@ -198,6 +70,8 @@ int ScanAggregator::_source_column(const VExprContextSPtr& expr) const {
 Status ScanAggregator::init(const VExprContextSPtrs& projections,
                             const std::vector<VExprContextSPtrs>& intermediate_projections,
                             const std::function<bool(int)>& can_use_dictionary) {
+    _state_stride = (_aggregation->state_size + _aggregation->state_alignment - 1) /
+                    _aggregation->state_alignment * _aggregation->state_alignment;
     _projections = projections;
     _intermediate_projections = intermediate_projections;
 
@@ -349,13 +223,17 @@ Status ScanAggregator::_project(const Block& block) {
 }
 
 void ScanAggregator::_create_state() {
-    auto* state = _arena.aligned_alloc(_aggregation->state_size, _aggregation->state_alignment);
+    if (_num_states % STATES_PER_CHUNK == 0) {
+        _state_chunks.push_back(_arena.aligned_alloc(_state_stride * STATES_PER_CHUNK,
+                                                     _aggregation->state_alignment));
+    }
+    auto* state = _state_of(_num_states);
     size_t created = 0;
     try {
         for (; created != _functions.size(); ++created) {
             _functions[created].function->create(state + _functions[created].offset);
         }
-        _states.push_back(state);
+        ++_num_states;
     } catch (...) {
         while (created != 0) {
             --created;
@@ -367,11 +245,22 @@ void ScanAggregator::_create_state() {
 
 void ScanAggregator::_destroy_states() {
     for (const auto& function : _functions) {
-        for (auto* state : _states) {
-            function.function->destroy(state + function.offset);
+        for (size_t group = 0; group != _num_states; ++group) {
+            function.function->destroy(_state_of(group) + function.offset);
         }
     }
-    _states.clear();
+    _num_states = 0;
+}
+
+void ScanAggregator::_release_groups() {
+    _destroy_states();
+    _num_returned = 0;
+    _groups = PackedGroupIndex(_keys.size());
+    _state_chunks.clear();
+    _arena.clear(true);
+    for (auto& function : _functions) {
+        PaddedPODArray<Int32>().swap(function.first_ids);
+    }
 }
 
 Status ScanAggregator::add(const Block& block) {
@@ -408,7 +297,8 @@ Status ScanAggregator::add(const Block& block) {
     if (!is_one_group) {
         _places.resize(rows);
         for (size_t row = 0; row != rows; ++row) {
-            _places[row] = _states[_row_groups[row]];
+            _places[row] = _state_of(_row_groups[row]);
+            __builtin_prefetch(_places[row], 1);
         }
     }
 
@@ -430,7 +320,7 @@ Status ScanAggregator::add(const Block& block) {
         }
         if (is_one_group) {
             function.function->add_batch_single_place(rows,
-                                                      _states[_row_groups[0]] + function.offset,
+                                                      _state_of(_row_groups[0]) + function.offset,
                                                       argument_columns.data(), _arena);
         } else {
             function.function->add_batch(rows, _places.data(), function.offset,
@@ -459,7 +349,7 @@ void ScanAggregator::init_output(Block& block) const {
 Status ScanAggregator::get_output(Block& block, size_t max_rows, bool* eos) {
     init_output(block);
     const size_t begin = _num_returned;
-    const size_t rows = std::min(max_rows, _states.size() - begin);
+    const size_t rows = std::min(max_rows, _num_states - begin);
     auto columns = block.mutate_columns();
     for (size_t i = 0; i != _keys.size(); ++i) {
         const auto& values = _keys[i].dictionary_column >= 0
@@ -468,8 +358,10 @@ Status ScanAggregator::get_output(Block& block, size_t max_rows, bool* eos) {
         values.decode(_groups.group_keys(i).data() + begin, rows, *columns[i]);
     }
 
-    const std::vector<AggregateDataPtr> states(_states.begin() + begin,
-                                               _states.begin() + begin + rows);
+    std::vector<AggregateDataPtr> states(rows);
+    for (size_t row = 0; row != rows; ++row) {
+        states[row] = _state_of(begin + row);
+    }
     for (size_t i = 0; i != _functions.size(); ++i) {
         const auto& function = _functions[i];
         if (function.dictionary_column >= 0) {
@@ -486,7 +378,11 @@ Status ScanAggregator::get_output(Block& block, size_t max_rows, bool* eos) {
     }
     block.set_columns(std::move(columns));
     _num_returned += rows;
-    *eos = _num_returned == _states.size();
+    *eos = _num_returned == _num_states;
+    if (*eos) {
+        // The scanner itself lives until the end of the scan.
+        _release_groups();
+    }
     return Status::OK();
 }
 

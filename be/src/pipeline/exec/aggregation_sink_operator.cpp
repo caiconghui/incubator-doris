@@ -241,6 +241,9 @@ size_t AggSinkLocalState::_memory_usage() const {
                                          usage += data->get_buffer_size_in_bytes();
                                      }},
                _agg_data->method_variant);
+    if (_shared_state->numbered_group_keys) {
+        usage += _shared_state->numbered_group_keys->allocated_bytes();
+    }
 
     return usage;
 }
@@ -263,6 +266,10 @@ void AggSinkLocalState::_update_memusage_with_serialized_key() {
                            int64_t memory_usage_container =
                                    _shared_state->aggregate_data_container->memory_usage();
                            int64_t hash_table_memory_usage = data.get_buffer_size_in_bytes();
+                           if (_shared_state->numbered_group_keys) {
+                               hash_table_memory_usage +=
+                                       _shared_state->numbered_group_keys->allocated_bytes();
+                           }
 
                            COUNTER_SET(_memory_usage_arena, memory_usage_arena);
                            COUNTER_SET(_memory_usage_container, memory_usage_container);
@@ -548,6 +555,9 @@ Status AggSinkLocalState::_execute_with_serialized_key_helper(vectorized::Block*
 }
 
 size_t AggSinkLocalState::_get_hash_table_size() const {
+    if (_shared_state->numbered_group_keys) {
+        return _shared_state->numbered_group_keys->size();
+    }
     return std::visit(
             vectorized::Overload {[&](std::monostate& arg) -> size_t { return 0; },
                                   [&](auto& agg_method) { return agg_method.hash_table->size(); }},
@@ -557,6 +567,10 @@ size_t AggSinkLocalState::_get_hash_table_size() const {
 void AggSinkLocalState::_emplace_into_hash_table(vectorized::AggregateDataPtr* places,
                                                  vectorized::ColumnRawPtrs& key_columns,
                                                  uint32_t num_rows) {
+    if (_shared_state->numbered_group_keys) {
+        _emplace_into_numbered_groups(places, key_columns, num_rows);
+        return;
+    }
     std::visit(vectorized::Overload {
                        [&](std::monostate& arg) -> void {
                            throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
@@ -602,6 +616,37 @@ void AggSinkLocalState::_emplace_into_hash_table(vectorized::AggregateDataPtr* p
                            COUNTER_UPDATE(_hash_table_input_counter, num_rows);
                        }},
                _agg_data->method_variant);
+
+    if (_get_hash_table_size() >= _groups_to_number_keys) {
+        SCOPED_TIMER(_hash_table_compute_timer);
+        _groups_to_number_keys = _shared_state->number_group_keys()
+                                         ? std::numeric_limits<size_t>::max()
+                                         : _get_hash_table_size() * 8;
+    }
+}
+
+void AggSinkLocalState::_emplace_into_numbered_groups(vectorized::AggregateDataPtr* places,
+                                                      const vectorized::ColumnRawPtrs& key_columns,
+                                                      uint32_t num_rows) {
+    SCOPED_TIMER(_hash_table_compute_timer);
+    _row_groups.resize(num_rows);
+    const auto& new_rows = _shared_state->numbered_group_keys->find_or_insert(key_columns, num_rows,
+                                                                              _row_groups.data());
+    auto& container = *_shared_state->aggregate_data_container;
+    for (size_t i = 0; i != new_rows.size(); ++i) {
+        auto* data = container.append_data_without_key();
+        try {
+            THROW_IF_ERROR(_create_agg_status(data));
+        } catch (...) {
+            container.remove_last();
+            throw;
+        }
+    }
+    for (uint32_t row = 0; row != num_rows; ++row) {
+        places[row] = container.get_aggregate_data(_row_groups[row]);
+        __builtin_prefetch(places[row], 1);
+    }
+    COUNTER_UPDATE(_hash_table_input_counter, num_rows);
 }
 
 bool AggSinkLocalState::_emplace_into_hash_table_limit(vectorized::AggregateDataPtr* places,
@@ -719,9 +764,17 @@ void AggSinkLocalState::_find_in_hash_table(vectorized::AggregateDataPtr* places
 }
 
 Status AggSinkLocalState::_init_hash_method(const vectorized::VExprContextSPtrs& probe_exprs) {
-    RETURN_IF_ERROR(init_hash_method<AggregatedDataVariants>(
-            _agg_data, get_data_types(probe_exprs),
-            Base::_parent->template cast<AggSinkOperatorX>()._is_first_phase));
+    auto& p = Base::_parent->template cast<AggSinkOperatorX>();
+    const auto data_types = get_data_types(probe_exprs);
+    RETURN_IF_ERROR(
+            init_hash_method<AggregatedDataVariants>(_agg_data, data_types, p._is_first_phase));
+    // Spilling and a limit look into the hash table.
+    if (config::enable_numbered_group_keys && !_shared_state->enable_spill && p._limit == -1 &&
+        std::holds_alternative<vectorized::MethodSerialized<AggregatedDataWithStringKey>>(
+                _agg_data->method_variant) &&
+        vectorized::NumberedGroupKeys::is_supported(data_types)) {
+        _groups_to_number_keys = MIN_GROUPS_TO_NUMBER_KEYS;
+    }
     return Status::OK();
 }
 
@@ -737,6 +790,9 @@ size_t AggSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) co
             },
             _agg_data->method_variant);
 
+    if (_shared_state->numbered_group_keys) {
+        size_to_reserve += _shared_state->numbered_group_keys->estimate_memory(state->batch_size());
+    }
     size_to_reserve += _memory_usage_last_executing;
     return size_to_reserve;
 }
@@ -823,41 +879,17 @@ Status AggSinkOperatorX::prepare(RuntimeState* state) {
 
     RETURN_IF_ERROR(_check_agg_fn_output());
 
-    _is_aggregated_in_scan = _aggregate_in_scan();
-
-    return Status::OK();
-}
-
-bool AggSinkOperatorX::_aggregate_in_scan() {
     auto* scan =
             dynamic_cast<OlapScanOperatorX*>(DataSinkOperatorX<AggSinkLocalState>::_child.get());
     // A limit stops the creation of groups, which the scanners do not know.
-    if (scan == nullptr || !config::enable_aggregate_in_scan || _is_merge || _limit != -1) {
-        return false;
-    }
-    // Other aggregations are only done here if the group by columns contain the distribution columns, or without a first
-    // phase that reduces the rows. There are too many groups then to build them twice.
-    const auto is_local_distinct = [](vectorized::AggFnEvaluator* evaluator) {
-        const auto& name = evaluator->fn().name.function_name;
-        return name == "multi_distinct_count_clustered" ||
-               name == "multi_distinct_count_segmented" ||
-               name == "multi_distinct_count_distribute_key";
-    };
-    if (std::ranges::any_of(_aggregate_evaluators, is_local_distinct)) {
-        // The counts of the scanners are added, so the rows of a tablet must not be divided among them.
-        if (!scan->read_tablet_in_key_order()) {
-            return false;
-        }
-    } else if (!_probe_expr_ctxs.empty()) {
-        return false;
-    }
-    auto aggregation = std::make_shared<vectorized::ScanAggregation>();
-    aggregation->key_exprs = _probe_expr_ctxs;
-    aggregation->functions = _aggregate_evaluators;
-    aggregation->state_offsets = _offsets_of_aggregate_states;
-    aggregation->state_size = _total_size_of_aggregate_states;
-    aggregation->state_alignment = _align_aggregate_states;
-    return scan->aggregate_in_scan(std::move(aggregation));
+    _is_aggregated_in_scan = scan != nullptr && !_is_merge && _limit == -1 &&
+                             scan->aggregate_in_scan({.key_exprs = _probe_expr_ctxs,
+                                                      .functions = _aggregate_evaluators,
+                                                      .state_offsets = _offsets_of_aggregate_states,
+                                                      .state_size = _total_size_of_aggregate_states,
+                                                      .state_alignment = _align_aggregate_states});
+
+    return Status::OK();
 }
 
 Status AggSinkOperatorX::_init_probe_expr_ctx(RuntimeState* state) {

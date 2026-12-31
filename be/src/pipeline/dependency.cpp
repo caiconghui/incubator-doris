@@ -204,7 +204,7 @@ LocalExchangeSharedState::LocalExchangeSharedState(int num_instances) {
     mem_counters.resize(num_instances, nullptr);
 }
 
-vectorized::MutableColumns AggSharedState::_get_keys_hash_table() {
+vectorized::MutableColumns AggSharedState::_get_keys_hash_table(size_t max_groups) {
     return std::visit(
             vectorized::Overload {
                     [&](std::monostate& arg) {
@@ -219,26 +219,58 @@ vectorized::MutableColumns AggSharedState::_get_keys_hash_table() {
                         }
                         auto& data = *agg_method.hash_table;
                         bool has_null_key = data.has_null_key_data();
-                        const auto size = data.size() - has_null_key;
+                        const auto size = std::min(data.size() - has_null_key, max_groups);
                         using KeyType = std::decay_t<decltype(agg_method)>::Key;
                         std::vector<KeyType> keys(size);
 
                         uint32_t num_rows = 0;
                         auto iter = aggregate_data_container->begin();
                         {
-                            while (iter != aggregate_data_container->end()) {
+                            while (num_rows != size) {
                                 keys[num_rows] = iter.get_key<KeyType>();
                                 ++iter;
                                 ++num_rows;
                             }
                         }
                         agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                        if (has_null_key) {
+                        if (has_null_key && size < max_groups) {
                             key_columns[0]->insert_data(nullptr, 0);
                         }
                         return key_columns;
                     }},
             agg_data->method_variant);
+}
+
+bool AggSharedState::number_group_keys() {
+    const auto number_first_groups = [&](size_t num_groups, size_t max_values) {
+        const auto columns = _get_keys_hash_table(num_groups);
+        vectorized::ColumnRawPtrs keys;
+        for (const auto& column : columns) {
+            keys.push_back(column.get());
+        }
+        auto numbered = std::make_unique<vectorized::NumberedGroupKeys>(keys.size());
+        return numbered->init(keys, num_groups, max_values) ? std::move(numbered) : nullptr;
+    };
+    // Avoid to read all groups in vain.
+    constexpr size_t SAMPLE_SIZE = 1 << 14;
+    const size_t num_groups = aggregate_data_container->total_count();
+    if (num_groups > SAMPLE_SIZE && !number_first_groups(SAMPLE_SIZE, SAMPLE_SIZE / 2)) {
+        return false;
+    }
+    auto numbered = number_first_groups(num_groups, num_groups / 8);
+    if (!numbered) {
+        return false;
+    }
+    std::visit(vectorized::Overload {[](std::monostate&) {},
+                                     [](auto& agg_method) {
+                                         using HashTableType =
+                                                 std::decay_t<decltype(*agg_method.hash_table)>;
+                                         agg_method.hash_table = std::make_shared<HashTableType>();
+                                     }},
+               agg_data->method_variant);
+    aggregate_data_container->remove_keys();
+    numbered_group_keys = std::move(numbered);
+    return true;
 }
 
 void AggSharedState::build_limit_heap(size_t hash_table_size) {

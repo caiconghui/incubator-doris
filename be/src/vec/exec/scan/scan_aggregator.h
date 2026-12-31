@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <parallel_hashmap/phmap.h>
-
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,7 +26,7 @@
 #include "common/status.h"
 #include "vec/aggregate_functions/aggregate_function.h"
 #include "vec/common/arena.h"
-#include "vec/common/hash_table/hash.h"
+#include "vec/common/numbered_group_keys.h"
 #include "vec/common/pod_array.h"
 #include "vec/core/block.h"
 #include "vec/exprs/vexpr_fwd.h"
@@ -40,57 +38,6 @@ class RuntimeState;
 namespace vectorized {
 #include "common/compile_check_begin.h"
 class AggFnEvaluator;
-
-/// Finds the group of a row whose group by columns are given as small numbers.
-///
-/// The numbers of all columns are packed into one integer. If it has few bits, it is the index of an array, so that a
-/// row costs one load. Otherwise it is looked up in a hash table of integers. If the numbers need more than 64 bits,
-/// the first columns are packed and numbered on their own, and that number takes their place.
-class PackedGroupIndex {
-public:
-    explicit PackedGroupIndex(size_t num_keys) : _group_keys(num_keys) {}
-
-    /// Set groups[i] to the group of row i. keys[k][i] is the value of column k, -1 for NULL, and is smaller than
-    /// cardinalities[k]. Returns the rows that started a new group.
-    const std::vector<UInt32>& find_or_insert(const std::vector<const Int32*>& keys,
-                                              const std::vector<size_t>& cardinalities, size_t rows,
-                                              UInt32* groups);
-
-    size_t size() const { return _num_groups; }
-
-    /// Values of a group by column for all groups.
-    const PaddedPODArray<Int32>& group_keys(size_t key) const { return _group_keys[key]; }
-
-    size_t allocated_bytes() const;
-
-private:
-    static constexpr size_t MAX_ARRAY_BITS = 16;
-    static constexpr UInt32 NO_GROUP = UINT32_MAX;
-
-    /// Columns that are packed into one integer.
-    struct Stage {
-        size_t first_key;
-        std::vector<size_t> shifts;
-        phmap::flat_hash_map<UInt64, UInt32, HashCRC32<UInt64>> ids;
-    };
-
-    void _rebuild(const std::vector<size_t>& cardinalities);
-    /// Pack the columns of a stage. The result of the previous stage is in groups.
-    void _pack(size_t stage, const std::vector<const Int32*>& keys, size_t rows,
-               const UInt32* groups);
-    /// Do all stages but the last one, and pack the last one.
-    void _pack_all(const std::vector<const Int32*>& keys, size_t rows, UInt32* groups);
-
-    size_t _num_groups = 0;
-    std::vector<PaddedPODArray<Int32>> _group_keys;
-    /// The largest number of values that the packed integers have room for.
-    std::vector<size_t> _capacities;
-    std::vector<Stage> _stages;
-    /// Replaces the hash table of the only stage.
-    PaddedPODArray<UInt32> _group_of_packed;
-    PaddedPODArray<UInt64> _packed;
-    std::vector<UInt32> _new_rows;
-};
 
 /// What the aggregation above a scan computes.
 struct ScanAggregation {
@@ -164,8 +111,13 @@ private:
     int _source_column(const VExprContextSPtr& expr) const;
     Status _project(const Block& block);
     const Int32* _get_ids(const Block& block, int column, PaddedPODArray<Int32>& buffer) const;
+    /// State of a group. The states are in chunks of a fixed size, so a row needs no pointer of its own state.
+    AggregateDataPtr _state_of(size_t group) const {
+        return _state_chunks[group / STATES_PER_CHUNK] + group % STATES_PER_CHUNK * _state_stride;
+    }
     void _create_state();
     void _destroy_states();
+    void _release_groups();
 
     const std::shared_ptr<const ScanAggregation> _aggregation;
     RuntimeState* const _state;
@@ -181,8 +133,10 @@ private:
 
     PackedGroupIndex _groups;
     Arena _arena;
-    /// States of the groups.
-    std::vector<AggregateDataPtr> _states;
+    static constexpr size_t STATES_PER_CHUNK = 1024;
+    std::vector<AggregateDataPtr> _state_chunks;
+    size_t _num_states = 0;
+    size_t _state_stride = 0;
     PaddedPODArray<UInt32> _row_groups;
     PaddedPODArray<AggregateDataPtr> _places;
     size_t _num_returned = 0;

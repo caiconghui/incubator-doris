@@ -15,13 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "vec/exec/scan/scan_aggregator.h"
+#include "vec/olap/scan_dictionary.h"
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
-#include <map>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -31,82 +28,6 @@
 #include "vec/columns/column_vector.h"
 
 namespace doris::vectorized {
-
-/// Finds the groups of random rows in batches, and compares them with a map.
-static void check_groups(size_t num_keys, size_t num_batches, size_t cardinality_growth) {
-    constexpr size_t ROWS = 1000;
-    std::mt19937_64 random(num_keys * 31 + cardinality_growth);
-    PackedGroupIndex index(num_keys);
-    std::map<std::vector<Int32>, UInt32> expected;
-    std::vector<std::vector<Int32>> expected_groups;
-    size_t num_new_rows = 0;
-    for (size_t batch = 1; batch <= num_batches; ++batch) {
-        // The first column has one value only, like the partition column of a tablet.
-        std::vector<size_t> cardinalities(num_keys, batch * cardinality_growth);
-        if (num_keys > 1) {
-            cardinalities[0] = 1;
-        }
-        // Few different rows, so that the groups repeat even with many columns.
-        std::vector<std::vector<Int32>> rows(ROWS / 4, std::vector<Int32>(num_keys));
-        for (auto& row : rows) {
-            for (size_t key = 0; key != num_keys; ++key) {
-                row[key] = static_cast<Int32>(random() % (cardinalities[key] + 1)) - 1;
-            }
-        }
-        std::vector<std::vector<Int32>> columns(num_keys, std::vector<Int32>(ROWS));
-        std::vector<UInt32> expected_ids(ROWS);
-        for (size_t i = 0; i != ROWS; ++i) {
-            const auto& row = rows[random() % rows.size()];
-            for (size_t key = 0; key != num_keys; ++key) {
-                columns[key][i] = row[key];
-            }
-            auto [it, inserted] = expected.emplace(row, static_cast<UInt32>(expected.size()));
-            if (inserted) {
-                expected_groups.push_back(row);
-            }
-            expected_ids[i] = it->second;
-        }
-        std::vector<const Int32*> keys;
-        for (const auto& column : columns) {
-            keys.push_back(column.data());
-        }
-        std::vector<UInt32> groups(ROWS);
-        num_new_rows += index.find_or_insert(keys, cardinalities, ROWS, groups.data()).size();
-        ASSERT_EQ(groups, expected_ids) << "batch " << batch;
-        ASSERT_EQ(index.size(), expected.size());
-        ASSERT_EQ(num_new_rows, expected.size());
-    }
-    for (size_t group = 0; group != expected_groups.size(); ++group) {
-        for (size_t key = 0; key != num_keys; ++key) {
-            ASSERT_EQ(index.group_keys(key)[group], expected_groups[group][key]);
-        }
-    }
-}
-
-TEST(PackedGroupIndexTest, no_key) {
-    PackedGroupIndex index(0);
-    std::vector<UInt32> groups(3, 7);
-    EXPECT_EQ(index.find_or_insert({}, {}, 3, groups.data()).size(), 1);
-    EXPECT_EQ(groups, std::vector<UInt32>({0, 0, 0}));
-    EXPECT_EQ(index.find_or_insert({}, {}, 3, groups.data()).size(), 0);
-    EXPECT_EQ(index.size(), 1);
-}
-
-TEST(PackedGroupIndexTest, array) {
-    check_groups(1, 5, 1);
-    check_groups(3, 4, 10);
-}
-
-TEST(PackedGroupIndexTest, hash_table) {
-    // The first batches fit into the array.
-    check_groups(3, 20, 40);
-    check_groups(5, 5, 500);
-}
-
-TEST(PackedGroupIndexTest, more_than_64_bits) {
-    check_groups(20, 10, 20);
-    check_groups(40, 5, 1000);
-}
 
 TEST(ScanDictionaryTest, strings) {
     ScanDictionary dictionary;

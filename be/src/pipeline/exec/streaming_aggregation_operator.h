@@ -58,6 +58,8 @@ private:
     Status _pre_agg_with_serialized_key(doris::vectorized::Block* in_block,
                                         doris::vectorized::Block* out_block);
     bool _should_expand_preagg_hash_tables();
+    /// Merge the groups of a scanner, or pass them on if that hardly reduces them.
+    Status _merge_scan_aggregation(vectorized::Block* in_block, vectorized::Block* out_block);
 
     MOCK_FUNCTION bool _should_not_do_pre_agg(size_t rows);
 
@@ -152,6 +154,10 @@ public:
         _spill_streaming_agg_mem_limit = 1024 * 1024;
     }
     DataDistribution required_data_distribution(RuntimeState* state) const override {
+        if (_has_local_distinct_count && !_partition_exprs.empty()) {
+            // If the rows of a tablet are divided at all, then by group, the same as AggSinkOperatorX does.
+            return DataDistribution(ExchangeType::HASH_SHUFFLE, _partition_exprs);
+        }
         if (!state->get_query_ctx()->should_be_shuffled_agg(
                     StatefulOperatorX<StreamingAggLocalState>::node_id())) {
             return StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(state);
@@ -199,6 +205,10 @@ private:
     bool _have_conjuncts;
     RowDescriptor _agg_fn_output_row_descriptor;
     std::vector<TExpr> _partition_exprs;
+    /// The local distinct counts only add up for the rows of a whole tablet, so rows cannot be passed on one by one.
+    bool _has_local_distinct_count = false;
+    /// The scanners have done the aggregation, and the rows are groups with serialized states.
+    bool _is_aggregated_in_scan = false;
 };
 
 } // namespace pipeline

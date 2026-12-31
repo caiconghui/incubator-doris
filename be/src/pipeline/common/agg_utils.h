@@ -198,6 +198,40 @@ public:
         return aggregate_data;
     }
 
+    /// Forget the keys. The later aggregate data are appended without key.
+    void remove_keys() {
+        for (auto& keys : _key_containers) {
+            keys = nullptr;
+        }
+        _size_of_key = 0;
+        _current_keys = nullptr;
+    }
+
+    vectorized::AggregateDataPtr append_data_without_key() {
+        DCHECK_EQ(_size_of_key, 0);
+        if (UNLIKELY(_index_in_sub_container % SUB_CONTAINER_CAPACITY == 0)) {
+            _expand();
+        }
+        auto* aggregate_data = _current_agg_data;
+        ++_total_count;
+        ++_index_in_sub_container;
+        _current_agg_data += _size_of_aggregate_states;
+        return aggregate_data;
+    }
+
+    /// Take back the last append if the aggregate data could not be created.
+    void remove_last() {
+        --_total_count;
+        --_index_in_sub_container;
+        _current_agg_data -= _size_of_aggregate_states;
+        _current_keys -= _size_of_key;
+    }
+
+    vectorized::AggregateDataPtr get_aggregate_data(size_t index) const {
+        return _value_containers[index / SUB_CONTAINER_CAPACITY] +
+               index % SUB_CONTAINER_CAPACITY * _size_of_aggregate_states;
+    }
+
     template <typename Derived, bool IsConst>
     class IteratorBase {
         using Container =
@@ -230,6 +264,8 @@ public:
             }
             return static_cast<Derived&>(*this);
         }
+
+        uint32_t position() const { return index; }
 
         template <typename KeyType>
         KeyType get_key() {

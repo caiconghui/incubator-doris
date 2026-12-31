@@ -31,6 +31,7 @@
 #include "testutil/mock/mock_slot_ref.h"
 #include "vec/data_types/data_type_nullable.h"
 #include "vec/data_types/data_type_number.h"
+#include "vec/data_types/data_type_string.h"
 
 namespace doris::pipeline {
 
@@ -395,6 +396,101 @@ TEST_F(AggOperatorTestWithGroupBy, test_need_finalize) {
                         ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3}),
                         ColumnHelper::create_column_with_name<DataTypeInt64>({2, 300, 1000})}));
     }
+}
+
+/// SELECT k1, k2, k3, sum(v) GROUP BY k1, k2, k3 with 200000 groups of two rows. k1 is nullable, k3 has num_values values.
+static void check_many_groups(bool finalize, size_t num_values, bool is_numbered) {
+    using namespace vectorized;
+    constexpr size_t NUM_GROUPS = 200000;
+    constexpr size_t ROWS = 4000;
+    const auto string = std::make_shared<DataTypeString>();
+    const auto number = std::make_shared<DataTypeInt64>();
+    const DataTypes key_types {make_nullable(string), number, string};
+    OperatorContext ctx;
+    auto sink_op = std::make_shared<MockAggsinkOperator>();
+    sink_op->_aggregate_evaluators.push_back(create_mock_agg_fn_evaluator(
+            ctx.pool, MockSlotRef::create_mock_contexts(3, number), false, false));
+    sink_op->_pool = &ctx.pool;
+    sink_op->_limit = -1;
+    ASSERT_TRUE(sink_op->prepare(&ctx.state).ok());
+    sink_op->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(key_types);
+    auto source_op = std::make_shared<MockAggSourceOperator>();
+    source_op->mock_row_descriptor.reset(
+            new MockRowDescriptor {{key_types[0], number, string, number}, &ctx.pool});
+    source_op->_without_key = false;
+    source_op->_needs_finalize = finalize;
+    ASSERT_TRUE(source_op->prepare(&ctx.state).ok());
+    auto shared_state = init_sink_and_source(sink_op, source_op, ctx);
+    auto* agg_state = static_cast<AggSharedState*>(shared_state.get());
+
+    const auto make_block = [&](size_t begin, size_t end) {
+        MutableColumns columns;
+        for (const auto& type : {key_types[0], key_types[1], key_types[2], DataTypePtr(number)}) {
+            columns.push_back(type->create_column());
+        }
+        for (size_t row = begin; row != end; ++row) {
+            const size_t i = row % NUM_GROUPS;
+            const std::string k1 = "a" + std::to_string(i % 50);
+            columns[0]->insert_data(i % 50 == 7 ? nullptr : k1.data(), k1.size());
+            const Int64 k2 = i / 50 % 40;
+            columns[1]->insert_data(reinterpret_cast<const char*>(&k2), sizeof(k2));
+            const std::string k3 = num_values == 100 ? std::to_string(i / 2000)
+                                                     : "unique " + std::to_string(i % num_values);
+            columns[2]->insert_data(k3.data(), k3.size());
+            const Int64 value = i;
+            columns[3]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+        }
+        return Block {{std::move(columns[0]), key_types[0], "k1"},
+                      {std::move(columns[1]), key_types[1], "k2"},
+                      {std::move(columns[2]), key_types[2], "k3"},
+                      {std::move(columns[3]), number, "v"}};
+    };
+    for (size_t row = 0; row != 2 * NUM_GROUPS; row += ROWS) {
+        auto block = make_block(row, row + ROWS);
+        const auto st = sink_op->sink(&ctx.state, &block, row + ROWS == 2 * NUM_GROUPS);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    EXPECT_EQ(agg_state->numbered_group_keys != nullptr, is_numbered);
+
+    size_t num_rows = 0;
+    bool eos = false;
+    while (!eos) {
+        Block block;
+        const auto st = source_op->get_block(&ctx.state, &block, &eos);
+        ASSERT_TRUE(st.ok()) << st;
+        // The groups are returned in the order of their first rows.
+        const auto expected = make_block(num_rows, num_rows + block.rows());
+        for (size_t row = 0; row != block.rows(); ++row) {
+            for (size_t key = 0; key != 3; ++key) {
+                ASSERT_EQ(block.get_by_position(key).column->compare_at(
+                                  row, row, *expected.get_by_position(key).column, -1),
+                          0)
+                        << key << " " << num_rows + row;
+            }
+            const auto sum =
+                    finalize ? block.get_by_position(3).column->get_int(row)
+                             : *reinterpret_cast<const Int64*>(
+                                       block.get_by_position(3).column->get_data_at(row).data);
+            ASSERT_EQ(sum, 2 * (num_rows + row));
+        }
+        num_rows += block.rows();
+    }
+    EXPECT_EQ(num_rows, NUM_GROUPS);
+}
+
+TEST_F(AggOperatorTestWithGroupBy, many_groups_of_few_values) {
+    check_many_groups(true, 100, true);
+    check_many_groups(false, 100, true);
+}
+
+TEST_F(AggOperatorTestWithGroupBy, many_groups_of_many_values) {
+    check_many_groups(true, 200000, false);
+}
+
+TEST_F(AggOperatorTestWithGroupBy, many_groups_not_numbered) {
+    config::enable_numbered_group_keys = false;
+    check_many_groups(true, 100, false);
+    config::enable_numbered_group_keys = true;
 }
 
 TEST_F(AggOperatorTestWithGroupBy, test_2_phase) {

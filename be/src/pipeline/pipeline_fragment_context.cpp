@@ -1317,8 +1317,20 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
         /// If `group_by_limit_opt` is true, then it might not need to spill at all.
         const bool enable_spill = _runtime_state->enable_spill() &&
                                   !tnode.agg_node.grouping_exprs.empty() && !group_by_limit_opt;
-        const bool is_streaming_agg = tnode.agg_node.__isset.use_streaming_preaggregation &&
-                                      tnode.agg_node.use_streaming_preaggregation &&
+        // The first phase of local distinct counts may be done in the scan. Then the streaming aggregation only merges
+        // the groups of the scanners as long as that reduces them.
+        const bool is_first_phase_of_local_distinct_count =
+                config::enable_aggregate_in_scan && !enable_spill &&
+                !tnode.agg_node.need_finalize && tnode.limit == -1 &&
+                !tnode.agg_node.__isset.agg_sort_info_by_group_key &&
+                !(tnode.agg_node.__isset.is_colocate && tnode.agg_node.is_colocate) &&
+                OlapScanOperatorX::has_local_distinct_count(tnode) &&
+                std::ranges::none_of(tnode.agg_node.aggregate_functions, [](const TExpr& expr) {
+                    return expr.nodes[0].agg_expr.is_merge_agg;
+                });
+        const bool is_streaming_agg = ((tnode.agg_node.__isset.use_streaming_preaggregation &&
+                                        tnode.agg_node.use_streaming_preaggregation) ||
+                                       is_first_phase_of_local_distinct_count) &&
                                       !tnode.agg_node.grouping_exprs.empty();
         const bool can_use_distinct_streaming_agg =
                 tnode.agg_node.aggregate_functions.empty() &&

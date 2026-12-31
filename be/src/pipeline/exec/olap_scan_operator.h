@@ -333,11 +333,13 @@ public:
     }
 
     /// Let the scanners do the first phase of the aggregation that consumes the rows. Returns false if they can not.
-    bool aggregate_in_scan(std::shared_ptr<const vectorized::ScanAggregation> aggregation);
+    bool aggregate_in_scan(vectorized::ScanAggregation aggregation);
     const std::shared_ptr<const vectorized::ScanAggregation>& scan_aggregation() const {
         return _scan_aggregation;
     }
-    bool read_tablet_in_key_order() const { return _read_tablet_in_key_order; }
+    /// Whether an aggregation has count(distinct) functions that are finished per tablet, see LocalDistinctCount in FE.
+    static bool has_local_distinct_count(const TPlanNode& aggregation);
+    static bool is_local_distinct_count(const std::string& function_name);
 
 private:
     friend class OlapScanLocalState;

@@ -42,6 +42,7 @@
 #include "pipeline/exec/join/process_hash_table_probe.h"
 #include "util/brpc_closure.h"
 #include "util/stack_util.h"
+#include "vec/common/numbered_group_keys.h"
 #include "vec/common/sort/partition_sorter.h"
 #include "vec/common/sort/sorter.h"
 #include "vec/core/block.h"
@@ -303,7 +304,14 @@ public:
     // 2nd phase: is_merge=false, maybe have multiple exprs.
     static int get_slot_column_id(const vectorized::AggFnEvaluator* evaluator);
 
+    /// Move the keys of the hash table to numbered_group_keys if every column has few values in relation to the groups.
+    /// Returns false if not.
+    bool number_group_keys();
+
     AggregatedDataVariantsUPtr agg_data = nullptr;
+    /// If it is set, it has the keys, and the hash table of agg_data is empty. The aggregate data of a group is at the
+    /// position of its number in aggregate_data_container.
+    std::unique_ptr<vectorized::NumberedGroupKeys> numbered_group_keys;
     std::unique_ptr<AggregateDataContainer> aggregate_data_container;
     std::vector<vectorized::AggFnEvaluator*> aggregate_evaluators;
     // group by k1,k2
@@ -386,9 +394,18 @@ public:
     vectorized::Arena agg_profile_arena;
 
 private:
-    vectorized::MutableColumns _get_keys_hash_table();
+    /// The group by columns of the first groups.
+    vectorized::MutableColumns _get_keys_hash_table(
+            size_t max_groups = std::numeric_limits<size_t>::max());
 
     void _close_with_serialized_key() {
+        if (numbered_group_keys) {
+            for (auto it = aggregate_data_container->begin(); it != aggregate_data_container->end();
+                 ++it) {
+                static_cast<void>(_destroy_agg_status(it.get_aggregate_data()));
+            }
+            return;
+        }
         std::visit(vectorized::Overload {[&](std::monostate& arg) -> void {
                                              // Do nothing
                                          },

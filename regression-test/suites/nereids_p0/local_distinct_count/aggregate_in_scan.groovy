@@ -125,4 +125,44 @@ suite("aggregate_in_scan") {
         }
         "qt_${name}"(query.replace("%s", "aggregate_in_scan_t"))
     }
+
+    // Many groups, although each group by column has few values. The scanners return about as many groups as they read
+    // rows, so the groups are not merged before the exchange, and the final aggregation numbers the values.
+    sql "DROP TABLE IF EXISTS aggregate_in_scan_many"
+    sql """
+        CREATE TABLE aggregate_in_scan_many (
+            uv_id BIGINT NOT NULL, dt DATE NOT NULL, a VARCHAR(16) NULL, b VARCHAR(16) NOT NULL,
+            c SMALLINT NOT NULL, d VARCHAR(64) NOT NULL
+        )
+        DUPLICATE KEY(uv_id)
+        PARTITION BY RANGE(dt) (
+            PARTITION p1 VALUES LESS THAN ('2026-01-02'),
+            PARTITION p2 VALUES LESS THAN ('2026-01-03')
+        )
+        DISTRIBUTED BY HASH(uv_id) BUCKETS 3
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO aggregate_in_scan_many
+        SELECT number % 1009, date_add('2026-01-01', INTERVAL number % 2 DAY),
+               if(number % 60 = 0, NULL, concat('a', number % 60)), concat('b', number DIV 60 % 100),
+               number DIV 6000 % 100, concat('d', number % 300000)
+        FROM numbers("number" = "1000000")
+    """
+    // The result of the same groups from one long string, which is not numbered.
+    def groupedBy = { String columns, String key ->
+        """SELECT COUNT(*), SUM(n), SUM(uv), COUNT(a), MIN(a), MAX(b), SUM(c), SUM(crc32(concat(a, b, d)) * uv)
+            FROM (SELECT ${columns}, COUNT(*) n, COUNT(DISTINCT uv_id) uv FROM aggregate_in_scan_many GROUP BY ${key}) t"""
+    }
+    for (int instances : [1, 4]) {
+        sql "SET parallel_pipeline_task_num = ${instances}"
+        assertEquals(sql(groupedBy("ANY_VALUE(a) a, ANY_VALUE(b) b, ANY_VALUE(c) c, 'x' d",
+                                   "concat_ws('|', dt, ifnull(a, 'NULL'), b, c)")),
+                     sql(groupedBy("a, b, c, 'x' d", "dt, a, b, c")), "few values, ${instances} instances")
+        assertEquals(sql(groupedBy("ANY_VALUE(a) a, ANY_VALUE(b) b, ANY_VALUE(c) c, ANY_VALUE(d) d",
+                                   "concat_ws('|', dt, ifnull(a, 'NULL'), b, c, d)")),
+                     sql(groupedBy("a, b, c, d", "dt, a, b, c, d")), "many values, ${instances} instances")
+    }
+    qt_many_groups_of_few_values(groupedBy("a, b, c, 'x' d", "dt, a, b, c"))
+    qt_many_groups_of_many_values(groupedBy("a, b, c, d", "dt, a, b, c, d"))
 }

@@ -1677,3 +1677,9 @@
 -- !many_groups --
 30000	30000	unique value 0	unique value 9999
 
+-- !many_groups_of_few_values --
+600000	1000000	1000000	590000	a1	b99	29700000	2138498783144828
+
+-- !many_groups_of_many_values --
+600000	1000000	1000000	590000	a1	b99	29700000	2110241490396131
+
