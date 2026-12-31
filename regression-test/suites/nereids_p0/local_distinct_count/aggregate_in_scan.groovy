@@ -81,6 +81,8 @@ suite("aggregate_in_scan") {
         // A group by column is also filtered, with a predicate that the storage layer evaluates or not.
         filtered            : groupBy("dt, name", "name IN ('n1', 'n5', 'n9')"),
         filtered_range      : groupBy("dt, name", "name >= 'n3' AND nullable_name < '3'"),
+        filtered_nullable   : groupBy("dt, nullable_name", "nullable_name > '0' AND name != 'n7'"),
+        filtered_twice      : groupBy("dt, name, text", "name < 'n7' AND text != 't2' AND length(concat(nullable_name, fixed_name)) > 3"),
         filtered_by_function: groupBy("dt, name", "length(concat(name, text)) > 3"),
         filtered_null       : groupBy("dt, nullable_name", "nullable_name IS NULL OR name = 'n2'"),
         // A group by column is also the input of an expression or of an aggregate function.

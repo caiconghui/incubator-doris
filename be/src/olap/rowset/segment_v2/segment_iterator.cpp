@@ -3162,6 +3162,50 @@ void SegmentIterator::_init_scan_dictionary_columns() {
     }
 }
 
+const int32_t* SegmentIterator::ScanDictionaryColumn::get_id_of_code(
+        const vectorized::ColumnDictI32& dict) {
+    // The words are known when the first value that is not NULL is read.
+    if (id_of_code.size() != dict.dict_size() + 1 || is_sorted != dict.is_dict_sorted()) {
+        is_sorted = dict.is_dict_sorted();
+        id_of_code.assign(1, vectorized::ScanDictionary::NULL_ID);
+        for (int32_t code = 0; code != dict.dict_size(); ++code) {
+            id_of_code.push_back(dictionary->insert(dict.get_value(code)));
+        }
+    }
+    return id_of_code.data() + 1;
+}
+
+bool SegmentIterator::_output_scan_dictionary_ids(ColumnId cid, const uint16_t* sel_rowid_idx,
+                                                  uint16_t select_size,
+                                                  vectorized::ColumnPtr& output) {
+    auto it = _scan_dictionary_columns.find(cid);
+    if (it == _scan_dictionary_columns.end()) {
+        return false;
+    }
+    const auto* nullable =
+            check_and_get_column<vectorized::ColumnNullable>(*_current_return_columns[cid]);
+    const auto* dict = check_and_get_column<vectorized::ColumnDictI32>(
+            nullable == nullptr ? *_current_return_columns[cid] : nullable->get_nested_column());
+    if (dict == nullptr) {
+        return false;
+    }
+    auto ids = vectorized::ColumnInt32::create(select_size);
+    const int32_t* codes = dict->get_data().data();
+    const int32_t* id_of_code = it->second.get_id_of_code(*dict);
+    int32_t* id = ids->get_data().data();
+    for (uint16_t i = 0; i != select_size; ++i) {
+        id[i] = id_of_code[codes[sel_rowid_idx[i]]];
+    }
+    if (nullable != nullptr) {
+        const auto& nulls = nullable->get_null_map_data();
+        for (uint16_t i = 0; i != select_size; ++i) {
+            id[i] = nulls[sel_rowid_idx[i]] ? vectorized::ScanDictionary::NULL_ID : id[i];
+        }
+    }
+    output = std::move(ids);
+    return true;
+}
+
 void SegmentIterator::_translate_scan_dictionary_codes() {
     for (auto& [cid, column] : _scan_dictionary_columns) {
         if (!column.has_codes) {
@@ -3171,16 +3215,9 @@ void SegmentIterator::_translate_scan_dictionary_codes() {
         const auto* nullable = check_and_get_column<vectorized::ColumnNullable>(*column.codes);
         const auto& dict = assert_cast<const vectorized::ColumnDictI32&>(
                 nullable == nullptr ? *column.codes : nullable->get_nested_column());
-        // The words are known when the first value that is not NULL is read.
-        if (column.id_of_code.size() != dict.dict_size() + 1) {
-            column.id_of_code.assign(1, vectorized::ScanDictionary::NULL_ID);
-            for (int32_t code = 0; code != dict.dict_size(); ++code) {
-                column.id_of_code.push_back(column.dictionary->insert(dict.get_value(code)));
-            }
-        }
         auto ids = vectorized::ColumnInt32::create(dict.size());
         const int32_t* codes = dict.get_data().data();
-        const int32_t* id_of_code = column.id_of_code.data() + 1;
+        const int32_t* id_of_code = column.get_id_of_code(dict);
         int32_t* id = ids->get_data().data();
         for (size_t row = 0; row != dict.size(); ++row) {
             id[row] = id_of_code[codes[row]];
@@ -3197,8 +3234,10 @@ void SegmentIterator::_translate_scan_dictionary_codes() {
 
 void SegmentIterator::_number_scan_dictionary_strings(vectorized::Block* block) {
     for (auto& [cid, column] : _scan_dictionary_columns) {
-        if (!column.has_codes) {
-            auto& strings = block->get_by_position(_schema_block_id_map[cid]);
+        auto& strings = block->get_by_position(_schema_block_id_map[cid]);
+        // Predicate columns with codes are numbers already.
+        if (!column.has_codes &&
+            check_and_get_column<vectorized::ColumnInt32>(*strings.column) == nullptr) {
             auto ids = vectorized::ColumnInt32::create();
             column.dictionary->insert_column(*strings.column, ids->get_data());
             strings.column = std::move(ids);

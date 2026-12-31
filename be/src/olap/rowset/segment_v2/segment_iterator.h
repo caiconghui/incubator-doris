@@ -259,6 +259,10 @@ private:
                         select_size);
                 continue;
             }
+            if (_output_scan_dictionary_ids(cid, sel_rowid_idx, select_size,
+                                            block->get_by_position(block_cid).column)) {
+                continue;
+            }
             vectorized::DataTypePtr storage_type =
                     _segment->get_data_type_of(_schema->column(cid)->get_desc(), _opts);
             if (storage_type && !storage_type->equals(*block->get_by_position(block_cid).type)) {
@@ -391,6 +395,9 @@ private:
     void _init_scan_dictionary_columns();
     void _translate_scan_dictionary_codes();
     void _number_scan_dictionary_strings(vectorized::Block* block);
+    /// Output the selected rows of a predicate column as numbers. Returns false if the column has no codes.
+    bool _output_scan_dictionary_ids(ColumnId cid, const uint16_t* sel_rowid_idx,
+                                     uint16_t select_size, vectorized::ColumnPtr& output);
     // Keep the ones whose input is dictionary encoded and is needed by nothing else.
     void _check_dict_virtual_columns();
     void _init_dict_virtual_column_inputs(uint32_t nrows_read_limit);
@@ -545,6 +552,11 @@ private:
         vectorized::MutableColumnPtr codes;
         // Number of the code i - 1, the first one is for NULL.
         std::vector<int32_t> id_of_code;
+        // Predicates on ranges sort the words, which changes the codes.
+        bool is_sorted = false;
+
+        /// The result can be indexed by the codes of dict, including the code of NULL.
+        const int32_t* get_id_of_code(const vectorized::ColumnDictI32& dict);
     };
     std::map<ColumnId, ScanDictionaryColumn> _scan_dictionary_columns;
 
