@@ -1501,6 +1501,12 @@ public class TabletScheduler extends MasterDaemon {
         if (changelogTablet == null) {
             return;
         }
+        // A bad replica or a replica on a dropped backend is not in any complete pair, so there is nothing to keep.
+        // It has to go first when it takes the last free backend, because the changelog replica is only repaired
+        // on a backend that has a healthy base replica.
+        if (baseReplica.isBad() || infoService.getBackend(baseReplica.getBackendIdWithoutException()) == null) {
+            return;
+        }
         int completePairCount = ChangelogTabletLocality.getCompletePairCount(
                 tabletCtx.getTablet(), changelogTablet, tabletCtx.getVisibleVersion(), true);
         Replica changelogReplica = changelogTablet.getReplicaByBackendId(baseReplica.getBackendIdWithoutException());

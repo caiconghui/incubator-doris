@@ -496,6 +496,32 @@ public class ChangelogTabletSchedulerTest {
         }
     }
 
+    @Test
+    public void unusableBaseReplicaIsDeletedWithoutWaitingForChangelogPair() {
+        BaseRepairFixture fixture = createBaseRepairFixture(true);
+        Database database = Mockito.mock(Database.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(database);
+        Mockito.when(database.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(table.getPartition(3L)).thenReturn(fixture.partition);
+        mockedEnvStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+        Replica baseReplica = fixture.baseIndex.getTablets().get(0).getReplicas().get(0);
+
+        // a healthy base replica still waits for the changelog pair
+        SchedException exception = Assert.assertThrows(SchedException.class, () -> Deencapsulation.invoke(
+                tabletScheduler, "ensureBaseReplicaDeleteKeepsChangelogPairs", fixture.tabletCtx, baseReplica));
+        Assert.assertEquals(Status.SCHEDULE_FAILED, exception.getStatus());
+
+        baseReplica.setBad(true);
+        Deencapsulation.invoke(tabletScheduler, "ensureBaseReplicaDeleteKeepsChangelogPairs",
+                fixture.tabletCtx, baseReplica);
+
+        Replica droppedBackendReplica = replica(11L, 10009L, 10L, 60009L);
+        Deencapsulation.invoke(tabletScheduler, "ensureBaseReplicaDeleteKeepsChangelogPairs",
+                fixture.tabletCtx, droppedBackendReplica);
+    }
+
     private TabletSchedCtx createTabletCtx(Tablet tablet, short replicaNum) {
         return createTabletCtx(tablet, 4L, replicaNum);
     }
