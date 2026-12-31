@@ -563,6 +563,10 @@ Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* sc
                 std::max(1, (int)ranges->size() /
                                     std::min(scanners_per_tablet, size_based_scanners_per_tablet));
         int64_t num_ranges = ranges->size();
+        if (p._read_tablet_in_key_order) {
+            // The key ranges are not sorted. One scanner merges them and returns the rows in key order.
+            ranges_per_scanner = cast_set<int>(num_ranges);
+        }
         for (int64_t i = 0; i < num_ranges;) {
             std::vector<doris::OlapScanRange*> scanner_ranges;
             scanner_ranges.push_back((*ranges)[i].get());
@@ -1023,8 +1027,15 @@ OlapScanOperatorX::OlapScanOperatorX(ObjectPool* pool, const TPlanNode& tnode, i
           _olap_scan_node(tnode.olap_scan_node),
           _cache_param(param) {
     _output_tuple_id = tnode.olap_scan_node.tuple_id;
-    if (_olap_scan_node.__isset.sort_info && _olap_scan_node.__isset.sort_limit) {
-        _limit_per_scanner = _olap_scan_node.sort_limit;
+    if (_olap_scan_node.__isset.sort_info) {
+        if (_olap_scan_node.__isset.sort_limit) {
+            _limit_per_scanner = _olap_scan_node.sort_limit;
+        } else {
+            // The parent relies on the key order of the whole tablet. Read the tablets of an instance one after
+            // another, each with a single scanner, so that rows with the same key prefix stay together.
+            _read_tablet_in_key_order = true;
+            _should_run_serial = true;
+        }
     }
     DBUG_EXECUTE_IF("segment_iterator.topn_opt_1", {
         LOG(INFO) << "limit_per_scanner: " << _limit_per_scanner

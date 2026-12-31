@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.logical;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.FunctionalDependencies;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
@@ -979,6 +980,33 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
             Plan originalPlan = cache.getOriginalFinalPlan();
             builder.addFuncDepsDG(originalPlan.getLogicalProperties().getTrait());
             builder.replaceFuncDepsBy(constructReplaceMap(mtmv));
+        }
+        addFunctionalDependencies(builder);
+    }
+
+    /** The dependencies that the user declared in the table property. */
+    private void addFunctionalDependencies(DataTrait.Builder builder) {
+        FunctionalDependencies dependencies = getTable().getFunctionalDependencies();
+        if (dependencies.isEmpty() || selectedIndexId != getTable().getBaseIndexId()) {
+            return;
+        }
+        Map<String, Slot> nameToSlot = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        for (Slot slot : getOutput()) {
+            if (slot instanceof SlotReference && ((SlotReference) slot).getOriginalColumn().isPresent()
+                    && !((SlotReference) slot).hasSubColPath()) {
+                nameToSlot.put(((SlotReference) slot).getOriginalColumn().get().getName(), slot);
+            }
+        }
+        for (Map.Entry<String, Slot> determinant : nameToSlot.entrySet()) {
+            // Columns that the query does not read can be links of the chain. A null determines nothing.
+            Set<String> dependents = dependencies.closure(ImmutableSet.of(determinant.getKey()),
+                    name -> !getTable().getColumn(name).isAllowNull());
+            for (String dependent : dependents) {
+                if (nameToSlot.containsKey(dependent) && !dependent.equalsIgnoreCase(determinant.getKey())) {
+                    builder.addDeps(ImmutableSet.of(determinant.getValue()),
+                            ImmutableSet.of(nameToSlot.get(dependent)));
+                }
+            }
         }
     }
 

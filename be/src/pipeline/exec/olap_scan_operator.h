@@ -333,6 +333,7 @@ private:
     TOlapScanNode _olap_scan_node;
     TQueryCacheParam _cache_param;
     TabletSchemaSPtr _tablet_schema;
+    bool _read_tablet_in_key_order = false;
 };
 
 #include "common/compile_check_end.h"

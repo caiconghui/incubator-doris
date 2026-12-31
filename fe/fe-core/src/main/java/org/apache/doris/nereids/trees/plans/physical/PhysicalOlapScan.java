@@ -448,6 +448,20 @@ public class PhysicalOlapScan extends PhysicalCatalogRelation implements OlapSca
                 scoreLimit, scoreRangeInfo, annOrderKeys, annLimit, partitionPrunablePredicates);
     }
 
+    /** Add virtual columns behind the output of the scan. */
+    public PhysicalOlapScan appendVirtualColumns(List<NamedExpression> additionalVirtualColumns) {
+        List<Slot> output = ImmutableList.<Slot>builder().addAll(getOutput())
+                .addAll(additionalVirtualColumns.stream().map(NamedExpression::toSlot).iterator()).build();
+        LogicalProperties properties = new LogicalProperties(() -> output, () -> getLogicalProperties().getTrait());
+        List<NamedExpression> allVirtualColumns = ImmutableList.<NamedExpression>builder()
+                .addAll(virtualColumns).addAll(additionalVirtualColumns).build();
+        return new PhysicalOlapScan(relationId, getTable(), qualifier,
+                selectedIndexId, selectedTabletIds, selectedPartitionIds, hasPartitionPredicate,
+                distributionSpec, preAggStatus, baseOutputs, groupExpression, properties,
+                getPhysicalProperties(), statistics, tableSample, operativeSlots, allVirtualColumns, scoreOrderKeys,
+                scoreLimit, scoreRangeInfo, annOrderKeys, annLimit, partitionPrunablePredicates);
+    }
+
     @Override
     public JSONObject toJson() {
         JSONObject olapScan = super.toJson();

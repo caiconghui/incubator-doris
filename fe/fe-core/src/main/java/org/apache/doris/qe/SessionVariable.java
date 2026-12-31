@@ -931,6 +931,8 @@ public class SessionVariable implements Serializable, Writable {
                                                             "default_variant_max_sparse_column_statistics_size";
     public static final String DEFAULT_VARIANT_SPARSE_HASH_SHARD_COUNT = "default_variant_sparse_hash_shard_count";
     public static final String MULTI_DISTINCT_STRATEGY = "multi_distinct_strategy";
+    public static final String ENABLE_LOCAL_DISTINCT_COUNT = "enable_local_distinct_count";
+    public static final String ENABLE_SCOPED_DISTINCT_COUNT = "enable_scoped_distinct_count";
     public static final String AGG_PHASE = "agg_phase";
 
     public static final String MERGE_IO_READ_SLICE_SIZE_BYTES = "merge_io_read_slice_size_bytes";
@@ -2763,6 +2765,20 @@ public class SessionVariable implements Serializable, Writable {
                     + " setting it to 2 means forcing the use of CTE splitting execution"},
             checker = "checkMultiDistinctStrategy")
     public int multiDistinctStrategy = 0;
+
+    @VariableMgr.VarAttr(name = ENABLE_LOCAL_DISTINCT_COUNT, description = {
+            "当表属性 functional_dependencies 等信息能证明同一分组内相同的去重值只在一个 tablet 中时，"
+                    + "是否在本地聚合阶段直接完成 count(distinct)，只传输计数。",
+            "Whether to finish count(distinct) in the local aggregate and send only counts, if the table property "
+                    + "functional_dependencies and the data distribution prove that the same value of a group is in "
+                    + "one tablet only."})
+    public boolean enableLocalDistinctCount = true;
+
+    @VariableMgr.VarAttr(name = ENABLE_SCOPED_DISTINCT_COUNT, description = {
+            "是否利用表属性 distinct_scopes 声明的预计算列，把 count(distinct) 改写为 sum。",
+            "Whether to replace count(distinct) by a sum over the precomputed columns that the table property "
+                    + "distinct_scopes declares."})
+    public boolean enableScopedDistinctCount = true;
 
     @VariableMgr.VarAttr(name = AGG_PHASE, description = {"用于控制聚合查询的执行阶段划分策略。默认值为 0，"
             + "表示由系统自动选择最优执行阶段；设为 1 至 4 之间的值则表示强制指定使用对应 1 至 4 阶段进行聚合计算。",

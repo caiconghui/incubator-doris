@@ -121,6 +121,21 @@ class FuncDepsTest {
     }
 
     @Test
+    void testTransitiveEliminate() {
+        // The search meets s3 twice, which is no circle, whichever slot it starts from.
+        for (Set<Slot> root : ImmutableSet.of(set1, set2, set3)) {
+            Set<Slot> middle = root.equals(set2) ? set1 : set2;
+            Set<Slot> leaf = root.equals(set3) ? set1 : set3;
+            FuncDeps funcDeps = new FuncDeps();
+            funcDeps.addFuncItems(root, middle);
+            funcDeps.addFuncItems(middle, leaf);
+            funcDeps.addFuncItems(root, leaf);
+            Set<Set<Slot>> slots = funcDeps.eliminateDeps(Sets.newHashSet(set1, set2, set3), ImmutableSet.of());
+            Assertions.assertEquals(ImmutableSet.of(root), slots);
+        }
+    }
+
+    @Test
     void testFuncDepsItemEqual() {
         FuncDepsItem funcDepsItem1 = new FuncDepsItem(set1, set2);
         FuncDepsItem funcDepsItem2 = new FuncDepsItem(set2, set1);

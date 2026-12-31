@@ -366,7 +366,7 @@ public:
         for (size_t i = start_index; i < start_index + num; i++) {
             int32_t codeword = data_array[i];
             const auto& src = dict[codeword];
-            memcpy(chars.data() + old_size, src.data, src.size);
+            memcpy_short(reinterpret_cast<char*>(chars.data() + old_size), src.data, src.size);
             old_size += src.size;
         }
         sanity_check_simple();

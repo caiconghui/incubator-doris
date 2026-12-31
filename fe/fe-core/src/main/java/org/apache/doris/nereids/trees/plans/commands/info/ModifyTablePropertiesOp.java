@@ -111,6 +111,10 @@ public class ModifyTablePropertiesOp extends AlterTableOp {
             }
         } else if (DynamicPartitionUtil.checkDynamicPartitionPropertiesExist(properties)) {
             // do nothing, dynamic properties will be analyzed in SchemaChangeHandler.process
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES)
+                || properties.containsKey(PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES)) {
+            // the columns will be checked in SchemaChangeHandler.process
+            this.needTableStable = false;
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_REPLICATION_NUM)
                 || properties.containsKey(PropertyAnalyzer.PROPERTIES_REPLICATION_ALLOCATION)) {
             ReplicaAllocation replicaAlloc = PropertyAnalyzer.analyzeReplicaAllocation(properties, "");

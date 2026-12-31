@@ -123,3 +123,22 @@ inline void memcpy_small<2>(char* lhs, const char* rhs, size_t n) {
         memcpy_fixed<uint8_t>(lhs, rhs);
     }
 }
+
+/// memcpy for lengths that are only known at run time and mostly at most 16, such as those of short strings. It copies
+/// exactly n bytes and saves the function call.
+inline void memcpy_short(char* __restrict dst, const char* __restrict src, size_t n) {
+    if (n > 16) {
+        memcpy(dst, src, n);
+    } else if (n >= 8) {
+        // The two copies overlap if n < 16.
+        memcpy(dst, src, 8);
+        memcpy(dst + n - 8, src + n - 8, 8);
+    } else if (n >= 4) {
+        memcpy(dst, src, 4);
+        memcpy(dst + n - 4, src + n - 4, 4);
+    } else if (n > 0) {
+        dst[0] = src[0];
+        dst[n / 2] = src[n / 2];
+        dst[n - 1] = src[n - 1];
+    }
+}

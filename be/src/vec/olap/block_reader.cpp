@@ -151,7 +151,7 @@ Status BlockReader::_init_collect_iter(const ReaderParams& read_params) {
         SCOPED_RAW_TIMER(&_stats.block_reader_build_heap_init_timer_ns);
         RETURN_IF_ERROR(_vcollect_iter.build_heap(valid_rs_readers));
         // _vcollect_iter.topn_next() can not use current_row
-        if (!_vcollect_iter.use_topn_next()) {
+        if (!_vcollect_iter.use_topn_next() && !_vcollect_iter.use_run_merge()) {
             auto status = _vcollect_iter.current_row(&_next_row);
             _eof = status.is<END_OF_FILE>();
         }

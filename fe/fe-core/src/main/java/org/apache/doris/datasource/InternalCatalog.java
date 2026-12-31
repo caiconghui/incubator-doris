@@ -49,12 +49,14 @@ import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.DatabaseProperty;
+import org.apache.doris.catalog.DistinctScopeColumns;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.catalog.DynamicPartitionProperty;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.EsTable;
+import org.apache.doris.catalog.FunctionalDependencies;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.InfoSchemaDb;
@@ -3008,6 +3010,21 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.setSequenceInfo(sequenceColType, null);
             }
         } catch (Exception e) {
+            throw new DdlException(e.getMessage());
+        }
+
+        try {
+            FunctionalDependencies functionalDependencies = PropertyAnalyzer.analyzeFunctionalDependencies(
+                    properties, baseSchema);
+            if (!functionalDependencies.isEmpty()) {
+                olapTable.setFunctionalDependencies(functionalDependencies);
+            }
+            DistinctScopeColumns distinctScopeColumns = PropertyAnalyzer.analyzeDistinctScopes(
+                    properties, baseSchema);
+            if (!distinctScopeColumns.isEmpty()) {
+                olapTable.setDistinctScopeColumns(distinctScopeColumns);
+            }
+        } catch (AnalysisException e) {
             throw new DdlException(e.getMessage());
         }
 

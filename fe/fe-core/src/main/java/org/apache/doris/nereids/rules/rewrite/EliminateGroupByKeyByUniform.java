@@ -31,11 +31,15 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Aggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.util.Utils;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -54,6 +58,8 @@ import java.util.Set;
  * As a result, new aggregate outputs #3 instead of #0, but upper plan refer slot #0,
  * therefore, all references to #0 in the upper plan need to be changed to #3.
  * use ExprIdRewriter to do this ExprId rewrite, and use CustomRewriter to rewrite upward。
+ *
+ * The same is done for a key that depends on another key by the table property "functional_dependencies".
  * */
 public class EliminateGroupByKeyByUniform extends DefaultPlanRewriter<Map<ExprId, ExprId>> implements CustomRewriter {
     private ExprIdRewriter exprIdReplacer;
@@ -102,6 +108,18 @@ public class EliminateGroupByKeyByUniform extends DefaultPlanRewriter<Map<ExprId
                 removedExpression.add(groupBy);
             } else {
                 newGroupBy.add(groupBy);
+            }
+        }
+        if (hasDeclaredDependencies(aggregate.child())) {
+            // Hashing c3 alone is enough for group by c1, c2, c3 if the table declares c3->c2 and c2->c1.
+            Set<Expression> dependent = EliminateGroupByKey.findCanBeRemovedExpressions(
+                    aggregate.withGroupByAndOutput(newGroupBy, aggregate.getOutputExpressions()),
+                    ImmutableSet.of(), aggChildTrait);
+            for (Expression groupBy : ImmutableList.copyOf(newGroupBy)) {
+                if (groupBy instanceof Slot && dependent.contains(groupBy)) {
+                    newGroupBy.remove(groupBy);
+                    removedExpression.add(groupBy);
+                }
             }
         }
         if (removedExpression.isEmpty()) {
@@ -158,5 +176,10 @@ public class EliminateGroupByKeyByUniform extends DefaultPlanRewriter<Map<ExprId
         }
         orderOutput.addAll(aggFuncs);
         return aggregate.withGroupByAndOutput(newGroupBy, orderOutput);
+    }
+
+    private static boolean hasDeclaredDependencies(Plan plan) {
+        return plan.anyMatch(node -> node instanceof LogicalOlapScan
+                && !((LogicalOlapScan) node).getTable().getFunctionalDependencies().isEmpty());
     }
 }

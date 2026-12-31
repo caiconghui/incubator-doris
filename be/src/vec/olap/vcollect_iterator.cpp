@@ -95,11 +95,22 @@ void VCollectIterator::init(TabletReader* reader, bool ori_data_overlapping, boo
         _topn_limit = 0;
         DCHECK_EQ(_reader->_reader_context.filter_block_conjuncts.size(), 0);
     }
+
+    _use_run_merge = _merge && force_merge && !_is_reverse && !use_topn_next() &&
+                     _reader->_reader_type == ReaderType::READER_QUERY &&
+                     _reader->_tablet->keys_type() == KeysType::DUP_KEYS &&
+                     _reader->_reader_context.read_orderby_key_columns != nullptr &&
+                     !_reader->_reader_context.record_rowids;
 }
 
 Status VCollectIterator::add_child(const RowSetSplits& rs_splits) {
     if (use_topn_next()) {
         rs_splits.rs_reader->set_topn_limit(_topn_limit);
+        _rs_splits.push_back(rs_splits);
+        return Status::OK();
+    }
+
+    if (use_run_merge()) {
         _rs_splits.push_back(rs_splits);
         return Status::OK();
     }
@@ -114,6 +125,9 @@ Status VCollectIterator::add_child(const RowSetSplits& rs_splits) {
 Status VCollectIterator::build_heap(std::vector<RowsetReaderSharedPtr>& rs_readers) {
     if (use_topn_next()) {
         return Status::OK();
+    }
+    if (use_run_merge()) {
+        return _init_run_merge();
     }
 
     DCHECK(rs_readers.size() == _children.size());
@@ -247,12 +261,31 @@ Status VCollectIterator::next(Block* block) {
     if (use_topn_next()) {
         return _topn_next(block);
     }
+    if (use_run_merge()) {
+        SCOPED_RAW_TIMER(&_reader->_stats.collect_iterator_merge_next_timer);
+        return _run_merge_iter->next_batch(block);
+    }
 
     if (LIKELY(_inner_iter)) {
         return _inner_iter->next(block);
     } else {
         return Status::Error<END_OF_FILE>("");
     }
+}
+
+Status VCollectIterator::_init_run_merge() {
+    std::vector<RowwiseIteratorUPtr> segments;
+    for (const auto& split : _rs_splits) {
+        RETURN_IF_ERROR(
+                split.rs_reader->get_segment_iterators(&_reader->_reader_context, &segments));
+    }
+    const auto& return_columns = *_reader->_reader_context.return_columns;
+    _run_merge_iter = std::make_unique<VRunMergeIterator>(
+            std::move(segments), *_reader->_reader_context.read_orderby_key_columns,
+            std::make_shared<Schema>(_reader->_tablet_schema->columns(), return_columns));
+    StorageReadOptions options;
+    options.block_row_max = _reader->batch_size();
+    return _run_merge_iter->init(options);
 }
 
 Status VCollectIterator::_topn_next(Block* block) {

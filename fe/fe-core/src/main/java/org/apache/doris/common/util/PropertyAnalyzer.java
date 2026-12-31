@@ -23,9 +23,11 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.DistinctScopeColumns;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.EsResource;
+import org.apache.doris.catalog.FunctionalDependencies;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
@@ -63,6 +65,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -211,6 +214,9 @@ public class PropertyAnalyzer {
     public static final String PROPERTIES_PARTITION_TIME_UNIT = "partition_sync_time_unit";
     public static final String PROPERTIES_PARTITION_DATE_FORMAT = "partition_date_format";
     public static final String PROPERTIES_PARTITION_RETENTION_COUNT = "partition.retention_count";
+
+    public static final String PROPERTIES_FUNCTIONAL_DEPENDENCIES = "functional_dependencies";
+    public static final String PROPERTIES_DISTINCT_SCOPES = "distinct_scopes";
     public static final String PROPERTIES_STORAGE_VAULT_NAME = "storage_vault_name";
     public static final String PROPERTIES_STORAGE_VAULT_ID = "storage_vault_id";
     // For unique key data model, the feature Merge-on-Write will leverage a primary
@@ -1712,6 +1718,22 @@ public class PropertyAnalyzer {
         }
         throw new AnalysisException(
                 PropertyAnalyzer.PROPERTIES_ENABLE_MOW_LIGHT_DELETE + " must be `true` or `false`");
+    }
+
+    public static FunctionalDependencies analyzeFunctionalDependencies(Map<String, String> properties,
+            Collection<Column> schema) throws AnalysisException {
+        if (properties == null || !properties.containsKey(PROPERTIES_FUNCTIONAL_DEPENDENCIES)) {
+            return FunctionalDependencies.EMPTY;
+        }
+        return FunctionalDependencies.parse(properties.remove(PROPERTIES_FUNCTIONAL_DEPENDENCIES)).resolve(schema);
+    }
+
+    public static DistinctScopeColumns analyzeDistinctScopes(Map<String, String> properties,
+            Collection<Column> schema) throws AnalysisException {
+        if (properties == null || !properties.containsKey(PROPERTIES_DISTINCT_SCOPES)) {
+            return DistinctScopeColumns.EMPTY;
+        }
+        return DistinctScopeColumns.parse(properties.remove(PROPERTIES_DISTINCT_SCOPES)).resolve(schema);
     }
 
     /**

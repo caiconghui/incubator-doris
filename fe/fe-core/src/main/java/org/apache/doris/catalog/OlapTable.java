@@ -1680,6 +1680,35 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getOrCreatTableProperty().getEnableMowLightDelete();
     }
 
+    public void setFunctionalDependencies(FunctionalDependencies functionalDependencies) {
+        getOrCreatTableProperty().modifyTableProperties(PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES,
+                functionalDependencies.toString());
+    }
+
+    public FunctionalDependencies getFunctionalDependencies() {
+        return tableProperty == null ? FunctionalDependencies.EMPTY : tableProperty.getFunctionalDependencies();
+    }
+
+    public void setDistinctScopeColumns(DistinctScopeColumns distinctScopeColumns) {
+        getOrCreatTableProperty().modifyTableProperties(PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES,
+                distinctScopeColumns.toString());
+    }
+
+    public DistinctScopeColumns getDistinctScopeColumns() {
+        return tableProperty == null ? DistinctScopeColumns.EMPTY : tableProperty.getDistinctScopeColumns();
+    }
+
+    /** A column that is renamed, or dropped and added again, must not take over a promise by its name. */
+    public void checkNotInDeclaredProperties(String columnName) throws DdlException {
+        String property = getFunctionalDependencies().contains(columnName)
+                ? PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES
+                : getDistinctScopeColumns().contains(columnName) ? PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES : null;
+        if (property != null) {
+            throw new DdlException("Column[" + columnName + "] is used in the table property " + property
+                    + ", change the property first");
+        }
+    }
+
     public void setGroupCommitIntervalMs(int groupCommitInterValMs) {
         getOrCreatTableProperty().setGroupCommitIntervalMs(groupCommitInterValMs);
     }

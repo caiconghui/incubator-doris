@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctCountDistributeKey;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
@@ -141,7 +142,10 @@ public class SplitAggWithoutDistinct extends OneImplementationRuleFactory {
 
         PhysicalHashAggregate<? extends Plan> localAgg = new PhysicalHashAggregate<>(aggregate.getGroupByExpressions(),
                 localAggOutput, inputToBufferParam,
-                AggregateUtils.maybeUsingStreamAgg(aggregate.getGroupByExpressions(), inputToBufferParam),
+                AggregateUtils.maybeUsingStreamAgg(aggregate.getGroupByExpressions(), inputToBufferParam)
+                        // passing a row through without aggregating it would count its value again
+                        && aggFunctionToAlias.keySet().stream()
+                                .noneMatch(MultiDistinctCountDistributeKey.class::isInstance),
                 null, aggregate.child());
 
         // global agg

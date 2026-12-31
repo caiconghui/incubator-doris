@@ -19,6 +19,7 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.nereids.trees.expressions.functions.window.CumeDist;
 import org.apache.doris.nereids.trees.expressions.functions.window.DenseRank;
+import org.apache.doris.nereids.trees.expressions.functions.window.DistinctScopes;
 import org.apache.doris.nereids.trees.expressions.functions.window.FirstValue;
 import org.apache.doris.nereids.trees.expressions.functions.window.Lag;
 import org.apache.doris.nereids.trees.expressions.functions.window.LastValue;
@@ -41,6 +42,7 @@ public class BuiltinWindowFunctions implements FunctionHelper {
 
     public final ImmutableList<WindowFunc> windowFunctions = ImmutableList.of(
             window(DenseRank.class, "dense_rank"),
+            window(DistinctScopes.class, "distinct_scopes"),
             window(FirstValue.class, "first_value"),
             window(Lag.class, "lag"),
             window(LastValue.class, "last_value"),

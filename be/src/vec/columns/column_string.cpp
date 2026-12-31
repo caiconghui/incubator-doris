@@ -497,7 +497,8 @@ size_t ColumnStr<T>::serialize_impl(char* pos, const size_t row) const {
     auto string_size(size_at(row));
 
     memcpy_fixed<uint32_t>(pos, (char*)&string_size);
-    memcpy(pos + sizeof(string_size), &chars[offset], string_size);
+    memcpy_short(pos + sizeof(string_size), reinterpret_cast<const char*>(chars.data() + offset),
+                 string_size);
     return sizeof(string_size) + string_size;
 }
 

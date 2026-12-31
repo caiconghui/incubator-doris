@@ -40,6 +40,8 @@ void register_aggregate_function_count_by_enum(AggregateFunctionSimpleFactory& f
 void register_aggregate_function_HLL_union_agg(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_uniq(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_uniq_distribute_key(AggregateFunctionSimpleFactory& factory);
+void register_aggregate_function_uniq_clustered(AggregateFunctionSimpleFactory& factory);
+void register_aggregate_function_distinct_scopes(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_bit(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_bitmap(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_quantile_state(AggregateFunctionSimpleFactory& factory);
@@ -92,6 +94,8 @@ AggregateFunctionSimpleFactory& AggregateFunctionSimpleFactory::instance() {
         register_aggregate_function_count_by_enum(instance);
         register_aggregate_function_uniq(instance);
         register_aggregate_function_uniq_distribute_key(instance);
+        register_aggregate_function_uniq_clustered(instance);
+        register_aggregate_function_distinct_scopes(instance);
         register_aggregate_function_bit(instance);
         register_aggregate_function_bitmap(instance);
         register_aggregate_function_group_array_set_op(instance);

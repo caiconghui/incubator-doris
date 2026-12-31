@@ -34,6 +34,7 @@ import org.apache.doris.nereids.rules.exploration.mv.rollup.AggFunctionRollUpHan
 import org.apache.doris.nereids.rules.exploration.mv.rollup.BothCombinatorRollupHandler;
 import org.apache.doris.nereids.rules.exploration.mv.rollup.ContainDistinctFunctionRollupHandler;
 import org.apache.doris.nereids.rules.exploration.mv.rollup.DirectRollupHandler;
+import org.apache.doris.nereids.rules.exploration.mv.rollup.DistinctScopesRollupHandler;
 import org.apache.doris.nereids.rules.exploration.mv.rollup.MappingRollupHandler;
 import org.apache.doris.nereids.rules.exploration.mv.rollup.SingleCombinatorRollupHandler;
 import org.apache.doris.nereids.rules.rewrite.EliminateGroupByKey;
@@ -80,7 +81,8 @@ public abstract class AbstractMaterializedViewAggregateRule extends AbstractMate
                     MappingRollupHandler.INSTANCE,
                     SingleCombinatorRollupHandler.INSTANCE,
                     BothCombinatorRollupHandler.INSTANCE,
-                    ContainDistinctFunctionRollupHandler.INSTANCE);
+                    ContainDistinctFunctionRollupHandler.INSTANCE,
+                    DistinctScopesRollupHandler.INSTANCE);
 
     protected static final AggregateExpressionRewriter AGGREGATE_EXPRESSION_REWRITER =
             new AggregateExpressionRewriter();

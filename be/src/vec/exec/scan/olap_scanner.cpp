@@ -319,6 +319,16 @@ Status OlapScanner::_init_tablet_reader_params(
                                              push_down_agg_type != TPushAggOp::COUNT_ON_INDEX);
     }
 
+    // A scan that returns every row of the tablet in key order has to compare the keys, whatever the query does with
+    // them, unless a single rowset without overlapping segments has the order already.
+    const auto& scan_node = ((pipeline::OlapScanLocalState*)_local_state)->olap_scan_node();
+    const bool full_scan_in_key_order =
+            !_state->skip_storage_engine_merge() && scan_node.__isset.sort_info &&
+            !scan_node.sort_info.is_asc_order.empty() && !scan_node.__isset.sort_limit;
+    if (full_scan_in_key_order) {
+        _tablet_reader_params.direct_mode = single_version;
+    }
+
     RETURN_IF_ERROR(_init_variant_columns());
     RETURN_IF_ERROR(_init_return_columns());
 
@@ -395,6 +405,14 @@ Status OlapScanner::_init_tablet_reader_params(
 
     if (_tablet_reader_params.direct_mode) {
         _tablet_reader_params.return_columns = _return_columns;
+    } else if (full_scan_in_key_order) {
+        // The columns that are only compared are behind the ones that the block has.
+        _tablet_reader_params.return_columns = _return_columns;
+        for (ColumnId key = 0; key < scan_node.sort_info.is_asc_order.size(); ++key) {
+            if (std::ranges::find(_return_columns, key) == _return_columns.end()) {
+                _tablet_reader_params.return_columns.push_back(key);
+            }
+        }
     } else {
         // we need to fetch all key columns to do the right aggregation on storage engine side.
         for (size_t i = 0; i < tablet_schema->num_key_columns(); ++i) {
@@ -434,14 +452,19 @@ Status OlapScanner::_init_tablet_reader_params(
         // order by table keys optimization for topn
         // will only read head/tail of data file since it's already sorted by keys
         if (olap_scan_node.__isset.sort_info && !olap_scan_node.sort_info.is_asc_order.empty()) {
-            _limit = _local_state->limit_per_scanner();
             _tablet_reader_params.read_orderby_key = true;
             if (!olap_scan_node.sort_info.is_asc_order[0]) {
                 _tablet_reader_params.read_orderby_key_reverse = true;
             }
             _tablet_reader_params.read_orderby_key_num_prefix_columns =
                     olap_scan_node.sort_info.is_asc_order.size();
-            _tablet_reader_params.read_orderby_key_limit = _limit;
+            if (olap_scan_node.__isset.sort_limit) {
+                _limit = _local_state->limit_per_scanner();
+                _tablet_reader_params.read_orderby_key_limit = _limit;
+            } else if (_tablet_reader_params.direct_mode) {
+                // There is nothing to compare, and the key columns that the query does not use are not read.
+                _tablet_reader_params.read_orderby_key_num_prefix_columns = 0;
+            }
 
             if (_tablet_reader_params.read_orderby_key_limit > 0 &&
                 olap_scan_local_state->_storage_no_merge()) {

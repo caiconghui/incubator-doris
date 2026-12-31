@@ -37,6 +37,7 @@
 #include "olap/rowset/rowset_reader.h"
 #include "olap/tablet_reader.h"
 #include "vec/core/block.h"
+#include "vec/olap/vrun_merge_iterator.h"
 
 namespace __gnu_pbds {
 struct pairing_heap_tag;
@@ -80,6 +81,9 @@ public:
     }
 
     void update_profile(RuntimeProfile* profile) {
+        if (_run_merge_iter != nullptr) {
+            _run_merge_iter->update_profile(profile);
+        }
         if (_inner_iter != nullptr) {
             _inner_iter->update_profile(profile);
         }
@@ -87,9 +91,14 @@ public:
 
     inline bool use_topn_next() const { return _topn_limit > 0; }
 
+    // Only next(Block*) can be used then.
+    bool use_run_merge() const { return _use_run_merge; }
+
 private:
     // next for topn query
     Status _topn_next(Block* block);
+
+    Status _init_run_merge();
 
     class BlockRowPosComparator {
     public:
@@ -351,6 +360,10 @@ private:
     size_t _topn_limit = 0;
     bool _topn_eof = false;
     std::vector<RowSetSplits> _rs_splits;
+
+    // A query that reads all rows of overlapping rowsets in key order merges the segments of all rowsets at once.
+    bool _use_run_merge = false;
+    std::unique_ptr<VRunMergeIterator> _run_merge_iter;
 
     // Hold reader point to access read params, such as fetch conditions.
     TabletReader* _reader = nullptr;

@@ -52,11 +52,15 @@ public class MultiDistinctCount extends NotNullableAggregateFunction
     }
 
     private MultiDistinctCount(boolean distinct, List<Expression> children) {
-        super("multi_distinct_count", false, new LinkedHashSet<>(children)
+        this("multi_distinct_count", new LinkedHashSet<>(children)
                 .stream().collect(ImmutableList.toImmutableList()));
         if (super.children().size() > 1) {
             throw new AnalysisException("MultiDistinctCount's children size must be 1");
         }
+    }
+
+    protected MultiDistinctCount(String name, List<Expression> children) {
+        super(name, false, children);
     }
 
     /** constructor for withChildren and reuse signature */

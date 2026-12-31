@@ -87,6 +87,7 @@
 #include "util/simd/bits.h"
 #include "vec/columns/column.h"
 #include "vec/columns/column_const.h"
+#include "vec/columns/column_dictionary.h"
 #include "vec/columns/column_nothing.h"
 #include "vec/columns/column_nullable.h"
 #include "vec/columns/column_string.h"
@@ -412,6 +413,7 @@ Status SegmentIterator::_lazy_init(vectorized::Block* block) {
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
     RETURN_IF_ERROR(_vec_init_lazy_materialization());
+    _check_dict_virtual_columns();
     // Remove rows that have been marked deleted
     if (_opts.delete_bitmap.count(segment_id()) > 0 &&
         _opts.delete_bitmap.at(segment_id()) != nullptr) {
@@ -1348,6 +1350,8 @@ Status SegmentIterator::_init_return_column_iterators() {
         return Status::OK();
     }
 
+    _init_dict_virtual_columns();
+
     for (auto cid : _schema->column_ids()) {
         if (_schema->column(cid)->name() == BeConsts::ROWID_COL) {
             _column_iterators[cid].reset(
@@ -1390,7 +1394,8 @@ Status SegmentIterator::_init_return_column_iterators() {
                     .use_page_cache = _opts.use_page_cache,
                     // If the col is predicate column, then should read the last page to check
                     // if the column is full dict encoding
-                    .is_predicate_column = tmp_is_pred_column[cid],
+                    .is_predicate_column =
+                            tmp_is_pred_column[cid] || _dict_virtual_column_inputs.contains(cid),
                     .file_reader = _file_reader.get(),
                     .stats = _opts.stats,
                     .io_ctx = _opts.io_ctx,
@@ -2030,6 +2035,7 @@ Status SegmentIterator::_init_current_block(
         current_columns[cid] = vectorized::ColumnNothing::create(0);
         current_columns[cid]->reserve(nrows_read_limit);
     }
+    _init_dict_virtual_column_inputs(nrows_read_limit);
 
     return Status::OK();
 }
@@ -2496,6 +2502,7 @@ Status SegmentIterator::_next_batch_internal(vectorized::Block* block) {
     _opts.stats->raw_rows_read += _selected_size;
 
     if (_selected_size == 0) {
+        RETURN_IF_ERROR(_materialization_of_dict_virtual_columns(*block));
         return _process_eof(block);
     }
 
@@ -2565,6 +2572,8 @@ Status SegmentIterator::_next_batch_internal(vectorized::Block* block) {
             _replace_version_col_if_needed(_non_predicate_columns, _selected_size);
         }
     }
+
+    RETURN_IF_ERROR(_materialization_of_dict_virtual_columns(*block));
 
     // step5: output columns
     RETURN_IF_ERROR(_output_non_pred_columns(block));
@@ -3061,6 +3070,104 @@ void SegmentIterator::_init_virtual_columns(vectorized::Block* block) {
         col_with_type_and_name.column = vectorized::ColumnNothing::create(0);
         col_with_type_and_name.type = _opts.vir_col_idx_to_type[pair.second];
     }
+}
+
+// is_first_in_scope is a pure function of the words of one dictionary encoded column. A segment has far fewer words than
+// rows, so it is cheaper to evaluate it once per word than to build a string for every row first.
+void SegmentIterator::_init_dict_virtual_columns() {
+    for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
+        const auto& root = expr_ctx->root();
+        if (root->node_type() != TExprNodeType::FUNCTION_CALL ||
+            root->fn().name.function_name != "is_first_in_scope" ||
+            !root->children()[0]->is_slot_ref()) {
+            continue;
+        }
+        const auto* input = assert_cast<const vectorized::VSlotRef*>(root->children()[0].get());
+        const ColumnId input_cid = _schema->column_id(input->column_id());
+        const auto* input_column = _schema->column(input_cid);
+        if (input_column->is_nullable() || _opts.tablet_schema->column(input_cid).is_key() ||
+            (input_column->type() != FieldType::OLAP_FIELD_TYPE_VARCHAR &&
+             input_column->type() != FieldType::OLAP_FIELD_TYPE_STRING)) {
+            continue;
+        }
+        _dict_virtual_column_inputs.try_emplace(input_cid);
+        _dict_virtual_columns.emplace(cid, DictVirtualColumn {input_cid, nullptr});
+    }
+}
+
+void SegmentIterator::_check_dict_virtual_columns() {
+    std::erase_if(_dict_virtual_column_inputs, [this](const auto& input) {
+        const ColumnId cid = input.first;
+        // -1 means that the unique ids of the output columns are not known.
+        return !_column_iterators[cid]->is_all_dict_encoding() || _is_pred_column[cid] ||
+               _is_common_expr_column[cid] || _output_columns.contains(-1) ||
+               _output_columns.contains(_opts.tablet_schema->column(cid).unique_id());
+    });
+    std::erase_if(_dict_virtual_columns, [this](const auto& column) {
+        return !_dict_virtual_column_inputs.contains(column.second.input_cid) ||
+               _is_common_expr_column[column.first];
+    });
+    // Another virtual column may need the strings of an input.
+    for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
+        if (_dict_virtual_columns.contains(cid)) {
+            continue;
+        }
+        std::set<int> column_ids;
+        expr_ctx->root()->collect_slot_column_ids(column_ids);
+        for (int column_id : column_ids) {
+            const ColumnId input_cid = _schema->column_id(column_id);
+            _dict_virtual_column_inputs.erase(input_cid);
+            std::erase_if(_dict_virtual_columns, [input_cid](const auto& column) {
+                return column.second.input_cid == input_cid;
+            });
+        }
+    }
+}
+
+void SegmentIterator::_init_dict_virtual_column_inputs(uint32_t nrows_read_limit) {
+    for (auto& [cid, input] : _dict_virtual_column_inputs) {
+        if (!input.codes) {
+            input.codes = vectorized::ColumnDictI32::create(_schema->column(cid)->type());
+        }
+        input.codes->clear();
+        input.codes->reserve(nrows_read_limit);
+        input.placeholder = std::move(_current_return_columns[cid]);
+        _current_return_columns[cid] = std::move(input.codes);
+    }
+}
+
+Status SegmentIterator::_materialization_of_dict_virtual_columns(const vectorized::Block& block) {
+    for (auto& [cid, input] : _dict_virtual_column_inputs) {
+        input.codes = std::move(_current_return_columns[cid]);
+        input.placeholder->insert_many_defaults(input.codes->size());
+        _current_return_columns[cid] = std::move(input.placeholder);
+    }
+    for (auto& [cid, column] : _dict_virtual_columns) {
+        const auto& dict = assert_cast<const vectorized::ColumnDictI32&>(
+                *_dict_virtual_column_inputs[column.input_cid].codes);
+        auto values = _opts.vir_col_idx_to_type[_vir_cid_to_idx_in_block[cid]]->create_column();
+        if (!dict.empty()) {
+            if (!column.value_of_word) {
+                auto words = vectorized::ColumnString::create();
+                for (size_t i = 0; i != dict.dict_size(); ++i) {
+                    const StringRef& word = dict.get_value(static_cast<int32_t>(i));
+                    words->insert_data(word.data, word.size);
+                }
+                vectorized::Block word_block;
+                for (size_t i = 0; i != block.columns(); ++i) {
+                    word_block.insert({nullptr, block.get_by_position(i).type, ""});
+                }
+                word_block.get_by_position(_schema_block_id_map[column.input_cid]).column =
+                        std::move(words);
+                RETURN_IF_ERROR(
+                        _virtual_column_exprs[cid]->execute(&word_block, column.value_of_word));
+            }
+            const auto* codes = reinterpret_cast<const uint32_t*>(dict.get_data().data());
+            values->insert_indices_from(*column.value_of_word, codes, codes + dict.size());
+        }
+        _current_return_columns[cid] = std::move(values);
+    }
+    return Status::OK();
 }
 
 Status SegmentIterator::_materialization_of_virtual_column(vectorized::Block* block) {

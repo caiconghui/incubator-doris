@@ -3779,6 +3779,15 @@ public class Env {
             sb.append(olapTable.getPartitionRetentionCount()).append("\"");
         }
 
+        if (!olapTable.getFunctionalDependencies().isEmpty()) {
+            sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES).append("\" = \"");
+            sb.append(olapTable.getFunctionalDependencies()).append("\"");
+        }
+        if (!olapTable.getDistinctScopeColumns().isEmpty()) {
+            sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES).append("\" = \"");
+            sb.append(olapTable.getDistinctScopeColumns()).append("\"");
+        }
+
         // only display z-order sort info
         if (olapTable.isZOrderSort()) {
             sb.append(olapTable.getDataSortInfo().toSql());
@@ -5824,6 +5833,7 @@ public class Env {
         if (partitionInfo.getPartitionColumns().stream().anyMatch(c -> c.getName().equalsIgnoreCase(colName))) {
             throw new DdlException("Renaming partition columns has problems, forbidden in current Doris version");
         }
+        table.checkNotInDeclaredProperties(colName);
 
         Map<Long, MaterializedIndexMeta> indexIdToMeta = table.getIndexIdToMeta();
         for (Map.Entry<Long, MaterializedIndexMeta> entry : indexIdToMeta.entrySet()) {

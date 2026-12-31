@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.visitor;
 
 import org.apache.doris.nereids.trees.expressions.functions.window.CumeDist;
 import org.apache.doris.nereids.trees.expressions.functions.window.DenseRank;
+import org.apache.doris.nereids.trees.expressions.functions.window.DistinctScopes;
 import org.apache.doris.nereids.trees.expressions.functions.window.FirstValue;
 import org.apache.doris.nereids.trees.expressions.functions.window.Lag;
 import org.apache.doris.nereids.trees.expressions.functions.window.LastValue;
@@ -41,6 +42,10 @@ public interface WindowFunctionVisitor<R, C> {
 
     default R visitFirstValue(FirstValue firstValue, C context) {
         return visitWindowFunction(firstValue, context);
+    }
+
+    default R visitDistinctScopes(DistinctScopes distinctScopes, C context) {
+        return visitWindowFunction(distinctScopes, context);
     }
 
     default R visitLag(Lag lag, C context) {

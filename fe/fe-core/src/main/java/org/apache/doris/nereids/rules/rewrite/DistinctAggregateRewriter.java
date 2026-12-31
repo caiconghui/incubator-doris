@@ -78,6 +78,10 @@ public class DistinctAggregateRewriter implements RewriteRuleFactory {
     public List<Rule> buildRules() {
         return ImmutableList.of(
                 logicalAggregate()
+                        .when(agg -> agg.distinctFuncNum() > 0)
+                        .then(agg -> LocalDistinctCount.rewrite(agg).orElse(null))
+                        .toRule(RuleType.LOCAL_DISTINCT_COUNT),
+                logicalAggregate()
                         .whenNot(agg -> agg.getGroupByExpressions().isEmpty())
                         .whenNot(Aggregate::canSkewRewrite)
                         .thenApply(ctx -> rewrite(ctx.root, ctx.connectContext))

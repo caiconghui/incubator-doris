@@ -91,18 +91,22 @@ public class FuncDeps {
         return items.isEmpty();
     }
 
-    private void dfs(Set<Slot> parent, Set<Set<Slot>> visited, Set<FuncDepsItem> circleItem) {
+    // Only an edge back to a slot set of the current path closes a circle. An edge to a slot set that another path has
+    // visited does not: for A -> B, B -> C, A -> C, every edge is valid whichever slot set the search starts from.
+    private void dfs(Set<Slot> parent, Set<Set<Slot>> visited, Set<Set<Slot>> path, Set<FuncDepsItem> circleItem) {
         visited.add(parent);
         if (!edges.containsKey(parent)) {
             return;
         }
+        path.add(parent);
         for (Set<Slot> child : edges.get(parent)) {
-            if (visited.contains(child)) {
+            if (path.contains(child)) {
                 circleItem.add(new FuncDepsItem(parent, child));
-                continue;
+            } else if (!visited.contains(child)) {
+                dfs(child, visited, path, circleItem);
             }
-            dfs(child, visited, circleItem);
         }
+        path.remove(parent);
     }
 
     // Find items that are not part of a circular dependency.
@@ -117,7 +121,7 @@ public class FuncDeps {
                 .collect(Collectors.toSet());
         for (Set<Slot> parent : parentInOutput) {
             if (!visited.contains(parent)) {
-                dfs(parent, visited, circleItem);
+                dfs(parent, visited, new HashSet<>(), circleItem);
             }
         }
         Set<Set<Slot>> otherParent = edges.keySet().stream()
@@ -125,7 +129,7 @@ public class FuncDeps {
                 .collect(Collectors.toSet());
         for (Set<Slot> parent : otherParent) {
             if (!visited.contains(parent)) {
-                dfs(parent, visited, circleItem);
+                dfs(parent, visited, new HashSet<>(), circleItem);
             }
         }
         return Sets.difference(items, circleItem);

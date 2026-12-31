@@ -39,6 +39,7 @@ import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Chooses the optimal execution strategy for queries with multiple DISTINCT aggregations.
@@ -109,6 +110,10 @@ public class DistinctAggStrategySelector extends DefaultPlanRewriter<DistinctSel
         // count(distinct a), sum(distinct b)
         if (agg.distinctFuncNum() < 2 || agg.getDistinctArguments().size() < 2) {
             return agg;
+        }
+        Optional<LogicalAggregate<? extends Plan>> localDistinctCount = LocalDistinctCount.rewrite(agg);
+        if (localDistinctCount.isPresent()) {
+            return localDistinctCount.get();
         }
         if (shouldUseMultiDistinct(agg)) {
             return MultiDistinctFunctionStrategy.rewrite(agg);

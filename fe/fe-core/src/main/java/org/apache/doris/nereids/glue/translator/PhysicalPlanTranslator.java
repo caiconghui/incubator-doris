@@ -91,6 +91,7 @@ import org.apache.doris.nereids.properties.DistributionSpecStorageAny;
 import org.apache.doris.nereids.properties.DistributionSpecStorageGather;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.implementation.LogicalWindowToPhysicalWindow.WindowFrameGroup;
+import org.apache.doris.nereids.rules.rewrite.LocalDistinctCount;
 import org.apache.doris.nereids.rules.rewrite.MergeLimits;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.UnaryNode;
@@ -1263,6 +1264,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     && inputPlanFragment.getPlanRoot() instanceof AggregationNode) {
                 AggregationNode childAgg = (AggregationNode) inputPlanFragment.getPlanRoot();
                 childAgg.setColocate(true);
+            }
+        }
+        if (aggregate.getAggregateParam().aggMode == AggMode.INPUT_TO_BUFFER) {
+            int orderedKeyPrefix = LocalDistinctCount.getOrderedKeyPrefix(
+                    outputExpressions, aggregate.child(), groupByExpressions);
+            if (orderedKeyPrefix > 0) {
+                ((OlapScanNode) leftMostNode).setOrderedKeyPrefix(orderedKeyPrefix);
             }
         }
         if (aggregate.getTopnPushInfo() != null) {

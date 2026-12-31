@@ -81,6 +81,8 @@ public class PlanPostProcessors {
             builder.add(new ProjectAggregateExpressionsForCse());
         }
         builder.add(new CommonSubExpressionOpt());
+        builder.add(new CheckLocalDistinctCount());
+        builder.add(new EvaluateScopesInScan());
         // DO NOT replace PLAN NODE from here
         if (cascadesContext.getConnectContext().getSessionVariable().pushTopnToAgg) {
             builder.add(new PushTopnToAgg());

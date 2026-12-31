@@ -304,6 +304,9 @@ public class SchemaChangeHandler extends AlterHandler {
         String dropColName = alterClause.getColName();
         String targetIndexName = alterClause.getRollupName();
         checkIndexExists(olapTable, targetIndexName);
+        if (targetIndexName == null) {
+            olapTable.checkNotInDeclaredProperties(dropColName);
+        }
 
         String baseIndexName = olapTable.getName();
         checkAssignedTargetIndexName(baseIndexName, targetIndexName);
@@ -2040,6 +2043,21 @@ public class SchemaChangeHandler extends AlterHandler {
                         return;
                     } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_REPLICATION_ALLOCATION)) {
                         Env.getCurrentEnv().modifyTableReplicaAllocation(db, olapTable, properties);
+                        return;
+                    } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES)) {
+                        String functionalDependencies = PropertyAnalyzer.analyzeFunctionalDependencies(
+                                Maps.newHashMap(properties), olapTable.getBaseSchema()).toString();
+                        Map<String, String> newProperties = Maps.newHashMap();
+                        newProperties.put(PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES,
+                                functionalDependencies);
+                        Env.getCurrentEnv().modifyTableProperties(db, olapTable, newProperties);
+                        return;
+                    } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES)) {
+                        String distinctScopes = PropertyAnalyzer.analyzeDistinctScopes(
+                                Maps.newHashMap(properties), olapTable.getBaseSchema()).toString();
+                        Map<String, String> newProperties = Maps.newHashMap();
+                        newProperties.put(PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES, distinctScopes);
+                        Env.getCurrentEnv().modifyTableProperties(db, olapTable, newProperties);
                         return;
                     } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY)) {
                         olapTable.setStoragePolicy(properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));

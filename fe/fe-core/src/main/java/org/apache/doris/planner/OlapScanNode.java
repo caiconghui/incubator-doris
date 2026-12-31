@@ -172,6 +172,7 @@ public class OlapScanNode extends ScanNode {
     // When scan match sort_info, we can push limit into OlapScanNode.
     // It's limit for scanner instead of scanNode so we add a new limit.
     private long sortLimit = -1;
+    private int orderedKeyPrefix = 0;
 
     // List of tablets will be scanned by current olap_scan_node
     private ArrayList<Long> scanTabletIds = Lists.newArrayList();
@@ -282,6 +283,23 @@ public class OlapScanNode extends ScanNode {
 
     public void setSortInfo(SortInfo sortInfo) {
         this.sortInfo = sortInfo;
+    }
+
+    /**
+     * Read every tablet completely in the order of its first sort key columns, one tablet after another.
+     */
+    public void setOrderedKeyPrefix(int orderedKeyPrefix) {
+        this.orderedKeyPrefix = orderedKeyPrefix;
+    }
+
+    public int getOrderedKeyPrefix() {
+        return orderedKeyPrefix;
+    }
+
+    /** One instance must read a tablet alone to keep the order, so its scan can not be shared by all instances. */
+    @Override
+    public boolean isSerialOperator() {
+        return orderedKeyPrefix == 0 && super.isSerialOperator();
     }
 
     public void setSortLimit(long sortLimit) {
@@ -1042,6 +1060,9 @@ public class OlapScanNode extends ScanNode {
         if (sortColumn != null) {
             output.append(prefix).append("SORT COLUMN: ").append(sortColumn).append("\n");
         }
+        if (orderedKeyPrefix > 0) {
+            output.append(prefix).append("KEY ORDERED: ").append(orderedKeyPrefix).append("\n");
+        }
         if (sortInfo != null) {
             output.append(prefix).append("SORT INFO:\n");
             sortInfo.getMaterializedOrderingExprs().forEach(expr -> {
@@ -1212,6 +1233,12 @@ public class OlapScanNode extends ScanNode {
                 tSortInfo.setSortTupleSlotExprs(Expr.treesToThrift(sortInfo.getSortTupleSlotExprs()));
             }
             msg.olap_scan_node.setSortInfo(tSortInfo);
+        }
+        if (orderedKeyPrefix > 0) {
+            Preconditions.checkState(sortInfo == null);
+            // Without a limit, the backend takes the size of the lists only and returns all rows in key order.
+            msg.olap_scan_node.setSortInfo(new TSortInfo(Lists.newArrayList(),
+                    Collections.nCopies(orderedKeyPrefix, true), Collections.nCopies(orderedKeyPrefix, false)));
         }
         if (sortLimit != -1) {
             msg.olap_scan_node.setSortLimit(sortLimit);

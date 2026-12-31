@@ -276,6 +276,23 @@ public class TableProperty implements GsonPostProcessable {
         return ttlSeconds;
     }
 
+    public DistinctScopeColumns getDistinctScopeColumns() {
+        try {
+            return DistinctScopeColumns.parse(properties.get(PropertyAnalyzer.PROPERTIES_DISTINCT_SCOPES));
+        } catch (AnalysisException e) {
+            throw new IllegalStateException("The property was checked before it was saved", e);
+        }
+    }
+
+    public FunctionalDependencies getFunctionalDependencies() {
+        try {
+            return FunctionalDependencies.parse(
+                    properties.get(PropertyAnalyzer.PROPERTIES_FUNCTIONAL_DEPENDENCIES));
+        } catch (AnalysisException e) {
+            throw new IllegalStateException("The property was checked before it was saved", e);
+        }
+    }
+
     public int getPartitionRetentionCount() {
         return partitionRetentionCount;
     }

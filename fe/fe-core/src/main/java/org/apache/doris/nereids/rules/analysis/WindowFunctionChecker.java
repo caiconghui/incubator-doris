@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundary;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameUnitsType;
 import org.apache.doris.nereids.trees.expressions.functions.window.CumeDist;
 import org.apache.doris.nereids.trees.expressions.functions.window.DenseRank;
+import org.apache.doris.nereids.trees.expressions.functions.window.DistinctScopes;
 import org.apache.doris.nereids.trees.expressions.functions.window.FirstOrLastValue;
 import org.apache.doris.nereids.trees.expressions.functions.window.FirstValue;
 import org.apache.doris.nereids.trees.expressions.functions.window.Lag;
@@ -408,6 +409,18 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
 
         checkAndCompleteWindowFrame(requiredFrame, rowNumber.getName());
         return rowNumber;
+    }
+
+    /**
+     * required WindowFrame: (ROWS, UNBOUNDED PRECEDING, CURRENT ROW)
+     */
+    @Override
+    public DistinctScopes visitDistinctScopes(DistinctScopes distinctScopes, Void ctx) {
+        WindowFrame requiredFrame = new WindowFrame(FrameUnitsType.ROWS,
+                FrameBoundary.newPrecedingBoundary(), FrameBoundary.newCurrentRowBoundary());
+
+        checkAndCompleteWindowFrame(requiredFrame, distinctScopes.getName());
+        return distinctScopes;
     }
 
     /**

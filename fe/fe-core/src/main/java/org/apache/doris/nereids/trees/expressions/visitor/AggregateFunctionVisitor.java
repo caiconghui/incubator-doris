@@ -59,6 +59,9 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Median;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctCount;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctCountClustered;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctCountDistributeKey;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctCountSegmented;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctGroupConcat;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctSum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctSum0;
@@ -186,6 +189,18 @@ public interface AggregateFunctionVisitor<R, C> {
 
     default R visitMultiDistinctCount(MultiDistinctCount multiDistinctCount, C context) {
         return visitAggregateFunction(multiDistinctCount, context);
+    }
+
+    default R visitMultiDistinctCountDistributeKey(MultiDistinctCountDistributeKey multiDistinctCount, C context) {
+        return visitMultiDistinctCount(multiDistinctCount, context);
+    }
+
+    default R visitMultiDistinctCountSegmented(MultiDistinctCountSegmented multiDistinctCount, C context) {
+        return visitMultiDistinctCountDistributeKey(multiDistinctCount, context);
+    }
+
+    default R visitMultiDistinctCountClustered(MultiDistinctCountClustered multiDistinctCount, C context) {
+        return visitMultiDistinctCountDistributeKey(multiDistinctCount, context);
     }
 
     default R visitMultiDistinctGroupConcat(MultiDistinctGroupConcat multiDistinctGroupConcat, C context) {

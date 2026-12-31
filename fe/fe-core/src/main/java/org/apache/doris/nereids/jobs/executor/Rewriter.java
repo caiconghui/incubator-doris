@@ -156,6 +156,7 @@ import org.apache.doris.nereids.rules.rewrite.ReorderJoin;
 import org.apache.doris.nereids.rules.rewrite.RewriteCteChildren;
 import org.apache.doris.nereids.rules.rewrite.RewriteSearchToSlots;
 import org.apache.doris.nereids.rules.rewrite.SaltJoin;
+import org.apache.doris.nereids.rules.rewrite.ScopedDistinctCount;
 import org.apache.doris.nereids.rules.rewrite.SetPreAggStatus;
 import org.apache.doris.nereids.rules.rewrite.SimplifyEncodeDecode;
 import org.apache.doris.nereids.rules.rewrite.SimplifyWindowExpression;
@@ -402,6 +403,9 @@ public class Rewriter extends AbstractBatchJobExecutor {
                                             new PruneFileScanPartition(),
                                             new PushDownFilterIntoSchemaScan()
                                     )
+                            ),
+                            topic("count distinct by scopes",
+                                    topDown(new ScopedDistinctCount())
                             ),
                             topic("necessary rules before record mv",
                                     topDown(new LimitSortToTopN()),
@@ -676,6 +680,11 @@ public class Rewriter extends AbstractBatchJobExecutor {
                         topDown(new EliminateGroupByKey()),
                         topDown(new PushDownAggThroughJoinOnPkFk()),
                         topDown(new PullUpJoinFromUnionAll())
+                ),
+                // before the plan is recorded for materialized views, so that all plans have the same sums
+                topic("count distinct by scopes",
+                        cascadesContext -> cascadesContext.rewritePlanContainsTypes(LogicalAggregate.class),
+                        topDown(new ScopedDistinctCount())
                 ),
 
                 topic("Limit optimization",

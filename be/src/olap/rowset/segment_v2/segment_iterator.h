@@ -381,6 +381,12 @@ private:
     void _init_virtual_columns(vectorized::Block* block);
     // Fallback logic for virtual column materialization, materializing all unmaterialized virtual columns through expressions
     Status _materialization_of_virtual_column(vectorized::Block* block);
+    // Find the virtual columns that can be computed from the dictionary of their only input column.
+    void _init_dict_virtual_columns();
+    // Keep the ones whose input is dictionary encoded and is needed by nothing else.
+    void _check_dict_virtual_columns();
+    void _init_dict_virtual_column_inputs(uint32_t nrows_read_limit);
+    Status _materialization_of_dict_virtual_columns(const vectorized::Block& block);
     void _prepare_score_column_materialization();
 
     void _init_segment_prefetchers();
@@ -511,6 +517,20 @@ private:
     // cid to virtual column expr
     std::map<ColumnId, vectorized::VExprContextSPtr> _virtual_column_exprs;
     std::map<ColumnId, size_t> _vir_cid_to_idx_in_block;
+
+    // A string column that is read as dictionary codes, because only virtual columns need it.
+    struct DictVirtualColumnInput {
+        vectorized::MutableColumnPtr codes;
+        // What the block gets instead of the codes. Its values are empty, and nobody reads them.
+        vectorized::MutableColumnPtr placeholder;
+    };
+    struct DictVirtualColumn {
+        ColumnId input_cid;
+        // The value of the expression for every word of the dictionary.
+        vectorized::ColumnPtr value_of_word;
+    };
+    std::map<ColumnId, DictVirtualColumnInput> _dict_virtual_column_inputs;
+    std::map<ColumnId, DictVirtualColumn> _dict_virtual_columns;
 
     IndexQueryContextPtr _index_query_context;
 
