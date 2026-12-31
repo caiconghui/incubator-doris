@@ -239,7 +239,9 @@ void ScannerContext::clear_free_blocks() {
 }
 
 void ScannerContext::push_back_scan_task(std::shared_ptr<ScanTask> scan_task) {
-    if (scan_task->status_ok()) {
+    const auto scanner = scan_task->scanner.lock();
+    const bool returns_groups = scanner != nullptr && scanner->_scanner->returns_groups();
+    if (scan_task->status_ok() && !returns_groups) {
         for (const auto& [block, _] : scan_task->cached_blocks) {
             if (block->rows() > 0) {
                 Status st = validate_block_schema(block.get());

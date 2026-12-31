@@ -41,6 +41,7 @@
 #include "util/runtime_profile.h"
 #include "util/to_string.h"
 #include "vec/exec/scan/olap_scanner.h"
+#include "vec/exec/scan/scan_aggregator.h"
 #include "vec/exprs/score_runtime.h"
 #include "vec/exprs/vectorized_fn_call.h"
 #include "vec/exprs/vexpr.h"
@@ -487,7 +488,7 @@ Status OlapScanLocalState::_init_scanners(std::list<vectorized::ScannerSPtr>* sc
     // And the user send a query like select userid,count(*) from base table group by userid.
     // then the storage layer do not need do aggregation, it could just return the partial agg data, because the compute layer will do aggregation.
     // PreAgg OFF: The storage layer must complete pre-aggregation and return fully aggregated data. (Slow data reading)
-    if (enable_parallel_scan && !p._should_run_serial &&
+    if (enable_parallel_scan && !p._should_run_serial && !p._read_tablet_in_key_order &&
         p._push_down_agg_type == TPushAggOp::NONE &&
         (_storage_no_merge() || p._olap_scan_node.is_preaggregation)) {
         std::vector<OlapScanRange*> key_ranges;
@@ -1057,6 +1058,26 @@ OlapScanOperatorX::OlapScanOperatorX(ObjectPool* pool, const TPlanNode& tnode, i
             _tablet_schema->update_indexes_from_thrift(_olap_scan_node.indexes_desc);
         }
     }
+}
+
+bool OlapScanOperatorX::aggregate_in_scan(
+        std::shared_ptr<const vectorized::ScanAggregation> aggregation) {
+    const bool rows_are_not_merged = _olap_scan_node.keyType == TKeysType::DUP_KEYS ||
+                                     (_olap_scan_node.keyType == TKeysType::UNIQUE_KEYS &&
+                                      _olap_scan_node.__isset.enable_unique_key_merge_on_write &&
+                                      _olap_scan_node.enable_unique_key_merge_on_write);
+    if (!rows_are_not_merged || output_row_descriptor() == nullptr || _limit != -1 ||
+        _olap_scan_node.__isset.sort_limit || _push_down_agg_type != TPushAggOp::NONE ||
+        !vectorized::ScanAggregator::is_supported(*aggregation)) {
+        return false;
+    }
+    _scan_aggregation = std::move(aggregation);
+    if (_read_tablet_in_key_order) {
+        // The order matters inside a tablet only, and a scanner reads and aggregates a whole tablet. So the tablets
+        // can be read at the same time.
+        _should_run_serial = false;
+    }
+    return true;
 }
 
 #include "common/compile_check_end.h"

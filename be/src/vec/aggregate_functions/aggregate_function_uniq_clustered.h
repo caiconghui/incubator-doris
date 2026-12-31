@@ -77,9 +77,9 @@ struct LocalDistinctKey {
                 func(i, key);
             }
         } else {
-            const auto* values = _values(column);
+            const auto* data = values(column);
             for (size_t i = 0; i != rows; ++i) {
-                func(i, values[i]);
+                func(i, data[i]);
             }
         }
     }
@@ -88,12 +88,13 @@ struct LocalDistinctKey {
         if constexpr (is_string) {
             return hash(column.get_data_at(row));
         } else {
-            return _values(column)[row];
+            return values(column)[row];
         }
     }
 
-private:
-    static ALWAYS_INLINE const Type* _values(const IColumn& column) {
+    static ALWAYS_INLINE const Type* values(const IColumn& column)
+        requires(!is_string)
+    {
         return assert_cast<const typename PrimitiveTypeTraits<T>::ColumnType&,
                            TypeCheckOnRelease::DISABLE>(column)
                 .get_data()
@@ -277,8 +278,19 @@ public:
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena&) const override {
         auto& data = this->data(place);
-        LocalDistinctKey<T>::for_each(*columns[0], batch_size,
-                                      [&](size_t, const Key& key) { data.add(key); });
+        if constexpr (LocalDistinctKey<T>::is_string) {
+            LocalDistinctKey<T>::for_each(*columns[0], batch_size,
+                                          [&](size_t, const Key& key) { data.add(key); });
+        } else if (batch_size != 0) {
+            const auto* values = LocalDistinctKey<T>::values(*columns[0]);
+            data.add(values[0]);
+            UInt64 num_changes = 0;
+            for (size_t i = 1; i < batch_size; ++i) {
+                num_changes += !(values[i] == values[i - 1]);
+            }
+            data.count += num_changes;
+            data.last = values[batch_size - 1];
+        }
     }
 };
 

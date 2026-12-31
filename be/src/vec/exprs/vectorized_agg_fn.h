@@ -101,6 +101,8 @@ public:
     static std::string debug_string(const std::vector<AggFnEvaluator*>& exprs);
     std::string debug_string() const;
     bool is_merge() const { return _is_merge; }
+    const TFunction& fn() const { return _fn; }
+    bool has_order_by() const { return !_sort_description.empty(); }
     const VExprContextSPtrs& input_exprs_ctxs() const { return _input_exprs_ctxs; }
 
     static Status check_agg_fn_output(uint32_t key_size,

@@ -344,22 +344,22 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
     }
 
     const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
-    auto total = *n;
-    size_t read_count = 0;
-    _buffer.resize(total);
-    for (size_t i = 0; i < total; ++i) {
-        ordinal_t ord = rowids[i] - page_first_ordinal;
-        if (ord >= _bit_shuffle_ptr->_num_elements) [[unlikely]] {
-            break;
-        }
-
-        _buffer[read_count++] = data_array[ord];
-    }
-
-    if (LIKELY(read_count > 0)) {
-        dst->insert_many_dict_data(_buffer.data(), 0, _dict_word_info, read_count, _num_dict_items);
-    }
+    const size_t read_count = _bit_shuffle_ptr->count_rows_in_page(rowids, page_first_ordinal, *n);
     *n = read_count;
+    if (read_count == 0) {
+        return Status::OK();
+    }
+    if (_bit_shuffle_ptr->are_contiguous(rowids, read_count)) {
+        dst->insert_many_dict_data(data_array, rowids[0] - page_first_ordinal, _dict_word_info,
+                                   read_count, _num_dict_items);
+        return Status::OK();
+    }
+    _buffer.resize(read_count);
+    auto* buffer = _buffer.data();
+    for (size_t i = 0; i != read_count; ++i) {
+        buffer[i] = data_array[rowids[i] - page_first_ordinal];
+    }
+    dst->insert_many_dict_data(buffer, 0, _dict_word_info, read_count, _num_dict_items);
     return Status::OK();
 }
 

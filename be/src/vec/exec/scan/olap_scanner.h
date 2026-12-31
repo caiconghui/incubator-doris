@@ -97,6 +97,7 @@ private:
 
     [[nodiscard]] Status _init_return_columns();
     [[nodiscard]] Status _init_variant_columns();
+    [[nodiscard]] Status _init_aggregator();
 
     std::vector<OlapScanRange*> _key_ranges;
 

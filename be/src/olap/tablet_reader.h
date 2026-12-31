@@ -59,6 +59,7 @@ class HybridSetBase;
 class RuntimeProfile;
 
 namespace vectorized {
+class ScanDictionary;
 class VCollectIterator;
 class Block;
 class VExpr;
@@ -202,6 +203,11 @@ public:
         std::map<ColumnId, vectorized::VExprContextSPtr> virtual_column_exprs;
         std::map<ColumnId, size_t> vir_cid_to_idx_in_block;
         std::map<size_t, vectorized::DataTypePtr> vir_col_idx_to_type;
+
+        // String columns that are returned as a ColumnInt32 with the numbers of the dictionary instead of the strings.
+        std::map<ColumnId, vectorized::ScanDictionary*> scan_dictionaries;
+        // Columns that are only read to evaluate a predicate on them. Their values in the result are not defined.
+        std::set<ColumnId> filter_only_columns;
 
         std::shared_ptr<vectorized::ScoreRuntime> score_runtime;
         CollectionStatisticsPtr collection_statistics;

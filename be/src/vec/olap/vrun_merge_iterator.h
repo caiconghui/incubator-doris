@@ -67,13 +67,15 @@ private:
         Block block;
         size_t row = 0;
         size_t rows = 0;
-        /// Values of the first key column if it is a BIGINT, otherwise nullptr.
-        const Int64* first_keys = nullptr;
+        /// Values of the leading key columns that are BIGINT.
+        std::vector<const Int64*> int_keys;
+        /// Values of the columns of a fixed size, by the position in the block. nullptr for others.
+        std::vector<const char*> values;
     };
 
     /// A range of rows of a source that has to be appended to the output.
     struct Run {
-        const Block* block;
+        const Source* source;
         size_t begin;
         size_t rows;
     };
@@ -84,6 +86,8 @@ private:
     int _compare(const Source& left, size_t left_row, const Source& right) const;
     /// Number of rows of source, beginning with the current one, that are not behind the current row of next.
     size_t _run_length(const Source& source, const Source& next, size_t limit) const;
+    template <size_t value_size>
+    void _copy_values(char* __restrict destination, size_t position) const;
     /// Restore the heap after the first source has moved on.
     void _sift_down();
     void _flush(MutableColumns& columns);
@@ -92,6 +96,12 @@ private:
     const std::vector<uint32_t> _key_columns;
     const SchemaSPtr _output_schema;
     size_t _batch_size = 0;
+    /// Positions of the columns that the segments return as numbers of a dictionary.
+    std::vector<size_t> _dictionary_columns;
+    /// By the position in the block, 0 if the size is not fixed.
+    std::vector<size_t> _value_sizes;
+    /// By the position in the block. Nobody reads the values of these columns.
+    std::vector<bool> _is_filter_only;
     /// Binary heap, the source with the smallest current row is the first.
     std::vector<std::unique_ptr<Source>> _heap;
     std::vector<Run> _runs;

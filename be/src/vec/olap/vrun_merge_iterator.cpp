@@ -22,13 +22,51 @@
 
 #include "vec/columns/column_vector.h"
 #include "vec/common/assert_cast.h"
+#include "vec/common/memcpy_small.h"
 
 namespace doris::vectorized {
 #include "common/compile_check_begin.h"
 using namespace ErrorCode;
 
+namespace {
+/// Size of the values in memory if the merge copies them as bytes, otherwise 0.
+size_t get_value_size(const IDataType& type) {
+    if (type.is_nullable()) {
+        return 0;
+    }
+    switch (type.get_primitive_type()) {
+    case TYPE_INT:
+    case TYPE_DATEV2:
+    case TYPE_DECIMAL32:
+        return 4;
+    case TYPE_BIGINT:
+    case TYPE_DATETIMEV2:
+    case TYPE_DECIMAL64:
+        return 8;
+    case TYPE_LARGEINT:
+    case TYPE_DECIMAL128I:
+        return 16;
+    default:
+        return 0;
+    }
+}
+} // namespace
+
 Status VRunMergeIterator::init(const StorageReadOptions& options) {
     _batch_size = options.block_row_max;
+    for (size_t i = 0; i != _output_schema->num_column_ids(); ++i) {
+        if (options.scan_dictionaries.contains(_output_schema->column_id(i))) {
+            _dictionary_columns.push_back(i);
+        }
+        _is_filter_only.push_back(
+                options.filter_only_columns.contains(_output_schema->column_id(i)));
+        const auto type =
+                Schema::get_data_type_ptr(*_output_schema->column(_output_schema->column_id(i)));
+        _value_sizes.push_back(get_value_size(*type));
+    }
+    for (size_t i : _dictionary_columns) {
+        _value_sizes[i] = sizeof(Int32);
+    }
     for (auto& segment : _segments) {
         auto source = std::make_unique<Source>();
         source->segment = std::move(segment);
@@ -67,21 +105,32 @@ Status VRunMergeIterator::_load_block(Source& source) {
         RETURN_IF_ERROR(status);
         source.rows = source.block.rows();
     }
-    const auto* first_key = check_and_get_column<ColumnInt64>(
-            source.block.get_by_position(_key_columns[0]).column.get());
-    source.first_keys = first_key == nullptr ? nullptr : first_key->get_data().data();
+    source.int_keys.clear();
+    for (uint32_t position : _key_columns) {
+        const auto* keys = check_and_get_column<ColumnInt64>(
+                source.block.get_by_position(position).column.get());
+        if (keys == nullptr) {
+            break;
+        }
+        source.int_keys.push_back(keys->get_data().data());
+    }
+    source.values.assign(_value_sizes.size(), nullptr);
+    for (size_t i = 0; i != _value_sizes.size(); ++i) {
+        if (_value_sizes[i] != 0) {
+            source.values[i] = source.block.get_by_position(i).column->get_raw_data().data;
+        }
+    }
     return Status::OK();
 }
 
 int VRunMergeIterator::_compare(const Source& left, size_t left_row, const Source& right) const {
     size_t i = 0;
-    if (left.first_keys != nullptr) {
-        Int64 left_key = left.first_keys[left_row];
-        Int64 right_key = right.first_keys[right.row];
+    for (; i != left.int_keys.size(); ++i) {
+        Int64 left_key = left.int_keys[i][left_row];
+        Int64 right_key = right.int_keys[i][right.row];
         if (left_key != right_key) {
             return left_key < right_key ? -1 : 1;
         }
-        i = 1;
     }
     for (; i != _key_columns.size(); ++i) {
         // NULL is the smallest value in the sort key.
@@ -127,11 +176,51 @@ void VRunMergeIterator::_sift_down() {
     }
 }
 
+template <size_t value_size>
+void VRunMergeIterator::_copy_values(char* __restrict destination, size_t position) const {
+    for (const auto& run : _runs) {
+        // Most runs are short, and the columns have padding behind their values.
+        memcpy_small_allow_read_write_overflow15(
+                destination, run.source->values[position] + run.begin * value_size,
+                run.rows * value_size);
+        destination += run.rows * value_size;
+    }
+}
+
 void VRunMergeIterator::_flush(MutableColumns& columns) {
+    size_t rows = 0;
+    for (const auto& run : _runs) {
+        rows += run.rows;
+    }
     for (size_t i = 0; i != columns.size(); ++i) {
-        for (const auto& run : _runs) {
-            columns[i]->insert_range_from(*run.block->get_by_position(i).column, run.begin,
-                                          run.rows);
+        if (_is_filter_only[i]) {
+            columns[i]->insert_many_defaults(rows);
+            continue;
+        }
+        const size_t value_size = _value_sizes[i];
+        if (value_size == 0) {
+            for (const auto& run : _runs) {
+                columns[i]->insert_range_from(*run.source->block.get_by_position(i).column,
+                                              run.begin, run.rows);
+            }
+            continue;
+        }
+        const size_t old_rows = columns[i]->size();
+        columns[i]->resize(old_rows + rows);
+        auto* destination =
+                const_cast<char*>(columns[i]->get_raw_data().data) + old_rows * value_size;
+        switch (value_size) {
+        case 4:
+            _copy_values<4>(destination, i);
+            break;
+        case 8:
+            _copy_values<8>(destination, i);
+            break;
+        case 16:
+            _copy_values<16>(destination, i);
+            break;
+        default:
+            __builtin_unreachable();
         }
     }
     _runs.clear();
@@ -152,6 +241,9 @@ Status VRunMergeIterator::next_batch(Block* block) {
         return Status::OK();
     }
 
+    for (size_t i : _dictionary_columns) {
+        block->get_by_position(i).column = ColumnInt32::create();
+    }
     auto columns = block->mutate_columns();
     size_t rows = 0;
     while (rows < _batch_size && !_heap.empty()) {
@@ -165,7 +257,7 @@ Status VRunMergeIterator::next_batch(Block* block) {
             }
             run = _run_length(source, *_heap[next], limit);
         }
-        _runs.push_back({&source.block, source.row, run});
+        _runs.push_back({&source, source.row, run});
         source.row += run;
         rows += run;
         if (source.row == source.rows) {

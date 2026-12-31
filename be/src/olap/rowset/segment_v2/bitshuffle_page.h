@@ -438,23 +438,24 @@ public:
             return Status::OK();
         }
 
-        auto total = *n;
-        auto read_count = 0;
-        _buffer.resize(total);
-        for (size_t i = 0; i < total; ++i) {
-            ordinal_t ord = rowids[i] - page_first_ordinal;
-            if (UNLIKELY(ord >= _num_elements)) {
-                break;
-            }
-
-            _buffer[read_count++] = *reinterpret_cast<CppType*>(get_data(ord));
-        }
-
-        if (LIKELY(read_count > 0)) {
-            dst->insert_many_fix_len_data((char*)_buffer.data(), read_count);
-        }
-
+        const size_t read_count = count_rows_in_page(rowids, page_first_ordinal, *n);
         *n = read_count;
+        if (read_count == 0) {
+            return Status::OK();
+        }
+        const auto* values = reinterpret_cast<const CppType*>(get_data(0));
+        const size_t first = rowids[0] - page_first_ordinal;
+        if (are_contiguous(rowids, read_count)) {
+            dst->insert_many_fix_len_data(reinterpret_cast<const char*>(values + first),
+                                          read_count);
+            return Status::OK();
+        }
+        _buffer.resize(read_count);
+        auto* buffer = _buffer.data();
+        for (size_t i = 0; i != read_count; ++i) {
+            buffer[i] = values[rowids[i] - page_first_ordinal];
+        }
+        dst->insert_many_fix_len_data(reinterpret_cast<const char*>(buffer), read_count);
         return Status::OK();
     }
 
@@ -465,6 +466,27 @@ public:
     size_t count() const override { return _num_elements; }
 
     size_t current_index() const override { return _cur_index; }
+
+    /// The number of leading rows that are in this page.
+    size_t count_rows_in_page(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t n) const {
+        bool are_all_in_page = true;
+        for (size_t i = 0; i != n; ++i) {
+            are_all_in_page &= rowids[i] - page_first_ordinal < _num_elements;
+        }
+        size_t count = are_all_in_page ? n : 0;
+        while (count != n && rowids[count] - page_first_ordinal < _num_elements) {
+            ++count;
+        }
+        return count;
+    }
+
+    static bool are_contiguous(const rowid_t* rowids, size_t n) {
+        bool result = true;
+        for (size_t i = 0; i != n; ++i) {
+            result &= rowids[i] == rowids[0] + i;
+        }
+        return result;
+    }
 
     char* get_data(size_t index) const {
         return &_data.data[BITSHUFFLE_PAGE_HEADER_SIZE + index * SIZE_OF_TYPE];

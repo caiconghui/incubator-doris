@@ -22,12 +22,14 @@
 
 #include "common/cast_set.h"
 #include "common/status.h"
+#include "pipeline/exec/olap_scan_operator.h"
 #include "pipeline/exec/operator.h"
 #include "runtime/primitive_type.h"
 #include "runtime/thread_context.h"
 #include "util/runtime_profile.h"
 #include "vec/aggregate_functions/aggregate_function_simple_factory.h"
 #include "vec/common/hash_table/hash.h"
+#include "vec/exec/scan/scan_aggregator.h"
 #include "vec/exprs/vectorized_agg_fn.h"
 
 namespace doris::pipeline {
@@ -188,6 +190,23 @@ Status AggSinkLocalState::_execute_without_key(vectorized::Block* block) {
                 _agg_data->without_key + Base::_parent->template cast<AggSinkOperatorX>()
                                                  ._offsets_of_aggregate_states[i],
                 Base::_shared_state->agg_arena_pool));
+    }
+    return Status::OK();
+}
+
+Status AggSinkLocalState::_merge_scan_aggregation(vectorized::Block* block) {
+    _memory_usage_last_executing = 0;
+    SCOPED_PEAK_MEM(&_memory_usage_last_executing);
+    if (!Base::_shared_state->probe_expr_ctxs.empty()) {
+        return _merge_with_serialized_key_helper<false, true>(block);
+    }
+    SCOPED_TIMER(_merge_timer);
+    const auto& offsets =
+            Base::_parent->template cast<AggSinkOperatorX>()._offsets_of_aggregate_states;
+    for (size_t i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
+        Base::_shared_state->aggregate_evaluators[i]->function()->deserialize_and_merge_from_column(
+                _agg_data->without_key + offsets[i], *block->get_by_position(i).column,
+                Base::_shared_state->agg_arena_pool);
     }
     return Status::OK();
 }
@@ -804,7 +823,41 @@ Status AggSinkOperatorX::prepare(RuntimeState* state) {
 
     RETURN_IF_ERROR(_check_agg_fn_output());
 
+    _is_aggregated_in_scan = _aggregate_in_scan();
+
     return Status::OK();
+}
+
+bool AggSinkOperatorX::_aggregate_in_scan() {
+    auto* scan =
+            dynamic_cast<OlapScanOperatorX*>(DataSinkOperatorX<AggSinkLocalState>::_child.get());
+    // A limit stops the creation of groups, which the scanners do not know.
+    if (scan == nullptr || !config::enable_aggregate_in_scan || _is_merge || _limit != -1) {
+        return false;
+    }
+    // Other aggregations are only done here if the group by columns contain the distribution columns, or without a first
+    // phase that reduces the rows. There are too many groups then to build them twice.
+    const auto is_local_distinct = [](vectorized::AggFnEvaluator* evaluator) {
+        const auto& name = evaluator->fn().name.function_name;
+        return name == "multi_distinct_count_clustered" ||
+               name == "multi_distinct_count_segmented" ||
+               name == "multi_distinct_count_distribute_key";
+    };
+    if (std::ranges::any_of(_aggregate_evaluators, is_local_distinct)) {
+        // The counts of the scanners are added, so the rows of a tablet must not be divided among them.
+        if (!scan->read_tablet_in_key_order()) {
+            return false;
+        }
+    } else if (!_probe_expr_ctxs.empty()) {
+        return false;
+    }
+    auto aggregation = std::make_shared<vectorized::ScanAggregation>();
+    aggregation->key_exprs = _probe_expr_ctxs;
+    aggregation->functions = _aggregate_evaluators;
+    aggregation->state_offsets = _offsets_of_aggregate_states;
+    aggregation->state_size = _total_size_of_aggregate_states;
+    aggregation->state_alignment = _align_aggregate_states;
+    return scan->aggregate_in_scan(std::move(aggregation));
 }
 
 Status AggSinkOperatorX::_init_probe_expr_ctx(RuntimeState* state) {
@@ -890,7 +943,11 @@ Status AggSinkOperatorX::sink(doris::RuntimeState* state, vectorized::Block* in_
     COUNTER_UPDATE(local_state.rows_input_counter(), (int64_t)in_block->rows());
     local_state._shared_state->input_num_rows += in_block->rows();
     if (in_block->rows() > 0) {
-        RETURN_IF_ERROR(local_state._executor->execute(&local_state, in_block));
+        if (_is_aggregated_in_scan) {
+            RETURN_IF_ERROR(local_state._merge_scan_aggregation(in_block));
+        } else {
+            RETURN_IF_ERROR(local_state._executor->execute(&local_state, in_block));
+        }
         local_state._executor->update_memusage(&local_state);
         COUNTER_SET(local_state._hash_table_size_counter,
                     (int64_t)local_state._get_hash_table_size());

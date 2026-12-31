@@ -91,6 +91,9 @@ protected:
                                         vectorized::ColumnRawPtrs& key_columns, uint32_t num_rows);
     size_t _get_hash_table_size() const;
 
+    /// Merge a block of a scan that has done the first phase: the group by columns, then the serialized states.
+    Status _merge_scan_aggregation(vectorized::Block* block);
+
     template <bool limit, bool for_spill = false>
     Status _merge_with_serialized_key_helper(vectorized::Block* block);
 
@@ -191,6 +194,8 @@ protected:
 
     MOCK_FUNCTION Status _check_agg_fn_output();
 
+    bool _aggregate_in_scan();
+
     using LocalState = AggSinkLocalState;
     friend class AggSinkLocalState;
     std::vector<vectorized::AggFnEvaluator*> _aggregate_evaluators;
@@ -226,6 +231,8 @@ protected:
     std::vector<TExpr> _partition_exprs;
     const bool _is_colocate;
     RowDescriptor _agg_fn_output_row_descriptor;
+    /// Whether the scan below returns groups instead of rows, see ScanAggregator.
+    bool _is_aggregated_in_scan = false;
 };
 
 } // namespace doris::pipeline

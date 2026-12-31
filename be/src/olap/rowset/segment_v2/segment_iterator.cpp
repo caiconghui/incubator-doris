@@ -110,6 +110,7 @@
 #include "vec/exprs/vslot_ref.h"
 #include "vec/functions/array/function_array_index.h"
 #include "vec/json/path_in_data.h"
+#include "vec/olap/scan_dictionary.h"
 
 namespace doris {
 using namespace ErrorCode;
@@ -414,6 +415,7 @@ Status SegmentIterator::_lazy_init(vectorized::Block* block) {
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
     RETURN_IF_ERROR(_vec_init_lazy_materialization());
     _check_dict_virtual_columns();
+    _init_scan_dictionary_columns();
     // Remove rows that have been marked deleted
     if (_opts.delete_bitmap.count(segment_id()) > 0 &&
         _opts.delete_bitmap.at(segment_id()) != nullptr) {
@@ -1394,8 +1396,9 @@ Status SegmentIterator::_init_return_column_iterators() {
                     .use_page_cache = _opts.use_page_cache,
                     // If the col is predicate column, then should read the last page to check
                     // if the column is full dict encoding
-                    .is_predicate_column =
-                            tmp_is_pred_column[cid] || _dict_virtual_column_inputs.contains(cid),
+                    .is_predicate_column = tmp_is_pred_column[cid] ||
+                                           _dict_virtual_column_inputs.contains(cid) ||
+                                           _opts.scan_dictionaries.contains(cid),
                     .file_reader = _file_reader.get(),
                     .stats = _opts.stats,
                     .io_ctx = _opts.io_ctx,
@@ -1994,6 +1997,11 @@ Status SegmentIterator::_init_current_block(
         vectorized::Block* block, std::vector<vectorized::MutableColumnPtr>& current_columns,
         uint32_t nrows_read_limit) {
     block->clear_column_data(_schema->num_column_ids());
+    for (const auto& [cid, _] : _scan_dictionary_columns) {
+        // The last batch has replaced the strings by numbers.
+        auto& column = block->get_by_position(_schema_block_id_map[cid]);
+        column.column = column.type->create_column();
+    }
 
     for (size_t i = 0; i < _schema->num_column_ids(); i++) {
         auto cid = _schema->column_id(i);
@@ -2036,6 +2044,13 @@ Status SegmentIterator::_init_current_block(
         current_columns[cid]->reserve(nrows_read_limit);
     }
     _init_dict_virtual_column_inputs(nrows_read_limit);
+    for (auto& [cid, column] : _scan_dictionary_columns) {
+        if (column.has_codes) {
+            column.codes->clear();
+            column.codes->reserve(nrows_read_limit);
+            current_columns[cid] = std::move(column.codes);
+        }
+    }
 
     return Status::OK();
 }
@@ -2503,6 +2518,7 @@ Status SegmentIterator::_next_batch_internal(vectorized::Block* block) {
 
     if (_selected_size == 0) {
         RETURN_IF_ERROR(_materialization_of_dict_virtual_columns(*block));
+        _translate_scan_dictionary_codes();
         return _process_eof(block);
     }
 
@@ -2574,6 +2590,7 @@ Status SegmentIterator::_next_batch_internal(vectorized::Block* block) {
     }
 
     RETURN_IF_ERROR(_materialization_of_dict_virtual_columns(*block));
+    _translate_scan_dictionary_codes();
 
     // step5: output columns
     RETURN_IF_ERROR(_output_non_pred_columns(block));
@@ -2593,6 +2610,7 @@ Status SegmentIterator::_next_batch_internal(vectorized::Block* block) {
     RETURN_IF_ERROR(_materialization_of_virtual_column(block));
     // shrink char_type suffix zero data
     block->shrink_char_type_column_suffix_zero(_char_type_idx);
+    _number_scan_dictionary_strings(block);
     return _check_output_block(block);
 }
 
@@ -3120,6 +3138,70 @@ void SegmentIterator::_check_dict_virtual_columns() {
             std::erase_if(_dict_virtual_columns, [input_cid](const auto& column) {
                 return column.second.input_cid == input_cid;
             });
+        }
+    }
+}
+
+void SegmentIterator::_init_scan_dictionary_columns() {
+    for (const auto& [cid, dictionary] : _opts.scan_dictionaries) {
+        auto& column = _scan_dictionary_columns[cid];
+        column.dictionary = dictionary;
+        const auto* field = _schema->column(cid);
+        column.has_codes =
+                _column_iterators[cid]->is_all_dict_encoding() && !_is_pred_column[cid] &&
+                !_is_common_expr_column[cid] &&
+                _storage_name_and_type[cid].second->equals(*Schema::get_data_type_ptr(*field));
+        if (!column.has_codes) {
+            continue;
+        }
+        column.codes = vectorized::ColumnDictI32::create(field->type());
+        if (field->is_nullable()) {
+            column.codes = vectorized::ColumnNullable::create(std::move(column.codes),
+                                                              vectorized::ColumnUInt8::create());
+        }
+    }
+}
+
+void SegmentIterator::_translate_scan_dictionary_codes() {
+    for (auto& [cid, column] : _scan_dictionary_columns) {
+        if (!column.has_codes) {
+            continue;
+        }
+        column.codes = std::move(_current_return_columns[cid]);
+        const auto* nullable = check_and_get_column<vectorized::ColumnNullable>(*column.codes);
+        const auto& dict = assert_cast<const vectorized::ColumnDictI32&>(
+                nullable == nullptr ? *column.codes : nullable->get_nested_column());
+        // The words are known when the first value that is not NULL is read.
+        if (column.id_of_code.size() != dict.dict_size() + 1) {
+            column.id_of_code.assign(1, vectorized::ScanDictionary::NULL_ID);
+            for (int32_t code = 0; code != dict.dict_size(); ++code) {
+                column.id_of_code.push_back(column.dictionary->insert(dict.get_value(code)));
+            }
+        }
+        auto ids = vectorized::ColumnInt32::create(dict.size());
+        const int32_t* codes = dict.get_data().data();
+        const int32_t* id_of_code = column.id_of_code.data() + 1;
+        int32_t* id = ids->get_data().data();
+        for (size_t row = 0; row != dict.size(); ++row) {
+            id[row] = id_of_code[codes[row]];
+        }
+        if (nullable != nullptr) {
+            const auto& nulls = nullable->get_null_map_data();
+            for (size_t row = 0; row != dict.size(); ++row) {
+                id[row] = nulls[row] ? vectorized::ScanDictionary::NULL_ID : id[row];
+            }
+        }
+        _current_return_columns[cid] = std::move(ids);
+    }
+}
+
+void SegmentIterator::_number_scan_dictionary_strings(vectorized::Block* block) {
+    for (auto& [cid, column] : _scan_dictionary_columns) {
+        if (!column.has_codes) {
+            auto& strings = block->get_by_position(_schema_block_id_map[cid]);
+            auto ids = vectorized::ColumnInt32::create();
+            column.dictionary->insert_column(*strings.column, ids->get_data());
+            strings.column = std::move(ids);
         }
     }
 }

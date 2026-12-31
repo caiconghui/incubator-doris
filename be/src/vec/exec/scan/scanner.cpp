@@ -28,6 +28,7 @@
 #include "util/runtime_profile.h"
 #include "vec/columns/column_nothing.h"
 #include "vec/core/column_with_type_and_name.h"
+#include "vec/exec/scan/scan_aggregator.h"
 #include "vec/exec/scan/scan_node.h"
 #include "vec/exprs/vexpr_context.h"
 
@@ -79,6 +80,9 @@ Status Scanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
 
 Status Scanner::get_block_after_projects(RuntimeState* state, vectorized::Block* block, bool* eos) {
     SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().vscanner_get_block);
+    if (_aggregator) {
+        return _get_aggregated_block(state, block, eos);
+    }
     auto& row_descriptor = _local_state->_parent->row_descriptor();
     if (_output_row_descriptor) {
         _origin_block.clear_column_data(row_descriptor.num_materialized_slots());
@@ -87,6 +91,25 @@ Status Scanner::get_block_after_projects(RuntimeState* state, vectorized::Block*
     } else {
         return get_block(state, block, eos);
     }
+}
+
+Status Scanner::_get_aggregated_block(RuntimeState* state, Block* block, bool* eos) {
+    *eos = false;
+    const int64_t max_rows_read = _num_rows_read + config::doris_scanner_row_num;
+    while (!_is_input_aggregated && _num_rows_read < max_rows_read) {
+        _origin_block.clear_column_data(
+                _local_state->_parent->row_descriptor().num_materialized_slots());
+        RETURN_IF_ERROR(get_block(state, &_origin_block, &_is_input_aggregated));
+        if (_origin_block.rows() != 0) {
+            SCOPED_RAW_TIMER(&_per_scanner_timer);
+            RETURN_IF_ERROR(_aggregator->add(_origin_block));
+        }
+    }
+    if (!_is_input_aggregated) {
+        _aggregator->init_output(*block);
+        return Status::OK();
+    }
+    return _aggregator->get_output(*block, state->batch_size(), eos);
 }
 
 Status Scanner::get_block(RuntimeState* state, Block* block, bool* eof) {
@@ -121,6 +144,9 @@ Status Scanner::get_block(RuntimeState* state, Block* block, bool* eof) {
             // 2. Filter the output block finally.
             {
                 SCOPED_TIMER(_local_state->_filter_timer);
+                if (_aggregator && !_conjuncts.empty()) {
+                    _aggregator->decode_dictionary_columns(*block);
+                }
                 RETURN_IF_ERROR(_filter_output_block(block));
             }
             // record rows return (after filter) for _limit check

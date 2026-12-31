@@ -781,6 +781,28 @@ Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColu
     return new_iterator(iterator, tablet_column, nullptr);
 }
 
+ColumnIteratorUPtr ColumnReader::new_constant_iterator() const {
+    switch (_meta_type) {
+    // The zone maps of other types can be shortened or lose digits.
+    case FieldType::OLAP_FIELD_TYPE_TINYINT:
+    case FieldType::OLAP_FIELD_TYPE_SMALLINT:
+    case FieldType::OLAP_FIELD_TYPE_INT:
+    case FieldType::OLAP_FIELD_TYPE_BIGINT:
+    case FieldType::OLAP_FIELD_TYPE_DATEV2:
+        break;
+    default:
+        return nullptr;
+    }
+    if (_segment_zone_map == nullptr || _segment_zone_map->pass_all() ||
+        _segment_zone_map->has_null() || !_segment_zone_map->has_not_null() ||
+        _segment_zone_map->min() != _segment_zone_map->max()) {
+        return nullptr;
+    }
+    return std::make_unique<DefaultValueColumnIterator>(
+            true, _segment_zone_map->min(), _meta_is_nullable,
+            create_static_type_info_ptr(get_scalar_type_info(_meta_type)), 0, 0, 0);
+}
+
 Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column,
                                   const StorageReadOptions* opt) {
     if (is_empty()) {
@@ -788,6 +810,12 @@ Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColu
         return Status::OK();
     }
     if (is_scalar_type(_meta_type)) {
+        if (opt != nullptr && opt->io_ctx.reader_type == ReaderType::READER_QUERY) {
+            *iterator = new_constant_iterator();
+            if (*iterator != nullptr) {
+                return Status::OK();
+            }
+        }
         *iterator = std::make_unique<FileColumnIterator>(shared_from_this());
         (*iterator)->set_column_name(tablet_column ? tablet_column->name() : "");
         return Status::OK();

@@ -32,6 +32,10 @@ namespace doris::vectorized {
 class OlapScanner;
 } // namespace doris::vectorized
 
+namespace doris::vectorized {
+struct ScanAggregation;
+}
+
 namespace doris::pipeline {
 #include "common/compile_check_begin.h"
 
@@ -328,12 +332,20 @@ public:
         return _tablet_schema->field_index(column.unique_id());
     }
 
+    /// Let the scanners do the first phase of the aggregation that consumes the rows. Returns false if they can not.
+    bool aggregate_in_scan(std::shared_ptr<const vectorized::ScanAggregation> aggregation);
+    const std::shared_ptr<const vectorized::ScanAggregation>& scan_aggregation() const {
+        return _scan_aggregation;
+    }
+    bool read_tablet_in_key_order() const { return _read_tablet_in_key_order; }
+
 private:
     friend class OlapScanLocalState;
     TOlapScanNode _olap_scan_node;
     TQueryCacheParam _cache_param;
     TabletSchemaSPtr _tablet_schema;
     bool _read_tablet_in_key_order = false;
+    std::shared_ptr<const vectorized::ScanAggregation> _scan_aggregation;
 };
 
 #include "common/compile_check_end.h"

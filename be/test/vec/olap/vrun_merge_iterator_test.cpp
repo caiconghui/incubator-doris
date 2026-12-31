@@ -96,7 +96,8 @@ private:
 
 static std::vector<TestRow> merge_runs(const std::vector<std::vector<TestRow>>& segments,
                                        FieldType first_key_type, std::vector<uint32_t> key_columns,
-                                       int batch_size, size_t output_columns = 3) {
+                                       int batch_size, size_t output_columns = 3,
+                                       std::set<ColumnId> filter_only_columns = {}) {
     auto schema = create_run_merge_schema(first_key_type);
     std::vector<RowwiseIteratorUPtr> inputs;
     for (size_t i = 0; i != segments.size(); ++i) {
@@ -105,6 +106,7 @@ static std::vector<TestRow> merge_runs(const std::vector<std::vector<TestRow>>& 
     VRunMergeIterator iterator(std::move(inputs), key_columns, schema);
     StorageReadOptions options;
     options.block_row_max = batch_size;
+    options.filter_only_columns = std::move(filter_only_columns);
     EXPECT_TRUE(iterator.init(options).ok());
     std::vector<TestRow> result;
     Block block;
@@ -200,6 +202,21 @@ TEST(VRunMergeIteratorTest, compared_column_is_not_in_output) {
         EXPECT_EQ(expected,
                   merge_runs(segments, FieldType::OLAP_FIELD_TYPE_BIGINT, {2}, batch_size, 2));
     }
+}
+
+TEST(VRunMergeIteratorTest, filter_only_column) {
+    const std::vector<std::vector<TestRow>> segments {{{1, 1, "a"}, {1, 3, "b"}, {4, 1, "c"}},
+                                                      {{1, 2, "d"}, {5, 1, "e"}}};
+    // The rows are in the same order, but the merged values of the column are not filled.
+    const auto rows = merge_runs(segments, FieldType::OLAP_FIELD_TYPE_BIGINT, {0, 1}, 4, 3, {2});
+    ASSERT_EQ(rows.size(), 5);
+    for (size_t i = 0; i != rows.size(); ++i) {
+        const std::vector<std::pair<int64_t, int>> expected {
+                {1, 1}, {1, 2}, {1, 3}, {4, 1}, {5, 1}};
+        EXPECT_EQ(std::get<0>(rows[i]), expected[i].first);
+        EXPECT_EQ(std::get<1>(rows[i]), expected[i].second);
+    }
+    EXPECT_EQ(std::get<2>(rows[0]), "");
 }
 
 TEST(VRunMergeIteratorTest, no_rows) {

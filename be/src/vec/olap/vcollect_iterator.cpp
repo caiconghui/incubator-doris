@@ -285,6 +285,8 @@ Status VCollectIterator::_init_run_merge() {
             std::make_shared<Schema>(_reader->_tablet_schema->columns(), return_columns));
     StorageReadOptions options;
     options.block_row_max = _reader->batch_size();
+    options.scan_dictionaries = _reader->_reader_context.scan_dictionaries;
+    options.filter_only_columns = _reader->_reader_context.filter_only_columns;
     return _run_merge_iter->init(options);
 }
 

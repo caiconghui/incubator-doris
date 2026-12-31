@@ -55,6 +55,7 @@
 #include "util/runtime_profile.h"
 #include "vec/common/schema_util.h"
 #include "vec/core/block.h"
+#include "vec/exec/scan/scan_aggregator.h"
 #include "vec/exec/scan/scan_node.h"
 #include "vec/exprs/vexpr.h"
 #include "vec/exprs/vexpr_context.h"
@@ -92,6 +93,8 @@ OlapScanner::OlapScanner(pipeline::ScanLocalStateBase* parent, OlapScanner::Para
                                  .virtual_column_exprs {},
                                  .vir_cid_to_idx_in_block {},
                                  .vir_col_idx_to_type {},
+                                 .scan_dictionaries {},
+                                 .filter_only_columns {},
                                  .score_runtime {},
                                  .collection_statistics {},
                                  .ann_topn_runtime {}}) {
@@ -331,6 +334,7 @@ Status OlapScanner::_init_tablet_reader_params(
 
     RETURN_IF_ERROR(_init_variant_columns());
     RETURN_IF_ERROR(_init_return_columns());
+    RETURN_IF_ERROR(_init_aggregator());
 
     _tablet_reader_params.reader_type = ReaderType::READER_QUERY;
     _tablet_reader_params.push_down_agg_type_opt = _local_state->get_push_down_agg_type();
@@ -528,6 +532,54 @@ Status OlapScanner::_init_variant_columns() {
         }
     }
     schema_util::inherit_column_attributes(tablet_schema);
+    return Status::OK();
+}
+
+Status OlapScanner::_init_aggregator() {
+    const auto& scan = static_cast<pipeline::OlapScanLocalState*>(_local_state)
+                               ->_parent->cast<pipeline::OlapScanOperatorX>();
+    if (!scan.scan_aggregation()) {
+        return Status::OK();
+    }
+
+    // Columns whose values an expression of the scan reads.
+    std::set<int> evaluated_columns;
+    const auto add_columns = [&](const VExprContextSPtr& expr) {
+        expr->root()->collect_slot_column_ids(evaluated_columns);
+    };
+    std::ranges::for_each(_conjuncts, add_columns);
+    std::ranges::for_each(_common_expr_ctxs_push_down, add_columns);
+    for (const auto& [_, expr] : _virtual_column_exprs) {
+        add_columns(expr);
+    }
+    const auto& tablet_schema = *_tablet_reader_params.tablet_schema;
+    const auto is_compared = [&](int position) {
+        return !_tablet_reader_params.direct_mode &&
+               tablet_schema.column(_return_columns[position]).is_key();
+    };
+
+    auto aggregator = std::make_shared<ScanAggregator>(scan.scan_aggregation(), _state);
+    RETURN_IF_ERROR(aggregator->init(_projections, _intermediate_projections, [&](int position) {
+        const ColumnId cid = _return_columns[position];
+        const auto& column = tablet_schema.column(cid);
+        return (column.type() == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+                column.type() == FieldType::OLAP_FIELD_TYPE_STRING) &&
+               !column.has_path_info() && !evaluated_columns.contains(position) &&
+               !is_compared(position) && !_tablet_columns_convert_to_null_set.contains(cid);
+    }));
+    for (const auto& [position, dictionary] : aggregator->dictionaries()) {
+        _tablet_reader_params.scan_dictionaries[_return_columns[position]] = dictionary.get();
+    }
+    // A runtime filter that arrives later may read any column.
+    if (_applied_rf_num == _total_rf_num) {
+        const auto used_columns = aggregator->input_columns();
+        for (int i = 0; i != _return_columns.size(); ++i) {
+            if (!used_columns.contains(i) && !evaluated_columns.contains(i) && !is_compared(i)) {
+                _tablet_reader_params.filter_only_columns.insert(_return_columns[i]);
+            }
+        }
+    }
+    _aggregator = std::move(aggregator);
     return Status::OK();
 }
 

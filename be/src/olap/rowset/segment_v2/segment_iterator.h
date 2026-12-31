@@ -254,6 +254,11 @@ private:
             if (block_cid >= block->columns()) {
                 continue;
             }
+            if (_opts.filter_only_columns.contains(cid) && !_is_common_expr_column[cid]) {
+                block->get_by_position(block_cid).column->assume_mutable()->insert_many_defaults(
+                        select_size);
+                continue;
+            }
             vectorized::DataTypePtr storage_type =
                     _segment->get_data_type_of(_schema->column(cid)->get_desc(), _opts);
             if (storage_type && !storage_type->equals(*block->get_by_position(block_cid).type)) {
@@ -383,6 +388,9 @@ private:
     Status _materialization_of_virtual_column(vectorized::Block* block);
     // Find the virtual columns that can be computed from the dictionary of their only input column.
     void _init_dict_virtual_columns();
+    void _init_scan_dictionary_columns();
+    void _translate_scan_dictionary_codes();
+    void _number_scan_dictionary_strings(vectorized::Block* block);
     // Keep the ones whose input is dictionary encoded and is needed by nothing else.
     void _check_dict_virtual_columns();
     void _init_dict_virtual_column_inputs(uint32_t nrows_read_limit);
@@ -529,6 +537,17 @@ private:
         // The value of the expression for every word of the dictionary.
         vectorized::ColumnPtr value_of_word;
     };
+    // A string column that is returned as the numbers of a dictionary that is shared by the segments of a scanner.
+    struct ScanDictionaryColumn {
+        vectorized::ScanDictionary* dictionary;
+        // Whether the codes of the segment can be translated. Otherwise the strings are looked up.
+        bool has_codes = false;
+        vectorized::MutableColumnPtr codes;
+        // Number of the code i - 1, the first one is for NULL.
+        std::vector<int32_t> id_of_code;
+    };
+    std::map<ColumnId, ScanDictionaryColumn> _scan_dictionary_columns;
+
     std::map<ColumnId, DictVirtualColumnInput> _dict_virtual_column_inputs;
     std::map<ColumnId, DictVirtualColumn> _dict_virtual_columns;
 

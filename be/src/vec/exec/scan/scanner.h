@@ -52,6 +52,8 @@ struct ScannerCounter {
     int64_t num_rows_unselected; // rows filtered by predicates
 };
 
+class ScanAggregator;
+
 class Scanner {
 public:
     Scanner(RuntimeState* state, pipeline::ScanLocalStateBase* local_state, int64_t limit,
@@ -120,10 +122,16 @@ protected:
     // Filter the output block finally.
     Status _filter_output_block(Block* block);
 
+    /// Aggregate the rows of the scanner, and return the groups at the end.
+    Status _get_aggregated_block(RuntimeState* state, Block* block, bool* eos);
+
     Status _do_projections(vectorized::Block* origin_block, vectorized::Block* output_block);
 
 public:
     int64_t get_time_cost_ns() const { return _per_scanner_timer; }
+
+    /// Whether the scanner returns the groups of an aggregation instead of the rows of its output tuple.
+    bool returns_groups() const { return _aggregator != nullptr; }
 
     int64_t projection_time() const { return _projection_timer; }
     int64_t get_rows_read() const { return _num_rows_read; }
@@ -216,6 +224,10 @@ protected:
     // Used in common subexpression elimination to compute intermediate results.
     std::vector<vectorized::VExprContextSPtrs> _intermediate_projections;
     vectorized::Block _origin_block;
+
+    // Set if the scanner returns groups instead of rows.
+    std::shared_ptr<ScanAggregator> _aggregator;
+    bool _is_input_aggregated = false;
 
     VExprContextSPtrs _common_expr_ctxs_push_down;
 

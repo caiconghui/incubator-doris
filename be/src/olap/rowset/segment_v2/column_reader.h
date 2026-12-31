@@ -166,6 +166,9 @@ public:
     Status new_struct_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_map_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_agg_state_iterator(ColumnIteratorUPtr* iterator);
+    /// An iterator that does not read the file if the zone map tells that all rows of the segment have the same
+    /// value, like the partition column often has. Otherwise returns nullptr.
+    ColumnIteratorUPtr new_constant_iterator() const;
 
     Status new_index_iterator(const std::shared_ptr<IndexFileReader>& index_file_reader,
                               const TabletIndex* index_meta,

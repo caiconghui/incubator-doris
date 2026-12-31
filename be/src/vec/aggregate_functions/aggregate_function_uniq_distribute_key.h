@@ -64,7 +64,10 @@ struct AggregateFunctionUniqDistributeKeyData {
     }
 
     Set set;
+    /// Number of values in the states that were merged into this one. They are disjoint from each other and from set.
     UInt64 count = 0;
+
+    UInt64 get_count() const { return set.size() + count; }
 
     void reset() {
         set.clear();
@@ -152,7 +155,7 @@ public:
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
-        buf.write_var_uint(this->data(place).set.size());
+        buf.write_var_uint(this->data(place).get_count());
     }
 
     void deserialize(AggregateDataPtr __restrict place, BufferReadable& buf,
@@ -161,7 +164,7 @@ public:
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        assert_cast<ColumnInt64&>(to).get_data().push_back(this->data(place).count);
+        assert_cast<ColumnInt64&>(to).get_data().push_back(this->data(place).get_count());
     }
 
     void deserialize_from_column(AggregateDataPtr places, const IColumn& column, Arena&,
@@ -183,7 +186,7 @@ public:
         col.resize(num_rows);
         auto* data = reinterpret_cast<UInt64*>(col.get_data().data());
         for (size_t i = 0; i != num_rows; ++i) {
-            data[i] = this->data(places[i] + offset).set.size();
+            data[i] = this->data(places[i] + offset).get_count();
         }
     }
 
@@ -245,7 +248,7 @@ public:
         size_t old_size = col.size();
         col.resize(old_size + 1);
         *reinterpret_cast<UInt64*>(col.get_data().data() + old_size) =
-                AggregateFunctionUniqDistributeKey::data(place).set.size();
+                AggregateFunctionUniqDistributeKey::data(place).get_count();
     }
 
     MutableColumnPtr create_serialize_column() const override {
